@@ -1,0 +1,30 @@
+# 构建产物
+build/
+build-*/
+out/
+cmake-build-*/
+
+# IDE
+.vs/
+.idea/
+.vscode/
+CMakeUserPresets.json
+*.user
+*.suo
+
+# 二进制/中间文件
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+
+# 系统
+Thumbs.db
+desktop.ini
+
+# 本地工作数据（不含源码）
+.workbuddy/

@@ -1,0 +1,107 @@
+#pragma once
+
+/**
+ * @file iwpsrectranscoder.h
+ * @brief 后期处理（转码 / 裁剪 / 拼接 / 转 GIF）。
+ * @note 与录制共用"编码 + 封装"的抽象，但它是独立入口：可以脱离录制会话单独跑，
+ *       也可以由 CLI 的 post 子命令驱动。
+ */
+
+#include "wpsrec/core/result.h"
+#include "wpsrec/core/status.h"
+#include "wpsrec/media/timebase.h"
+#include "wpsrec/port/iwpsrecencoder.h"
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace wpsrec::port {
+
+/**
+ * @brief 一次转码/裁剪请求。
+ */
+struct WpsRecTranscodeRequest {
+    std::filesystem::path input;  /**< 输入文件。 */
+    std::filesystem::path output; /**< 输出文件。 */
+
+    media::WpsRecMediaTime trimBegin{0}; /**< 裁剪起点。 */
+    media::WpsRecMediaTime trimEnd{0};   /**< 裁剪终点；0 表示到结尾。 */
+
+    WpsRecEncoderConfig video;    /**< 视频重编码参数。 */
+    WpsRecEncoderConfig audio;    /**< 音频重编码参数。 */
+    std::string container{"mp4"}; /**< 输出容器。 */
+    bool copyStreams{false};      /**< true 表示只重封装不重编码；参数不匹配时实现应回退重编码。 */
+};
+
+/**
+ * @brief 后期处理的进度观察者。
+ */
+class IWpsRecProgressObserver {
+public:
+    virtual ~IWpsRecProgressObserver() = default;
+
+    /**
+     * @brief 进度更新。
+     * @param[in] fraction 已完成比例，范围 0.0 ~ 1.0。
+     */
+    virtual void onProgress(double /*fraction*/) {}
+
+    /**
+     * @brief 查询是否请求取消。
+     * @return true 表示调用方要求尽快中止。
+     * @note 实现应在每个关键节点检查一次，命中后返回 cancelled 并清理半成品。
+     */
+    [[nodiscard]] virtual bool cancelled() const { return false; }
+};
+
+/**
+ * @brief 转码器：读一个文件、按请求写出另一个文件。
+ */
+class IWpsRecTranscoder {
+public:
+    virtual ~IWpsRecTranscoder() = default;
+
+    IWpsRecTranscoder(const IWpsRecTranscoder&) = delete;
+    IWpsRecTranscoder& operator=(const IWpsRecTranscoder&) = delete;
+
+    /**
+     * @brief 执行转码。
+     * @param[in] request  转码请求。
+     * @param[in] observer 进度与取消回调，全程有效。
+     * @return 成功返回 Ok；输入不可读返回 IoError；参数不支持返回 NotSupported；
+     *         被取消返回 cancelled（此时不应留下半成品文件）。
+     */
+    virtual WpsRecStatus run(const WpsRecTranscodeRequest& request,
+                             IWpsRecProgressObserver& observer) = 0;
+
+protected:
+    IWpsRecTranscoder() = default;
+};
+
+/**
+ * @brief 分段拼接器：多段同参数文件无损合并。
+ * @note 暂停/续录与崩溃恢复都依赖它——这也是"暂停靠分段录制"这一设计的落点。
+ */
+class IWpsRecSegmentJoiner {
+public:
+    virtual ~IWpsRecSegmentJoiner() = default;
+
+    IWpsRecSegmentJoiner(const IWpsRecSegmentJoiner&) = delete;
+    IWpsRecSegmentJoiner& operator=(const IWpsRecSegmentJoiner&) = delete;
+
+    /**
+     * @brief 按顺序拼接分段。
+     * @param[in] segments 分段文件列表，顺序即播放顺序。
+     * @param[in] output   输出文件路径。
+     * @return 成功时携带输出路径；分段参数不一致返回 InvalidArgument（调用方应改为重编码）。
+     */
+    virtual WpsRecResult<std::filesystem::path> join(
+        const std::vector<std::filesystem::path>& segments,
+        const std::filesystem::path& output) = 0;
+
+protected:
+    IWpsRecSegmentJoiner() = default;
+};
+
+} // namespace wpsrec::port

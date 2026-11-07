@@ -1,0 +1,125 @@
+#pragma once
+
+/**
+ * @file encodedpacket.h
+ * @brief 编码输出：一个压缩后的包（H.264 NAL / AAC 帧）。
+ * @note 它是编码模块交给封装模块的唯一载体——封装模块永远看不到未压缩帧。
+ */
+
+#include "wpsrec/media/framebuffer.h"
+#include "wpsrec/media/mediakind.h"
+#include "wpsrec/media/timebase.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <utility>
+
+namespace wpsrec::media {
+
+/**
+ * @brief 编码后的数据包，不可变。
+ */
+class WpsRecEncodedPacket final {
+public:
+    /**
+     * @brief 构造一个编码包。
+     * @param[in] kind         所属模态。
+     * @param[in] streamIndex 目标流索引，由 IWpsRecMuxer::addStream 分配。
+     * @param[in] data         承载数据的共享缓冲。
+     * @param[in] usedBytes   缓冲中实际使用的字节数（缓冲可能被复用，容量大于有效长度）。
+     * @param[in] pts          显示时间戳。
+     * @param[in] dts          解码时间戳，必须不大于 pts。
+     * @param[in] duration     本包覆盖的时长。
+     * @param[in] keyframe     是否为关键帧（IDR / IRAP）。
+     */
+    WpsRecEncodedPacket(WpsRecMediaKind kind,
+                        int streamIndex,
+                        std::shared_ptr<const WpsRecFrameBuffer> data,
+                        std::size_t usedBytes,
+                        WpsRecMediaTime pts,
+                        WpsRecMediaTime dts,
+                        WpsRecMediaTime duration,
+                        bool keyframe)
+        : m_kind(kind)
+        , m_streamIndex(streamIndex)
+        , m_data(std::move(data))
+        , m_usedBytes(usedBytes)
+        , m_pts(pts)
+        , m_dts(dts)
+        , m_duration(duration)
+        , m_keyframe(keyframe)
+    {
+    }
+
+    /**
+     * @brief 取模态。
+     * @return 视频或音频。
+     */
+    [[nodiscard]] WpsRecMediaKind kind() const noexcept { return m_kind; }
+
+    /**
+     * @brief 取目标流索引。
+     * @return 封装器分配的流编号。
+     */
+    [[nodiscard]] int streamIndex() const noexcept { return m_streamIndex; }
+
+    /**
+     * @brief 取有效数据视图。
+     * @return 长度为 usedBytes 的只读视图；无缓冲时为空视图。
+     */
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept
+    {
+        return m_data ? std::span<const std::uint8_t>(m_data->data(), m_usedBytes)
+                     : std::span<const std::uint8_t>{};
+    }
+
+    /**
+     * @brief 取显示时间戳。
+     * @return 相对录制零点的时间。
+     */
+    [[nodiscard]] WpsRecMediaTime pts() const noexcept { return m_pts; }
+
+    /**
+     * @brief 取解码时间戳。
+     * @return 相对录制零点的时间。
+     */
+    [[nodiscard]] WpsRecMediaTime dts() const noexcept { return m_dts; }
+
+    /**
+     * @brief 取本包时长。
+     * @return 覆盖的时间长度。
+     */
+    [[nodiscard]] WpsRecMediaTime duration() const noexcept { return m_duration; }
+
+    /**
+     * @brief 判断是否为关键帧。
+     * @return true 表示可独立解码（拼接、seek 依赖它）。
+     */
+    [[nodiscard]] bool keyframe() const noexcept { return m_keyframe; }
+
+    /**
+     * @brief 结构性自检。
+     * @return true 表示数据非空、长度不越界且 dts <= pts。
+     */
+    [[nodiscard]] bool valid() const noexcept
+    {
+        return m_data != nullptr && m_usedBytes > 0 && m_usedBytes <= m_data->size() && m_dts <= m_pts;
+    }
+
+private:
+    WpsRecMediaKind m_kind;
+    int m_streamIndex{0};
+    std::shared_ptr<const WpsRecFrameBuffer> m_data;
+    std::size_t m_usedBytes{0};
+    WpsRecMediaTime m_pts{0};
+    WpsRecMediaTime m_dts{0};
+    WpsRecMediaTime m_duration{0};
+    bool m_keyframe{false};
+};
+
+/** @brief 编码包的共享只读句柄。 */
+using WpsRecEncodedPacketPtr = std::shared_ptr<const WpsRecEncodedPacket>;
+
+} // namespace wpsrec::media
