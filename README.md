@@ -1,0 +1,163 @@
+# wpsrec — 录屏工具的接口层与测试骨架
+
+C++20 / CMake 工程。当前阶段只做**接口与契约测试**，不含任何采集、编码、封装的实现代码。
+
+设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
+调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
+
+```
+wpsrecorder/
+├─ CMakeLists.txt              接口库 + 可选实现层开关
+├─ cmake/
+│  ├─ wpsrecoptions.cmake      构建选项与警告策略
+│  └─ wpsrecdependencies.cmake GoogleTest 查找 / 兼容性检查 / 可选依赖
+├─ include/wpsrec/             公共接口（header-only，零第三方依赖）
+│  ├─ core/                    status.h、result.h
+│  ├─ media/                   timebase、mediakind、videoformat、audioformat、
+│  │                           framebuffer、videoframe、audioframe、
+│  │                           encodedpacket、codecparameters
+│  ├─ config/                  recordingconfig.h（值对象）
+│  └─ port/                    iwpsrecframesink、iwpsrecmediasource、
+│                              iwpsrecencoder、iwpsrecmuxer、iwpsrecclock、
+│                              iwpsreclogger、iwpsrecdeviceenumerator、
+│                              iwpsrecmediaprocessor、iwpsrecsession、
+│                              iwpsrectranscoder、iwpsrecfactories
+├─ src/                        （待实现）适配层与会话编排
+├─ tests/
+│  ├─ unit/                    teststatusresult / testtimebase / testmediatypes /
+│  │                           testframes / testinterfacecontract /
+│  │                           testpipelineflow / testheaderhygiene /
+│  │                           testnamingconvention
+│  ├─ contract/                videoencodercontract（可复用契约测试）
+│  └─ fake/                    fakeclock / fakesources / fakeencoders /
+│                              fakemuxer / fakesinks
+└─ scripts/build.bat           一键配置 + 构建 + 跑测试
+```
+
+## 0. 文档索引
+
+| 文档 | 内容 |
+| --- | --- |
+| `docs/01-需求分析.md` | 按课程作业原文整理的可测需求（B1–B6、CLI 契约、进阶选做）、验收用例、里程碑 |
+| `docs/02-设计思路.md` | 选型对比、架构分层、线程与同步、10 条关键决策（D1–D10）、打包与目录迁移 |
+| `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
+
+交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
+
+## 1. 命名与注释规范
+
+| 对象 | 规则 | 例子 |
+| --- | --- | --- |
+| 文件名 | 全小写，多单词不加分隔符 | `videoframe.h`、`mediaprocessor.h` |
+| 接口文件名 | 保留 `i` 前缀 + 保留 `WpsRec` 前缀名 | `iwpsrecencoder.h` 对应 `IWpsRecEncoder` |
+| 类型名 | `WpsRec` 前缀 + 驼峰 | `WpsRecVideoFrame`、`WpsRecRecordingConfig` |
+| 接口名 | `IWpsRec` 前缀 + 驼峰 | `IWpsRecVideoEncoder`、`IWpsRecRecordingSession` |
+| 函数名 | 首字母小写驼峰（成员函数、自由函数一致） | `isOpen()`、`writeHeader()`、`onVideoFrame()` |
+| 成员变量 | `m_` 前缀 + 驼峰 | `m_code`、`m_planeCount` |
+| 静态成员 | `s_` 前缀 + 驼峰 | `s_defaultTimebase` |
+| 全局变量 / 常量 | `g_` 前缀 + 驼峰 | `g_maxVideoPlanes`、`g_millisecondTimebase` |
+| 枚举值 | 首字母大写驼峰（PascalCase） | `WpsRecErrorCode::InvalidArgument`、`WpsRecPixelFormat::Yuv420p` |
+
+**代码里不出现自定义的全小写 + 下划线标识符**（`std::` 等第三方名字不受此约束）。
+纯值对象的公开字段（`WpsRecVideoFormat::width`、`WpsRecRecordingConfig::video`）不加 `m_`：
+它们是公开的数据名而不是类的内部状态，加了只会让聚合初始化和表达式变难读。
+
+公共头里的每个类型、每个接口函数都按同一模板注释，读头文件即可判断"能不能调、什么时候调、失败会怎样"：
+
+```cpp
+/**
+ * @brief 打开编码器并完成参数协商。
+ * @param[in] format 期望的输入帧格式。
+ * @param[in] config 码率 / 质量 / 调优档。
+ * @return 成功返回 Ok；参数非法返回 InvalidArgument；重复打开返回 AlreadyExists。
+ * @pre  isOpen() == false
+ * @post 成功后 isOpen() == true 且 parameters() 自洽；失败时不改变对象状态。
+ * @note 失败不会留下半开状态，调用方可换参数重试。
+ */
+virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
+                          const WpsRecEncoderConfig& config) = 0;
+```
+
+`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 9 条用例）：文件名带大写、出现裸名类型
+（例如直接写 `class VideoSource`）、出现 snake_case 标识符、类内部状态缺 `m_` 而值对象公开字段
+带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰 —— 任意一条不满足，测试立刻失败。
+
+## 2. 环境要求
+
+| 项 | 要求 |
+| --- | --- |
+| 编译器 | MSVC 19.3x（VS 2022）或 GCC 13+ / Clang 16+，需 C++20 |
+| CMake | ≥ 3.20 |
+| GoogleTest | 自备，或配置时加 `-DWPSREC_FETCH_GTEST=ON` 自动下载 |
+| Qt6 / FFmpeg | **当前阶段不需要**（实现层才用，见 `WPSREC_WITH_QT` / `WPSREC_WITH_FFMPEG`） |
+
+## 3. 构建与测试
+
+最短路径（Windows，自动加载 MSVC 环境）：
+
+```bat
+scripts\build.bat
+```
+
+手动：
+
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
+      -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON
+cmake --build build
+cd build && ctest --output-on-failure
+```
+
+GitHub 访问不稳定时，先把 googletest 源码放到本地，再指向它：
+
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DWPSREC_FETCH_GTEST=ON ^
+      -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=D:/deps/googletest-1.15.2
+```
+
+只要接口、不跑测试：`-DWPSREC_BUILD_TESTS=OFF`。
+
+## 4. 接口一览
+
+| 模块 | 接口 | 职责 | 关键约束 |
+| --- | --- | --- | --- |
+| 采集（视频） | `port::IWpsRecVideoSource` | 抓屏并推帧给 `IWpsRecVideoFrameSink` | `start` 只能成功一次；`stop()` 返回后不得再回调 |
+| 采集（音频） | `port::IWpsRecAudioSource` | 麦克风/回环采集推帧给 `IWpsRecAudioFrameSink` | 同上；交错 PCM |
+| 数据出口 | `IWpsRecVideoFrameSink` / `IWpsRecAudioFrameSink` / `IWpsRecPacketSink` | 模块之间的唯一接缝 | 上游线程同步调用，不得阻塞；返回错误即刻停 |
+| 编码（视频） | `port::IWpsRecVideoEncoder` | `WpsRecVideoFrame` → `WpsRecEncodedPacket` | 未 open 调用 encode 必须返回 `FailedPrecondition` |
+| 编码（音频） | `port::IWpsRecAudioEncoder` | `WpsRecAudioFrame` → `WpsRecEncodedPacket` | 同上 |
+| 封装 | `port::IWpsRecMuxer` | 多流写入容器 | `write_packet` 单线程、按 DTS 交错；`finalize` 必须调用 |
+| 会话 | `port::IWpsRecRecordingSession` | GUI/CLI 唯一入口：start/pause/resume/stop + 状态与统计 | 严格状态机，非法转移返回错误码 |
+| 后期 | `IWpsRecTranscoder` / `IWpsRecSegmentJoiner` | 转码、裁剪、拼接 | 可取消，进度 0..1 |
+| 设备 | `IWpsRecDeviceEnumerator` | 枚举屏幕/音频设备 | GUI 下拉框只依赖它 |
+| 依赖注入 | `IWpsRecSourceFactory` 等 | 让会话层不 include Qt/FFmpeg | 组合根注入，测试可换 Fake |
+| 基础设施 | `IWpsRecClock` / `IWpsRecLogger` | 单调时钟、日志 | `IWpsRecClock` 是全工程唯一时间源 |
+
+## 5. 五条设计铁律
+
+1. **接口层零第三方依赖**：`include/wpsrec/` 里没有 `<Q...>`、`<libav...>`、`<windows.h>`。
+   `testheaderhygiene.cpp` 会扫描 `#include` 行，谁污染谁红。
+2. **公共头自包含**：CMake 为每个头生成一个只 `#include` 它的翻译单元（`wpsrec_header_check`），
+   漏 include 会在编译期暴露，而不是在别人机器上炸。
+3. **失败只有一种表达**：`WpsRecStatus{code, message}` / `WpsRecResult<T>`，不跨模块抛异常、不返回裸 bool。
+4. **时间只有一把尺子**：内部统一 `WpsRecMediaTime = nanoseconds`，只在交给容器时 `toTicks()` 换算。
+5. **帧是只读、自持有的**：发布后是 `shared_ptr<const WpsRecFrameBuffer>`，消费者不必拷贝、不必加锁。
+
+第 6 条是"元规则"：**上面这些约束尽量都写成测试**（包含命名），否则它们只是文档里的愿望。
+
+## 6. 契约测试
+
+`tests/contract/videoencodercontract.cpp` 把"编码器该有什么行为"写成可执行断言
+（未 open 拒绝、重复 open 报 AlreadyExists、pts 单调、flush 不关闭、close 幂等 …）。
+
+同一套断言现在跑 `WpsRecFakeVideoEncoder`，将来 libavcodec 软编、NVENC 硬编接进来时，
+**换一个工厂就能复用**，不用重写测试——这也是"调用方不需要读实现"的底气。
+
+## 7. 已知环境坑（本机实测）
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| MinGW 链接报 `__imp__Exit` / `__imp_quick_exit` | 该 MinGW 发行版缺 UCRT 导入库，`std::_Exit` 无法链接（与本工程无关） | 用 MSVC 构建 |
+| `find_package(GTest)` 成功但链接一堆 undefined | 找到的是 Miniconda 里 MSVC 版的 `gtest.lib`，MinGW 链不了 | 用 `-DWPSREC_FETCH_GTEST=ON`；CMake 也会提前拦截并报错 |
+| MSVC 报大量 C4430/C2059 语法错 | 源文件按 GBK 代码页解析，中文注释里的字节被当成续行符 | 已在 `wpsrec_api` 上挂 `/utf-8` |
+| `vcvars64.bat` 后 `WindowsSdkDir` 为空，链接期报找不到 `rc.exe` | 环境无法读注册表（`reg.exe` 被安全策略拦截）来定位 SDK | 手动补 `INCLUDE` / `LIB` / `PATH`，或在正常桌面环境下重开终端 |
