@@ -1,0 +1,563 @@
+// 命名规范守卫：把以下五条约定变成可执行的断言。
+//   1. 文件名全小写连写（videoframe.h）；
+//   2. 类型名 WpsRec / IWpsRec 前缀 + 驼峰；
+//   3. 接口文件（port/ 目录）文件名保留 i 前缀且保留前缀名（iwpsrecencoder.h）；
+//   4. 成员函数首字母小写驼峰，成员变量 m_ / 静态成员 s_，全局变量 g_；
+//   5. 代码里不出现自定义的全小写 + 下划线标识符（std 等第三方名字不在此列）。
+//
+// 手工遵守约定靠不住，于是让 CI 来记这件事：谁新增一个 VideoSource.h 或者一个裸名字的
+// 结构体，这里立刻红。检查范围与 library 的公共头一致（include/wpsrec/**/*.h）。
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace wpsrec {
+namespace {
+
+namespace fs = std::filesystem;
+
+/**
+ * @brief 一个公共头文件及其全文。
+ */
+struct HeaderDoc {
+    fs::path path;
+    std::string text;
+
+};
+
+/**
+ * @brief 递归读取公共头文件。
+ * @return 按路径排序的头文件列表。
+ */
+std::vector<HeaderDoc> loadHeaders()
+{
+    const fs::path root{WPSREC_PUBLIC_INCLUDE_DIR};
+    std::vector<fs::path> paths;
+
+    if (!fs::exists(root)) {
+        return {};
+    }
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        if (entry.path().extension().string() == ".h") {
+            paths.push_back(entry.path());
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+
+    std::vector<HeaderDoc> docs;
+    docs.reserve(paths.size());
+    for (const auto& p : paths) {
+        std::ifstream in(p, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        docs.push_back({p, ss.str()});
+    }
+    return docs;
+}
+
+/**
+ * @brief 判断某行是否是注释的续行（以 * 或 // 开头）。
+ * @param[in] line 原始行。
+ * @return true 表示该行不参与类型声明扫描。
+ */
+bool isCommentLine(const std::string& line)
+{
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) {
+        return true;
+    }
+    const std::string trimmed = line.substr(first);
+    return trimmed.rfind("//", 0) == 0 || trimmed.rfind("*", 0) == 0
+        || trimmed.rfind("/*", 0) == 0;
+}
+
+/**
+ * @brief 判断类型名是否符合"前缀 + 驼峰"约定。
+ * @param[in] name 类型名。
+ * @return true 表示带 WpsRec 或 IWpsRec 前缀。
+ */
+bool hasProjectPrefix(const std::string& name)
+{
+    return name.rfind("WpsRec", 0) == 0 || name.rfind("IWpsRec", 0) == 0;
+}
+
+/**
+ * @brief 判断某个关键字是否只是"enum class"里的修饰词而非类型名。
+ * @param[in] token 正则第二个捕获组的内容。
+ * @return true 表示应当跳过，例如 "enum class X" 里的 "class"。
+ */
+bool isElaboratedModifier(const std::string& token)
+{
+    return token == "class" || token == "struct" || token == "union" || token == "enum";
+}
+
+TEST(NamingConventionTest, AllPublicHeaderFileNamesAreLowercase)
+{
+    for (const auto& header : loadHeaders()) {
+        const std::string name = header.path.filename().string();
+        std::string lowered = name;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        EXPECT_EQ(name, lowered)
+            << "头文件名必须全小写（多单词不加分隔符）：" << header.path.string();
+    }
+}
+
+TEST(NamingConventionTest, HeaderDirectoryNamesAreLowercase)
+{
+    // 只检查 include/wpsrec 这一棵树：工程外的上级目录（例如课程目录 ClassExamProject）
+    // 不归命名规范管，也不该让测试变红。
+    const fs::path root{WPSREC_PUBLIC_INCLUDE_DIR};
+    for (const auto& header : loadHeaders()) {
+        for (const auto& part : header.path.lexically_relative(root)) {
+            const std::string name = part.string();
+            if (name.empty() || name == "/" || name == "\\" || name == "." || name == "..") {
+                continue;
+            }
+            std::string lowered = name;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            EXPECT_EQ(name, lowered) << "目录名也必须全小写：" << header.path.string();
+        }
+    }
+}
+
+TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)
+{
+    // port/ 目录专放接口，因此文件名必须保留 i 前缀，且不能把 WpsRec 前缀名吃掉：
+    // 接口类型叫 IWpsRecEncoder，文件就叫 iwpsrecencoder.h，一眼能对回类型。
+    const fs::path portRoot = fs::path{WPSREC_PUBLIC_INCLUDE_DIR} / "wpsrec" / "port";
+
+    std::size_t checked = 0;
+    for (const auto& header : loadHeaders()) {
+        const fs::path rel = header.path.lexically_relative(portRoot);
+        const std::string relText = rel.generic_string();
+        if (relText.empty() || relText.rfind("..", 0) == 0) {
+            continue; // 不在 port/ 目录下
+        }
+        ++checked;
+
+        const std::string name = header.path.filename().string();
+        EXPECT_EQ(name.rfind("iwpsrec", 0), 0U)
+            << "接口文件名必须为 iwpsrec<名字>.h（保留 i 前缀与 WpsRec 前缀名）："
+            << header.path.string();
+
+        EXPECT_NE(header.text.find("class IWpsRec"), std::string::npos)
+            << "port/ 下的文件应声明接口，但没有找到 class IWpsRec…："
+            << header.path.string();
+    }
+
+    EXPECT_GT(checked, 5U) << "未扫描到接口头文件，检查 include 根路径是否配置正确";
+}
+
+TEST(NamingConventionTest, EveryTypeDeclarationUsesProjectPrefix)
+{
+    // 只匹配 class / struct / union / enum 后紧跟的标识符；
+    // 模板参数写成 typename T，因此不会被误判。
+    const std::regex declaration(R"(\b(class|struct|union|enum)\s+([A-Za-z_][A-Za-z0-9_]*))");
+
+    for (const auto& header : loadHeaders()) {
+        std::istringstream stream(header.text);
+        std::string line;
+        int lineNumber = 0;
+        while (std::getline(stream, line)) {
+            ++lineNumber;
+            if (isCommentLine(line)) {
+                continue;
+            }
+            for (auto it = std::sregex_iterator(line.begin(), line.end(), declaration);
+                 it != std::sregex_iterator(); ++it) {
+                const std::string name = (*it)[2].str();
+                if (isElaboratedModifier(name)) {
+                    continue; // "enum class X" 里的 class 不是类型名
+                }
+                EXPECT_TRUE(hasProjectPrefix(name))
+                    << header.path.string() << ":" << lineNumber << " 类型 " << name
+                    << " 缺少 WpsRec / IWpsRec 前缀";
+            }
+        }
+    }
+}
+
+TEST(NamingConventionTest, ScannedSomething)
+{
+    // 防止正则写错导致"永远通过"的假绿：至少应该扫到一批类型
+    const auto headers = loadHeaders();
+    ASSERT_FALSE(headers.empty());
+    std::size_t declarations = 0;
+    const std::regex declaration(R"(\b(class|struct|union|enum)\s+([A-Za-z_][A-Za-z0-9_]*))");
+    for (const auto& header : headers) {
+        std::istringstream stream(header.text);
+        std::string line;
+        while (std::getline(stream, line)) {
+            if (isCommentLine(line)) {
+                continue;
+            }
+            for (auto it = std::sregex_iterator(line.begin(), line.end(), declaration);
+                 it != std::sregex_iterator(); ++it) {
+                if (!isElaboratedModifier((*it)[2].str())) {
+                    ++declarations;
+                }
+            }
+        }
+    }
+    EXPECT_GT(declarations, 20U) << "扫描到的类型声明过少，检查正则是否失效";
+}
+
+/**
+ * @brief 把注释与字符串/字符字面量抹成空格，只留下可分析的代码。
+ * @param[in] text 原始文本。
+ * @return 与输入等长（保留换行）的代码文本。
+ * @note 注释里出现的旧名字、字符串里的 "mp4" 都不该参与命名检查。
+ */
+std::string stripCommentsAndLiterals(const std::string& text)
+{
+    enum class State { code, lineComment, blockComment, stringLiteral, charLiteral };
+
+    std::string out;
+    out.reserve(text.size());
+    State state = State::code;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        const char next = (i + 1 < text.size()) ? text[i + 1] : '\0';
+        switch (state) {
+        case State::code:
+            if (ch == '/' && next == '/') {
+                state = State::lineComment;
+                out.append(2, ' ');
+                ++i;
+            } else if (ch == '/' && next == '*') {
+                state = State::blockComment;
+                out.append(2, ' ');
+                ++i;
+            } else if (ch == '"') {
+                state = State::stringLiteral;
+                out.push_back(' ');
+            } else if (ch == '\'' && (i == 0 || !std::isalnum(static_cast<unsigned char>(text[i - 1])))) {
+                state = State::charLiteral;
+                out.push_back(' ');
+            } else {
+                // 数字分隔符 1'000'000 里的单引号不是字符字面量
+                out.push_back(ch);
+            }
+            break;
+        case State::lineComment:
+            if (ch == '\n') {
+                state = State::code;
+                out.push_back('\n');
+            } else {
+                out.push_back(' ');
+            }
+            break;
+        case State::blockComment:
+            if (ch == '*' && next == '/') {
+                state = State::code;
+                out.append(2, ' ');
+                ++i;
+            } else {
+                out.push_back(ch == '\n' ? '\n' : ' ');
+            }
+            break;
+        case State::stringLiteral:
+        case State::charLiteral: {
+            const char quote = (state == State::stringLiteral) ? '"' : '\'';
+            if (ch == '\\' && next != '\0') {
+                out.append(2, ' ');
+                ++i;
+            } else if (ch == quote) {
+                state = State::code;
+                out.push_back(' ');
+            } else {
+                out.push_back(ch == '\n' ? '\n' : ' ');
+            }
+            break;
+        }
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief 去掉行首尾空白。
+ * @param[in] text 原始行。
+ * @return 去掉空白后的副本。
+ */
+std::string trimmed(const std::string& text)
+{
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+/**
+ * @brief 判断一行是否是一条"纯数据成员"声明（不含函数、using、嵌套类型）。
+ * @param[in]  line     一行代码（已去注释与字面量）。
+ * @param[out] name     成员名。
+ * @param[out] isStatic 是否为静态成员。
+ * @return true 表示这行是一条数据成员声明。
+ */
+bool parseDataMemberLine(const std::string& line, std::string& name, bool& isStatic)
+{
+    const std::string s = trimmed(line);
+    if (s.size() < 3 || s.back() != ';' || s.find('(') != std::string::npos) {
+        return false;
+    }
+    for (const char* prefix : {"using", "typedef", "friend", "class", "struct", "enum",
+                               "static_assert", "template", "return", "#", "}"}) {
+        if (s.rfind(prefix, 0) == 0) {
+            return false;
+        }
+    }
+
+    isStatic = s.find("static ") != std::string::npos;
+
+    std::string body = s.substr(0, s.size() - 1);
+    const auto eq = body.find('=');
+    if (eq != std::string::npos) {
+        body = body.substr(0, eq);
+    }
+    const auto brace = body.find('{');
+    if (brace != std::string::npos) {
+        body = body.substr(0, brace);
+    }
+
+    const std::regex tail(R"(([A-Za-z_][A-Za-z0-9_]*)\s*$)");
+    std::smatch match;
+    if (!std::regex_search(body, match, tail)) {
+        return false;
+    }
+    name = match[1].str();
+    // 至少要像 "类型 名字" 两段，排除单独一行的宏或续行
+    return body.find_first_of(" \t") != std::string::npos;
+}
+
+TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
+{
+    // 本工程自己的标识符一律不出现"全小写 + 下划线"；m_ / s_ / g_ 是唯一允许的下划线前缀。
+    // std:: 限定的名字（std::int32_t、std::bad_variant_access …）不归本工程管，先整体抹掉。
+    const std::regex stdQualified(R"(\bstd::[A-Za-z0-9_:]*)");
+    const std::regex snake(R"(\b([a-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\b)");
+    const std::vector<std::string> allowedPrefix{"m_", "s_", "g_"};
+    const std::vector<std::string> languageKeywords{
+        "static_assert", "static_cast", "dynamic_cast", "reinterpret_cast", "const_cast"};
+
+    std::size_t scanned = 0;
+    for (const auto& header : loadHeaders()) {
+        std::string code = stripCommentsAndLiterals(header.text);
+        code = std::regex_replace(code, stdQualified, " ");
+
+        std::istringstream stream(code);
+        std::string line;
+        int lineNumber = 0;
+        while (std::getline(stream, line)) {
+            ++lineNumber;
+            if (trimmed(line).rfind('#', 0) == 0) {
+                continue; // #include <string_view> 这类头文件名不是本工程的标识符
+            }
+            for (auto it = std::sregex_iterator(line.begin(), line.end(), snake);
+                 it != std::sregex_iterator(); ++it) {
+                const std::string token = (*it)[1].str();
+                ++scanned;
+                if (std::any_of(allowedPrefix.begin(), allowedPrefix.end(),
+                                [&token](const std::string& p) { return token.rfind(p, 0) == 0; })) {
+                    continue;
+                }
+                if (std::find(languageKeywords.begin(), languageKeywords.end(), token)
+                    != languageKeywords.end()) {
+                    continue;
+                }
+                ADD_FAILURE() << header.path.string() << ":" << lineNumber << " 标识符 " << token
+                              << " 使用了全小写+下划线；成员函数/变量请用 camelCase，"
+                                 "成员变量 m_ / 静态 s_ / 全局 g_";
+            }
+        }
+    }
+    EXPECT_GT(scanned, 0U) << "未扫描到任何带下划线的标识符，检查扫描逻辑是否失效";
+}
+
+TEST(NamingConventionTest, ClassDataMembersUseMemberPrefix)
+{
+    // class / struct 体内（private / protected 区）的数据成员必须 m_ 前缀，静态成员用 s_。
+    // 公开字段的纯值对象（WpsRecVideoFormat 之类）属于 POD，不在本条约束内。
+    const std::regex classOpen(R"(^\s*(class|struct)\s+([A-Za-z_][A-Za-z0-9_]*))");
+    const std::regex accessSpec(R"(^\s*(public|protected|private)\s*:)");
+
+    struct Scope {
+        bool isClass = false;
+        int depth = 0;
+        std::string access;
+    };
+
+    std::size_t checked = 0;
+    for (const auto& header : loadHeaders()) {
+        const std::string code = stripCommentsAndLiterals(header.text);
+        std::istringstream stream(code);
+        std::string line;
+        int lineNumber = 0;
+        int depth = 0;
+        std::vector<Scope> scopes;
+
+        while (std::getline(stream, line)) {
+            ++lineNumber;
+            std::smatch match;
+            if (std::regex_search(line, match, classOpen)) {
+                // 花括号可能在本行，也可能在下一行
+                scopes.push_back({match[1].str() == "class", depth + 1,
+                                  match[1].str() == "class" ? "private" : "public"});
+            }
+
+            if (!scopes.empty()) {
+                Scope& top = scopes.back();
+                if (std::regex_search(line, match, accessSpec)) {
+                    top.access = match[1].str();
+                } else if (depth == top.depth) {
+                    std::string name;
+                    bool isStatic = false;
+                    if (parseDataMemberLine(line, name, isStatic)) {
+                        ++checked;
+                        if (top.access == "public") {
+                            // 值对象（WpsRecVideoFormat 之类）的公开字段就是它的对外契约，
+                            // 保持 camelCase 才能写 {.width = 1920} 这种可读的聚合初始化。
+                            EXPECT_NE(name.rfind("m_", 0), 0U)
+                                << header.path.string() << ":" << lineNumber << " 公开字段 " << name
+                                << " 不应带 m_ 前缀：值对象公开字段保持 camelCase，"
+                                   "m_ 只用于 class 内部状态";
+                        } else {
+                            const std::string want = isStatic ? "s_" : "m_";
+                            EXPECT_EQ(name.rfind(want, 0), 0U)
+                                << header.path.string() << ":" << lineNumber << " 成员 " << name
+                                << " 缺少 " << want << " 前缀";
+                        }
+                    }
+                }
+            }
+
+            for (const char ch : line) {
+                if (ch == '{') {
+                    ++depth;
+                } else if (ch == '}') {
+                    --depth;
+                }
+            }
+            while (!scopes.empty() && depth < scopes.back().depth) {
+                scopes.pop_back();
+            }
+        }
+    }
+    EXPECT_GT(checked, 5U) << "未扫描到类数据成员，检查扫描逻辑是否失效";
+}
+
+TEST(NamingConventionTest, NamespaceScopeVariablesUseGlobalPrefix)
+{
+    // 命名空间作用域的变量（含 inline constexpr 常量）一律 g_ 前缀，
+    // 这样在函数体里看到 g_ 就知道它是全局状态，不需要翻定义。
+    std::size_t checked = 0;
+
+    for (const auto& header : loadHeaders()) {
+        const std::string code = stripCommentsAndLiterals(header.text);
+        std::istringstream stream(code);
+        std::string line;
+        int lineNumber = 0;
+        int depth = 0;
+
+        while (std::getline(stream, line)) {
+            ++lineNumber;
+            std::string name;
+            bool isStatic = false;
+            if (depth == 1 && parseDataMemberLine(line, name, isStatic)) {
+                ++checked;
+                EXPECT_EQ(name.rfind("g_", 0), 0U)
+                    << header.path.string() << ":" << lineNumber << " 全局变量 " << name
+                    << " 缺少 g_ 前缀";
+            }
+            for (const char ch : line) {
+                if (ch == '{') {
+                    ++depth;
+                } else if (ch == '}') {
+                    --depth;
+                }
+            }
+        }
+    }
+    EXPECT_GT(checked, 2U) << "未扫描到命名空间作用域变量，检查扫描逻辑是否失效";
+}
+
+TEST(NamingConventionTest, MemberFunctionsAreLowerCamel)
+{
+    // 成员函数（接口里的 virtual 声明）一律首字母小写驼峰：isOpen / onPacket / writeHeader。
+    // 构造函数与析构函数天然是大写/带 ~，不在本条约束内。
+    const std::regex virtualDecl(R"(virtual\s+[^();]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\()");
+    std::size_t checked = 0;
+
+    for (const auto& header : loadHeaders()) {
+        const std::string code = stripCommentsAndLiterals(header.text);
+        std::istringstream stream(code);
+        std::string line;
+        int lineNumber = 0;
+        while (std::getline(stream, line)) {
+            ++lineNumber;
+            if (line.find('~') != std::string::npos) {
+                continue; // 析构函数
+            }
+            for (auto it = std::sregex_iterator(line.begin(), line.end(), virtualDecl);
+                 it != std::sregex_iterator(); ++it) {
+                const std::string name = (*it)[1].str();
+                ++checked;
+                const bool lowerCamel = std::islower(static_cast<unsigned char>(name.front())) != 0;
+                EXPECT_TRUE(lowerCamel)
+                    << header.path.string() << ":" << lineNumber << " 成员函数 " << name
+                    << " 应为首字母小写的驼峰命名";
+            }
+        }
+    }
+    EXPECT_GT(checked, 10U) << "未扫描到 virtual 成员函数，检查扫描逻辑是否失效";
+}
+
+TEST(NamingConventionTest, EnumValuesUseUpperCamel)
+{
+    // 枚举值一律大写驼峰：WpsRecErrorCode::InvalidArgument、WpsRecPixelFormat::Yuv420p。
+    // 这样"首字母大写的标识符"在库里只有类型名和枚举值两类，扫一眼就能分辨角色。
+    const std::regex enumBlock(R"(enum\s+class\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{([^}]*)\})");
+    const std::regex valueLine(R"(^\s*([A-Za-z_][A-Za-z0-9_]*))");
+    std::size_t checked = 0;
+
+    for (const auto& header : loadHeaders()) {
+        const std::string code = stripCommentsAndLiterals(header.text);
+        for (auto it = std::sregex_iterator(code.begin(), code.end(), enumBlock);
+             it != std::sregex_iterator(); ++it) {
+            const std::string enumName = (*it)[1].str();
+            std::istringstream body((*it)[2].str());
+            std::string line;
+            while (std::getline(body, line)) {
+                std::smatch match;
+                if (!std::regex_search(line, match, valueLine)) {
+                    continue;
+                }
+                const std::string value = match[1].str();
+                ++checked;
+                const bool upperCamel = std::isupper(static_cast<unsigned char>(value.front())) != 0;
+                EXPECT_TRUE(upperCamel) << header.path.string() << " 枚举 " << enumName << "::" << value
+                                        << " 应为首字母大写的驼峰（如 InvalidArgument）";
+            }
+        }
+    }
+    EXPECT_GT(checked, 40U) << "未扫描到枚举值，检查扫描逻辑是否失效";
+}
+
+} // namespace
+} // namespace wpsrec
