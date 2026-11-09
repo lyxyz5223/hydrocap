@@ -1,6 +1,8 @@
 # 全局构建选项。所有开关默认关闭"额外依赖"，保证仅用标准库即可编译接口与测试。
 
 option(WPSREC_BUILD_TESTS         "构建单元测试与契约测试"                 ON)
+option(WPSREC_BUILD_CAPTURE       "构建 Windows 屏幕采集实现（src/capture）" ON)
+option(WPSREC_BUILD_TOOLS         "构建验证用的小工具（tools/）"            ON)
 option(WPSREC_FETCH_GTEST         "本机找不到 GoogleTest 时用 FetchContent 下载" OFF)
 option(WPSREC_WITH_QT             "启用 Qt 采集适配层（需要 Qt6）"          OFF)
 option(WPSREC_WITH_FFMPEG         "启用 FFmpeg 编解码适配层（需要 libav*）"  OFF)

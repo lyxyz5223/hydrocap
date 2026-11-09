@@ -1,6 +1,7 @@
-# wpsrec — 录屏工具的接口层与测试骨架
+# wpsrec — 录屏工具的接口层、采集实现与测试
 
-C++20 / CMake 工程。当前阶段只做**接口与契约测试**，不含任何采集、编码、封装的实现代码。
+C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集模块（Windows GDI 视频）已落地**，
+编码、封装、会话编排仍只有接口与契约测试。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -23,12 +24,23 @@ wpsrecorder/
 │                              iwpsreclogger、iwpsrecdeviceenumerator、
 │                              iwpsrecmediaprocessor、iwpsrecsession、
 │                              iwpsrectranscoder、iwpsrecfactories
-├─ src/                        （待实现）适配层与会话编排
+├─ src/                        实现层（只依赖 wpsrec::api + 平台 API）
+│  └─ capture/                 屏幕采集
+│     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
+│     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
+│     ├─ wpsrecframepacer.*         定帧率节拍器（纯算术，可单测）
+│     ├─ wpsrecdesktopvideosource.* IWpsRecVideoSource 实现：节奏 / pts / 停止语义
+│     ├─ wpsrecsteadyclock.*        单调时钟
+│     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举
+│     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
+├─ tools/snapshot/             wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
 ├─ tests/
 │  ├─ unit/                    teststatusresult / testtimebase / testmediatypes /
 │  │                           testframes / testinterfacecontract /
 │  │                           testpipelineflow / testheaderhygiene /
 │  │                           testnamingconvention
+│  ├─ capture/                 采集层测试（假后端 + 假时钟）：testframepacer、
+│  │                           testdesktopvideosource、fakegrabber
 │  ├─ contract/                videoencodercontract（可复用契约测试）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders /
 │                              fakemuxer / fakesinks
@@ -36,6 +48,7 @@ wpsrecorder/
 ```
 
 > 文件命名规则：**全小写连写 + `wpsrec` 前缀**（接口文件为 `iwpsrec`）。
+> `tests/` 与 `tools/` 例外——测试文件靠 `test` 前缀被 gtest 发现，工具入口固定是 `main.cpp`。
 
 ## 0. 文档索引
 
@@ -44,6 +57,8 @@ wpsrecorder/
 | `docs/01-需求分析.md` | 按课程作业原文整理的可测需求（B1–B6、CLI 契约、进阶选做）、验收用例、里程碑 |
 | `docs/02-设计思路.md` | 选型对比、架构分层、线程与同步、10 条关键决策（D1–D10）、打包与目录迁移 |
 | `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
+| `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
+| `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -51,7 +66,7 @@ wpsrecorder/
 
 | 对象 | 规则 | 例子 |
 | --- | --- | --- |
-| 文件名 | 全小写连写，**且以 `wpsrec` 开头**（接口文件为 `iwpsrec`） | `wpsrecvideoframe.h`、`iwpsrecencoder.h` |
+| 文件名 | 全小写连写，**且以 `wpsrec` 开头**（接口文件为 `iwpsrec`） | `wpsrecvideoframe.h`、`wpsrecframepacer.cpp`、`iwpsrecencoder.h` |
 | 接口文件名 | 保留 `i` 前缀 + 保留 `WpsRec` 前缀名 | `iwpsrecencoder.h` 对应 `IWpsRecEncoder` |
 | 类型名 | `WpsRec` 前缀 + 驼峰 | `WpsRecVideoFrame`、`WpsRecRecordingConfig` |
 | 接口名 | `IWpsRec` 前缀 + 驼峰 | `IWpsRecVideoEncoder`、`IWpsRecRecordingSession` |
@@ -81,10 +96,10 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
                           const WpsRecEncoderConfig& config) = 0;
 ```
 
-`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 10 条用例）：文件名带大写、文件名不带
-`wpsrec` 前缀、出现裸名类型
-（例如直接写 `class VideoSource`）、出现 snake_case 标识符、类内部状态缺 `m_` 而值对象公开字段
-带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰 —— 任意一条不满足，测试立刻失败。
+`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 11 条用例）：文件名带大写、文件名不带
+`wpsrec` 前缀（`src/` 也一起扫）、出现裸名类型（例如直接写 `class VideoSource`）、出现 snake_case
+标识符、类内部状态缺 `m_` 而值对象公开字段带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰
+—— 任意一条不满足，测试立刻失败。
 
 ## 2. 环境要求
 

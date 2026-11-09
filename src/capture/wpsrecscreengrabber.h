@@ -1,0 +1,104 @@
+#pragma once
+
+/**
+ * @file wpsrecscreengrabber.h
+ * @brief 抓屏后端抽象（内部接口，不对外发布）。
+ *
+ * 为什么要把"抓一帧像素"单独抽出来：
+ *   * 采集源（WpsRecDesktopVideoSource）只负责节奏、时间戳与停止语义，这些逻辑可以
+ *     用假后端在无屏幕、无 GPU 的环境里测；
+ *   * 换后端（GDI → DXGI → WGC）不需要改采集源、不需要改会话层，也不影响任何公共头；
+ *   * 公共头里因此可以完全不出现 windows.h / ID3D11Texture2D 这类平台类型。
+ *
+ * 线程契约：prepare()/grab()/release() 只在采集线程上串行调用，实现无需自带锁。
+ */
+
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecframebuffer.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+
+namespace wpsrec::capture {
+
+/**
+ * @brief 抓屏区域：虚拟桌面坐标下的一块矩形。
+ * @note 虚拟桌面坐标以主屏左上角为原点，主屏左侧的副屏因此是负坐标（与 Win32 一致）。
+ */
+struct WpsRecGrabRegion {
+    std::int32_t x{0};          /**< 左上角 X，可为负。 */
+    std::int32_t y{0};          /**< 左上角 Y，可为负。 */
+    std::int32_t width{0};      /**< 宽（像素），必须大于 0。 */
+    std::int32_t height{0};     /**< 高（像素），必须大于 0。 */
+    bool drawCursor{true};      /**< 是否把鼠标指针合成进画面。 */
+
+    /**
+     * @brief 判断区域是否可用。
+     * @return true 表示宽高均为正。
+     */
+    [[nodiscard]] constexpr bool valid() const noexcept { return width > 0 && height > 0; }
+};
+
+/**
+ * @brief 一帧抓屏结果：BGRA 内存 + 行跨度。
+ * @note 每次 grab 都产出新的 WpsRecFrameBuffer，因为帧发布后必须不可变；
+ *       需要减少分配时在这里换成帧池，采集源与下游都不必改。
+ */
+struct WpsRecGrabResult {
+    std::shared_ptr<media::WpsRecFrameBuffer> buffer; /**< BGRA 数据，自持有。 */
+    std::ptrdiff_t stride{0};                         /**< 每行字节数。 */
+};
+
+/**
+ * @brief 抓屏后端。
+ */
+class WpsRecScreenGrabber {
+public:
+    virtual ~WpsRecScreenGrabber() = default;
+
+    WpsRecScreenGrabber(const WpsRecScreenGrabber&) = delete;
+    WpsRecScreenGrabber& operator=(const WpsRecScreenGrabber&) = delete;
+
+    /**
+     * @brief 后端标识，用于日志与 sourceId 回填。
+     * @return 例如 "gdi"、"ddi"、"wgc"。
+     */
+    [[nodiscard]] virtual std::string_view backendId() const noexcept = 0;
+
+    /**
+     * @brief 是否为 GPU 抓屏路径。
+     * @return true 表示 DDA / WGC 之类；GDI 为 false。
+     */
+    [[nodiscard]] virtual bool accelerated() const noexcept { return false; }
+
+    /**
+     * @brief 准备抓屏资源（设备、位图、GPU 上下文）。
+     * @param[in] region 目标区域，尺寸变化时需要重建内部资源。
+     * @return 成功返回 Ok；区域非法返回 InvalidArgument；设备不可用返回
+     *         DeviceUnavailable / PermissionDenied。
+     * @post 成功后可以连续调用 grab()。
+     */
+    virtual WpsRecStatus prepare(const WpsRecGrabRegion& region) = 0;
+
+    /**
+     * @brief 抓一帧。
+     * @param[in]  region 目标区域，必须与最近一次 prepare() 一致。
+     * @param[out] result 成功时写入像素数据与行跨度。
+     * @return 成功返回 Ok；失败返回具体错误码（下游会据此停止录制并上报）。
+     * @note 实现必须返回**紧凑排列**的 BGRA：buffer->size() == width * 4 * height。
+     */
+    virtual WpsRecStatus grab(const WpsRecGrabRegion& region, WpsRecGrabResult& result) = 0;
+
+    /**
+     * @brief 释放内部资源，可重复调用。
+     * @note 停止采集后调用，确保设备句柄不会悬着。
+     */
+    virtual void release() noexcept = 0;
+
+protected:
+    WpsRecScreenGrabber() = default;
+};
+
+} // namespace wpsrec::capture

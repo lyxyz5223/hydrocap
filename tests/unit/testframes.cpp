@@ -112,5 +112,31 @@ TEST(EncodedPacketTest, RejectsDtsAfterPts)
     EXPECT_FALSE(packet.valid());
 }
 
+// 抓屏这类"整帧覆写"的路径用未初始化分配：省掉一次大块清零，但也意味着
+// 分配出来的内容不可预期。这里只钉住契约（非空、长度正确、可整块写），
+// 不假设内容为 0——那正是它与 allocate() 的区别。
+TEST(FrameBufferTest, UninitializedAllocationIsWritableAndSized)
+{
+    constexpr std::size_t bytes = 1920U * 1080U * 4U;
+    auto buffer = WpsRecFrameBuffer::allocateUninitialized(bytes);
+
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(buffer->size(), bytes);
+    ASSERT_NE(buffer->data(), nullptr);
+
+    std::memset(buffer->data(), 0xAB, buffer->size());
+    EXPECT_EQ(buffer->data()[0], 0xAB);
+    EXPECT_EQ(buffer->data()[bytes - 1], 0xAB);
+}
+
+TEST(FrameBufferTest, DefaultAllocationIsZeroFilled)
+{
+    auto buffer = WpsRecFrameBuffer::allocate(64);
+    ASSERT_NE(buffer, nullptr);
+    for (std::size_t index = 0; index < buffer->size(); ++index) {
+        EXPECT_EQ(buffer->data()[index], 0) << "默认分配必须清零，便于定位没写到的区域";
+    }
+}
+
 } // namespace
 } // namespace wpsrec::media

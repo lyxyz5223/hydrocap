@@ -6,7 +6,8 @@
 //   5. 代码里不出现自定义的全小写 + 下划线标识符（std 等第三方名字不在此列）。
 //
 // 手工遵守约定靠不住，于是让 CI 来记这件事：谁新增一个 VideoSource.h 或者一个裸名字的
-// 结构体，这里立刻红。检查范围与 library 的公共头一致（include/wpsrec/**/*.h）。
+// 结构体，这里立刻红。检查范围是 include/wpsrec/**/*.h 与 src/**/*.{h,cpp}；
+// tests/ 与 tools/ 不在此列（测试文件靠 test 前缀被 gtest 发现，工具入口固定叫 main.cpp）。
 
 #include <gtest/gtest.h>
 
@@ -156,6 +157,48 @@ TEST(NamingConventionTest, PublicHeaderFileNamesCarryProjectPrefix)
             << "公共头文件名必须带 wpsrec 前缀（接口为 iwpsrec）：" << header.path.string();
     }
     EXPECT_GT(checked, 20U) << "未扫描到公共头文件，检查 include 根路径是否配置正确";
+}
+
+/**
+ * @brief 收集目录下指定后缀的文件。
+ * @param[in] root       根目录。
+ * @param[in] extensions 关心的后缀（含点，例如 ".h"）。
+ * @return 按路径排序的文件列表。
+ */
+std::vector<fs::path> collectFiles(const fs::path& root, const std::vector<std::string>& extensions)
+{
+    std::vector<fs::path> paths;
+    if (!fs::exists(root)) {
+        return paths;
+    }
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string ext = entry.path().extension().string();
+        if (std::find(extensions.begin(), extensions.end(), ext) != extensions.end()) {
+            paths.push_back(entry.path());
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+    return paths;
+}
+
+TEST(NamingConventionTest, ImplementationFileNamesCarryProjectPrefix)
+{
+    // src/ 下的文件不在 wpsrec/ 目录里，路径帮不了忙，只能靠文件名自己带前缀：
+    // 否则 #include "capture/framepacer.h" 会把内部实现头伪装成一个通用工具头。
+    const fs::path sourceRoot{WPSREC_SOURCE_DIR};
+    const auto files = collectFiles(sourceRoot / "src", {".h", ".cpp"});
+
+    std::size_t checked = 0;
+    for (const auto& file : files) {
+        const std::string name = file.filename().string();
+        ++checked;
+        EXPECT_TRUE(hasFilePrefix(name))
+            << "实现层文件名必须带 wpsrec 前缀（例如 wpsrecframepacer.cpp）：" << file.string();
+    }
+    EXPECT_GT(checked, 5U) << "未扫描到实现层文件，检查 WPSREC_SOURCE_DIR 是否配置正确";
 }
 
 TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)

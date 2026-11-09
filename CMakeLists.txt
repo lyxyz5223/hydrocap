@@ -37,11 +37,17 @@ endif()
 #  未实现前不加入构建，避免"半个模块"混进产物。
 #
 #    wpsrec_session  会话编排（状态机 / 预热 / 收尾），只依赖 wpsrec::api
-#    wpsrec_capture  采集适配（Qt 抓屏、WASAPI 回环）
+#    wpsrec_capture  采集适配（GDI 抓屏 / WASAPI 回环）      —— 已开始，见 src/capture
 #    wpsrec_codec    编码适配（libavcodec）
 #    wpsrec_mux      封装适配（libavformat）
 #    wpsrec_cli / wpsrec_gui  两个薄壳入口
 # ─────────────────────────────────────────────────────────────────────
+if (WPSREC_BUILD_CAPTURE)
+    add_subdirectory(src)
+    if (WPSREC_BUILD_TOOLS)
+        add_subdirectory(tools)
+    endif()
+endif()
 if (WPSREC_WITH_QT)
     message(STATUS "wpsrec: Qt 采集适配层已启用（src/capture 尚未实现）")
 endif()

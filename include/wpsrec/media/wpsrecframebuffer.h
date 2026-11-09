@@ -28,7 +28,21 @@ public:
     [[nodiscard]] static std::shared_ptr<WpsRecFrameBuffer> allocate(std::size_t bytes)
     {
         // 用 new 而非 make_shared：构造函数私有，且大块内存不需要控制块合并优化
-        return std::shared_ptr<WpsRecFrameBuffer>(new WpsRecFrameBuffer(bytes));
+        return std::shared_ptr<WpsRecFrameBuffer>(new WpsRecFrameBuffer(bytes, true));
+    }
+
+    /**
+     * @brief 分配指定字节数，内容保持未初始化。
+     * @param[in] bytes 需要的字节数。
+     * @return 非空的共享指针，内容未定义。
+     * @note 只给"生产者会完整覆写整块内存"的路径用，例如抓屏后整帧 memcpy。
+     *       默认的 allocate() 会清零，那是为了便于定位"没写到的区域"；但在 4K 分辨率下
+     *       单帧 23MB，多出来的一次清零就是白白多搬一遍内存——实测占了抓屏周期的不小一块。
+     * @warning 使用前请确认真的不会读到未写区域；拿不准就用 allocate()。
+     */
+    [[nodiscard]] static std::shared_ptr<WpsRecFrameBuffer> allocateUninitialized(std::size_t bytes)
+    {
+        return std::shared_ptr<WpsRecFrameBuffer>(new WpsRecFrameBuffer(bytes, false));
     }
 
     WpsRecFrameBuffer(const WpsRecFrameBuffer&) = delete;
@@ -54,11 +68,13 @@ public:
 
 private:
     /**
-     * @brief 分配内存并清零。
-     * @param[in] bytes 字节数。
+     * @brief 分配内存。
+     * @param[in] bytes    字节数。
+     * @param[in] zeroFill true 表示值初始化为 0。
      */
-    explicit WpsRecFrameBuffer(std::size_t bytes)
-        : m_data(new std::uint8_t[bytes]()) // 值初始化：未写到的区域是确定的 0，便于定位问题
+    explicit WpsRecFrameBuffer(std::size_t bytes, bool zeroFill)
+        : m_data(zeroFill ? std::make_unique<std::uint8_t[]>(bytes)   // 值初始化：未写区域是确定的 0
+                          : std::unique_ptr<std::uint8_t[]>(new std::uint8_t[bytes]))
         , m_size(bytes)
     {
     }

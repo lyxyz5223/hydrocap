@@ -17,7 +17,8 @@ add_executable(wpsrec_tests ${WPSREC_TEST_SOURCES})
 target_link_libraries(wpsrec_tests PRIVATE wpsrec::api GTest::gtest_main)
 target_include_directories(wpsrec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(wpsrec_tests PRIVATE
-    WPSREC_PUBLIC_INCLUDE_DIR="${WPSREC_PUBLIC_INCLUDE}")
+    WPSREC_PUBLIC_INCLUDE_DIR="${WPSREC_PUBLIC_INCLUDE}"
+    WPSREC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 wpsrec_set_warnings(wpsrec_tests)
 
 include(GoogleTest)
@@ -43,3 +44,6 @@ endforeach()
 
 add_library(wpsrec_header_check OBJECT ${_selfcontained_sources})
 target_link_libraries(wpsrec_header_check PRIVATE wpsrec::api)
+
+# 实现层（src/）的测试：需要 wpsrec::capture 时才加入
+add_subdirectory(capture)

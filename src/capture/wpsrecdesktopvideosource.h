@@ -1,0 +1,168 @@
+#pragma once
+
+/**
+ * @file wpsrecdesktopvideosource.h
+ * @brief 桌面视频采集源：把任意 WpsRecScreenGrabber 变成 IWpsRecVideoSource。
+ *
+ * 这个类只做四件事：节奏（定帧率）、时间戳（归一化 pts）、生命周期（start/stop/join）、
+ * 以及把抓屏错误原样上报。画面怎么抓、走不走 GPU，全部由注入的后端决定。
+ *
+ * 因此它可以在没有屏幕的机器上被完整测试：注入假后端 + 假时钟 + 假等待即可。
+ */
+
+#include "capture/wpsrecframepacer.h"
+#include "capture/wpsrecscreengrabber.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
+#include "wpsrec/port/iwpsrecclock.h"
+#include "wpsrec/port/iwpsrecmediasource.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace wpsrec::capture {
+
+/**
+ * @brief 采集源的构造参数。
+ */
+struct WpsRecDesktopSourceOptions {
+    std::string sourceId{"gdi:desktop"};              /**< 稳定标识，日志与配置回填用。 */
+    WpsRecGrabRegion region{};                        /**< 目标区域，必须有效。 */
+    media::WpsRecRational frameRate{30, 1};           /**< 目标帧率，必须有效。 */
+};
+
+/**
+ * @brief 等待钩子：把"睡到某个时间点"抽出来，测试可注入"立即返回并推进假时钟"。
+ * @note 默认实现按不超过 5ms 的切片睡眠，这样 stop() 不必等满一整帧才退出。
+ */
+using WpsRecWaitFn = std::function<void(media::WpsRecMediaTime)>;
+
+/**
+ * @brief 桌面采集源。
+ */
+class WpsRecDesktopVideoSource final : public port::IWpsRecVideoSource {
+public:
+    /**
+     * @brief 构造采集源（不占用任何设备，设备在 start() 时才被碰）。
+     * @param[in] grabber  抓屏后端，所有权转交；为空时 start() 返回 InvalidArgument。
+     * @param[in] clock    单调时钟，用于节奏与 pts，生命周期必须长于本对象。
+     * @param[in] options  区域、帧率、标识。
+     * @param[in] wait     等待钩子；为空表示使用真实睡眠。注入的钩子必须真的推进
+     *                     注入时钟，否则采集线程会忙等。
+     */
+    WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenGrabber> grabber,
+                             port::IWpsRecClock& clock,
+                             WpsRecDesktopSourceOptions options,
+                             WpsRecWaitFn wait = {});
+
+    ~WpsRecDesktopVideoSource() override;
+
+    WpsRecDesktopVideoSource(const WpsRecDesktopVideoSource&) = delete;
+    WpsRecDesktopVideoSource& operator=(const WpsRecDesktopVideoSource&) = delete;
+
+    /**
+     * @brief 开始采集，帧将异步推给 sink。
+     * @param[in] sink 下游出口，生命周期必须覆盖运行期间。
+     * @return 成功返回 Ok；已在运行返回 FailedPrecondition；区域非法返回 InvalidArgument；
+     *         后端准备失败时原样返回其错误码（DeviceUnavailable / PermissionDenied）。
+     * @post 成功后 sink 会持续收到 onVideoFrame，直到 stop() 返回或下游拒绝数据。
+     */
+    WpsRecStatus start(port::IWpsRecVideoFrameSink& sink) override;
+
+    /**
+     * @brief 停止采集并等待线程退出。
+     * @return 恒为 Ok（幂等）；下游拒绝导致的失败通过 lastError() 取。
+     * @post 返回后 sink 不再被触碰，可以安全销毁。
+     */
+    WpsRecStatus stop() override;
+
+    /**
+     * @brief 取实际生效的帧格式。
+     * @return BGRA + 区域尺寸 + 目标帧率。
+     */
+    [[nodiscard]] media::WpsRecVideoFormat format() const override;
+
+    /**
+     * @brief 取能力声明。
+     * @return 支持区域裁剪与光标开关；是否硬件加速取决于后端。
+     */
+    [[nodiscard]] port::WpsRecVideoSourceCaps capabilities() const noexcept override;
+
+    /**
+     * @brief 取后端稳定标识。
+     * @return 构造时传入的 sourceId。
+     */
+    [[nodiscard]] std::string_view sourceId() const noexcept override;
+
+    /**
+     * @brief 判断是否正在采集。
+     * @return true 表示已 start 且线程尚未退出。
+     */
+    [[nodiscard]] bool running() const noexcept override;
+
+    /**
+     * @brief 已产出的帧数（供统计上报，不属于采集接口）。
+     * @return 成功抓到并交付给 sink 的帧数；被下游拒绝的那一帧也计入（它确实产出了）。
+     */
+    [[nodiscard]] std::int64_t emittedFrames() const noexcept;
+
+    /**
+     * @brief 因为卡顿被跳过的帧数。
+     * @return 累计跳过帧数。
+     */
+    [[nodiscard]] std::int64_t skippedFrames() const noexcept;
+
+    /**
+     * @brief 取导致采集终止的错误。
+     * @return 成功状态表示没有发生过错误；线程已退出时也能安全读取。
+     * @note 接口本身不提供运行时错误通道，会话层在 running() 变 false 后用它取原因。
+     */
+    [[nodiscard]] WpsRecStatus lastError() const;
+
+private:
+    /** @brief 采集线程主体：等节拍 → 抓帧 → 推给 sink。 */
+    void runLoop();
+
+    /**
+     * @brief 抓一帧并交给下游。
+     * @param[in] pts 本帧归一化时间戳。
+     * @return sink 或后端返回的状态。
+     */
+    WpsRecStatus emitOneFrame(media::WpsRecMediaTime pts);
+
+    /**
+     * @brief 记录终止原因（线程安全）。
+     * @param[in] status 失败状态。
+     */
+    void recordError(const WpsRecStatus& status);
+
+    /**
+     * @brief 睡到指定时刻，默认实现按切片睡眠。
+     * @param[in] delta 需要等待的时长。
+     */
+    void waitFor(media::WpsRecMediaTime delta);
+
+    std::unique_ptr<WpsRecScreenGrabber> m_grabber; /**< 抓屏后端。 */
+    port::IWpsRecClock& m_clock;                    /**< 单调时钟。 */
+    WpsRecDesktopSourceOptions m_options;           /**< 采集参数。 */
+    WpsRecWaitFn m_wait;                            /**< 等待钩子，为空则真睡。 */
+    media::WpsRecVideoFormat m_format{};            /**< 对外的帧格式。 */
+    media::WpsRecMediaTime m_interval{0};           /**< 帧间隔。 */
+
+    port::IWpsRecVideoFrameSink* m_sink{nullptr};   /**< 下游出口，仅在运行期间有效。 */
+    std::thread m_thread;                           /**< 采集线程。 */
+    std::atomic<bool> m_running{false};             /**< 是否在采集。 */
+    std::atomic<bool> m_stopRequested{false};       /**< 停止信号。 */
+    std::atomic<std::int64_t> m_emitted{0};         /**< 已出帧数。 */
+    std::atomic<std::int64_t> m_skipped{0};         /**< 跳过帧数。 */
+
+    mutable std::mutex m_errorMutex;                /**< 保护 m_lastError。 */
+    WpsRecStatus m_lastError;                       /**< 最近一次终止原因。 */
+};
+
+} // namespace wpsrec::capture
