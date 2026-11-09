@@ -1,6 +1,6 @@
-#include "wpsrec/media/audioframe.h"
-#include "wpsrec/media/encodedpacket.h"
-#include "wpsrec/media/videoframe.h"
+#include "wpsrec/media/wpsrecaudioframe.h"
+#include "wpsrec/media/wpsrecencodedpacket.h"
+#include "wpsrec/media/wpsrecvideoframe.h"
 
 #include <gtest/gtest.h>
 

@@ -7,9 +7,9 @@
  *       也可以由 CLI 的 post 子命令驱动。
  */
 
-#include "wpsrec/core/result.h"
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/core/wpsrecresult.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrectimebase.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
 #include <filesystem>

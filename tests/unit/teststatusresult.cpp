@@ -1,4 +1,4 @@
-#include "wpsrec/core/result.h"
+#include "wpsrec/core/wpsrecresult.h"
 
 #include <gtest/gtest.h>
 

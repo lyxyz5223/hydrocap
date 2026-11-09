@@ -1,15 +1,15 @@
 #pragma once
 
 /**
- * @file audioframe.h
+ * @file wpsrecaudioframe.h
  * @brief 一段音频：交错 PCM，frameCount 表示每个声道的采样数。
  * @note 时间戳仍用 WpsRecMediaTime，不用"采样序号"这种隐式时间——采样率不同的两路
  *       音频必须由各自的采集端换算到同一把时钟上，否则混音与同步一定会漂。
  */
 
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/framebuffer.h"
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsrecframebuffer.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <cstddef>
 #include <cstdint>

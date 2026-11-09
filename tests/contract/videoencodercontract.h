@@ -13,7 +13,7 @@
  * 这也正是"调用方不需要读实现"的前提——语义被测试钉住了。
  */
 
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
 #include <functional>

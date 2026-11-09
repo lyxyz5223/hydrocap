@@ -12,10 +12,10 @@
  *   * 源自己决定采样节奏；接口不提供"取下一帧"，避免调用方被迫写调度循环
  */
 
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/mediakind.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsrecmediakind.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecframesink.h"
 
 #include <cstdint>

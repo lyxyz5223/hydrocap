@@ -1,14 +1,14 @@
 #pragma once
 
 /**
- * @file encodedpacket.h
+ * @file wpsrecencodedpacket.h
  * @brief 编码输出：一个压缩后的包（H.264 NAL / AAC 帧）。
  * @note 它是编码模块交给封装模块的唯一载体——封装模块永远看不到未压缩帧。
  */
 
-#include "wpsrec/media/framebuffer.h"
-#include "wpsrec/media/mediakind.h"
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/media/wpsrecframebuffer.h"
+#include "wpsrec/media/wpsrecmediakind.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <cstddef>
 #include <cstdint>

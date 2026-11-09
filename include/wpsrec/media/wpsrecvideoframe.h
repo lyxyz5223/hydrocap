@@ -1,15 +1,15 @@
 #pragma once
 
 /**
- * @file videoframe.h
+ * @file wpsrecvideoframe.h
  * @brief 一帧视频：格式 + 时间戳 + 若干平面视图 + 底层内存的所有权。
  * @note 调用方只需要 format()/pts()/planes()，不需要知道数据来自 Qt 抓屏还是 D3D 纹理。
  *       平面视图是"值"，底层内存是"共享只读"，因此帧可以安全地在模块间传递和排队。
  */
 
-#include "wpsrec/media/framebuffer.h"
-#include "wpsrec/media/timebase.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/media/wpsrecframebuffer.h"
+#include "wpsrec/media/wpsrectimebase.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 
 #include <array>
 #include <cstddef>

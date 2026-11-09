@@ -15,12 +15,12 @@
  *   * close 幂等，且析构函数必须等价于 close()
  */
 
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/audioframe.h"
-#include "wpsrec/media/codecparameters.h"
-#include "wpsrec/media/encodedpacket.h"
-#include "wpsrec/media/mediakind.h"
-#include "wpsrec/media/videoframe.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecaudioframe.h"
+#include "wpsrec/media/wpsreccodecparameters.h"
+#include "wpsrec/media/wpsrecencodedpacket.h"
+#include "wpsrec/media/wpsrecmediakind.h"
+#include "wpsrec/media/wpsrecvideoframe.h"
 #include "wpsrec/port/iwpsrecframesink.h"
 
 #include <cstdint>

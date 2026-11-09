@@ -15,10 +15,10 @@
  *           多轨录制时由会话层做 interleaving，封装器不猜顺序。
  */
 
-#include "wpsrec/core/result.h"
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/codecparameters.h"
-#include "wpsrec/media/encodedpacket.h"
+#include "wpsrec/core/wpsrecresult.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsreccodecparameters.h"
+#include "wpsrec/media/wpsrecencodedpacket.h"
 
 #include <filesystem>
 #include <string>

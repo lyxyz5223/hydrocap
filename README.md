@@ -12,11 +12,12 @@ wpsrecorder/
 │  ├─ wpsrecoptions.cmake      构建选项与警告策略
 │  └─ wpsrecdependencies.cmake GoogleTest 查找 / 兼容性检查 / 可选依赖
 ├─ include/wpsrec/             公共接口（header-only，零第三方依赖）
-│  ├─ core/                    status.h、result.h
-│  ├─ media/                   timebase、mediakind、videoformat、audioformat、
-│  │                           framebuffer、videoframe、audioframe、
-│  │                           encodedpacket、codecparameters
-│  ├─ config/                  recordingconfig.h（值对象）
+│  ├─ core/                    wpsrecstatus.h、wpsrecresult.h
+│  ├─ media/                   wpsrectimebase、wpsrecmediakind、wpsrecvideoformat、
+│  │                           wpsrecaudioformat、wpsrecframebuffer、
+│  │                           wpsrecvideoframe、wpsrecaudioframe、
+│  │                           wpsrecencodedpacket、wpsreccodecparameters
+│  ├─ config/                  wpsrecrecordingconfig.h（值对象）
 │  └─ port/                    iwpsrecframesink、iwpsrecmediasource、
 │                              iwpsrecencoder、iwpsrecmuxer、iwpsrecclock、
 │                              iwpsreclogger、iwpsrecdeviceenumerator、
@@ -34,6 +35,8 @@ wpsrecorder/
 └─ scripts/build.bat           一键配置 + 构建 + 跑测试
 ```
 
+> 文件命名规则：**全小写连写 + `wpsrec` 前缀**（接口文件为 `iwpsrec`）。
+
 ## 0. 文档索引
 
 | 文档 | 内容 |
@@ -48,7 +51,7 @@ wpsrecorder/
 
 | 对象 | 规则 | 例子 |
 | --- | --- | --- |
-| 文件名 | 全小写，多单词不加分隔符 | `videoframe.h`、`mediaprocessor.h` |
+| 文件名 | 全小写连写，**且以 `wpsrec` 开头**（接口文件为 `iwpsrec`） | `wpsrecvideoframe.h`、`iwpsrecencoder.h` |
 | 接口文件名 | 保留 `i` 前缀 + 保留 `WpsRec` 前缀名 | `iwpsrecencoder.h` 对应 `IWpsRecEncoder` |
 | 类型名 | `WpsRec` 前缀 + 驼峰 | `WpsRecVideoFrame`、`WpsRecRecordingConfig` |
 | 接口名 | `IWpsRec` 前缀 + 驼峰 | `IWpsRecVideoEncoder`、`IWpsRecRecordingSession` |
@@ -78,7 +81,8 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
                           const WpsRecEncoderConfig& config) = 0;
 ```
 
-`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 9 条用例）：文件名带大写、出现裸名类型
+`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 10 条用例）：文件名带大写、文件名不带
+`wpsrec` 前缀、出现裸名类型
 （例如直接写 `class VideoSource`）、出现 snake_case 标识符、类内部状态缺 `m_` 而值对象公开字段
 带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰 —— 任意一条不满足，测试立刻失败。
 

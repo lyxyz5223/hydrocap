@@ -1,4 +1,4 @@
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <gtest/gtest.h>
 

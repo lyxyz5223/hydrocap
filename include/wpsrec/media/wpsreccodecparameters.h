@@ -1,17 +1,17 @@
 #pragma once
 
 /**
- * @file codecparameters.h
+ * @file wpsreccodecparameters.h
  * @brief 编码器协商完成后的"参数集"。
  * @note 封装模块靠它建流，因此不需要知道是哪个编码器实现。extraData 装 SPS/PPS（视频）
  *       或 AudioSpecificConfig（音频），用本工程自己的字节容器，避免把 AVCodecParameters
  *       泄漏到接口上。
  */
 
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/mediakind.h"
-#include "wpsrec/media/timebase.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsrecmediakind.h"
+#include "wpsrec/media/wpsrectimebase.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 
 #include <cstddef>
 #include <string>

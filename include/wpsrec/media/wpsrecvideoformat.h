@@ -1,11 +1,11 @@
 #pragma once
 
 /**
- * @file videoformat.h
+ * @file wpsrecvideoformat.h
  * @brief 视频格式与像素格式，与具体图形 API 无关。
  */
 
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file status.h
+ * @file wpsrecstatus.h
  * @brief 错误码与状态值：全工程唯一的"失败"表达方式。
  * @note 模块边界之间不抛异常，也不返回裸 bool（bool 无法说明失败原因）。
  */

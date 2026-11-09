@@ -1,12 +1,12 @@
 #pragma once
 
 /**
- * @file result.h
+ * @file wpsrecresult.h
  * @brief 带值的返回结果：成功携带值，失败携带 WpsRecStatus。
  * @note value() 只能在本对象 Ok() 为真时调用，否则抛 std::bad_variant_access。
  */
 
-#include "wpsrec/core/status.h"
+#include "wpsrec/core/wpsrecstatus.h"
 
 #include <utility>
 #include <variant>

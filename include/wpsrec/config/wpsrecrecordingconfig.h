@@ -1,14 +1,14 @@
 #pragma once
 
 /**
- * @file recordingconfig.h
+ * @file wpsrecrecordingconfig.h
  * @brief 录制配置：纯值对象，可拷贝、可序列化，不含任何第三方类型。
  * @note 采集/编码/封装模块读它，但**不修改**它——配置只在构造会话时传入一次。
  */
 
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/timebase.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsrectimebase.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
 #include <chrono>

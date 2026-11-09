@@ -7,9 +7,9 @@
  *       source → [processor...] → encoder → muxer。
  */
 
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecframesink.h"
 
 #include <string_view>

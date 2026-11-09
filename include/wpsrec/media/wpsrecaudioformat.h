@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file audioformat.h
+ * @file wpsrecaudioformat.h
  * @brief 音频格式：采样率、声道数、样本格式、声道布局。
  */
 

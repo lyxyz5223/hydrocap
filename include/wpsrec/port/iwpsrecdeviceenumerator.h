@@ -7,9 +7,9 @@
  *       因此新增一个采集后端（例如 WGC）不需要改任何 UI 代码。
  */
 
-#include "wpsrec/core/result.h"
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/mediakind.h"
+#include "wpsrec/core/wpsrecresult.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecmediakind.h"
 
 #include <cstdint>
 #include <string>

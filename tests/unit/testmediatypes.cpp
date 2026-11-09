@@ -1,7 +1,7 @@
-#include "wpsrec/config/recordingconfig.h"
-#include "wpsrec/media/audioformat.h"
-#include "wpsrec/media/codecparameters.h"
-#include "wpsrec/media/videoformat.h"
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/media/wpsrecaudioformat.h"
+#include "wpsrec/media/wpsreccodecparameters.h"
+#include "wpsrec/media/wpsrecvideoformat.h"
 
 #include <gtest/gtest.h>
 

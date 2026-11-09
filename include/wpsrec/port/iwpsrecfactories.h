@@ -8,8 +8,8 @@
  *       这也是单元测试能用 Fake 替换真实后端的原因。
  */
 
-#include "wpsrec/config/recordingconfig.h"
-#include "wpsrec/core/result.h"
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/core/wpsrecresult.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 #include "wpsrec/port/iwpsrecmediasource.h"

@@ -11,10 +11,10 @@
  *           stop() 并原样上报错误（不得吞掉、不得转义成别的错误码）。
  */
 
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/audioframe.h"
-#include "wpsrec/media/encodedpacket.h"
-#include "wpsrec/media/videoframe.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecaudioframe.h"
+#include "wpsrec/media/wpsrecencodedpacket.h"
+#include "wpsrec/media/wpsrecvideoframe.h"
 
 namespace wpsrec::port {
 

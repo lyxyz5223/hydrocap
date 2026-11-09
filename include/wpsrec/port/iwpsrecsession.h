@@ -15,9 +15,9 @@
  *   * 所有回调都在**内部线程**触发，实现方不得在回调里调用 stop() 造成自锁
  */
 
-#include "wpsrec/core/result.h"
-#include "wpsrec/core/status.h"
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/core/wpsrecresult.h"
+#include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <cstdint>
 #include <filesystem>

@@ -1,5 +1,5 @@
 // 命名规范守卫：把以下五条约定变成可执行的断言。
-//   1. 文件名全小写连写（videoframe.h）；
+//   1. 文件名全小写连写，且以 wpsrec 开头（wpsrecvideoframe.h）；
 //   2. 类型名 WpsRec / IWpsRec 前缀 + 驼峰；
 //   3. 接口文件（port/ 目录）文件名保留 i 前缀且保留前缀名（iwpsrecencoder.h）；
 //   4. 成员函数首字母小写驼峰，成员变量 m_ / 静态成员 s_，全局变量 g_；
@@ -132,6 +132,30 @@ TEST(NamingConventionTest, HeaderDirectoryNamesAreLowercase)
             EXPECT_EQ(name, lowered) << "目录名也必须全小写：" << header.path.string();
         }
     }
+}
+
+/**
+ * @brief 判断文件名是否带工程前缀：wpsrec 开头，接口文件允许 i 前缀。
+ * @param[in] name 不含路径的文件名。
+ * @return true 表示带 wpsrec / iwpsrec 前缀。
+ */
+bool hasFilePrefix(const std::string& name)
+{
+    return name.rfind("wpsrec", 0) == 0 || name.rfind("iwpsrec", 0) == 0;
+}
+
+TEST(NamingConventionTest, PublicHeaderFileNamesCarryProjectPrefix)
+{
+    // include/wpsrec/ 这一层已经有路径前缀，但文件名自己也要带。理由很实际：编译错误、
+    // 崩溃栈、IDE 的 "Open File" 里看到的只是基名，没有前缀就分不清是哪个库的头。
+    std::size_t checked = 0;
+    for (const auto& header : loadHeaders()) {
+        const std::string name = header.path.filename().string();
+        ++checked;
+        EXPECT_TRUE(hasFilePrefix(name))
+            << "公共头文件名必须带 wpsrec 前缀（接口为 iwpsrec）：" << header.path.string();
+    }
+    EXPECT_GT(checked, 20U) << "未扫描到公共头文件，检查 include 根路径是否配置正确";
 }
 
 TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)

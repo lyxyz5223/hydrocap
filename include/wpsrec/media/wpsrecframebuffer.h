@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file framebuffer.h
+ * @file wpsrecframebuffer.h
  * @brief 帧数据的底层内存块。
  * @note 设计要点：帧一旦发布就是**只读**的（对外只暴露 shared_ptr<const WpsRecFrameBuffer>），
  *       生产者写完再"冻结"交出，消费者无需拷贝也无需加锁——这消掉了"这帧还能不能改"

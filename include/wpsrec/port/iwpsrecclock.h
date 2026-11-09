@@ -7,7 +7,7 @@
  *       避免"每个模块各调一次系统时间"导致的漂移。
  */
 
-#include "wpsrec/media/timebase.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 namespace wpsrec::port {
 

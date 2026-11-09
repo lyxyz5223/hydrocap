@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file mediakind.h
+ * @file wpsrecmediakind.h
  * @brief 模态（modality）标识。
  * @note "多模态"在本工程的含义：视频、音频（预留字幕/元数据）共用同一套生命周期与
  *       错误语义，只在帧与包的具体类型上分叉。因此所有模块的**基接口**只暴露

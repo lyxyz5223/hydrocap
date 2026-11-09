@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file timebase.h
+ * @file wpsrectimebase.h
  * @brief 时间与时间基。
  * @note 全工程内部统一用 WpsRecMediaTime = std::chrono::nanoseconds（相对"录制零点"），
  *       只有交给容器或编码器时才换算成目标时间基的 tick。这样任何模块都不需要知道
