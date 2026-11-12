@@ -24,9 +24,14 @@ call :setup_msvc
 if errorlevel 1 exit /b 1
 
 :configure
+rem FFmpeg 是可选的：设了环境变量 WPSREC_FFMPEG_ROOT（指向含 include/ 与 lib/ 的开发包）
+rem 就顺带编译封装模块；不设则整块跳过，接口层与其余测试照常。
+set "FFMPEG_OPT="
+if defined WPSREC_FFMPEG_ROOT set "FFMPEG_OPT=-DWPSREC_WITH_FFMPEG=ON"
+
 echo.
 echo [1/3] configure  (%CONFIG%)
-cmake -S "%ROOT%" -B "%BUILD%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON
+cmake -S "%ROOT%" -B "%BUILD%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON %FFMPEG_OPT%
 if errorlevel 1 exit /b 1
 
 echo.

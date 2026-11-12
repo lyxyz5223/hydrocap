@@ -1,0 +1,136 @@
+#pragma once
+
+/**
+ * @file wpsreclibavmuxer.h
+ * @brief libavformat 的 IWpsRecMuxer 实现。
+ *
+ * 为什么放在 src/mux 而不是 include/wpsrec：它提供的知识只有一条——"怎么用 libavformat
+ * 写容器"。会话层需要的是一个 IWpsRecMuxer&，并不需要知道背后是 FFmpeg，所以本头文件
+ * 刻意不出现任何 AV* 类型，FFmpeg 的 include 全在 .cpp 里。
+ *
+ * 状态机（每个箭头都对应一个错误分支，测试按这张图逐条覆盖）：
+ *
+ *   Closed --open--> Opened --addStream(*)--> Opened --writeHeader--> HeaderWritten
+ *          --writePacket(*)--> HeaderWritten --finalize--> Finished
+ *   任意状态 --abort--> Closed（幂等，且会删掉自己写出的半成品文件）
+ *
+ * 就绪意味着：opened 且至少一条流之后才能写头；写头之后不能再加流；写盘只发生在
+ * HeaderWritten 状态。顺序错了返回 FailedPrecondition，而不是静默丢数据。
+ */
+
+#include "wpsrec/port/iwpsrecmuxer.h"
+
+#include <filesystem>
+#include <string_view>
+#include <vector>
+
+struct AVFormatContext;
+struct AVStream;
+
+namespace wpsrec::mux {
+
+/**
+ * @brief 判断容器名是否被本实现支持。
+ * @param[in] container 配置里的容器名，例如 "mp4"。
+ * @return true 表示支持 "mp4"/"mov"/"mkv"/"matroska"。
+ */
+[[nodiscard]] bool isSupportedContainer(std::string_view container) noexcept;
+
+/**
+ * @brief 基于 libavformat 的封装器。
+ * @note 非线程安全：写入必须由同一线程按 DTS 顺序调用，交错责任在会话层。
+ */
+class WpsRecLibavMuxer final : public port::IWpsRecMuxer {
+public:
+    /**
+     * @brief 构造一个未打开、未持有任何资源的封装器。
+     * @post 未调用 open() 前，所有写入操作返回 FailedPrecondition。
+     */
+    WpsRecLibavMuxer() = default;
+
+    /**
+     * @brief 析构：未 finalize 的文件会被收尾释放（但不删除文件）。
+     */
+    ~WpsRecLibavMuxer() override;
+
+    WpsRecLibavMuxer(const WpsRecLibavMuxer&) = delete;
+    WpsRecLibavMuxer& operator=(const WpsRecLibavMuxer&) = delete;
+
+    /**
+     * @brief 打开输出文件并创建对应容器上下文。
+     * @param[in] config 路径、容器名与排布选项。
+     * @return 成功返回 Ok；路径为空返回 InvalidArgument；容器不支持返回 NotSupported；
+     *         已有打开的文件返回 AlreadyExists；路径不可写返回 IoError / PermissionDenied。
+     * @post 成功后对象处于 Opened 状态，文件已被创建（可能还是 0 字节）。
+     * @note fastStart 与 fragmented 都通过 mp4 的 movflags 表达；fragmented 优先，因为
+     *       分片 MP4 本身就没有"moov 前置"这个概念。mkv 忽略这两个选项。
+     */
+    WpsRecStatus open(const port::WpsRecMuxerConfig& config) override;
+
+    /**
+     * @brief 按参数集添加一条流。
+     * @param[in] parameters 编码器协商出的参数集。
+     * @return 成功时携带流索引；未打开或已写头返回 FailedPrecondition；参数不自洽返回
+     *         InvalidArgument；codecId 无法识别返回 NotSupported。
+     * @pre 已 open 且尚未 writeHeader()。
+     * @note 流的 time_base 直接取 parameters.timebase。包时间戳仍以纳秒传入，写包时
+     *       一次性换到流时间基（writeHeader 之后这个基可能被 muxer 改成 1/1000 之类）。
+     */
+    WpsRecResult<int> addStream(const media::WpsRecCodecParameters& parameters) override;
+
+    /**
+     * @brief 写出文件头。
+     * @return 成功返回 Ok；未打开或已写头返回 FailedPrecondition；没有流返回
+     *         FailedPrecondition；libavformat 报错返回 MuxFailed。
+     * @pre 至少成功 addStream 过一次。
+     * @post 成功后对象处于 HeaderWritten 状态，此后不再接受 addStream。
+     */
+    WpsRecStatus writeHeader() override;
+
+    /**
+     * @brief 写入一个编码包。
+     * @param[in] packet 编码包，streamIndex 必须来自 addStream 的返回值。
+     * @return 成功返回 Ok；未写头/已收尾返回 FailedPrecondition；流索引越界、包为空或
+     *         dts > pts 返回 InvalidArgument；写盘失败返回 MuxFailed / IoError。
+     * @note 包数据在这里被拷贝一次进 AVPacket：编码器的缓冲可能被复用，封装器不能持有
+     *       调用方的引用。
+     */
+    WpsRecStatus writePacket(const media::WpsRecEncodedPacket& packet) override;
+
+    /**
+     * @brief 写文件尾并释放资源。
+     * @return 成功返回 Ok；未写头或已收尾返回 FailedPrecondition；写尾失败返回 MuxFailed。
+     * @post 成功后对象处于 Finished 状态，不可再写入；输出文件已可被播放器读取。
+     */
+    WpsRecStatus finalize() override;
+
+    /**
+     * @brief 放弃当前文件：关闭句柄并删除自己写出的半成品。
+     * @note 幂等且 noexcept。已 finalize 的对象调用它只做清理，不会删掉成品文件。
+     */
+    void abort() noexcept override;
+
+private:
+    /**
+     * @brief 内部状态。
+     */
+    enum class State {
+        Closed,        /**< 未打开，或已 abort。 */
+        Opened,        /**< 文件已创建，可加流。 */
+        HeaderWritten, /**< 文件头已写，可写包。 */
+        Finished,      /**< 文件尾已写，只读状态。 */
+    };
+
+    /**
+     * @brief 释放 AVFormatContext 与 avio，不写文件尾。
+     * @post m_context == nullptr 且 m_streams 为空。
+     */
+    void closeNative() noexcept;
+
+    AVFormatContext* m_context{nullptr};  /**< libavformat 的上下文，拥有所有 AVStream。 */
+    std::vector<AVStream*> m_streams;     /**< 按 addStream 顺序记录，索引即流索引。 */
+    State m_state{State::Closed};         /**< 当前状态。 */
+    std::filesystem::path m_path;         /**< 输出路径，abort 时用于清理半成品。 */
+};
+
+} // namespace wpsrec::mux

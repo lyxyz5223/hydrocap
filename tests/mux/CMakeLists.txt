@@ -1,0 +1,28 @@
+# 封装层的测试：既要真实落盘，也要用 libavformat 把文件读回来，
+# 因此直接链接 FFmpeg（生产代码是 PRIVATE 链接，这里需要自己再链一次）。
+if (NOT TARGET wpsrec_mux)
+    return()
+endif()
+
+# 契约实现也编进来：同一套断言既要跑 Fake，也要跑这里的真实实现。
+add_executable(wpsrec_mux_tests
+    testlibavmuxer.cpp
+    ${CMAKE_SOURCE_DIR}/tests/contract/muxercontract.cpp)
+
+target_link_libraries(wpsrec_mux_tests PRIVATE
+    wpsrec::mux
+    wpsrec::ffmpeg
+    GTest::gtest_main)
+
+target_include_directories(wpsrec_mux_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/tests)
+wpsrec_set_warnings(wpsrec_mux_tests)
+
+# 必须在 gtest_discover_tests 之前：发现阶段要运行一次测试程序，
+# 那时 DLL 就得在 exe 旁边，否则列不出用例。
+wpsrec_copy_ffmpeg_runtime(wpsrec_mux_tests)
+
+include(GoogleTest)
+gtest_discover_tests(wpsrec_mux_tests DISCOVERY_TIMEOUT 60)

@@ -60,19 +60,94 @@ function(wpsrec_check_gtest_compatible)
     endif()
 endfunction()
 
-# ── 适配层依赖（实现阶段才需要，接口与测试不依赖） ──────────────────
-function(wpsrec_report_optional_deps)
-    if (WPSREC_WITH_QT)
-        find_package(Qt6 QUIET COMPONENTS Gui)
-        if (NOT Qt6_FOUND)
-            message(WARNING "WPSREC_WITH_QT=ON 但未找到 Qt6，请设置 CMAKE_PREFIX_PATH 指向 Qt 安装目录")
-        endif()
+# ── FFmpeg（封装 / 编码适配层需要，接口与纯逻辑测试不依赖） ──────────
+# 约定：使用者的 FFmpeg 装在某个根目录下，根目录里同时有 include/ 与 lib/；
+#       共享版还会多一个 bin/（运行期 DLL）。找不到就跳过相关模块并给出可操作的提示，
+#       而不是在链接期丢一堆 undefined reference。
+function(wpsrec_require_ffmpeg)
+    if (NOT WPSREC_WITH_FFMPEG)
+        return()
     endif()
 
-    if (WPSREC_WITH_FFMPEG)
-        find_path(WPSREC_FFMPEG_INCLUDE_DIR libavcodec/avcodec.h)
-        if (NOT WPSREC_FFMPEG_INCLUDE_DIR)
-            message(WARNING "WPSREC_WITH_FFMPEG=ON 但未找到 libavcodec/avcodec.h，请设置 CMAKE_PREFIX_PATH 指向 FFmpeg 开发包")
-        endif()
+    set(_hints)
+    if (WPSREC_FFMPEG_ROOT)
+        list(APPEND _hints "${WPSREC_FFMPEG_ROOT}")
     endif()
+    if (DEFINED ENV{WPSREC_FFMPEG_ROOT})
+        list(APPEND _hints "$ENV{WPSREC_FFMPEG_ROOT}")
+    endif()
+    list(APPEND _hints ${CMAKE_PREFIX_PATH})
+
+    find_path(WPSREC_FFMPEG_INCLUDE_DIR libavformat/avformat.h
+              HINTS ${_hints} PATH_SUFFIXES include)
+    foreach(_name IN ITEMS avformat avcodec avutil swresample)
+        string(TOUPPER "${_name}" _upper)
+        find_library(WPSREC_${_upper}_LIBRARY NAMES ${_name}
+                     HINTS ${_hints} PATH_SUFFIXES lib)
+    endforeach()
+
+    if (NOT WPSREC_FFMPEG_INCLUDE_DIR
+        OR NOT WPSREC_AVFORMAT_LIBRARY
+        OR NOT WPSREC_AVCODEC_LIBRARY
+        OR NOT WPSREC_AVUTIL_LIBRARY)
+        message(WARNING
+            "WPSREC_WITH_FFMPEG=ON，但没有找到 libavformat / libavcodec 的开发文件。\n"
+            "  请配置：-DWPSREC_FFMPEG_ROOT=<FFmpeg 开发包根目录>（该目录下应有 include/ 与 lib/），\n"
+            "  或把 FFmpeg 的 include 与 lib 加入 CMAKE_PREFIX_PATH，\n"
+            "  或设环境变量 WPSREC_FFMPEG_ROOT。\n"
+            "  本轮跳过 src/mux（封装适配层）。")
+        set(WPSREC_FFMPEG_FOUND FALSE PARENT_SCOPE)
+        return()
+    endif()
+
+    # 共享版把 DLL 放在 bin/；测试与产物都要求它在 PATH 上，这里直接拷到输出目录，
+    # 免得每台机器都要手工改环境变量。
+    if (NOT WPSREC_FFMPEG_RUNTIME_DIR)
+        foreach(_candidate IN LISTS _hints)
+            if (EXISTS "${_candidate}/bin")
+                set(WPSREC_FFMPEG_RUNTIME_DIR "${_candidate}/bin" CACHE PATH
+                    "FFmpeg 运行库目录（含 avformat-*.dll）" FORCE)
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    if (NOT TARGET wpsrec::ffmpeg)
+        add_library(wpsrec_ffmpeg INTERFACE)
+        add_library(wpsrec::ffmpeg ALIAS wpsrec_ffmpeg)
+        target_include_directories(wpsrec_ffmpeg INTERFACE ${WPSREC_FFMPEG_INCLUDE_DIR})
+        target_link_libraries(wpsrec_ffmpeg INTERFACE
+            ${WPSREC_AVFORMAT_LIBRARY}
+            ${WPSREC_AVCODEC_LIBRARY}
+            ${WPSREC_AVUTIL_LIBRARY}
+            ${WPSREC_SWRESAMPLE_LIBRARY})
+    endif()
+
+    message(STATUS "wpsrec: FFmpeg 就绪 (${WPSREC_FFMPEG_INCLUDE_DIR})")
+    if (WIN32 AND WPSREC_FFMPEG_RUNTIME_DIR)
+        message(STATUS "wpsrec: FFmpeg 运行库 ${WPSREC_FFMPEG_RUNTIME_DIR}")
+    endif()
+    set(WPSREC_FFMPEG_FOUND TRUE PARENT_SCOPE)
+endfunction()
+
+# 把 FFmpeg 的 DLL 拷到目标输出目录（仅 Windows 共享版需要）。
+# 只拷我们真正链接的四个模块：avfilter/avdevice 体积大且用不上（avfilter 单文件 70MB+）。
+# copy_if_different 保证第二次构建不再复制。
+function(wpsrec_copy_ffmpeg_runtime target)
+    if (NOT WIN32 OR NOT WPSREC_FFMPEG_RUNTIME_DIR)
+        return()
+    endif()
+
+    set(_dlls)
+    foreach(_module IN ITEMS avformat avcodec avutil swresample)
+        file(GLOB _matched "${WPSREC_FFMPEG_RUNTIME_DIR}/${_module}*.dll")
+        list(APPEND _dlls ${_matched})
+    endforeach()
+    if (NOT _dlls)
+        return()
+    endif()
+
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_dlls} "$<TARGET_FILE_DIR:${target}>"
+        COMMENT "拷贝 FFmpeg 运行库到 ${target} 输出目录")
 endfunction()

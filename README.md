@@ -1,7 +1,7 @@
 # wpsrec — 录屏工具的接口层、采集实现与测试
 
-C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集模块（Windows GDI 视频）已落地**，
-编码、封装、会话编排仍只有接口与契约测试。
+C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（Windows GDI 视频）+ 容器封装（libavformat）已落地**，
+编码与会话编排仍只有接口与契约测试。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -25,6 +25,9 @@ wpsrecorder/
 │                              iwpsrecmediaprocessor、iwpsrecsession、
 │                              iwpsrectranscoder、iwpsrecfactories
 ├─ src/                        实现层（只依赖 wpsrec::api + 平台 API）
+│  ├─ mux/                     容器封装（libavformat，FFmpeg 只在 .cpp 里出现）
+│  │  ├─ wpsreclibavmuxer.*        IWpsRecMuxer 实现：状态机 / movflags / 时间基换算
+│  │  └─ wpsreclibavmuxerfactory.*  工厂：容器能力校验，交给会话层注入
 │  └─ capture/                 屏幕采集
 │     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
 │     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
@@ -41,7 +44,9 @@ wpsrecorder/
 │  │                           testnamingconvention
 │  ├─ capture/                 采集层测试（假后端 + 假时钟）：testframepacer、
 │  │                           testdesktopvideosource、fakegrabber
-│  ├─ contract/                videoencodercontract（可复用契约测试）
+│  ├─ mux/                     封装层测试：状态机、mp4/mkv 落盘 + 回读、
+│  │                           fastStart 的 moov 位置、分片、时间基换算
+│  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders /
 │                              fakemuxer / fakesinks
 └─ scripts/build.bat           一键配置 + 构建 + 跑测试
@@ -58,7 +63,7 @@ wpsrecorder/
 | `docs/02-设计思路.md` | 选型对比、架构分层、线程与同步、10 条关键决策（D1–D10）、打包与目录迁移 |
 | `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
 | `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
-| `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
+| `docs/05-封装模块实现.md` | 封装模块的状态机与错误码、movflags 与时间基的坑、空轨道行为、回读测试策略 |
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -108,7 +113,8 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
 | 编译器 | MSVC 19.3x（VS 2022）或 GCC 13+ / Clang 16+，需 C++20 |
 | CMake | ≥ 3.20 |
 | GoogleTest | 自备，或配置时加 `-DWPSREC_FETCH_GTEST=ON` 自动下载 |
-| Qt6 / FFmpeg | **当前阶段不需要**（实现层才用，见 `WPSREC_WITH_QT` / `WPSREC_WITH_FFMPEG`） |
+| FFmpeg | 编/解封装与编码适配层需要**开发包**（`include/` + `lib/`，共享版另需 `bin/` 下的 DLL）。不开则相关模块整体跳过 |
+| Qt6 | 暂不需要（GUI 与 Qt 抓屏替代方案才会用，见 `WPSREC_WITH_QT`） |
 
 ## 3. 构建与测试
 
@@ -133,6 +139,17 @@ GitHub 访问不稳定时，先把 googletest 源码放到本地，再指向它�
 cmake -S . -B build -G "NMake Makefiles" -DWPSREC_FETCH_GTEST=ON ^
       -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=D:/deps/googletest-1.15.2
 ```
+
+带封装模块（FFmpeg 装在自己目录下时用 `WPSREC_FFMPEG_ROOT` 指过去）：
+
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
+      -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON ^
+      -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT=E:/C++/Libraries/ffmpeg-shared
+```
+
+共享版会把 `avformat/avcodec/avutil/swresample` 四个 DLL 拷到测试程序旁边，
+因此 `ctest` 不需要额外的 `PATH` 配置。
 
 只要接口、不跑测试：`-DWPSREC_BUILD_TESTS=OFF`。
 

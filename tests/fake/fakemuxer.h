@@ -42,6 +42,9 @@ public:
         if (!m_opened) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "muxer not open"};
         }
+        if (m_headerWritten) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "header already written"};
+        }
         if (!parameters.valid()) {
             return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid codec parameters"};
         }
@@ -58,6 +61,9 @@ public:
         if (m_streams.empty()) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "no stream added"};
         }
+        if (m_headerWritten) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "header already written"};
+        }
         m_headerWritten = true;
         return WpsRecStatus{};
     }
@@ -72,8 +78,16 @@ public:
         if (!m_headerWritten) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "header not written"};
         }
+        if (m_finalized) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "already finalized"};
+        }
         if (m_failOnWrite) {
             return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated mux failure"};
+        }
+        // 契约的一部分：越界索引必须被挡住。替身也照做，否则契约测试在替身上永远是绿的。
+        if (packet.streamIndex() < 0
+            || static_cast<std::size_t>(packet.streamIndex()) >= m_streams.size()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "stream index out of range"};
         }
         m_packets.push_back(packet);
         return WpsRecStatus{};
@@ -87,6 +101,9 @@ public:
     {
         if (!m_headerWritten) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "nothing to finalize"};
+        }
+        if (m_finalized) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "already finalized"};
         }
         m_finalized = true;
         return WpsRecStatus{};

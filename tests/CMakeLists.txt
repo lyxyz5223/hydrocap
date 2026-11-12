@@ -11,6 +11,8 @@ set(WPSREC_TEST_SOURCES
     unit/testnamingconvention.cpp
     contract/videoencodercontract.cpp
     contract/testvideoencodercontract.cpp
+    contract/muxercontract.cpp
+    contract/testmuxercontract.cpp
 )
 
 add_executable(wpsrec_tests ${WPSREC_TEST_SOURCES})
@@ -45,5 +47,6 @@ endforeach()
 add_library(wpsrec_header_check OBJECT ${_selfcontained_sources})
 target_link_libraries(wpsrec_header_check PRIVATE wpsrec::api)
 
-# 实现层（src/）的测试：需要 wpsrec::capture 时才加入
+# 实现层（src/）的测试：对应模块存在时才加入
 add_subdirectory(capture)
+add_subdirectory(mux)

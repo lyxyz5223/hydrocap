@@ -2,11 +2,16 @@
 
 option(WPSREC_BUILD_TESTS         "构建单元测试与契约测试"                 ON)
 option(WPSREC_BUILD_CAPTURE       "构建 Windows 屏幕采集实现（src/capture）" ON)
+option(WPSREC_BUILD_MUX           "构建 FFmpeg 封装实现（src/mux，需要 WPSREC_WITH_FFMPEG）" ON)
 option(WPSREC_BUILD_TOOLS         "构建验证用的小工具（tools/）"            ON)
 option(WPSREC_FETCH_GTEST         "本机找不到 GoogleTest 时用 FetchContent 下载" OFF)
 option(WPSREC_WITH_QT             "启用 Qt 采集适配层（需要 Qt6）"          OFF)
-option(WPSREC_WITH_FFMPEG         "启用 FFmpeg 编解码适配层（需要 libav*）"  OFF)
+option(WPSREC_WITH_FFMPEG         "启用 libav* 适配层（需要 FFmpeg 开发包）" OFF)
 option(WPSREC_WARNINGS_AS_ERRORS  "把编译警告视为错误"                     OFF)
+
+# FFmpeg 开发包根目录（其下应有 include/ 与 lib/，共享版还有 bin/）。
+# 也可以用环境变量 WPSREC_FFMPEG_ROOT，或把路径加进 CMAKE_PREFIX_PATH。
+set(WPSREC_FFMPEG_ROOT "" CACHE PATH "FFmpeg 开发包根目录（含 include/ 与 lib/）")
 
 function(wpsrec_set_warnings target)
     if (MSVC)

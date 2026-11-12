@@ -1,9 +1,11 @@
 # ─────────────────────────────────────────────────────────────────────
 #  实现层（src/）。接口在 include/，实现按模块拆成独立静态库。
+#  每个模块自己判断依赖是否就绪：没装 SDK 就整块不进来，而不是让配置报错。
 # ─────────────────────────────────────────────────────────────────────
-if (NOT WIN32)
-    message(STATUS "wpsrec: src/ 下的采集实现目前只有 Windows 后端，已跳过")
-    return()
+if (WIN32 AND WPSREC_BUILD_CAPTURE)
+    add_subdirectory(capture)
 endif()
 
-add_subdirectory(capture)
+if (WPSREC_BUILD_MUX AND WPSREC_FFMPEG_FOUND)
+    add_subdirectory(mux)
+endif()
