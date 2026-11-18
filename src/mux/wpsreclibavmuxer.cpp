@@ -241,6 +241,10 @@ WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
 
     m_context = context;
     m_path = config.path;
+    m_trailerWritten = false; // 复用同一个对象开新文件时，上一次的收尾结论必须清掉
+    // 注入标志同理：设了却没能走到 finalize（比如 writeHeader 先失败）时，
+    // 标志会留到下一次，让一个健康的录制莫名失败一回。清在 open() 才是"每次打开都干净"。
+    m_failTrailerForTest = false;
     m_state = State::Opened;
     return WpsRecStatus{};
 }
@@ -415,32 +419,43 @@ WpsRecStatus WpsRecLibavMuxer::finalize()
         return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "muxer already finalized"};
     }
 
+#ifdef WPSREC_TEST_HOOKS
+    // 注入走的是同一条失败路径：不写 trailer，于是文件"有头、有包、没有 moov"，
+    // 和真实失败留下的产物一模一样。
+    int ret = m_failTrailerForTest ? AVERROR(EIO) : av_write_trailer(m_context);
+    m_failTrailerForTest = false;
+#else
     const int ret = av_write_trailer(m_context);
+#endif
     closeNative();
     if (ret < 0) {
+        // 这里**不能**靠 m_state 表达"文件已经坏了"：上下文已经释放，状态只能往 Closed 走，
+        // 而 Closed 在历史上代表"没东西可删"。删除判据因此换成独立的 m_trailerWritten。
         m_state = State::Closed;
         return makeError(writeErrorCode(ret), "av_write_trailer failed", ret);
     }
 
+    m_trailerWritten = true;
     m_state = State::Finished;
     return WpsRecStatus{};
 }
 
 void WpsRecLibavMuxer::abort() noexcept
 {
-    if (m_state == State::Closed) {
-        return;
-    }
-
-    // 已 finalize 的文件是成品，只清理句柄；其余情况连半成品一起删掉——
-    // 一个没写 moov 的 mp4 既不能播放也不能续写，留着只会让人误以为录成功了。
-    const bool discard = m_state != State::Finished;
+    // 删不删只看"trailer 写成功过没有"，**不看当前状态**。
+    // 曾经写成 `if (m_state == State::Closed) return;` + `discard = m_state != Finished`：
+    // finalize() 失败时状态已经是 Closed，abort() 直接早返回，那个 discard 判断永远轮不到，
+    // 于是写坏的 mp4（没有 moov、既不能播也不能续写）被留在磁盘上——
+    // 而会话层的注释与文档都在说"半成品已删除"。判据挂在状态上就会重演这件事。
+    const bool discard = !m_trailerWritten && !m_path.empty();
     closeNative();
     m_state = State::Closed;
 
-    if (discard && !m_path.empty()) {
+    if (discard) {
         std::error_code error;
         std::filesystem::remove(m_path, error);
+        // 清掉路径兼做幂等：第二次 abort() 不必再算一次判据，也不会重复删。
+        m_path.clear();
     }
 }
 

@@ -14,4 +14,11 @@ target_link_libraries(wpsrec_mux PUBLIC wpsrec::api PRIVATE wpsrec::ffmpeg)
 # 内部头按 src/ 为根，写成 "mux/xxx.h"，与公共头的 "wpsrec/xxx.h" 区分开
 target_include_directories(wpsrec_mux PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+# 测试专用注入开关：只在构建测试时打开。
+# 它存在的唯一理由是 "finalize 失败 → abort 删文件" 那条分支没有别的办法复现
+# （见 docs/05 §2）。开着测试构建以外的编译不会看到这个宏，产品代码里没有这条路径。
+if(WPSREC_BUILD_TESTS)
+    target_compile_definitions(wpsrec_mux PUBLIC WPSREC_TEST_HOOKS)
+endif()
+
 wpsrec_set_warnings(wpsrec_mux)

@@ -12,7 +12,10 @@
  *
  *   Closed --open--> Opened --addStream(*)--> Opened --writeHeader--> HeaderWritten
  *          --writePacket(*)--> HeaderWritten --finalize--> Finished
- *   任意状态 --abort--> Closed（幂等，且会删掉自己写出的半成品文件）
+ *   任意状态 --abort--> Closed（幂等；删不删半成品只看 trailer 写成功过没有）
+ *
+ * 注意 finalize() 失败时状态也会落到 Closed，所以"是否成品"不能从状态推——
+ * 由 m_trailerWritten 单独记录。abort() 依赖这条判据决定保留还是删除文件。
  *
  * 就绪意味着：opened 且至少一条流之后才能写头；写头之后不能再加流；写盘只发生在
  * HeaderWritten 状态。顺序错了返回 FailedPrecondition，而不是静默丢数据。
@@ -101,14 +104,30 @@ public:
      * @brief 写文件尾并释放资源。
      * @return 成功返回 Ok；未写头或已收尾返回 FailedPrecondition；写尾失败返回 MuxFailed。
      * @post 成功后对象处于 Finished 状态，不可再写入；输出文件已可被播放器读取。
+     * @post 失败后对象处于 Closed 状态，输出文件是**半成品**，调用方必须 abort() 把它删掉。
      */
     WpsRecStatus finalize() override;
 
     /**
      * @brief 放弃当前文件：关闭句柄并删除自己写出的半成品。
-     * @note 幂等且 noexcept。已 finalize 的对象调用它只做清理，不会删掉成品文件。
+     * @note 幂等且 noexcept。判据是"trailer 有没有写成功"，不是当前状态：
+     *       finalize() 失败后状态同样是 Closed，但那时文件必须删。
+     *       已 finalize 的对象调用它只做清理，不会删掉成品文件。
      */
     void abort() noexcept override;
+
+#ifdef WPSREC_TEST_HOOKS
+    /**
+     * @brief 让下一次 finalize() 跳过 av_write_trailer，模拟写尾失败。
+     * @note 编译期只对测试可见（WPSREC_BUILD_TESTS=ON 时由 CMake 注入宏）。
+     *       为什么需要它：这条分支要 I/O 层出错才可能触发，试过的注入办法全部无效——
+     *       把文件设成只读（faststart 第二遍写的是 open 时已建立的写句柄）、
+     *       写到 NUL 设备、满盘都不产生 "trailer 失败"。留下一个未覆盖的分支，
+     *       比留一个只有测试能打开的开关更糟：这条判据是 abort() 唯一会删错/漏删的地方。
+     *       见 docs/05 §2。
+     */
+    void failTrailerForTest() noexcept { m_failTrailerForTest = true; }
+#endif
 
 private:
     /**
@@ -131,6 +150,12 @@ private:
     std::vector<AVStream*> m_streams;     /**< 按 addStream 顺序记录，索引即流索引。 */
     State m_state{State::Closed};         /**< 当前状态。 */
     std::filesystem::path m_path;         /**< 输出路径，abort 时用于清理半成品。 */
+    bool m_trailerWritten{false};         /**< trailer 是否写成功；abort 的唯一删除判据。 */
+    // 测试注入标志**常驻**，不跟着 WPSREC_TEST_HOOKS 走：那个宏是 PUBLIC 传播的，
+    // 一旦有人拿着"宏对不上"的方式 include 本头（预编译制品、混编的第三方 TU），
+    // 类布局就会不一致——而这个类正持着 AVFormatContext，布局错位是静默的内存踩踏，
+    // 不是链接错误。一个 bool 本来就在 padding 里，代价为零。
+    bool m_failTrailerForTest{false};     /**< 测试注入：下一次 finalize 直接失败。 */
 };
 
 } // namespace wpsrec::mux

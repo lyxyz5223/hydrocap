@@ -722,6 +722,66 @@ TEST(WpsRecLibavMuxerTest, AbortAfterFinalizeKeepsFinishedFile)
     EXPECT_TRUE(fs::exists(path)) << "已 finalize 的成品不能被 abort 删掉";
 }
 
+TEST(WpsRecLibavMuxerTest, AbortRemovesFileWhenTrailerFails)
+{
+    WpsRecTempDir dir;
+    const fs::path path = dir.file("trailer_failed.mp4");
+
+    WpsRecLibavMuxer muxer;
+    port::WpsRecMuxerConfig config;
+    config.path = path;
+    ASSERT_TRUE(muxer.open(config).ok());
+    ASSERT_TRUE(muxer.addStream(videoParameters()).ok());
+    ASSERT_TRUE(muxer.writeHeader().ok());
+    ASSERT_TRUE(muxer.writePacket(makePacket(0, 0, 0, 33, true)).ok());
+
+    // trailer 失败没有别的办法复现：只读属性无效（faststart 的第二遍写的是 open 时就
+    // 建好的写句柄，改文件属性也拦不住）、NUL 设备与满盘也不会让 av_write_trailer 报错。
+    // 所以用编译期只对测试可见的开关跳过 av_write_trailer —— 留下的是同一个产物状态：
+    // 有 ftyp、有 mdat、没有 moov，播放器打不开。
+    muxer.failTrailerForTest();
+
+    const WpsRecStatus finalized = muxer.finalize();
+    ASSERT_FALSE(finalized.ok()) << "注入没生效，本用例等于没测";
+    EXPECT_EQ(finalized.code(), WpsRecErrorCode::MuxFailed);
+    ASSERT_TRUE(fs::exists(path)) << "trailer 没写成功的文件此刻还在磁盘上";
+
+    muxer.abort();
+    EXPECT_FALSE(fs::exists(path))
+        << "trailer 写失败的文件必须被删掉：它既不能播也不能续写，留着只会让人以为录成功了";
+}
+
+TEST(WpsRecLibavMuxerTest, TrailerFailureInjectionDoesNotLeakIntoTheNextOpen)
+{
+    // 注入标志必须在 open() 里清，而不是只在 finalize() 里清一次：
+    // 设了却没能走到 finalize（这里用"没写头就 abort"模拟 writeHeader 先失败）时，
+    // 标志会留到下一次，让一个健康的录制莫名失败一回。
+    WpsRecTempDir dir;
+    WpsRecLibavMuxer muxer;
+
+    port::WpsRecMuxerConfig first;
+    first.path = dir.file("injected_but_unused.mp4");
+    ASSERT_TRUE(muxer.open(first).ok());
+    ASSERT_TRUE(muxer.addStream(videoParameters()).ok());
+    muxer.failTrailerForTest(); // 设了，但下面不调 finalize
+    muxer.abort();
+
+    port::WpsRecMuxerConfig second;
+    second.path = dir.file("healthy.mp4");
+    ASSERT_TRUE(muxer.open(second).ok()) << "abort 之后同一个对象必须能开新文件";
+    ASSERT_TRUE(muxer.addStream(videoParameters()).ok());
+    ASSERT_TRUE(muxer.writeHeader().ok());
+    ASSERT_TRUE(muxer.writePacket(makePacket(0, 0, 0, 33, true)).ok());
+
+    const WpsRecStatus finalized = muxer.finalize();
+    EXPECT_TRUE(finalized.ok())
+        << "上一轮没用掉的注入标志漏到了这一轮，健康文件被误判成写尾失败：" << finalized.message();
+    ASSERT_TRUE(fs::exists(second.path));
+
+    muxer.abort();
+    EXPECT_TRUE(fs::exists(second.path)) << "写尾成功的文件是成品，abort 不得删";
+}
+
 // ───────────────────────────── 工厂 ─────────────────────────────
 
 TEST(WpsRecLibavMuxerFactoryTest, RejectsUnsupportedContainer)
