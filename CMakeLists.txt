@@ -44,7 +44,8 @@ endif()
 # ─────────────────────────────────────────────────────────────────────
 wpsrec_require_ffmpeg()
 
-if ((WPSREC_BUILD_CAPTURE AND WIN32)
+if ((WPSREC_BUILD_SESSION)
+    OR (WPSREC_BUILD_CAPTURE AND WIN32)
     OR (WPSREC_BUILD_MUX AND WPSREC_FFMPEG_FOUND)
     OR (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND))
     add_subdirectory(src)

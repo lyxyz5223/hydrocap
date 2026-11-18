@@ -1,6 +1,7 @@
 # 全局构建选项。所有开关默认关闭"额外依赖"，保证仅用标准库即可编译接口与测试。
 
 option(WPSREC_BUILD_TESTS         "构建单元测试与契约测试"                 ON)
+option(WPSREC_BUILD_SESSION       "构建会话编排实现（src/session，只依赖接口层）" ON)
 option(WPSREC_BUILD_CAPTURE       "构建 Windows 屏幕采集实现（src/capture）" ON)
 option(WPSREC_BUILD_MUX           "构建 FFmpeg 封装实现（src/mux，需要 WPSREC_WITH_FFMPEG）" ON)
 option(WPSREC_BUILD_CODEC         "构建 FFmpeg 编码实现（src/codec，需要 WPSREC_WITH_FFMPEG）" ON)

@@ -1,7 +1,7 @@
 # wpsrec — 录屏工具的接口层、采集实现与测试
 
-C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（Windows GDI 视频）+ 容器封装（libavformat）已落地**，
-编码与会话编排仍只有接口与契约测试。
+C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）+ 容器封装（libavformat）+ 视频编码（libavcodec）
++ 会话编排（仅视频，能 start/stop 出可播文件）已落地**，音频（S5）只有接口与契约测试。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -25,9 +25,16 @@ wpsrecorder/
 │                              iwpsrecmediaprocessor、iwpsrecsession、
 │                              iwpsrectranscoder、iwpsrecfactories
 ├─ src/                        实现层（只依赖 wpsrec::api + 平台 API）
+│  ├─ session/                 会话编排（只依赖 wpsrec::api，不碰平台/FFmpeg）
+│  │  ├─ wpsrecrecordingsession.*      IWpsRecRecordingSession 实现：装配顺序 / 停止序列 / 暂停续接
+│  │  ├─ wpsrecdefaultsessionfactory.* 组合三个工厂，入口只拿这一个
+│  │  └─ wpsrecoutputpath.*            文件名模板展开与重名去重
 │  ├─ mux/                     容器封装（libavformat，FFmpeg 只在 .cpp 里出现）
 │  │  ├─ wpsreclibavmuxer.*        IWpsRecMuxer 实现：状态机 / movflags / 时间基换算
 │  │  └─ wpsreclibavmuxerfactory.*  工厂：容器能力校验，交给会话层注入
+│  ├─ codec/                   视频编码（libavcodec + libswscale）
+│  │  ├─ wpsreclibavvideoencoder.*  IWpsRecVideoEncoder 实现：后端探测 / sws 转换 / 编码循环
+│  │  └─ wpsreclibavencoderfactory.* 工厂：编码名校验（音频侧待 S5）
 │  └─ capture/                 屏幕采集
 │     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
 │     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
@@ -46,9 +53,12 @@ wpsrecorder/
 │  │                           testdesktopvideosource、fakegrabber
 │  ├─ mux/                     封装层测试：状态机、mp4/mkv 落盘 + 回读、
 │  │                           fastStart 的 moov 位置、分片、时间基换算
+│  ├─ codec/                   编码层测试：契约、拒绝分支、真码流编码后解码回读
+│  ├─ session/                 会话层测试：行为与停止序列（替身）、输出路径、
+│  │                           端到端产物（假源 + 真编码器 + 真封装器）
 │  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders /
-│                              fakemuxer / fakesinks
+│                              fakemuxer / fakesinks / fakesession
 └─ scripts/build.bat           一键配置 + 构建 + 跑测试
 ```
 
@@ -64,6 +74,8 @@ wpsrecorder/
 | `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
 | `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
 | `docs/05-封装模块实现.md` | 封装模块的状态机与错误码、movflags 与时间基的坑、空轨道行为、回读测试策略 |
+| `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1/C2**、第二轮修订 M1–M6 |
+| `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize）**、暂停为什么不 flush、失败即放弃、线程模型与 S5 的改造点 |
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -101,7 +113,7 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
                           const WpsRecEncoderConfig& config) = 0;
 ```
 
-`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 11 条用例）：文件名带大写、文件名不带
+`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 12 条用例）：文件名带大写、文件名不带
 `wpsrec` 前缀（`src/` 也一起扫）、出现裸名类型（例如直接写 `class VideoSource`）、出现 snake_case
 标识符、类内部状态缺 `m_` 而值对象公开字段带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰
 —— 任意一条不满足，测试立刻失败。
@@ -148,7 +160,7 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
       -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT=E:/C++/Libraries/ffmpeg-shared
 ```
 
-共享版会把 `avformat/avcodec/avutil/swresample` 四个 DLL 拷到测试程序旁边，
+共享版会把 `avformat/avcodec/avutil/swresample/swscale` 五个 DLL 拷到测试程序旁边，
 因此 `ctest` 不需要额外的 `PATH` 配置。
 
 只要接口、不跑测试：`-DWPSREC_BUILD_TESTS=OFF`。
@@ -163,7 +175,7 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
 | 编码（视频） | `port::IWpsRecVideoEncoder` | `WpsRecVideoFrame` → `WpsRecEncodedPacket` | 未 open 调用 encode 必须返回 `FailedPrecondition` |
 | 编码（音频） | `port::IWpsRecAudioEncoder` | `WpsRecAudioFrame` → `WpsRecEncodedPacket` | 同上 |
 | 封装 | `port::IWpsRecMuxer` | 多流写入容器 | `write_packet` 单线程、按 DTS 交错；`finalize` 必须调用 |
-| 会话 | `port::IWpsRecRecordingSession` | GUI/CLI 唯一入口：start/pause/resume/stop + 状态与统计 | 严格状态机，非法转移返回错误码 |
+| 会话 | `port::IWpsRecRecordingSession` | GUI/CLI 唯一入口：start/pause/resume/stop + 状态与统计 | 严格状态机；**收尾只能走"停采集 → flush → close → finalize"**，flush 后不得再喂帧 |
 | 后期 | `IWpsRecTranscoder` / `IWpsRecSegmentJoiner` | 转码、裁剪、拼接 | 可取消，进度 0..1 |
 | 设备 | `IWpsRecDeviceEnumerator` | 枚举屏幕/音频设备 | GUI 下拉框只依赖它 |
 | 依赖注入 | `IWpsRecSourceFactory` 等 | 让会话层不 include Qt/FFmpeg | 组合根注入，测试可换 Fake |
@@ -184,7 +196,8 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
 ## 6. 契约测试
 
 `tests/contract/videoencodercontract.cpp` 把"编码器该有什么行为"写成可执行断言
-（未 open 拒绝、重复 open 报 AlreadyExists、pts 单调、flush 不关闭、close 幂等 …）。
+（未 open 拒绝、重复 open 报 AlreadyExists、帧格式不符拒绝、pts 单调、
+**flush 结束编码会话且 `isDrained()` 可观测**、close 幂等 …）。
 
 同一套断言现在跑 `WpsRecFakeVideoEncoder`，将来 libavcodec 软编、NVENC 硬编接进来时，
 **换一个工厂就能复用**，不用重写测试——这也是"调用方不需要读实现"的底气。

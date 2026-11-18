@@ -2,6 +2,10 @@
 #  实现层（src/）。接口在 include/，实现按模块拆成独立静态库。
 #  每个模块自己判断依赖是否就绪：没装 SDK 就整块不进来，而不是让配置报错。
 # ─────────────────────────────────────────────────────────────────────
+if (WPSREC_BUILD_SESSION)
+    add_subdirectory(session)
+endif()
+
 if (WIN32 AND WPSREC_BUILD_CAPTURE)
     add_subdirectory(capture)
 endif()

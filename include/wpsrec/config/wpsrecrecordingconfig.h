@@ -60,13 +60,30 @@ struct WpsRecOutputConfig {
 
 /**
  * @brief 一次录制的完整配置。
+ * @note 有两个字段目前**只是占位**，S4 的会话不会读取它们：countdown 与 timebase。
+ *       它们仍在 validate() 里校验自身合法性（"写错了要能报出来"），但不影响行为。
+ *       这是有意的取舍而不是漏做：接线要等到 S7 有 GUI/CLI 真正暴露这两个选项时。
+ *       与 audio.enabled 的处理方式不同——那条是**明确报 NotSupported**，因为用户要的是
+ *       带声音的录像，静默产出无声文件比报错更糟。这两个字段的"忽略"不会产出错的东西。
  */
 struct WpsRecRecordingConfig {
     WpsRecVideoTrackConfig video{};          /**< 视频轨道。 */
     WpsRecAudioTrackConfig audio{};          /**< 音频轨道。 */
     WpsRecOutputConfig output{};             /**< 输出设置。 */
-    std::chrono::seconds countdown{0};       /**< 开始前倒计时秒数，0 表示立即开始。 */
-    media::WpsRecTimebase timebase{1, 1000}; /**< 包时间基，默认毫秒。 */
+
+    /**
+     * @brief 开始前倒计时秒数，0 表示立即开始。
+     * @note **当前未接线**：start() 不会等待，传非零值也只是立即开始。
+     */
+    std::chrono::seconds countdown{0};
+
+    /**
+     * @brief 包时间基，默认毫秒。
+     * @note **当前未接线**：包的时间基实际来自编码器协商出的
+     *       WpsRecCodecParameters::timebase（现为 1/1'000'000），封装器直接沿用它。
+     *       改这个字段不会改变产物的时间基，也不会改变包内时间戳的单位。
+     */
+    media::WpsRecTimebase timebase{1, 1000};
 };
 
 /**

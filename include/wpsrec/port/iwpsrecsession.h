@@ -11,8 +11,24 @@
  *   Idle → Preparing → Recording ⇄ Paused → Finalizing → Completed
  *   任一步失败 → Failed（终态，需重新创建会话）
  *   * pause/resume 在错误状态下返回 FailedPrecondition，不崩、不静默
- *   * stop 在 Idle/Completed 返回 FailedPrecondition；在 Recording/Paused/Finalizing 都安全
- *   * 所有回调都在**内部线程**触发，实现方不得在回调里调用 stop() 造成自锁
+ *   * stop 只接受 Recording/Paused；其余状态（Idle/Completed/Finalizing）返回 FailedPrecondition；
+ *     已处于 Failed 时只做清理并返回首个错误（不复活会话）
+ *
+ * 停止序列（唯一的收尾路径，顺序不可换）：
+ *   ① 停采集      source.stop() 返回后不会再有任何 onVideoFrame 回调；
+ *   ② flush 编码器 把延迟帧逼出来交给封装器；**此后不得再向该编码器喂任何帧**
+ *                 （flush 后编码器进入 drained 态，再 encode 一律 FailedPrecondition）；
+ *   ③ close → finalize  先释放编码器，再写 trailer。
+ *   判据是 isOpen() && !isDrained()：编码阶段每次喂帧前都要检查，flush 之后必须为 false。
+ *   顺序反过来（先 finalize 再 flush）会把 flush 出来的包写进已收尾的文件；②之后继续喂帧
+ *   则撞上 drained 的编码器——两种都会在真机上炸、在替身上"看起来正常"，所以写进了契约。
+ *   失败时走 abort()：删掉半成品、状态转 Failed，不产出"能播但缺尾巴"的文件。
+ *
+ * 回调线程：回调在**触发事件的线程**上同步执行（录制期间是采集线程，stop() 期间是调用
+ *   stop() 的线程），实现方不得在回调里调用 start/pause/resume/stop——
+ *   这四个方法与触发回调的那段代码共用同一把生命周期锁，重入会自锁。
+ *   要清理请等回调返回之后再调 stop()：那时状态已是 Failed，它会走"只清理、交回首个错误"
+ *   的分支（见 stop() 的说明）。
  */
 
 #include "wpsrec/core/wpsrecresult.h"
@@ -83,7 +99,14 @@ struct WpsRecSessionResult {
 
 /**
  * @brief 会话观察者：所有方法都有默认空实现，入口只覆盖自己关心的那些。
- * @note 回调在内部线程触发，实现方不得在回调里做耗时操作或调用 stop()。
+ * @note 回调在内部线程触发，实现方不得在回调里做耗时操作，也不得调用
+ *       start/pause/resume/stop（会与触发回调的代码争同一把生命周期锁）。
+ *       本工程的实现把这种重入拒成 FailedPrecondition{...}，而不是挂死——
+ *       但"回调里直接收尾"仍然不是被支持的用法，正确做法是等回调返回后再调 stop()。
+ * @note 回调**不得抛出异常**。宿主代码（GUI、日志库、字符串拼接）抛出来的异常会被
+ *       本工程的实现挡下并记成诊断信息，会话照常推进；但这是最后一道网，不是许可：
+ *       错误回报路径上抛异常（acceptFrame → recordError → onError）会让"首个错误"
+ *       与"状态推进"分家，别的实现未必有这道网。
  */
 class IWpsRecSessionObserver {
 public:
@@ -142,7 +165,8 @@ public:
     /**
      * @brief 暂停录制。
      * @return 成功返回 Ok；非 Recording 状态返回 FailedPrecondition。
-     * @post 暂停区间不进入成品时间轴（实现内部收尾当前分段，继续时开新分段）。
+     * @post 停止采集，暂停区间不进入成品时间轴；**不 flush 编码器**（flush 会结束这次
+     *       编码会话，暂停后就没法继续了），恢复时由会话把 pts 接上。
      */
     virtual WpsRecStatus pause() = 0;
 
@@ -153,9 +177,16 @@ public:
     virtual WpsRecStatus resume() = 0;
 
     /**
-     * @brief 停止录制，同步完成"停止采集 → 冲刷编码器 → 写 trailer"。
+     * @brief 停止录制，同步完成"停采集 → flush 编码器 → close → 写 trailer"。
      * @return 成功时携带产物描述；失败时携带错误原因。
-     * @pre 状态为 Recording / Paused / Finalizing 之一。
+     * @pre 状态为 Recording 或 Paused。
+     * @post 成功：状态为 Completed，编码器已 close、封装器已 finalize，产物可播；
+     *       失败：状态为 Failed，封装器已 abort（半成品被删除）。
+     * @note Finalizing 是 stop() 自己设的中间态：它整段持着生命周期锁，别的线程这时调
+     *       stop() 只会排队，看到的是收尾之后的状态。所以它既不是"可接受的入参"，
+     *       也不会真的被外部观察到——把它写进 @pre 只会让人以为"调了会被拒"。
+     * @note 录制期间已经出错（状态其实是 Failed）时调用它，不会"复活"会话：清理资源后
+     *       原样返回首个错误，让调用方拿到原因而不是一句"状态不对"。
      */
     virtual WpsRecResult<WpsRecSessionResult> stop() = 0;
 
@@ -170,6 +201,18 @@ public:
      * @return 统计值，可在任意时刻调用。
      */
     [[nodiscard]] virtual WpsRecSessionStats stats() const noexcept = 0;
+
+    /**
+     * @brief 观察者回调是否抛出过异常。
+     * @return true 表示至少有一次回调抛了异常并被会话挡下（会话本身没有因此失败）。
+     * @note 这是"会话对外可观测的事实"，不是测试专用的探针：工厂返回的是
+     *       `unique_ptr<IWpsRecRecordingSession>`，具体实现类在 src/ 的内部头里，
+     *       宿主编译期根本写不出那个类型名。原先它只挂在具体类上，结果是
+     *       **只有测试能读到**——GUI 的观察者每帧抛一次，外面也一无所知。
+     * @note 默认实现返回 false：新增这个查询是为了让实现有地方报告，
+     *       不是为了强制每个实现都去统计；不统计的实现返回 false 也自洽。
+     */
+    [[nodiscard]] virtual bool observerThrew() const noexcept { return false; }
 
 protected:
     IWpsRecRecordingSession() = default;

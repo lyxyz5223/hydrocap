@@ -48,6 +48,43 @@ add_library(wpsrec_header_check OBJECT ${_selfcontained_sources})
 target_link_libraries(wpsrec_header_check PRIVATE wpsrec::api)
 
 # 实现层（src/）的测试：对应模块存在时才加入
+add_subdirectory(session)
 add_subdirectory(capture)
 add_subdirectory(mux)
 add_subdirectory(codec)
+
+# ─────────────────────────────────────────────────────────────────────
+#  内部头自包含检查：与公共头同样的道理，但 target 得等模块建出来之后才存在，
+#  所以放在最后。会话头把 observerThrew() 内联在类里、新依赖 <atomic>——
+#  "内联实现 + 新依赖"正是这套检查该拦的东西，只 glob 公共头会漏掉它。
+#
+#  mux / codec 的头要额外挂 FFmpeg 的 include，按模块挂进来是另一件事，暂不纳入。
+# ─────────────────────────────────────────────────────────────────────
+set(_internal_headers)
+if (TARGET wpsrec_session)
+    file(GLOB _session_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/session/*.h)
+    list(APPEND _internal_headers ${_session_headers})
+endif()
+if (TARGET wpsrec_capture)
+    file(GLOB _capture_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/capture/*.h)
+    list(APPEND _internal_headers ${_capture_headers})
+endif()
+
+if (_internal_headers)
+    set(_internal_sources)
+    foreach(_header IN LISTS _internal_headers)
+        string(REPLACE "/" "_" _flat ${_header})
+        string(REPLACE ".h" "" _flat ${_flat})
+        set(_tu ${_selfcontained_dir}/internal_${_flat}.cpp)
+        # 用引号形式，与实现文件里的写法一致：这也顺带验证了 "模块/头.h" 的 include 约定。
+        file(WRITE ${_tu} "#include \"${_header}\"\n")
+        list(APPEND _internal_sources ${_tu})
+    endforeach()
+
+    add_library(wpsrec_internal_header_check OBJECT ${_internal_sources})
+    target_link_libraries(wpsrec_internal_header_check PRIVATE wpsrec::api)
+    target_include_directories(wpsrec_internal_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    wpsrec_set_warnings(wpsrec_internal_header_check)
+endif()
