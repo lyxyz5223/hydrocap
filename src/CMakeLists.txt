@@ -9,3 +9,7 @@ endif()
 if (WPSREC_BUILD_MUX AND WPSREC_FFMPEG_FOUND)
     add_subdirectory(mux)
 endif()
+
+if (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND)
+    add_subdirectory(codec)
+endif()

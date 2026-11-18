@@ -28,17 +28,21 @@ public:
 };
 
 /**
- * @brief 造一帧只满足结构合法性、内容无意义的视频帧。
- * @param[in] format 帧格式。
+ * @brief 造一帧内容无意义、但内存足够的视频帧。
+ * @param[in] format 帧格式，必须是打包格式（1 个平面）。
  * @param[in] pts    时间戳。
  * @return 构造好的帧。
+ * @note 缓冲区按 stride x 高度分配，而不是给个固定的小尺寸：契约要能跑在真实编码器上，
+ *       而真实编码器会老老实实按 stride 读满每一行——只给 1KB 会直接越界读。
  */
 media::WpsRecVideoFrame makeFrame(const media::WpsRecVideoFormat& format,
                                    media::WpsRecMediaTime pts)
 {
-    auto buffer = media::WpsRecFrameBuffer::allocate(1024);
+    const auto stride = static_cast<std::ptrdiff_t>(format.width) * 4;
+    const auto bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(format.height);
+    auto buffer = media::WpsRecFrameBuffer::allocate(bytes);
     std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(format.width * 4)};
+    planes[0] = media::WpsRecPlaneView{buffer->data(), stride};
     return media::WpsRecVideoFrame(format, pts, buffer, planes, 1);
 }
 
@@ -55,6 +59,7 @@ void runVideoEncoderContract(const std::string& label,
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
         EXPECT_FALSE(encoder->isOpen());
+        EXPECT_FALSE(encoder->isDrained()) << "未 open 时不应报告已冲刷";
         EXPECT_EQ(encoder->kind(), media::WpsRecMediaKind::Video);
         EXPECT_FALSE(encoder->codecId().empty());
 
@@ -115,7 +120,11 @@ void runVideoEncoderContract(const std::string& label,
                 << "合法帧不应被拒绝";
         }
 
-        ASSERT_FALSE(sink.packets.empty());
+        // 延迟编码器（MediaFoundation 这类后端）会攒帧，接口明确允许 encode 产出 0 个包，
+        // 所以这里先冲刷，再断言"一帧都不许丢"——延迟只该影响时机，不该影响结果。
+        ASSERT_TRUE(encoder->flush(sink).ok());
+        ASSERT_EQ(sink.packets.size(), 5U)
+            << "5 帧输入必须产出 5 个包；少了的帧就是被实现吞掉了";
         media::WpsRecMediaTime previous{-1'000'000'000};
         for (const auto& packet : sink.packets) {
             EXPECT_TRUE(packet.valid());
@@ -126,25 +135,56 @@ void runVideoEncoderContract(const std::string& label,
         EXPECT_EQ(sink.packets.front().pts(), inputs.front());
     }
 
-    // ── 5. flush 不关闭编码器，可以重复调用 ──────────────────────────
+    // ── 5. 帧格式必须与 open 时声明的一致，否则拒绝而不是静默接受 ──────
+    {
+        auto encoder = factory();
+        ASSERT_NE(encoder, nullptr);
+        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+
+        // 宽度差 2：中途换分辨率会让下游收到与流描述不符的画面，必须由编码器拒绝。
+        media::WpsRecVideoFormat other = format;
+        other.width = format.width + 2;
+
+        WpsRecCollectingPacketSink sink;
+        EXPECT_EQ(encoder->encode(makeFrame(other, media::WpsRecMediaTime{0}), sink).code(),
+                  WpsRecErrorCode::InvalidArgument)
+            << "与 open() 不一致的帧格式必须返回 invalidArgument";
+        EXPECT_TRUE(sink.packets.empty());
+    }
+
+    // ── 6. flush 结束本次编码会话：仍 open、可重复 flush，但不能再 encode ──
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
         ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
 
         WpsRecCollectingPacketSink sink;
+        ASSERT_FALSE(encoder->isDrained()) << "刚 open 的编码器不应报告已冲刷";
         ASSERT_TRUE(encoder->flush(sink).ok());
-        EXPECT_TRUE(encoder->isOpen()) << "flush 之后仍应可继续编码";
+        EXPECT_TRUE(encoder->isOpen()) << "flush 只结束编码会话，不释放资源";
+        EXPECT_TRUE(encoder->isDrained()) << "flush 之后 isDrained() 必须为 true，"
+                                             "否则调用方只能靠撞 FailedPrecondition 才发现会话结束";
+        EXPECT_TRUE(encoder->parameters().valid()) << "flush 之后参数集仍须可读（收尾建流要用）";
+
+        const std::size_t packetsAfterFlush = sink.packets.size();
+        auto frame = makeFrame(format, media::WpsRecMediaTime{0});
+        EXPECT_EQ(encoder->encode(frame, sink).code(), WpsRecErrorCode::FailedPrecondition)
+            << "flush 之后 encode 必须返回 failedPrecondition，而不是静默吞帧或崩溃";
+        EXPECT_EQ(sink.packets.size(), packetsAfterFlush) << "被拒绝的帧不得产出任何包";
+
+        // 可重复调用：第二次起不产出包，但仍返回 ok（收尾流程可能重入）
         ASSERT_TRUE(encoder->flush(sink).ok());
+        EXPECT_EQ(sink.packets.size(), packetsAfterFlush);
     }
 
-    // ── 6. close 幂等；关闭后回到初始状态 ────────────────────────────
+    // ── 7. close 幂等；关闭后回到初始状态 ────────────────────────────
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
         ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
         encoder->close();
         EXPECT_FALSE(encoder->isOpen());
+        EXPECT_FALSE(encoder->isDrained()) << "close 之后应回到初始状态";
         encoder->close(); // 幂等：不崩、不抛
 
         WpsRecCollectingPacketSink sink;

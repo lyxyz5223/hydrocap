@@ -9,9 +9,14 @@
  *   * 业务代码拿到 IWpsRecVideoEncoder& 时只看到 WpsRecVideoFrame，不需要 union/variant 分派
  *
  * 生命周期：
- *   closed --open(...)--> open --encode(...)*--> open --flush--> open --close--> closed
+ *   closed --open(...)--> open --encode(...)*--> open --flush--> drained --close--> closed
  *   * 未 open 就 encode → FailedPrecondition（不许崩）
- *   * flush 只冲刷延迟帧，不改变 open 状态；可以多次调用
+ *   * flush 冲刷延迟帧并**结束本次编码会话**：之后 encode 返回 FailedPrecondition，
+ *     只能 close；flush 本身可重复调用（第二次起不再产出包，仍返回 Ok）
+ *   * 会话状态用 isOpen() + isDrained() 两个查询表达：
+ *     `isOpen() && !isDrained()` 才能继续 encode
+ *   * 续录 / 分段必须新建一个编码器实例——延迟编码器（MediaFoundation 的 h264_mf 等）
+ *     收到 EOS 后内部状态不可回滚，avcodec_flush_buffers() 也救不回来（见 docs/06 §3.3）
  *   * close 幂等，且析构函数必须等价于 close()
  */
 
@@ -62,16 +67,33 @@ public:
     [[nodiscard]] virtual std::string_view codecId() const noexcept = 0;
 
     /**
-     * @brief 判断是否已打开。
-     * @return true 表示可以接受 encode 调用。
+     * @brief 判断是否仍持有已打开的编码器资源。
+     * @return true 表示 open() 成功且尚未 close()。
+     * @note 本函数**不代表"可以继续 encode"**：flush() 之后它仍返回 true（资源与参数集都还在），
+     *       但 encode() 会返回 FailedPrecondition。要判断"能不能继续喂帧"，请由调用方自己
+     *       记录是否调用过 flush()——本工程的生命周期里 flush 是收尾动作，不是中间动作。
      */
     [[nodiscard]] virtual bool isOpen() const noexcept = 0;
 
     /**
-     * @brief 冲刷编码器内部缓冲，产生的包通过 sink 交出。
+     * @brief 判断本次编码会话是否已被 flush 结束。
+     * @return true 表示已 flush：资源仍持有，但 encode 会返回 FailedPrecondition。
+     * @note 与 isOpen() 正交：`isOpen() && !isDrained()` 才是"还能继续喂帧"。
+     *       未 open 或已 close 时返回 false。提供这个查询是为了让调用方不必靠
+     *       "撞一次 FailedPrecondition" 来发现会话已结束。
+     */
+    [[nodiscard]] virtual bool isDrained() const noexcept = 0;
+
+    /**
+     * @brief 冲刷编码器内部缓冲，产生的包通过 sink 交出，并结束本次编码会话。
      * @param[in] sink 包出口。
      * @return 成功返回 Ok；未 open 返回 FailedPrecondition。
-     * @post 编码器仍处于 open 状态，可以继续 encode。
+     * @post 会话结束但资源未释放：isOpen() == true、parameters() 仍可读；
+     *       不再接受 encode（返回 FailedPrecondition），只能 close()，续录须新建实例。
+     * @note 可重复调用：第二次起不产出包，仅返回 Ok。
+     * @warning 这条"冲刷即结束"的语义来自实测约束，不是设计偏好：延迟编码器收到 EOS 后
+     *          内部状态无法回滚，若接口承诺"flush 后可继续 encode"，实现只能撒谎。
+     *          详见 docs/06-编码模块实现.md §3.3 与 §9。
      */
     virtual WpsRecStatus flush(IWpsRecPacketSink& sink) = 0;
 

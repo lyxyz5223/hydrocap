@@ -26,7 +26,8 @@ struct WpsRecCodecParameters {
     WpsRecMediaKind kind{WpsRecMediaKind::Video}; /**< 流所属模态。 */
     std::string codecId;                          /**< "h264" / "hevc" / "aac" / "opus"。 */
     std::vector<std::byte> extraData;             /**< SPS/PPS 或 AudioSpecificConfig。 */
-    WpsRecVideoFormat videoFormat{};              /**< 视频流有效。 */
+    WpsRecVideoFormat videoFormat{};              /**< 视频流有效；描述**编码输出**的尺寸/像素格式/帧率，
+                                                       不是 open() 时的输入格式（输入可能是 BGRA）。 */
     WpsRecAudioFormat audioFormat{};              /**< 音频流有效。 */
     WpsRecTimebase timebase{1, 1'000'000};        /**< 包时间戳所用的时间基。 */
 

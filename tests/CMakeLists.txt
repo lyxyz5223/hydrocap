@@ -50,3 +50,4 @@ target_link_libraries(wpsrec_header_check PRIVATE wpsrec::api)
 # 实现层（src/）的测试：对应模块存在时才加入
 add_subdirectory(capture)
 add_subdirectory(mux)
+add_subdirectory(codec)

@@ -76,6 +76,23 @@ public:
     }
 
     /**
+     * @brief 取底层缓冲的所有权句柄。
+     * @return 共享指针的常引用；无缓冲时为空。
+     * @note 与 bytes() 的区别是它允许**零拷贝重建**一个包——会话层需要把编码器自行编号的
+     *       streamIndex 改写成 muxer 分配的索引，重建包时靠它复用同一块内存。
+     */
+    [[nodiscard]] const std::shared_ptr<const WpsRecFrameBuffer>& buffer() const noexcept
+    {
+        return m_data;
+    }
+
+    /**
+     * @brief 有效数据长度。
+     * @return 缓冲中实际被占用的字节数（可能小于 buffer()->size()）。
+     */
+    [[nodiscard]] std::size_t size() const noexcept { return m_usedBytes; }
+
+    /**
      * @brief 取显示时间戳。
      * @return 相对录制零点的时间。
      */

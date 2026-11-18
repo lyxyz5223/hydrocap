@@ -1,0 +1,28 @@
+# 编码层的测试：既要跑生命周期契约，也要把真码流经封装器落盘再解码回读，
+# 因此直接链接 FFmpeg（生产代码是 PRIVATE 链接，这里需要自己再链一次）。
+if (NOT TARGET wpsrec_codec)
+    return()
+endif()
+
+add_executable(wpsrec_codec_tests
+    testlibavvideoencoder.cpp
+    ${CMAKE_SOURCE_DIR}/tests/contract/videoencodercontract.cpp)
+
+target_link_libraries(wpsrec_codec_tests PRIVATE
+    wpsrec::codec
+    wpsrec::mux
+    wpsrec::ffmpeg
+    GTest::gtest_main)
+
+target_include_directories(wpsrec_codec_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/tests)
+wpsrec_set_warnings(wpsrec_codec_tests)
+
+# 必须在 gtest_discover_tests 之前：发现阶段要运行一次测试程序，
+# 那时 DLL 就得在 exe 旁边，否则列不出用例。
+wpsrec_copy_ffmpeg_runtime(wpsrec_codec_tests)
+
+include(GoogleTest)
+gtest_discover_tests(wpsrec_codec_tests DISCOVERY_TIMEOUT 60)

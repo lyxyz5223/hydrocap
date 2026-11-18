@@ -1,0 +1,195 @@
+#pragma once
+
+/**
+ * @file wpsreclibavvideoencoder.h
+ * @brief libavcodec 的 IWpsRecVideoEncoder 实现。
+ *
+ * 与封装模块同样的边界：本头文件不出现任何 AV* 类型，FFmpeg 的 include 全在 .cpp 里。
+ * 调用方拿到的是 IWpsRecVideoEncoder，喂进 WpsRecVideoFrame，取出 WpsRecEncodedPacket，
+ * 中间用什么编码器、怎么做色彩空间转换，都不需要知道。
+ *
+ * 生命周期（与接口约定一致，测试按它逐条覆盖）：
+ *
+ *   closed --open(format, config)--> open --encode(*)--> open --flush--> drained --close--> closed
+ *
+ * 三个容易踩的点，这里先定死：
+ *   * open 失败不留半开状态：编码器上下文在局部变量里建好、打开成功后才交给成员；
+ *   * flush 会把延迟编码器攒着的帧全部冲刷出来，但它同时结束本次编码会话——冲刷之后
+ *     只能 close。原因是 h264_mf 这类后端收到 EOS 后无法再接受帧（见 .cpp 里的说明）；
+ *   * 永远不开 B 帧：录制端要的是"喂进去就吐出来"，且 B 帧会让包内 pts 不再单调。
+ */
+
+#include "wpsrec/port/iwpsrecencoder.h"
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct AVCodecContext;
+struct AVFrame;
+struct AVPacket;
+struct SwsContext;
+
+namespace wpsrec::codec {
+
+/**
+ * @brief 判断编码标识是否被本实现支持。
+ * @param[in] codecId "h264" / "hevc"（也接受空串，表示用默认的 h264）。
+ * @return true 表示支持。
+ * @note 这里只判断"这个名字我认不认识"，不判断本机装没装对应的编码器——
+ *       后者由 open() 在真实探测后回答（返回 NotSupported）。
+ */
+[[nodiscard]] bool isSupportedVideoCodec(std::string_view codecId) noexcept;
+
+/**
+ * @brief 列出本机真正能打开的视频编码后端，按优先级排序。
+ * @param[in] codecId 编码标识，空表示 h264。
+ * @return 后端名列表（例如 "libopenh264"）；一个都没有时为空。
+ * @note 探测会实际尝试 avcodec_open2，因此有一定开销，适合在启动时打印一次日志或排障时调用。
+ */
+[[nodiscard]] std::vector<std::string> availableVideoEncoderBackends(std::string_view codecId);
+
+/**
+ * @brief 基于 libavcodec 的视频编码器。
+ * @note 非线程安全：send/receive 必须由同一线程调用。
+ * @warning 后端白名单只含 Windows 后端（nvenc/qsv/amf/mf/x264/openh264），且 pix_fmt 固定为
+ *          yuv420p，后者会让只吃 nv12 的 h264_qsv 永远被跳过。两处均为已知风险 C1/C2，
+ *          详见 docs/06-编码模块实现.md §8。
+ */
+class WpsRecLibavVideoEncoder final : public port::IWpsRecVideoEncoder {
+public:
+    /**
+     * @brief 构造一个未打开的编码器。
+     * @param[in] codecId     目标编码，"" 或 "h264" / "hevc"。
+     * @param[in] streamIndex 输出包携带的流索引，由封装器的 addStream 分配；默认 0。
+     * @post open() 之前 isOpen() == false，codecId() 已可读。
+     */
+    explicit WpsRecLibavVideoEncoder(std::string codecId = "h264", int streamIndex = 0);
+
+    /**
+     * @brief 析构：等价于 close()。
+     */
+    ~WpsRecLibavVideoEncoder() override;
+
+    WpsRecLibavVideoEncoder(const WpsRecLibavVideoEncoder&) = delete;
+    WpsRecLibavVideoEncoder& operator=(const WpsRecLibavVideoEncoder&) = delete;
+
+    /**
+     * @brief 取容器层面的编码标识。
+     * @return "h264" / "hevc"，与实际选中的后端（libopenh264、h264_mf…）无关。
+     * @note 封装器按它查 codec_id，因此必须是 FFmpeg 认识的名字，而不是后端名。
+     */
+    [[nodiscard]] std::string_view codecId() const noexcept override { return m_codecId; }
+
+    /**
+     * @brief 判断是否仍持有打开的编码器资源。
+     * @return true 表示 open 成功且尚未 close。
+     * @note flush 之后仍为 true（资源还在），此时 isDrained() 才是"会话已结束"的信号。
+     */
+    [[nodiscard]] bool isOpen() const noexcept override { return m_open; }
+
+    /**
+     * @brief 判断本次编码会话是否已被 flush 结束。
+     * @return true 表示 flush 过；此后 encode 返回 FailedPrecondition。
+     */
+    [[nodiscard]] bool isDrained() const noexcept override { return m_drained; }
+
+    /**
+     * @brief 打开编码器并按后端能力完成参数协商。
+     * @param[in] format 期望的输入帧格式（宽高需为偶数）。
+     * @param[in] config 码率 / 质量 / 调优档 / 低延迟。
+     * @return 成功返回 Ok；格式或参数非法返回 InvalidArgument；重复打开返回 AlreadyExists；
+     *         本机没有可用的后端返回 NotSupported；后端打开失败返回 Internal。
+     * @post 成功后 isOpen() == true 且 parameters() 可用；失败时对象状态不变。
+     * @note 按"硬件优先、软件兜底"的顺序逐个尝试后端，遇到打不开的（缺驱动、缺 DLL）
+     *       自动换下一个，全部失败才报 NotSupported 并带上最后一次的真实原因。
+     */
+    WpsRecStatus open(const media::WpsRecVideoFormat& format,
+                      const port::WpsRecEncoderConfig& config) override;
+
+    /**
+     * @brief 编码一帧。
+     * @param[in] frame 只读输入帧，格式必须与 open 时声明的一致。
+     * @param[in] sink  包出口；一帧可能产出 0 个包（被缓冲）或 1 个包。
+     * @return Ok 表示这一帧被接受；帧非法或格式不符返回 InvalidArgument；编码失败返回 EncodeFailed。
+     */
+    WpsRecStatus encode(const media::WpsRecVideoFrame& frame, port::IWpsRecPacketSink& sink) override;
+
+    /**
+     * @brief 冲刷内部延迟帧。
+     * @param[in] sink 包出口。
+     * @return 成功返回 Ok；未打开返回 FailedPrecondition。
+     * @post 编码器仍处于打开状态（isOpen() == true），可以重复 flush；但不能再 encode，
+     *       继续编码请新建一台编码器（分段录制天然如此）。
+     */
+    WpsRecStatus flush(port::IWpsRecPacketSink& sink) override;
+
+    /**
+     * @brief 关闭并释放所有原生资源。
+     * @note 幂等且 noexcept；析构函数调用它。
+     */
+    void close() noexcept override;
+
+    /**
+     * @brief 取编码参数集。
+     * @return 打开后由实际后端协商出的参数；未打开时为空壳（valid() == false）。
+     */
+    [[nodiscard]] const media::WpsRecCodecParameters& parameters() const noexcept override
+    {
+        return m_parameters;
+    }
+
+    /**
+     * @brief 取实际选中的后端名。
+     * @return 例如 "libopenh264"；未打开时为空。
+     * @note 只用于日志与排障：同一个 codecId 在不同机器上可能落到不同后端。
+     */
+    [[nodiscard]] std::string_view backendName() const noexcept { return m_backendName; }
+
+private:
+    /**
+     * @brief 把一帧工程格式转换进内部 AVFrame。
+     * @param[in] frame 输入帧，格式已校验。
+     * @return 成功返回 Ok；像素格式不支持或转换失败返回 NotSupported / EncodeFailed。
+     */
+    WpsRecStatus convertFrame(const media::WpsRecVideoFrame& frame);
+
+    /**
+     * @brief 把编解码器里攒着的包全部取出来交给 sink。
+     * @param[in] sink 包出口。
+     * @return 成功返回 Ok；编码失败返回 EncodeFailed；sink 报错则原样透传。
+     */
+    WpsRecStatus drainPackets(port::IWpsRecPacketSink& sink);
+
+    /**
+     * @brief 把一个 AVPacket 包装成工程的编码包并交给 sink。
+     * @param[in] packet 原生包。
+     * @param[in] sink   包出口。
+     * @return sink 的返回值。
+     */
+    WpsRecStatus emitPacket(const AVPacket& packet, port::IWpsRecPacketSink& sink);
+
+    /**
+     * @brief 释放 AVFrame / AVPacket / SwsContext / AVCodecContext。
+     * @post 所有原生指针为空，m_open == false。
+     */
+    void releaseNative() noexcept;
+
+    AVCodecContext* m_context{nullptr}; /**< 编码器上下文。 */
+    AVFrame* m_converted{nullptr};      /**< 复用的转换目标帧（编码器要求的格式）。 */
+    AVPacket* m_packet{nullptr};        /**< 复用的输出包。 */
+    SwsContext* m_sws{nullptr};         /**< 色彩空间转换上下文，按需重建。 */
+
+    media::WpsRecCodecParameters m_parameters{}; /**< open 成功后填好的参数集。 */
+    media::WpsRecVideoFormat m_inputFormat{};    /**< 允许 feed 进来的帧格式。 */
+    std::string m_codecId{"h264"};               /**< 容器层面的编码标识。 */
+    std::string m_backendName;                   /**< 实际选中的后端。 */
+    int m_streamIndex{0};                        /**< 输出包携带的流索引。 */
+    std::int64_t m_lastPtsTicks{-1};             /**< 上一个包在编码时间基下的 pts；-1 表示还没有。 */
+    std::int64_t m_frameIntervalTicks{0};        /**< 一个帧间隔（编码时间基下的 tick），用于补缺 pts。 */
+    bool m_open{false};                          /**< 是否已打开。 */
+    bool m_forceKeyframe{false};                 /**< 下一帧是否强制关键帧（每台编码器的首帧）。 */
+    bool m_drained{false};                       /**< 是否已 flush；冲刷后不再接受新帧。 */
+};
+
+} // namespace wpsrec::codec

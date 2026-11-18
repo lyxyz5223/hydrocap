@@ -38,13 +38,15 @@ endif()
 #
 #    wpsrec_session  会话编排（状态机 / 预热 / 收尾），只依赖 wpsrec::api
 #    wpsrec_capture  采集适配（GDI 抓屏 / WASAPI 回环）      —— 已完成视频侧
-#    wpsrec_mux      封装适配（libavformat）                  —— 进行中
-#    wpsrec_codec    编码适配（libavcodec）
+#    wpsrec_mux      封装适配（libavformat）                  —— 已完成
+#    wpsrec_codec    编码适配（libavcodec + libswscale）      —— 已完成视频侧
 #    wpsrec_cli / wpsrec_gui  两个薄壳入口
 # ─────────────────────────────────────────────────────────────────────
 wpsrec_require_ffmpeg()
 
-if ((WPSREC_BUILD_CAPTURE AND WIN32) OR (WPSREC_BUILD_MUX AND WPSREC_FFMPEG_FOUND))
+if ((WPSREC_BUILD_CAPTURE AND WIN32)
+    OR (WPSREC_BUILD_MUX AND WPSREC_FFMPEG_FOUND)
+    OR (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND))
     add_subdirectory(src)
 endif()
 

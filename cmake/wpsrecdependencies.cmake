@@ -80,7 +80,7 @@ function(wpsrec_require_ffmpeg)
 
     find_path(WPSREC_FFMPEG_INCLUDE_DIR libavformat/avformat.h
               HINTS ${_hints} PATH_SUFFIXES include)
-    foreach(_name IN ITEMS avformat avcodec avutil swresample)
+    foreach(_name IN ITEMS avformat avcodec avutil swresample swscale)
         string(TOUPPER "${_name}" _upper)
         find_library(WPSREC_${_upper}_LIBRARY NAMES ${_name}
                      HINTS ${_hints} PATH_SUFFIXES lib)
@@ -89,13 +89,14 @@ function(wpsrec_require_ffmpeg)
     if (NOT WPSREC_FFMPEG_INCLUDE_DIR
         OR NOT WPSREC_AVFORMAT_LIBRARY
         OR NOT WPSREC_AVCODEC_LIBRARY
-        OR NOT WPSREC_AVUTIL_LIBRARY)
+        OR NOT WPSREC_AVUTIL_LIBRARY
+        OR NOT WPSREC_SWSCALE_LIBRARY)
         message(WARNING
             "WPSREC_WITH_FFMPEG=ON，但没有找到 libavformat / libavcodec 的开发文件。\n"
             "  请配置：-DWPSREC_FFMPEG_ROOT=<FFmpeg 开发包根目录>（该目录下应有 include/ 与 lib/），\n"
             "  或把 FFmpeg 的 include 与 lib 加入 CMAKE_PREFIX_PATH，\n"
             "  或设环境变量 WPSREC_FFMPEG_ROOT。\n"
-            "  本轮跳过 src/mux（封装适配层）。")
+            "  本轮跳过 src/mux 与 src/codec（封装与编码适配层）。")
         set(WPSREC_FFMPEG_FOUND FALSE PARENT_SCOPE)
         return()
     endif()
@@ -120,7 +121,8 @@ function(wpsrec_require_ffmpeg)
             ${WPSREC_AVFORMAT_LIBRARY}
             ${WPSREC_AVCODEC_LIBRARY}
             ${WPSREC_AVUTIL_LIBRARY}
-            ${WPSREC_SWRESAMPLE_LIBRARY})
+            ${WPSREC_SWRESAMPLE_LIBRARY}
+            ${WPSREC_SWSCALE_LIBRARY})
     endif()
 
     message(STATUS "wpsrec: FFmpeg 就绪 (${WPSREC_FFMPEG_INCLUDE_DIR})")
@@ -131,7 +133,7 @@ function(wpsrec_require_ffmpeg)
 endfunction()
 
 # 把 FFmpeg 的 DLL 拷到目标输出目录（仅 Windows 共享版需要）。
-# 只拷我们真正链接的四个模块：avfilter/avdevice 体积大且用不上（avfilter 单文件 70MB+）。
+# 只拷我们真正链接的五个模块：avfilter/avdevice 体积大且用不上（avfilter 单文件 70MB+）。
 # copy_if_different 保证第二次构建不再复制。
 function(wpsrec_copy_ffmpeg_runtime target)
     if (NOT WIN32 OR NOT WPSREC_FFMPEG_RUNTIME_DIR)
@@ -139,7 +141,7 @@ function(wpsrec_copy_ffmpeg_runtime target)
     endif()
 
     set(_dlls)
-    foreach(_module IN ITEMS avformat avcodec avutil swresample)
+    foreach(_module IN ITEMS avformat avcodec avutil swresample swscale)
         file(GLOB _matched "${WPSREC_FFMPEG_RUNTIME_DIR}/${_module}*.dll")
         list(APPEND _dlls ${_matched})
     endforeach()
