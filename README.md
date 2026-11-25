@@ -2,8 +2,9 @@
 
 C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）+ WASAPI 音频采集（回环/麦克风）
 + 音频设备枚举（麦克风与系统回放端点，含友好名、默认标记、原生格式）+ 容器封装（libavformat）
-+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop 出可播文件，
-音频作主时钟把两路首包对齐）已落地**。剩下：分段录制（S6）、CLI/GUI 入口（S7）。
++ 重封装（remux 流拷贝）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop
+出可播文件，音频作主时钟把两路首包对齐，录制写 `<目标名>.part` 并在停止时换封装成目标容器，
+强杀后已写内容仍可播）已落地**。剩下：CLI/GUI 入口（S7）。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -22,19 +23,22 @@ wpsrecorder/
 │  │                           wpsrecencodedpacket、wpsreccodecparameters
 │  ├─ config/                  wpsrecrecordingconfig.h（值对象）
 │  └─ port/                    iwpsrecframesink、iwpsrecmediasource、
-│                              iwpsrecencoder、iwpsrecmuxer、iwpsrecclock、
+│                              iwpsrecencoder、iwpsrecmuxer、iwpsrecremuxer、iwpsrecclock、
 │                              iwpsreclogger、iwpsrecdeviceenumerator、
 │                              iwpsrecmediaprocessor、iwpsrecsession、
 │                              iwpsrectranscoder、iwpsrecfactories
 ├─ src/                        实现层（只依赖 wpsrec::api + 平台 API）
 │  ├─ session/                 会话编排（只依赖 wpsrec::api，不碰平台/FFmpeg）
-│  │  ├─ wpsrecrecordingsession.*      IWpsRecRecordingSession 实现：装配顺序 / 停止序列 / 暂停续接
+│  │  ├─ wpsrecrecordingsession.*      IWpsRecRecordingSession 实现：装配顺序 / 停止序列 / 暂停续接 /
+│  │  │                               `.part` 录制与收尾换封装
 │  │  ├─ wpsrecpacketwriter.*          唯一写盘线程：两路编码包在此串行交给封装器
 │  │  ├─ wpsrecdefaultsessionfactory.* 组合三个工厂，入口只拿这一个
 │  │  └─ wpsrecoutputpath.*            文件名模板展开与重名去重
 │  ├─ mux/                     容器封装（libavformat，FFmpeg 只在 .cpp 里出现）
-│  │  ├─ wpsreclibavmuxer.*        IWpsRecMuxer 实现：状态机 / movflags / 时间基换算
-│  │  └─ wpsreclibavmuxerfactory.*  工厂：容器能力校验，交给会话层注入
+│  │  ├─ wpsreclibavutil.h           共享工具：路径转 UTF-8、错误文本、错误码映射、容器名规范化
+│  │  ├─ wpsreclibavmuxer.*        IWpsRecMuxer 实现：状态机 / movflags / 时间基换算 / 缓冲落盘参数
+│  │  ├─ wpsreclibavremuxer.*      IWpsRecRemuxer 实现：流拷贝换封装，不解码、不重编码
+│  │  └─ wpsreclibavmuxerfactory.*  工厂：容器能力校验、造封装器与重封装器
 │  ├─ codec/                   编解码适配（libavcodec + libswscale + libswresample）
 │  │  ├─ wpsreclibavvideoencoder.*  IWpsRecVideoEncoder 实现：后端探测 / sws 转换 / 编码循环
 │  │  ├─ wpsreclibavaudioencoder.*  IWpsRecAudioEncoder 实现：swr 转换 / av_audio_fifo 攒帧 / 按采样数推 pts
@@ -49,7 +53,10 @@ wpsrecorder/
 │     ├─ wpsrecwasapierrors.h       HRESULT → 错误码映射（枚举器与采集源共用一份）
 │     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举 + WASAPI 端点枚举（麦克风 / 系统回放）
 │     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
-├─ tools/snapshot/             wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
+├─ tools/
+│  ├─ snapshot/                wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
+│  └─ record_probe/            wpsrec_record_probe：最小录制程序，"开始录然后等着被杀"，
+│                              给强杀恢复用例（AC-22）当被测目标
 ├─ tests/
 │  ├─ unit/                    teststatusresult / testtimebase / testmediatypes /
 │  │                           testframes / testinterfacecontract /
@@ -59,10 +66,12 @@ wpsrecorder/
 │  │                           testdesktopvideosource、fakegrabber、testwasapiaudiosource（真设备）、
 │  │                           testdeviceenumerator（真设备：端点 id 能被采集源直接用）
 │  ├─ mux/                     封装层测试：状态机、mp4/mkv 落盘 + 回读、
-│  │                           fastStart 的 moov 位置、分片、时间基换算
+│  │                           fastStart 的 moov 位置、分片、时间基换算、
+│  │                           remux（包数与时间轴不变、毫秒舍入、拒绝分支）
 │  ├─ codec/                   编码层测试：契约、拒绝分支、真码流编码后解码回读
 │  ├─ session/                 会话层测试：行为与停止序列（替身）、写盘线程、输出路径、
-│  │                           端到端产物（假源 + 真编码器 + 真封装器）
+│  │                           端到端产物（假源 + 真编码器 + 真封装器）、
+│  │                           强杀后 `.part` 可播（testrecoverpart，真子进程）
 │  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders / fakemuxer /
 │                              fakesinks / fakesession / fakeeventlog（三线程共用的事件日志）
@@ -82,7 +91,8 @@ wpsrecorder/
 | `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
 | `docs/05-封装模块实现.md` | 封装模块的状态机与错误码、movflags 与时间基的坑、空轨道行为、回读测试策略 |
 | `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1/C2**、第二轮修订 M1–M6；音频侧（AAC）：后端顺序、攒帧与时间戳（§7） |
-| `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize）**、暂停为什么不 flush、失败即放弃、**唯一写盘线程**、音画同零点（音频作主时钟） |
+| `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize→发布产物）**、暂停为什么不 flush、失败即放弃（`.part` 例外保留）、**唯一写盘线程**、音画同零点（音频作主时钟）、**`.part` 收尾与强杀恢复（AC-22）** |
+| `docs/08-代码评审记录.md` | 全链路多轮评审：问题清单、子代理核实结论、修复与变异验证 |
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -181,8 +191,9 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
 | 数据出口 | `IWpsRecVideoFrameSink` / `IWpsRecAudioFrameSink` / `IWpsRecPacketSink` | 模块之间的唯一接缝 | 上游线程同步调用，不得阻塞；返回错误即刻停 |
 | 编码（视频） | `port::IWpsRecVideoEncoder` | `WpsRecVideoFrame` → `WpsRecEncodedPacket` | 未 open 调用 encode 必须返回 `FailedPrecondition` |
 | 编码（音频） | `port::IWpsRecAudioEncoder` | `WpsRecAudioFrame` → `WpsRecEncodedPacket` | 同上 |
-| 封装 | `port::IWpsRecMuxer` | 多流写入容器 | `write_packet` 单线程、按 DTS 交错；`finalize` 必须调用 |
-| 会话 | `port::IWpsRecRecordingSession` | GUI/CLI 唯一入口：start/pause/resume/stop + 状态与统计 | 严格状态机；**收尾只能走"停采集 → flush → close → finalize"**，flush 后不得再喂帧 |
+| 封装 | `port::IWpsRecMuxer` | 多流写入容器 | `write_packet` 单线程、按 DTS 交错；`finalize` 必须调用；`abort()` 默认删半成品，`keepOnAbort` 可保留 |
+| 重封装 | `port::IWpsRecRemuxer` | 换容器不解码：包数据原样搬 | 不重编码；目标已存在返回 `AlreadyExists`；失败只删本次自建的目标（调用方不得代为删除）；源文件不动 |
+| 会话 | `port::IWpsRecRecordingSession` | GUI/CLI 唯一入口：start/pause/resume/stop + 状态与统计 | 严格状态机；**收尾只能走"停采集 → flush → close → finalize → 发布产物"**，flush 后不得再喂帧 |
 | 后期 | `IWpsRecTranscoder` / `IWpsRecSegmentJoiner` | 转码、裁剪、拼接 | 可取消，进度 0..1 |
 | 设备 | `IWpsRecDeviceEnumerator` | 枚举屏幕/音频设备 | GUI 下拉框只依赖它 |
 | 依赖注入 | `IWpsRecSourceFactory` 等 | 让会话层不 include Qt/FFmpeg | 组合根注入，测试可换 Fake |
