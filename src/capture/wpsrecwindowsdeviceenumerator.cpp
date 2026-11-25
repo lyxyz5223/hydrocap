@@ -99,6 +99,10 @@ std::string friendlyName(IMMDevice* device)
  * @param[out] info 目标描述，失败时保持不变（字段仍是 0）。
  * @note 这里只取两个字段、不校验完整格式：真正的格式协商由采集源的 prepare() 负责，
  *       枚举阶段多一次拒绝只会让设备在下拉框里凭空消失。激活失败就留 0，UI 显示"—"。
+ * @note 两个字段**成对**写：任意一个为 0 就两个都不写。GetMixFormat 的返回值是驱动给的
+ *       外部输入，单边为 0（例如 0 Hz 配 2 声道）会让调用方拿着一个"半真半假"的参数去判断
+ *       设备能力；归成"读不到"（显示 —）比显示"0 Hz"更接近事实。这只做退化值的归一化，
+ *       不判断位深/块对齐/子格式是否可用。
  */
 void fillNativeFormat(IMMDevice* device, port::WpsRecDeviceInfo& info)
 {
@@ -114,8 +118,10 @@ void fillNativeFormat(IMMDevice* device, port::WpsRecDeviceInfo& info)
 
     WAVEFORMATEX* format = nullptr;
     if (SUCCEEDED(client->GetMixFormat(&format)) && format != nullptr) {
-        info.sampleRate = static_cast<std::int32_t>(format->nSamplesPerSec);
-        info.channels = static_cast<std::uint16_t>(format->nChannels);
+        if (format->nSamplesPerSec > 0 && format->nChannels > 0) {
+            info.sampleRate = static_cast<std::int32_t>(format->nSamplesPerSec);
+            info.channels = static_cast<std::uint16_t>(format->nChannels);
+        }
         CoTaskMemFree(format);
     }
     client->Release();
