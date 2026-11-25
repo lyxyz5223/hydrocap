@@ -300,6 +300,29 @@ TEST_F(DesktopVideoSourceTest, NoCallbacksAfterStopReturns)
     EXPECT_EQ(sink.count(), afterStop) << "stop() 返回后不允许再触碰 sink";
 }
 
+TEST_F(DesktopVideoSourceTest, StartAgainAfterTheLoopExitedOnItsOwn)
+{
+    // 采集线程会因为下游拒绝自行退出（m_running 变 false），但这条 std::thread 仍然 joinable。
+    // 此时直接再 start() 而不先 stop()，如果 start() 不回收旧线程，就会对 joinable 的
+    // std::thread 赋值 → std::terminate，整个进程带走。这条用例的存在本身就是那个断言。
+    auto source = makeSource();
+    WpsRecCollectingSink first(2, WpsRecErrorCode::Cancelled);
+    ASSERT_TRUE(source->start(first).ok());
+    ASSERT_TRUE(waitFor([&] { return !source->running(); })) << "采集线程没有按时退出";
+    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::Cancelled);
+
+    WpsRecCollectingSink second(3, WpsRecErrorCode::IoError);
+    ASSERT_TRUE(source->start(second).ok()) << "自行退出之后必须能重新启动";
+    EXPECT_TRUE(source->running());
+    ASSERT_TRUE(waitFor([&] { return !source->running(); }));
+
+    EXPECT_EQ(second.count(), 3U);
+    EXPECT_EQ(source->emittedFrames(), 3) << "重新启动要从 0 重新计数";
+    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::IoError)
+        << "这一轮的终止原因必须是这一轮的，不能还留着上一轮的 Cancelled";
+    EXPECT_TRUE(source->stop().ok());
+}
+
 TEST_F(DesktopVideoSourceTest, ReleasesBackendOnStop)
 {
     auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();

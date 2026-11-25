@@ -13,19 +13,23 @@ namespace {
 /**
  * @brief 宽字符转 UTF-8。
  * @param[in] text 以 0 结尾的宽字符串，可为 nullptr。
- * @return 转换后的 UTF-8 字符串；输入为空时返回空串。
+ * @return 转换后的 UTF-8 字符串；输入为空或转换失败时返回空串。
  */
 std::string toUtf8(const wchar_t* text)
 {
     if (text == nullptr || text[0] == L'\0') {
         return {};
     }
+    // 长度含结尾 0，所以缓冲区也要按含 0 的字节数申请，转换完再砍掉那一格。
     const int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
     if (length <= 1) {
         return {};
     }
-    std::string result(static_cast<std::size_t>(length - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), length, nullptr, nullptr);
+    std::string result(static_cast<std::size_t>(length), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), length, nullptr, nullptr) <= 0) {
+        return {};
+    }
+    result.resize(static_cast<std::size_t>(length - 1));
     return result;
 }
 
@@ -88,7 +92,7 @@ public:
     WpsRecResult<std::vector<port::WpsRecDeviceInfo>> videoDevices() const override
     {
         // 枚举分辨率必须在 DPI 感知之后，否则 200% 缩放的主机会报成一半尺寸
-        enablePerMonitorDpiAwareness();
+        (void)enablePerMonitorDpiAwareness();
 
         std::vector<port::WpsRecDeviceInfo> devices;
         WpsRecMonitorContext context;
@@ -107,8 +111,10 @@ public:
 
     WpsRecResult<std::vector<port::WpsRecDeviceInfo>> audioDevices() const override
     {
+        // 采集源本身已经在了（src/capture/wpsrecwasapiaudiosource），缺的是这一层端点枚举：
+        // EnumAudioEndpoints + 读友好名属性。留给 S5-2 的"选麦克风"，在那之前只能选默认设备。
         return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "音频设备枚举需要 WASAPI 实现，本轮未包含"};
+                            "音频设备枚举尚未实现，目前只能使用默认设备"};
     }
 
     WpsRecStatus subscribeChanges(void (*callback)(void*), void* user) override

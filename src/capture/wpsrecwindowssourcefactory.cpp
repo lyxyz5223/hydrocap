@@ -65,7 +65,7 @@ bool findMonitorRect(const std::string& deviceId, RECT& rect)
 /**
  * @brief 把配置里的区域字段翻译成抓屏区域。
  * @param[in] track 视频轨道配置。
- * @return 抓屏区域；宽高为 0 表示无法确定（调用方据此报 InvalidArgument）。
+ * @return 抓屏区域；宽高为 0 表示无法确定（调用方据此报 DeviceUnavailable）。
  */
 WpsRecGrabRegion resolveRegion(const config::WpsRecVideoTrackConfig& track)
 {
@@ -80,7 +80,7 @@ WpsRecGrabRegion resolveRegion(const config::WpsRecVideoTrackConfig& track)
         return region;
     }
 
-    enablePerMonitorDpiAwareness();
+    (void)enablePerMonitorDpiAwareness();
 
     RECT rect{};
     if (findMonitorRect(track.deviceId, rect)) {
@@ -91,7 +91,17 @@ WpsRecGrabRegion resolveRegion(const config::WpsRecVideoTrackConfig& track)
         return region;
     }
 
-    // 指定了不存在的显示器，或枚举失败：退到主屏尺寸，让上层看到明确的错误
+    // 用户点名了某个显示器但枚举里没有它（设备被拔掉、序号过期）：返回宽高为 0 的区域，
+    // 让上层按 DeviceUnavailable 报错。不能退到主屏——那等于静默录了错误的目标。
+    if (!track.deviceId.empty()) {
+        region.x = 0;
+        region.y = 0;
+        region.width = 0;
+        region.height = 0;
+        return region;
+    }
+
+    // 只想要主屏却枚举失败：目标本身没有歧义，系统仍能给出主屏尺寸，用 GetSystemMetrics 兜底。
     region.x = 0;
     region.y = 0;
     region.width = GetSystemMetrics(SM_CXSCREEN);

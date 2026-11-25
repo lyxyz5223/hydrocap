@@ -71,6 +71,8 @@ public:
      * @return 成功返回 Ok；已在运行返回 FailedPrecondition；区域非法返回 InvalidArgument；
      *         后端准备失败时原样返回其错误码（DeviceUnavailable / PermissionDenied）。
      * @post 成功后 sink 会持续收到 onVideoFrame，直到 stop() 返回或下游拒绝数据。
+     * @note 线程因下游拒绝/抓屏失败自行退出后，可以再次 start()：会先回收那条已结束的线程，
+     *       再清零计数与错误重新开始。不需要先 stop()。
      */
     WpsRecStatus start(port::IWpsRecVideoFrameSink& sink) override;
 

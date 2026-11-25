@@ -164,6 +164,32 @@ private:
     WpsRecGdiResources m_res; /**< GDI 资源。 */
 };
 
+/**
+ * @brief 执行实际的 DPI 感知切换。
+ * @return true 表示设置成功或此前已由别处设置过；false 表示系统不支持。
+ * @note 只被 enablePerMonitorDpiAwareness() 的静态初始化调用一次，故内部不做并发保护。
+ */
+bool applyPerMonitorDpiAwareness() noexcept
+{
+    // Windows 10 1703+ 才有 PER_MONITOR_AWARE_V2；更老的系统退到系统级 DPI 感知。
+    using SetContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"); user32 != nullptr) {
+        const auto setContext = reinterpret_cast<SetContextFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+        if (setContext != nullptr
+            && setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE) {
+            return true;
+        }
+        // 已经感知过时返回 ACCESS_DENIED，这不是失败
+        if (GetLastError() == ERROR_ACCESS_DENIED) {
+            return true;
+        }
+    }
+
+    return SetProcessDPIAware() != FALSE;
+}
+
 } // namespace
 
 std::unique_ptr<WpsRecScreenGrabber> createGdiScreenGrabber()
@@ -173,33 +199,13 @@ std::unique_ptr<WpsRecScreenGrabber> createGdiScreenGrabber()
 
 bool enablePerMonitorDpiAwareness() noexcept
 {
-    // Windows 10 1703+ 才有 PER_MONITOR_AWARE_V2；更老的系统退到系统级 DPI 感知。
-    using SetContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-
-    static bool s_attempted = false;
-    static bool s_succeeded = false;
-    if (s_attempted) {
-        return s_succeeded;
-    }
-    s_attempted = true;
-
-    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"); user32 != nullptr) {
-        const auto setContext = reinterpret_cast<SetContextFn>(
-            reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
-        if (setContext != nullptr
-            && setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE) {
-            s_succeeded = true;
-            return s_succeeded;
-        }
-        // 已经感知过时返回 ACCESS_DENIED，这不是失败
-        if (GetLastError() == ERROR_ACCESS_DENIED) {
-            s_succeeded = true;
-            return s_succeeded;
-        }
-    }
-
-    s_succeeded = SetProcessDPIAware() != FALSE;
-    return s_succeeded;
+    // 进程级 DPI 感知只能设置一次，结果在进程生命周期内不变，因此"只尝试一次、之后复用结果"
+    // 正好对应函数内 static 的一次性初始化：C++11 起该初始化由编译器保证线程安全，
+    // 并发首次进入时只有一个线程执行 applyPerMonitorDpiAwareness()，其余线程等它结束后直接读结果；
+    // 初始化完成之后每次调用只是一次普通读，不持锁。故这里不引入互斥量：本函数在采集源构造路径上，
+    // 不该有全局锁。失败也不重试，与原先 s_attempted 先置位的语义一致。
+    static const bool s_enabled = applyPerMonitorDpiAwareness();
+    return s_enabled;
 }
 
 } // namespace wpsrec::capture

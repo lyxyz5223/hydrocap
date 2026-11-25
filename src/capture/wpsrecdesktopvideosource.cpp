@@ -50,6 +50,13 @@ WpsRecStatus WpsRecDesktopVideoSource::start(port::IWpsRecVideoFrameSink& sink)
     if (m_running.load(std::memory_order_acquire)) {
         return {WpsRecErrorCode::FailedPrecondition, "采集已在运行"};
     }
+    // 上一次运行可能已经自行结束（下游拒绝或抓屏出错，见 runLoop 的 break），
+    // 那时 m_running 是 false 但 m_thread 仍 joinable。直接往下走会执行
+    // m_thread = std::thread(...)，而对 joinable 的 std::thread 赋值是 std::terminate，
+    // 整进程直接死掉而不是返回错误。先收掉这条已经跑完的线程。
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
 
     const auto status = m_grabber->prepare(m_options.region);
     if (failed(status)) {
