@@ -130,6 +130,22 @@ WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
                          "cannot create output context for " + std::string(formatName), ret);
     }
 
+    // av_interleaved_write_frame 默认最多攒 10 秒再落盘（max_interleave_delta），
+    // 目的是让两路包按时间戳排好序再写。代价是：这 10 秒里进程被杀，文件是 0 字节——
+    // 实测录 1.5 秒强杀，`.part` 一个字节都没有，整段报废。
+    // 压到 100 ms：录制场景的两路都是连续的（音频每 10 ms 一块、视频每 33 ms 一帧），
+    // 100 ms 足够把交错的先后关系排对，同时让"强杀最多丢 100 ms"成为可承诺的数字。
+    context->max_interleave_delta = 100'000;
+
+    // matroska 默认把包攒到一个簇（约 5 秒）才写出。进程在攒的过程中被杀，那几秒的数据
+    // 全部留在用户态内存里——"MKV 任意时刻可播"只对**已经写出的簇**成立，这件事
+    // 决定 D2 的"永不报废"到底覆盖到哪一秒。压到 1 秒：最坏丢 1 秒，代价是每秒多一个
+    // 簇头（几十字节）。按容器判断而不是按 keepOnAbort：普通 mkv 输出同样吃这个亏。
+    if (std::string_view{formatName} == "matroska") {
+        // 失败不致命：设不上就退回库的默认值，录制仍然成立，只是强杀时的丢失窗口变大。
+        av_opt_set(context->priv_data, "cluster_time_limit", "1000", 0);
+    }
+
     // 排布选项只能通过私有选项设：faststart 要在收尾时回填 moov，fragmented 要求空 moov
     // 起步、按关键帧切分片。两者互斥，分片 MP4 本身就没有"moov 前置"的概念。
     std::string movFlags;
@@ -162,6 +178,7 @@ WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
     m_context = context;
     m_path = config.path;
     m_trailerWritten = false; // 复用同一个对象开新文件时，上一次的收尾结论必须清掉
+    m_keepOnAbort = config.keepOnAbort;
     // 注入标志同理：设了却没能走到 finalize（比如 writeHeader 先失败）时，
     // 标志会留到下一次，让一个健康的录制莫名失败一回。清在 open() 才是"每次打开都干净"。
     m_failTrailerForTest = false;
@@ -367,16 +384,27 @@ void WpsRecLibavMuxer::abort() noexcept
     // finalize() 失败时状态已经是 Closed，abort() 直接早返回，那个 discard 判断永远轮不到，
     // 于是写坏的 mp4（没有 moov、既不能播也不能续写）被留在磁盘上——
     // 而会话层的注释与文档都在说"半成品已删除"。判据挂在状态上就会重演这件事。
-    const bool discard = !m_trailerWritten && !m_path.empty();
+    //
+    // keepOnAbort 是第二条通路：写 `.part`（MKV）时，没写完 trailer 的文件仍然能播到
+    // 最后一个簇，里面是用户已经录到的东西，不能当垃圾删。0 字节的文件不属于"有内容"，
+    // 照样删除——那是 open 之后立刻失败的残留，留着没有任何价值。
+    bool keep = false;
+    if (m_keepOnAbort && !m_path.empty()) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(m_path, error);
+        keep = !error && size > 0;
+    }
+    const bool discard = !m_trailerWritten && !keep && !m_path.empty();
     closeNative();
     m_state = State::Closed;
 
     if (discard) {
         std::error_code error;
         std::filesystem::remove(m_path, error);
-        // 清掉路径兼做幂等：第二次 abort() 不必再算一次判据，也不会重复删。
-        m_path.clear();
     }
+    // 清掉路径兼做幂等：第二次 abort() 不必再算一次判据，也不会重复删。
+    // 保留文件的那条路也要清，否则第二次调用会再次去查一个已经不该管的文件。
+    m_path.clear();
 }
 
 void WpsRecLibavMuxer::closeNative() noexcept

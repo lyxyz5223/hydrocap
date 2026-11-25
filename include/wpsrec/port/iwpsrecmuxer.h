@@ -33,6 +33,15 @@ struct WpsRecMuxerConfig {
     std::string container{"mp4"};       /**< 容器名："mp4" / "mkv"。 */
     bool fastStart{true};               /**< moov 前置，便于边下边播。 */
     bool fragmented{false};             /**< 分片 MP4：断电更抗损。 */
+
+    /**
+     * @brief abort() 时是否保留已写入内容的文件。
+     * @note 默认 false，即"放弃 = 删掉半成品"——没有 moov 的 mp4 确实打不开，留着只是垃圾。
+     *       写 `<目标>.part`（容器固定 MKV）时必须置 true：MKV 缺尾部索引也能播到最后
+     *       一个簇，那里面是用户已经录到的东西，删掉等于把一次失败的收尾变成数据丢失。
+     *       0 字节的文件不受此开关保护，照样删除。
+     */
+    bool keepOnAbort{false};
 };
 
 /**
@@ -85,6 +94,7 @@ public:
     /**
      * @brief 放弃当前文件（可删除半成品）。
      * @note 异常路径专用，幂等且不抛异常。
+     * @note 是否真的删掉文件由 `WpsRecMuxerConfig::keepOnAbort` 决定，默认删。
      */
     virtual void abort() noexcept = 0;
 

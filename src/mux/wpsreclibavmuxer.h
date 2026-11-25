@@ -113,6 +113,8 @@ public:
      * @note 幂等且 noexcept。判据是"trailer 有没有写成功"，不是当前状态：
      *       finalize() 失败后状态同样是 Closed，但那时文件必须删。
      *       已 finalize 的对象调用它只做清理，不会删掉成品文件。
+     * @note 配置里 keepOnAbort() 为真且文件非空时不删：那是写 `<目标>.part` 的场景，
+     *       MKV 缺索引也能播，里面是用户已经录到的东西（见 WpsRecMuxerConfig::keepOnAbort）。
      */
     void abort() noexcept override;
 
@@ -150,7 +152,8 @@ private:
     std::vector<AVStream*> m_streams;     /**< 按 addStream 顺序记录，索引即流索引。 */
     State m_state{State::Closed};         /**< 当前状态。 */
     std::filesystem::path m_path;         /**< 输出路径，abort 时用于清理半成品。 */
-    bool m_trailerWritten{false};         /**< trailer 是否写成功；abort 的唯一删除判据。 */
+    bool m_trailerWritten{false};         /**< trailer 是否写成功；abort 的删除判据之一。 */
+    bool m_keepOnAbort{false};            /**< 放弃时保留非空文件（`.part` 模式）。 */
     // 测试注入标志**常驻**，不跟着 WPSREC_TEST_HOOKS 走：那个宏是 PUBLIC 传播的，
     // 一旦有人拿着"宏对不上"的方式 include 本头（预编译制品、混编的第三方 TU），
     // 类布局就会不一致——而这个类正持着 AVFormatContext，布局错位是静默的内存踩踏，
