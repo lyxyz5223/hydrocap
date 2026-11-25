@@ -7,6 +7,7 @@ endif()
 # 契约实现也编进来：同一套断言既要跑 Fake，也要跑这里的真实实现。
 add_executable(wpsrec_mux_tests
     testlibavmuxer.cpp
+    testlibavremuxer.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/muxercontract.cpp)
 
 target_link_libraries(wpsrec_mux_tests PRIVATE

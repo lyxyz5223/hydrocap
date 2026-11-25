@@ -14,6 +14,7 @@
 #include "wpsrec/port/iwpsrecencoder.h"
 #include "wpsrec/port/iwpsrecmediasource.h"
 #include "wpsrec/port/iwpsrecmuxer.h"
+#include "wpsrec/port/iwpsrecremuxer.h"
 #include "wpsrec/port/iwpsrecsession.h"
 #include "wpsrec/port/iwpsrectranscoder.h"
 
@@ -99,6 +100,14 @@ public:
      */
     virtual WpsRecResult<std::unique_ptr<IWpsRecMuxer>> createMuxer(
         const WpsRecMuxerConfig& config) = 0;
+
+    /**
+     * @brief 创建重封装器：把已存在的文件流拷贝进另一个容器。
+     * @return 成功时携带重封装器对象。
+     * @note 为什么挂在封装器工厂上而不是后期处理工厂：它只做"换容器"，是封装能力的逆操作，
+     *       与剪辑/转码不是一类；而且会话已经持有本工厂，不必为了收尾再给它塞一个依赖。
+     */
+    virtual WpsRecResult<std::unique_ptr<IWpsRecRemuxer>> createRemuxer() = 0;
 
 protected:
     IWpsRecMuxerFactory() = default;

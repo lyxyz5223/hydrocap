@@ -222,6 +222,27 @@ public:
     }
 
     /**
+     * @brief 造一个假重封装器。
+     * @return 成功时携带重封装器；本替身恒成功，失败由 remuxer 自己的开关模拟。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> createRemuxer() override
+    {
+        auto remuxer = std::make_unique<WpsRecFakeRemuxer>();
+        remuxer->setEventLog(m_log);
+        remuxer->failOnRemux(m_failRemux);
+        remuxer->setReport(&m_remuxReport);
+        m_remuxReport = WpsRecRemuxReport{};
+        return std::unique_ptr<port::IWpsRecRemuxer>{std::move(remuxer)};
+    }
+
+    /**
+     * @brief 让之后造出的每个重封装器都失败。
+     * @param[in] value true 表示开始失败。
+     * @note 重封装器是会话收尾时才造的，所以只能通过工厂预设。
+     */
+    void setRemuxFailure(bool value) noexcept { m_failRemux = value; }
+
+    /**
      * @brief 设置事件日志。
      * @param[in] log 与编码器共用的日志，可为空。
      */
@@ -245,10 +266,19 @@ public:
      */
     [[nodiscard]] const port::WpsRecMuxerConfig& lastConfig() const noexcept { return m_lastConfig; }
 
+    /**
+     * @brief 最近一次重封装调用的记录。
+     * @return 记录的常引用。
+     * @note 不返回重封装器指针：会话收尾一结束就销毁它，指针立刻悬空。
+     */
+    [[nodiscard]] const WpsRecRemuxReport& remuxReport() const noexcept { return m_remuxReport; }
+
 private:
     WpsRecEventLog* m_log{nullptr};            /**< 事件日志，线程安全由日志自己保证。 */
     std::set<std::thread::id>* m_threads{nullptr}; /**< 写包线程集合。 */
     WpsRecFakeMuxer* m_last{nullptr};          /**< 最近造出的封装器。 */
+    WpsRecRemuxReport m_remuxReport{};         /**< 最近一次重封装调用记录。 */
+    bool m_failRemux{false};                   /**< 之后造出的重封装器是否失败。 */
     port::WpsRecMuxerConfig m_lastConfig{};    /**< 最近一次封装参数。 */
 };
 

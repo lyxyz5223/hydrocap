@@ -1,5 +1,6 @@
 #include "mux/wpsreclibavmuxer.h"
 
+#include "mux/wpsreclibavutil.h"
 #include "wpsrec/media/wpsrectimebase.h"
 
 // FFmpeg 的头是纯 C 头、且没有自带 extern "C" 包裹，从 C++ 里包含必须自己包一层，
@@ -35,95 +36,14 @@ extern "C" {
 namespace wpsrec::mux {
 namespace {
 
-/**
- * @brief 把宽字符路径转成 FFmpeg 要求的 UTF-8。
- * @param[in] path 文件路径。
- * @return UTF-8 编码的路径字符串。
- * @note Windows 上 avio 走 win32 文件 API 并按 UTF-8 解码，直接传 ANSI 会中文乱码。
- */
-std::string toUtf8Path(const std::filesystem::path& path)
-{
-    const std::u8string utf8 = path.u8string();
-    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-}
-
-/**
- * @brief 取 libav 的错误描述。
- * @param[in] code AVERROR 返回值。
- * @return 人类可读的错误文本。
- */
-std::string avErrorText(int code)
-{
-    char buffer[AV_ERROR_MAX_STRING_SIZE]{};
-    if (av_strerror(code, buffer, sizeof(buffer)) < 0) {
-        return "unknown libav error";
-    }
-    return buffer;
-}
-
-/**
- * @brief 拼一条带 libav 原始错误的 WpsRecStatus。
- * @param[in] code  本工程的错误分类。
- * @param[in] what  正在做什么。
- * @param[in] avCode libav 的返回值，可为 0 表示没有额外信息。
- * @return 带上 "（错误文本）" 后缀的状态。
- * @note 保留原始错误文本是有意为之：容器写失败时"磁盘满"和"编解码参数缺失"都会返回负值，
- *       没有原文就只能靠猜。
- */
-WpsRecStatus makeError(WpsRecErrorCode code, std::string_view what, int avCode)
-{
-    std::string message(what);
-    if (avCode < 0) {
-        message.append(" (");
-        message.append(avErrorText(avCode));
-        message.append(")");
-    }
-    return WpsRecStatus{code, std::move(message)};
-}
-
-/**
- * @brief 打开阶段的错误码映射。
- * @param[in] avCode libav 的返回值。
- * @return 权限类错误单独区分，其余归为 IoError。
- */
-WpsRecErrorCode openErrorCode(int avCode) noexcept
-{
-    switch (avCode) {
-    case AVERROR(EACCES): return WpsRecErrorCode::PermissionDenied;
-    default: return WpsRecErrorCode::IoError;
-    }
-}
-
-/**
- * @brief 写包/写尾阶段的错误码映射。
- * @param[in] avCode libav 的返回值。
- * @return 磁盘满与管道断开算 IoError，其余算 MuxFailed。
- */
-WpsRecErrorCode writeErrorCode(int avCode) noexcept
-{
-    switch (avCode) {
-    case AVERROR(EACCES): return WpsRecErrorCode::PermissionDenied;
-    case AVERROR(ENOSPC):
-    case AVERROR(EPIPE): return WpsRecErrorCode::IoError;
-    default: return WpsRecErrorCode::MuxFailed;
-    }
-}
-
-/**
- * @brief 容器名到 libavformat 的格式名。
- * @param[in] container 配置里的容器名。
- * @return 格式名；不支持时返回 nullptr。
- */
-const char* containerFormatName(std::string_view container) noexcept
-{
-    if (container.empty() || container == "mp4" || container == "mov") {
-        return "mp4";
-    }
-    if (container == "mkv" || container == "matroska") {
-        return "matroska";
-    }
-    return nullptr;
-}
+// 路径、错误文本、错误码与容器名这几样在封装与重封装之间共用一份，
+// 定义见 wpsreclibavutil.h。在这里 using 进来，下面的调用点不必逐个改名。
+using detail::avErrorText;
+using detail::containerFormatName;
+using detail::makeError;
+using detail::openErrorCode;
+using detail::toUtf8Path;
+using detail::writeErrorCode;
 
 /**
  * @brief 像素格式映射。

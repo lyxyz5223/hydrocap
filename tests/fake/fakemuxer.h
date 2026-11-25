@@ -8,11 +8,14 @@
 
 #include "fake/fakeeventlog.h"
 #include "wpsrec/port/iwpsrecmuxer.h"
+#include "wpsrec/port/iwpsrecremuxer.h"
 
 #include <atomic>
 #include <set>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace wpsrec::test {
@@ -186,6 +189,12 @@ public:
     [[nodiscard]] bool aborted() const noexcept { return m_aborted; }
 
     /**
+     * @brief 最近一次收到的封装参数。
+     * @return 配置的常引用，会话解析出的路径与容器都在里面。
+     */
+    [[nodiscard]] const port::WpsRecMuxerConfig& config() const noexcept { return m_config; }
+
+    /**
      * @brief 让本对象把写包的线程记进一份外部集合。
      * @param[in] threads 目标集合，可为空；生命周期由调用方保证。
      * @note 会话必须有"封装器只被一条线程碰"的性质，而这条性质在包内容上看不出来——
@@ -227,6 +236,94 @@ private:
     port::WpsRecMuxerConfig m_config{}; /**< open() 收到的参数，测试用来查产物路径。 */
     std::vector<media::WpsRecCodecParameters> m_streams;
     std::vector<media::WpsRecEncodedPacket> m_packets;
+};
+
+/**
+ * @brief 重封装的调用记录。
+ * @note 为什么不直接让测试持有重封装器指针：会话在收尾结束时就把它销毁了，
+ *       裸指针立刻悬空（第一次写这组用例时读到的就是未初始化内存）。
+ *       记录由工厂持有，生命周期与 Harness 一致。
+ */
+struct WpsRecRemuxReport {
+    int calls{0};                      /**< 被调用次数。 */
+    port::WpsRecRemuxConfig config{};  /**< 最近一次请求。 */
+};
+
+/**
+ * @brief 重封装器替身：记录"被调用过、参数是什么"，不搬任何字节。
+ * @note 刻意不碰文件系统。真实现的核心是"把包原样搬过去"，用替身验不了那件事——
+ *       它只负责证明**会话在正确的时机、用正确的路径**调了收尾，码流对不对由
+ *       tests/mux 与 tests/session 的 e2e 用真实现回答。
+ */
+class WpsRecFakeRemuxer final : public port::IWpsRecRemuxer {
+public:
+    /**
+     * @brief 记录本次请求。
+     * @param[in] config 重封装参数。
+     * @return 默认 ok；failOnRemux() 打开时返回 muxFailed。
+     */
+    WpsRecStatus remux(const port::WpsRecRemuxConfig& config) override
+    {
+        m_config = config;
+        m_calls += 1;
+        if (m_report != nullptr) {
+            m_report->calls += 1;
+            m_report->config = config;
+        }
+        record("mux:remux");
+        if (m_fail) {
+            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated remux failure"};
+        }
+        return WpsRecStatus{};
+    }
+
+    /**
+     * @brief 让之后每次 remux 都失败。
+     * @param[in] value true 表示开始失败。
+     */
+    void failOnRemux(bool value) noexcept { m_fail = value; }
+
+    /**
+     * @brief 把调用记录写进外部对象。
+     * @param[in] report 目标记录，可为空；生命周期由调用方（工厂）保证。
+     */
+    void setReport(WpsRecRemuxReport* report) noexcept { m_report = report; }
+
+    /**
+     * @brief 被调用的次数。
+     * @return 次数；0 表示会话没有走 remux（例如目标本来就是 mkv）。
+     */
+    [[nodiscard]] int calls() const noexcept { return m_calls; }
+
+    /**
+     * @brief 最近一次请求。
+     * @return 配置的常引用。
+     */
+    [[nodiscard]] const port::WpsRecRemuxConfig& lastConfig() const noexcept { return m_config; }
+
+    /**
+     * @brief 设置事件日志。
+     * @param[in] log 与封装器共用的日志，可为空。
+     */
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+
+private:
+    /**
+     * @brief 记录一条生命周期事件。
+     * @param[in] event 事件名。
+     */
+    void record(const char* event) const noexcept
+    {
+        if (m_log != nullptr) {
+            m_log->record(event);
+        }
+    }
+
+    WpsRecEventLog* m_log{nullptr};           /**< 事件日志，可为空。 */
+    WpsRecRemuxReport* m_report{nullptr};     /**< 外部调用记录，可为空。 */
+    bool m_fail{false};                       /**< 模拟失败开关。 */
+    int m_calls{0};                           /**< 被调用次数。 */
+    port::WpsRecRemuxConfig m_config{};       /**< 最近一次请求。 */
 };
 
 } // namespace wpsrec::test

@@ -25,6 +25,13 @@ public:
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecMuxer>> createMuxer(
         const port::WpsRecMuxerConfig& config) override;
+
+    /**
+     * @brief 创建一个重封装器。
+     * @return 成功时携带重封装器；本实现恒成功。
+     * @note 与 createMuxer 不同，这里没有可校验的参数——源、目标与容器都在 remux() 时给出。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> createRemuxer() override;
 };
 
 } // namespace wpsrec::mux
