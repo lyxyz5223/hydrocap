@@ -1,7 +1,9 @@
 # wpsrec — 录屏工具的接口层、采集实现与测试
 
-C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）+ 容器封装（libavformat）+ 视频编码（libavcodec）
-+ 会话编排（仅视频，能 start/stop 出可播文件）已落地**，音频（S5）只有接口与契约测试。
+C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）+ WASAPI 音频采集（回环/麦克风）
++ 容器封装（libavformat）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop 出可播文件，
+音频作主时钟把两路首包对齐）已落地**。剩下：音频设备枚举（`audioDevices()` 仍是 `NotSupported`，
+只能选默认设备）、分段录制（S6）、CLI/GUI 入口（S7）。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -27,20 +29,23 @@ wpsrecorder/
 ├─ src/                        实现层（只依赖 wpsrec::api + 平台 API）
 │  ├─ session/                 会话编排（只依赖 wpsrec::api，不碰平台/FFmpeg）
 │  │  ├─ wpsrecrecordingsession.*      IWpsRecRecordingSession 实现：装配顺序 / 停止序列 / 暂停续接
+│  │  ├─ wpsrecpacketwriter.*          唯一写盘线程：两路编码包在此串行交给封装器
 │  │  ├─ wpsrecdefaultsessionfactory.* 组合三个工厂，入口只拿这一个
 │  │  └─ wpsrecoutputpath.*            文件名模板展开与重名去重
 │  ├─ mux/                     容器封装（libavformat，FFmpeg 只在 .cpp 里出现）
 │  │  ├─ wpsreclibavmuxer.*        IWpsRecMuxer 实现：状态机 / movflags / 时间基换算
 │  │  └─ wpsreclibavmuxerfactory.*  工厂：容器能力校验，交给会话层注入
-│  ├─ codec/                   视频编码（libavcodec + libswscale）
+│  ├─ codec/                   编解码适配（libavcodec + libswscale + libswresample）
 │  │  ├─ wpsreclibavvideoencoder.*  IWpsRecVideoEncoder 实现：后端探测 / sws 转换 / 编码循环
-│  │  └─ wpsreclibavencoderfactory.* 工厂：编码名校验（音频侧待 S5）
+│  │  ├─ wpsreclibavaudioencoder.*  IWpsRecAudioEncoder 实现：swr 转换 / av_audio_fifo 攒帧 / 按采样数推 pts
+│  │  └─ wpsreclibavencoderfactory.*  工厂：编码名校验（视频 + 音频，无原生 aac 时退到 aac_mf）
 │  └─ capture/                 屏幕采集
 │     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
 │     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
 │     ├─ wpsrecframepacer.*         定帧率节拍器（纯算术，可单测）
 │     ├─ wpsrecdesktopvideosource.* IWpsRecVideoSource 实现：节奏 / pts / 停止语义
 │     ├─ wpsrecsteadyclock.*        单调时钟
+│     ├─ wpsrecwasapiaudiosource.*  IWpsRecAudioSource 实现：共享模式、回环/麦克风、按采样数推 pts
 │     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举
 │     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
 ├─ tools/snapshot/             wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
@@ -50,15 +55,15 @@ wpsrecorder/
 │  │                           testpipelineflow / testheaderhygiene /
 │  │                           testnamingconvention
 │  ├─ capture/                 采集层测试（假后端 + 假时钟）：testframepacer、
-│  │                           testdesktopvideosource、fakegrabber
+│  │                           testdesktopvideosource、fakegrabber、testwasapiaudiosource（真设备）
 │  ├─ mux/                     封装层测试：状态机、mp4/mkv 落盘 + 回读、
 │  │                           fastStart 的 moov 位置、分片、时间基换算
 │  ├─ codec/                   编码层测试：契约、拒绝分支、真码流编码后解码回读
-│  ├─ session/                 会话层测试：行为与停止序列（替身）、输出路径、
+│  ├─ session/                 会话层测试：行为与停止序列（替身）、写盘线程、输出路径、
 │  │                           端到端产物（假源 + 真编码器 + 真封装器）
 │  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
-│  └─ fake/                    fakeclock / fakesources / fakeencoders /
-│                              fakemuxer / fakesinks / fakesession
+│  └─ fake/                    fakeclock / fakesources / fakeencoders / fakemuxer /
+│                              fakesinks / fakesession / fakeeventlog（三线程共用的事件日志）
 └─ scripts/build.bat           一键配置 + 构建 + 跑测试
 ```
 
@@ -74,8 +79,8 @@ wpsrecorder/
 | `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
 | `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
 | `docs/05-封装模块实现.md` | 封装模块的状态机与错误码、movflags 与时间基的坑、空轨道行为、回读测试策略 |
-| `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1/C2**、第二轮修订 M1–M6 |
-| `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize）**、暂停为什么不 flush、失败即放弃、线程模型与 S5 的改造点 |
+| `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1/C2**、第二轮修订 M1–M6；音频侧（AAC）：后端顺序、攒帧与时间戳（§7） |
+| `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize）**、暂停为什么不 flush、失败即放弃、**唯一写盘线程**、音画同零点（音频作主时钟） |
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -113,10 +118,10 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
                           const WpsRecEncoderConfig& config) = 0;
 ```
 
-`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 12 条用例）：文件名带大写、文件名不带
+`tests/unit/testnamingconvention.cpp` 把上表变成断言（共 13 条用例）：文件名带大写、文件名不带
 `wpsrec` 前缀（`src/` 也一起扫）、出现裸名类型（例如直接写 `class VideoSource`）、出现 snake_case
-标识符、类内部状态缺 `m_` 而值对象公开字段带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰
-—— 任意一条不满足，测试立刻失败。
+标识符、类内部状态缺 `m_` 而值对象公开字段带了 `m_`、全局变量缺 `g_`、枚举值不是大写驼峰、
+替身事件名不带 `kind:` 前缀 —— 任意一条不满足，测试立刻失败。
 
 ## 2. 环境要求
 
