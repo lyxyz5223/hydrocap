@@ -1,10 +1,11 @@
-# 编码实现（libavcodec + libswscale）。
+# 编码实现（libavcodec + libswscale + libswresample）。
 #
 # 这一层只依赖 wpsrec::api 与 FFmpeg：
 #   * 公共头（include/）里没有 AV* 类型，会话层因此不需要 FFmpeg 的编译选项；
 #   * FFmpeg 以 PRIVATE 方式链接，谁用 wpsrec::codec 都不会被迫包含 avcodec.h。
 add_library(wpsrec_codec STATIC
     wpsreclibavvideoencoder.cpp
+    wpsreclibavaudioencoder.cpp
     wpsreclibavencoderfactory.cpp
 )
 add_library(wpsrec::codec ALIAS wpsrec_codec)

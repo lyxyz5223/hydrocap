@@ -535,8 +535,8 @@ TEST(WpsRecLibavVideoEncoderTest, ReportsUsableBackends)
     EXPECT_TRUE(availableVideoEncoderBackends("vp8").empty());
 }
 
-// ── 9. 工厂：名字不认识就报 NotSupported，音频仍未实现 ───────────────
-TEST(WpsRecLibavEncoderFactoryTest, CreatesVideoEncoderOnly)
+// ── 9. 工厂：名字不认识就报 NotSupported，认识的给出对应编码器 ──────
+TEST(WpsRecLibavEncoderFactoryTest, CreatesEncodersForKnownCodecs)
 {
     WpsRecLibavEncoderFactory factory;
 
@@ -548,8 +548,15 @@ TEST(WpsRecLibavEncoderFactoryTest, CreatesVideoEncoderOnly)
     EXPECT_EQ(std::string(video.value()->codecId()), "h264");
 
     EXPECT_EQ(factory.createVideoEncoder("vp8").status().code(), WpsRecErrorCode::NotSupported);
-    EXPECT_EQ(factory.createAudioEncoder("aac").status().code(), WpsRecErrorCode::NotSupported)
-        << "音频编码属于 S5，当前应明确报不支持而不是返回半成品";
+
+    // 音频编码器已落地（S5-2）：名字对了就该拿到实例，名字不认识才报 NotSupported。
+    const WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>> audio =
+        factory.createAudioEncoder("aac");
+    ASSERT_TRUE(audio.ok()) << std::string(audio.status().message());
+    ASSERT_NE(audio.value(), nullptr);
+    EXPECT_FALSE(audio.value()->isOpen());
+    EXPECT_EQ(std::string(audio.value()->codecId()), "aac");
+    EXPECT_EQ(factory.createAudioEncoder("opus").status().code(), WpsRecErrorCode::NotSupported);
 }
 
 // ── 10. 探测必须恢复调用方的全局日志级别 ─────────────────────────────

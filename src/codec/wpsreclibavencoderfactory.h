@@ -28,10 +28,11 @@ public:
         std::string_view codecId) override;
 
     /**
-     * @brief 创建音频编码器。
-     * @param[in] codecId 目标编码。
-     * @return 当前恒返回 NotSupported——音频编码属于 S5（WASAPI + AAC 那一批），
-     *         接口先立在这里，避免会话层为"还没实现"写特殊分支。
+     * @brief 创建一个尚未打开的音频编码器。
+     * @param[in] codecId "aac"；空表示 aac。
+     * @return 成功时携带编码器；编码名不认识返回 NotSupported。
+     * @note 与视频同样只校验名字，不探测本机后端——真正的可用性由 open() 回答，
+     *       这样"名字支持但机器上没有编码器"会得到一条带具体原因的 NotSupported。
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>> createAudioEncoder(
         std::string_view codecId) override;

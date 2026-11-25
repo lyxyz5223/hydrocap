@@ -6,7 +6,9 @@ endif()
 
 add_executable(wpsrec_codec_tests
     testlibavvideoencoder.cpp
-    ${CMAKE_SOURCE_DIR}/tests/contract/videoencodercontract.cpp)
+    testlibavaudioencoder.cpp
+    ${CMAKE_SOURCE_DIR}/tests/contract/videoencodercontract.cpp
+    ${CMAKE_SOURCE_DIR}/tests/contract/audioencodercontract.cpp)
 
 target_link_libraries(wpsrec_codec_tests PRIVATE
     wpsrec::codec

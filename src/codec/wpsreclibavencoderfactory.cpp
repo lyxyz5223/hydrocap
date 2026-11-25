@@ -1,5 +1,6 @@
 #include "codec/wpsreclibavencoderfactory.h"
 
+#include "codec/wpsreclibavaudioencoder.h"
 #include "codec/wpsreclibavvideoencoder.h"
 
 #include <memory>
@@ -21,8 +22,12 @@ WpsRecLibavEncoderFactory::createVideoEncoder(std::string_view codecId)
 WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>>
 WpsRecLibavEncoderFactory::createAudioEncoder(std::string_view codecId)
 {
-    return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                        "audio encoder is not implemented yet: " + std::string(codecId)};
+    if (!isSupportedAudioCodec(codecId)) {
+        return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                            "unsupported audio codec: " + std::string(codecId)};
+    }
+    return std::unique_ptr<port::IWpsRecAudioEncoder>{
+        std::make_unique<WpsRecLibavAudioEncoder>(std::string(codecId))};
 }
 
 } // namespace wpsrec::codec
