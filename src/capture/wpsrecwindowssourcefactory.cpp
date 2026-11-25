@@ -3,6 +3,7 @@
 #include "capture/wpsrecdesktopvideosource.h"
 #include "capture/wpsrecgdiscreengrabber.h"
 #include "capture/wpsrecscreengrabber.h"
+#include "capture/wpsrecwasapiaudiosource.h"
 
 #include <windows.h>
 
@@ -136,9 +137,20 @@ public:
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
         const config::WpsRecAudioTrackConfig& config) override
     {
-        (void)config;
-        return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "音频采集（WASAPI 回环/麦克风）将在下一轮实现"};
+        if (!config.enabled) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "音频轨道未启用"};
+        }
+
+        WpsRecWasapiSourceOptions options;
+        options.deviceId = config.deviceId;
+        options.loopback = config.loopback;
+        const char* direction = config.loopback ? "loopback" : "capture";
+        options.sourceId = config.deviceId.empty()
+                               ? std::string{"wasapi:"} + direction + ":default"
+                               : std::string{"wasapi:"} + direction + ":" + config.deviceId;
+
+        return std::unique_ptr<port::IWpsRecAudioSource>(
+            new WpsRecWasapiAudioSource(std::move(options)));
     }
 
 private:

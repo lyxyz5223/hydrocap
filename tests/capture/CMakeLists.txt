@@ -6,11 +6,12 @@ endif()
 set(WPSREC_CAPTURE_TEST_SOURCES
     testdesktopvideosource.cpp
     testframepacer.cpp
+    testwasapiaudiosource.cpp
 )
 
 add_executable(wpsrec_capture_tests ${WPSREC_CAPTURE_TEST_SOURCES})
 
-target_link_libraries(wpsrec_capture_tests PRIVATE wpsrec::capture GTest::gtest_main)
+target_link_libraries(wpsrec_capture_tests PRIVATE wpsrec::capture GTest::gtest_main ole32 uuid)
 target_include_directories(wpsrec_capture_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/src

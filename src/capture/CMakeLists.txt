@@ -8,6 +8,7 @@ add_library(wpsrec_capture STATIC
     wpsrecframepacer.cpp
     wpsrecgdiscreengrabber.cpp
     wpsrecsteadyclock.cpp
+    wpsrecwasapiaudiosource.cpp
     wpsrecwindowsdeviceenumerator.cpp
     wpsrecwindowssourcefactory.cpp
 )
@@ -18,6 +19,6 @@ target_link_libraries(wpsrec_capture PUBLIC wpsrec::api)
 # 内部头按 src/ 为根，写成 "capture/xxx.h"，与公共头的 "wpsrec/xxx.h" 区分开
 target_include_directories(wpsrec_capture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
-target_link_libraries(wpsrec_capture PRIVATE user32 gdi32 dwmapi shcore)
+target_link_libraries(wpsrec_capture PRIVATE user32 gdi32 dwmapi shcore ole32 uuid)
 
 wpsrec_set_warnings(wpsrec_capture)
