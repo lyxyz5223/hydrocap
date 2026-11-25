@@ -6,6 +6,7 @@
 #     也能在真机上用同一份代码产出可播文件。
 add_library(wpsrec_session STATIC
     wpsrecrecordingsession.cpp
+    wpsrecpacketwriter.cpp
     wpsrecdefaultsessionfactory.cpp
     wpsrecoutputpath.cpp
 )

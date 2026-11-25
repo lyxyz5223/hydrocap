@@ -11,6 +11,7 @@ endif()
 
 add_executable(wpsrec_session_tests
     testrecordingsession.cpp
+    testpacketwriter.cpp
     testoutputpath.cpp)
 
 target_link_libraries(wpsrec_session_tests PRIVATE
