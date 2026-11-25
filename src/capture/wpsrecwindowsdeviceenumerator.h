@@ -2,7 +2,7 @@
 
 /**
  * @file wpsrecwindowsdeviceenumerator.h
- * @brief Win32 设备枚举：显示器走 EnumDisplayMonitors，音频留给 WASAPI 实现。
+ * @brief Win32 设备枚举：显示器走 EnumDisplayMonitors，音频走 WASAPI 端点枚举。
  */
 
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
@@ -14,8 +14,8 @@ namespace wpsrec::capture {
 /**
  * @brief 创建 Win32 设备枚举器。
  * @return 枚举器对象，恒不为空。
- * @note 音频设备本轮尚未实现，audioDevices() 会返回 NotSupported；等 WASAPI 模块落地后
- *       由它的枚举器接管，调用方（GUI 下拉框 / CLI devices）不需要改。
+ * @note 显示器与音频（麦克风 + 系统回放）都走这一套接口；音频端点的 id 与
+ *       WpsRecWasapiSourceOptions::deviceId 是同一个值，选中之后原样回传即可。
  */
 [[nodiscard]] std::unique_ptr<port::IWpsRecDeviceEnumerator> createWin32DeviceEnumerator();
 

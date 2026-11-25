@@ -5,6 +5,7 @@ endif()
 
 set(WPSREC_CAPTURE_TEST_SOURCES
     testdesktopvideosource.cpp
+    testdeviceenumerator.cpp
     testframepacer.cpp
     testwasapiaudiosource.cpp
 )

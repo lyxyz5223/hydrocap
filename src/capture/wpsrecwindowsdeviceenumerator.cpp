@@ -4,6 +4,18 @@
 
 #include <windows.h>
 
+// WASAPI 端点枚举：mmdeviceapi 提供 IMMDeviceEnumerator / IMMDevice，
+// audioclient 用来读混音格式，propsys 提供 IPropertyStore 与 PROPERTYKEY 类型。
+// propkeydef.h 必须先于 functiondiscoverykeys_devpkey.h：后者只使用 DEFINE_PROPERTYKEY 宏，
+// 自己不引入定义它的头，缺了会把每一行属性键都当成函数声明来解析。
+#include <audioclient.h>
+#include <propsys.h>
+#include <propkeydef.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <mmdeviceapi.h>
+
+#include <cstdio>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -31,6 +43,160 @@ std::string toUtf8(const wchar_t* text)
     }
     result.resize(static_cast<std::size_t>(length - 1));
     return result;
+}
+
+/**
+ * @brief 把 HRESULT 写成可读的十六进制，用于错误信息。
+ * @param[in] hr 待格式化的结果码。
+ * @return 形如 "0x88890004" 的字符串。
+ */
+std::string hresultText(HRESULT hr)
+{
+    char buffer[16]{};
+    std::snprintf(buffer, sizeof(buffer), "0x%08lX", static_cast<unsigned long>(hr));
+    return std::string{buffer};
+}
+
+/**
+ * @brief 读端点的稳定标识。
+ * @param[in] device 端点，可为 nullptr。
+ * @return 端点的 UTF-8 id（与 IMMDevice::GetId 一致，start 时原样回传）；失败返回空串。
+ * @note 这个 id 就是 WpsRecWasapiSourceOptions::deviceId 期望的值：音频源拿到它之后
+ *       直接交给 IMMDeviceEnumerator::GetDevice，中间不做任何改写。
+ */
+std::string endpointId(IMMDevice* device)
+{
+    if (device == nullptr) {
+        return {};
+    }
+    LPWSTR raw = nullptr;
+    if (FAILED(device->GetId(&raw)) || raw == nullptr) {
+        return {};
+    }
+    std::string id = toUtf8(raw);
+    CoTaskMemFree(raw);
+    return id;
+}
+
+/**
+ * @brief 读端点属性里的友好名。
+ * @param[in] device 端点，可为 nullptr。
+ * @return 友好名（如"麦克风 (Realtek Audio)"）；读不到返回空串，由调用方给兜底名。
+ * @note 属性不存在时 GetValue 返回 S_OK 且 vt == VT_EMPTY，不能只看 HRESULT。
+ */
+std::string friendlyName(IMMDevice* device)
+{
+    if (device == nullptr) {
+        return {};
+    }
+    IPropertyStore* store = nullptr;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &store)) || store == nullptr) {
+        return {};
+    }
+
+    std::string name;
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) && value.vt == VT_LPWSTR) {
+        name = toUtf8(value.pwszVal);
+    }
+    PropVariantClear(&value);
+    store->Release();
+    return name;
+}
+
+/**
+ * @brief 读端点的原生混音格式，填进采样率与通道数。
+ * @param[in] device 端点。
+ * @param[out] info 目标描述，失败时保持不变（字段仍是 0）。
+ * @note 这里只取两个字段、不校验完整格式：真正的格式协商由采集源的 prepare() 负责，
+ *       枚举阶段多一次拒绝只会让设备在下拉框里凭空消失。激活失败就留 0，UI 显示"—"。
+ */
+void fillNativeFormat(IMMDevice* device, port::WpsRecDeviceInfo& info)
+{
+    if (device == nullptr) {
+        return;
+    }
+    IAudioClient* client = nullptr;
+    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(&client)))
+        || client == nullptr) {
+        return;
+    }
+
+    WAVEFORMATEX* format = nullptr;
+    if (SUCCEEDED(client->GetMixFormat(&format)) && format != nullptr) {
+        info.sampleRate = static_cast<std::int32_t>(format->nSamplesPerSec);
+        info.channels = static_cast<std::uint16_t>(format->nChannels);
+        CoTaskMemFree(format);
+    }
+    client->Release();
+}
+
+/**
+ * @brief 枚举某一方向的全部活动端点，追加到设备列表。
+ * @param[in] enumerator 已创建好的设备枚举器。
+ * @param[in] flow       数据方向：eCapture 是麦克风，eRender 是播放设备。
+ * @param[in] loopback   写进设备描述的 isLoopback；eRender 一律 true。
+ * @param[in,out] devices 输出列表，追加。
+ * @return 成功返回 Ok（该方向一个设备都没有也算成功）；枚举失败返回 DeviceUnavailable。
+ * @note 回环不是一个独立端点：录系统声音就是"用回环标志打开某个渲染端点"。
+ *       所以 eRender 的设备全部标 isLoopback = true，与音频源的判定一致（options.loopback）。
+ */
+WpsRecStatus collectAudioEndpoints(IMMDeviceEnumerator* enumerator, EDataFlow flow, bool loopback,
+                                   std::vector<port::WpsRecDeviceInfo>& devices)
+{
+    IMMDeviceCollection* collection = nullptr;
+    const HRESULT hr = enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection);
+    if (FAILED(hr) || collection == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                            "cannot enumerate audio endpoints: " + hresultText(hr)};
+    }
+
+    // 默认设备拿不到不是错误：某些机器只插了非默认设备，或根本没有默认设备。
+    std::string defaultId;
+    IMMDevice* defaultDevice = nullptr;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, eConsole, &defaultDevice))
+        && defaultDevice != nullptr) {
+        defaultId = endpointId(defaultDevice);
+        defaultDevice->Release();
+    }
+
+    UINT count = 0;
+    const HRESULT countResult = collection->GetCount(&count);
+    if (FAILED(countResult)) {
+        collection->Release();
+        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                            "cannot read the audio endpoint count: " + hresultText(countResult)};
+    }
+
+    for (UINT index = 0; index < count; ++index) {
+        IMMDevice* device = nullptr;
+        if (FAILED(collection->Item(index, &device)) || device == nullptr) {
+            continue; // 单个端点打不开不影响其余端点
+        }
+
+        port::WpsRecDeviceInfo info;
+        info.id = endpointId(device);
+        if (info.id.empty()) {
+            device->Release();
+            continue; // 没有 id 的设备没法回传给 start()，列出来只会让用户选了之后失败
+        }
+        info.displayName = friendlyName(device);
+        if (info.displayName.empty()) {
+            info.displayName = (loopback ? "扬声器 " : "麦克风 ") + std::to_string(index + 1);
+        }
+        info.kind = media::WpsRecMediaKind::Audio;
+        info.isLoopback = loopback;
+        info.isDefault = !defaultId.empty() && info.id == defaultId;
+        fillNativeFormat(device, info);
+
+        device->Release();
+        devices.push_back(std::move(info));
+    }
+
+    collection->Release();
+    return WpsRecStatus{};
 }
 
 /**
@@ -111,10 +277,50 @@ public:
 
     WpsRecResult<std::vector<port::WpsRecDeviceInfo>> audioDevices() const override
     {
-        // 采集源本身已经在了（src/capture/wpsrecwasapiaudiosource），缺的是这一层端点枚举：
-        // EnumAudioEndpoints + 读友好名属性。留给 S5-2 的"选麦克风"，在那之前只能选默认设备。
-        return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "音频设备枚举尚未实现，目前只能使用默认设备"};
+        // 枚举器可能被 UI 线程、CLI 主线程或测试线程调用，COM 必须在本线程初始化。
+        // RPC_E_CHANGED_MODE 表示本线程已经以另一种套间模型初始化过（例如宿主先调过），
+        // 这种情况可以继续用，只是退出时不该 CoUninitialize。
+        const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool comInitialized = SUCCEEDED(comResult);
+        if (!comInitialized && comResult != RPC_E_CHANGED_MODE) {
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                "CoInitializeEx failed: " + hresultText(comResult)};
+        }
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        const HRESULT createResult =
+            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                             __uuidof(IMMDeviceEnumerator),
+                             reinterpret_cast<void**>(&enumerator));
+        if (FAILED(createResult) || enumerator == nullptr) {
+            if (comInitialized) {
+                CoUninitialize();
+            }
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                "cannot create the audio device enumerator: "
+                                    + hresultText(createResult)};
+        }
+
+        // 麦克风在前、系统回放在后：UI 的默认选择是麦克风，列表顺序跟着这个偏好走。
+        std::vector<port::WpsRecDeviceInfo> devices;
+        WpsRecStatus status = collectAudioEndpoints(enumerator, eCapture, false, devices);
+        if (!failed(status)) {
+            status = collectAudioEndpoints(enumerator, eRender, true, devices);
+        }
+        enumerator->Release();
+        if (comInitialized) {
+            CoUninitialize();
+        }
+
+        if (failed(status)) {
+            return status;
+        }
+        // 一个活动端点都没有：这是机器状态（没插麦克风、音频服务被停），不是"实现不支持"。
+        // 返回空列表也是合法成功，但调用方区分不出"没设备"和"枚举坏了"，明确报错更有用。
+        if (devices.empty()) {
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "系统没有可用的音频端点"};
+        }
+        return devices;
     }
 
     WpsRecStatus subscribeChanges(void (*callback)(void*), void* user) override

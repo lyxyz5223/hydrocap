@@ -1,9 +1,9 @@
 # wpsrec — 录屏工具的接口层、采集实现与测试
 
 C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）+ WASAPI 音频采集（回环/麦克风）
-+ 容器封装（libavformat）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop 出可播文件，
-音频作主时钟把两路首包对齐）已落地**。剩下：音频设备枚举（`audioDevices()` 仍是 `NotSupported`，
-只能选默认设备）、分段录制（S6）、CLI/GUI 入口（S7）。
++ 音频设备枚举（麦克风与系统回放端点，含友好名、默认标记、原生格式）+ 容器封装（libavformat）
++ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop 出可播文件，
+音频作主时钟把两路首包对齐）已落地**。剩下：分段录制（S6）、CLI/GUI 入口（S7）。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -46,7 +46,7 @@ wpsrecorder/
 │     ├─ wpsrecdesktopvideosource.* IWpsRecVideoSource 实现：节奏 / pts / 停止语义
 │     ├─ wpsrecsteadyclock.*        单调时钟
 │     ├─ wpsrecwasapiaudiosource.*  IWpsRecAudioSource 实现：共享模式、回环/麦克风、按采样数推 pts
-│     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举
+│     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举 + WASAPI 端点枚举（麦克风 / 系统回放）
 │     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
 ├─ tools/snapshot/             wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
 ├─ tests/
@@ -55,7 +55,8 @@ wpsrecorder/
 │  │                           testpipelineflow / testheaderhygiene /
 │  │                           testnamingconvention
 │  ├─ capture/                 采集层测试（假后端 + 假时钟）：testframepacer、
-│  │                           testdesktopvideosource、fakegrabber、testwasapiaudiosource（真设备）
+│  │                           testdesktopvideosource、fakegrabber、testwasapiaudiosource（真设备）、
+│  │                           testdeviceenumerator（真设备：端点 id 能被采集源直接用）
 │  ├─ mux/                     封装层测试：状态机、mp4/mkv 落盘 + 回读、
 │  │                           fastStart 的 moov 位置、分片、时间基换算
 │  ├─ codec/                   编码层测试：契约、拒绝分支、真码流编码后解码回读
