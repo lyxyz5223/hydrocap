@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -1561,7 +1562,13 @@ TEST(RecordingSessionTest, StopFlushesAndClosesTheAudioEncoderToo)
     const std::size_t audioFlush = harness.indexOf("audio:flush");
     ASSERT_NE(audioFlush, harness.events.size()) << "音频编码器没有 flush";
     EXPECT_LT(audioFlush, finalize) << "音频的 flush 必须发生在 finalize 之前";
-    EXPECT_EQ(harness.events.back(), "mux:finalize") << "finalize 必须是最后一步";
+
+    // 收尾在 finalize 之后还有一步：把 `.part` 换封装/改名成成品。
+    // 顺序不能反——`.part` 只有写完 trailer 才是完整的，提前搬会搬出一个缺尾部数据的文件。
+    const std::size_t remux = harness.indexOf("mux:remux");
+    ASSERT_NE(remux, harness.events.size()) << "停止序列没有走收尾";
+    EXPECT_LT(finalize, remux) << "remux 必须在 finalize 之后";
+    EXPECT_EQ(harness.events.back(), "mux:remux") << "收尾必须是最后一步";
 
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
     EXPECT_FALSE(harness.muxers.lastMuxer()->aborted());
@@ -1611,6 +1618,170 @@ TEST(RecordingSessionTest, StatsDescribeTheEncodedPackets)
     EXPECT_EQ(stats.droppedFrames, 0U);
 
     ASSERT_TRUE(harness.session->stop().ok());
+}
+
+// D2：录制期间写 `<目标>.part`（容器固定 mkv），停止时换封装成用户要的容器。
+// 这一组用替身盯的是"会话有没有按契约做"：路径怎么拼、调了谁、什么时候调、失败怎么办。
+// 产物本身能不能播由 tests/session 的 e2e（真编码器 + 真封装器 + 真重封装器）回答。
+
+TEST(RecordingSessionTest, RecordsIntoAPartFileWithMatroska)
+{
+    Harness harness;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+
+    const auto* muxer = harness.muxers.lastMuxer();
+    ASSERT_NE(muxer, nullptr);
+    // 录制期间的容器固定 mkv：mp4 的 moov 在末尾，强杀时整段打不开。
+    EXPECT_EQ(muxer->config().container, "mkv");
+    // 名字带完整目标名（a.mp4.part），崩溃后能反推该收尾成什么容器。
+    EXPECT_EQ(muxer->config().path.string(), stopped.value().outputPath.string() + ".part");
+    // `.part` 里是已经录到的东西，放弃时不能删。
+    EXPECT_TRUE(muxer->config().keepOnAbort);
+}
+
+TEST(RecordingSessionTest, StopRemuxesPartIntoMp4AndDropsIt)
+{
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+
+    const std::filesystem::path target = stopped.value().outputPath;
+    const std::filesystem::path part = std::filesystem::path{target.string() + ".part"};
+
+    const auto& remux = harness.muxers.remuxReport();
+    EXPECT_EQ(remux.calls, 1);
+    EXPECT_EQ(remux.config.source, part);
+    EXPECT_EQ(remux.config.target, target);
+    EXPECT_EQ(remux.config.container, "mp4");
+    EXPECT_TRUE(remux.config.fastStart) << "配置里的 fastStart 必须传给收尾";
+
+    // keepSegments 默认 false：成功出版之后 `.part` 就不该再占着磁盘。
+    EXPECT_FALSE(std::filesystem::exists(part)) << "收尾成功后 .part 应该被删掉";
+}
+
+TEST(RecordingSessionTest, KeepSegmentsLeavesThePartInPlace)
+{
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    harness.config.output.keepSegments = true;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+
+    const std::filesystem::path part =
+        std::filesystem::path{stopped.value().outputPath.string() + ".part"};
+    EXPECT_TRUE(std::filesystem::exists(part)) << "keepSegments=true 时 .part 必须保留，便于排障";
+}
+
+TEST(RecordingSessionTest, RemuxFailureKeepsThePartAndFailsTheStop)
+{
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    harness.muxers.setRemuxFailure(true);
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    EXPECT_FALSE(stopped.ok()) << "收尾失败不能报成功：那会让调用方以为成品已经在了";
+    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
+
+    const std::filesystem::path part =
+        std::filesystem::path{harness.muxers.lastConfig().path};
+    // 唯一的恢复依据必须留着。删掉它等于把"一次失败的收尾"升级成"整段录制丢失"。
+    EXPECT_TRUE(std::filesystem::exists(part)) << ".part 是崩溃恢复与事后修复的唯一依据";
+}
+
+TEST(RecordingSessionTest, RemuxFailureDoesNotDeleteAFileTheSessionDidNotCreate)
+{
+    // 真实可达路径：两个会话在同一秒启动、算出同一个成品名，A 先收尾，B 收尾时
+    // 重封装器报 AlreadyExists——此时 target 里是 A 的成品，不是 B 的半截文件。
+    // 会话层删它是不可逆的数据丢失，而它根本无从判断 "这个文件是不是我建的"。
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    harness.muxers.setRemuxTargetOccupied("someone else's recording");
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    // ASSERT：下面要读 status()，结果成功时读它是空 variant 访问。
+    ASSERT_FALSE(stopped.ok()) << "目标被占用时收尾不该报成功";
+    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::AlreadyExists);
+
+    const std::filesystem::path target = harness.muxers.remuxReport().config.target;
+    ASSERT_FALSE(target.empty()) << "重封装器必须被调用过，否则这条用例什么也没验";
+    ASSERT_TRUE(std::filesystem::exists(target)) << "会话不许删别人的成品";
+    std::ifstream in{target};
+    const std::string content{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(content, "someone else's recording") << "已存在的文件必须一个字节都不动";
+
+    // `.part` 照旧保留：它是这次录制已写内容的唯一载体。
+    EXPECT_TRUE(std::filesystem::exists(harness.muxers.lastConfig().path))
+        << "收尾失败时 .part 必须保留";
+}
+
+TEST(RecordingSessionTest, MkvTargetDoesNotOverwriteAFileThatAppearedMeanwhile)
+{
+    // mkv 目标的收尾是改名。POSIX 上 rename 会静默覆盖目标，于是"另一个会话在本会话
+    // start 之后、stop 之前把同一个成品名写完了"这个窗口就会吃掉别人的文件。
+    // 这里在 start 之后手动占上成品名，模拟那个窗口。
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    harness.config.output.container = "mkv";
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const std::filesystem::path part{harness.muxers.lastConfig().path};
+    const std::filesystem::path target = part.parent_path() / part.stem();
+    {
+        std::ofstream existing{target};
+        existing << "someone else's recording";
+    }
+
+    const auto stopped = harness.session->stop();
+    // 用 ASSERT 而不是 EXPECT：后面要读 status()，结果成功时读它等于访问空 variant，
+    // 失败信息会变成"bad variant access"，看不出真正的问题是什么。
+    ASSERT_FALSE(stopped.ok()) << "成品名已被占用时不该报成功：那意味着别人的文件被换掉了";
+    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::AlreadyExists);
+
+    std::ifstream in{target};
+    const std::string content{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(content, "someone else's recording") << "已有文件必须原样不动";
+    EXPECT_TRUE(std::filesystem::exists(part)) << "收尾没成功，.part 必须保留";
+}
+
+TEST(RecordingSessionTest, MkvTargetRenamesThePartInsteadOfRemuxing)
+{
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    harness.config.output.container = "mkv";
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+
+    // 目标本来就是 mkv：`.part` 已经是成品容器，再做一次流拷贝纯属浪费 IO。
+    EXPECT_EQ(harness.muxers.remuxReport().calls, 0) << "mkv 目标不该走 remux";
+    EXPECT_TRUE(std::filesystem::exists(stopped.value().outputPath)) << "改名后成品必须存在";
+    EXPECT_FALSE(std::filesystem::exists(
+        std::filesystem::path{stopped.value().outputPath.string() + ".part"}));
 }
 
 } // namespace

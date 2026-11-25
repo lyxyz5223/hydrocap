@@ -103,6 +103,35 @@ TEST(OutputPathTest, AvoidsOverwritingAnExistingRecording)
     std::filesystem::remove_all(output.directory, error);
 }
 
+TEST(OutputPathTest, TreatsAnInProgressPartFileAsTakenToo)
+{
+    // 录制期写的是 `<成品>.part`，成品要等收尾才出现。只查成品名的话，第二个会话
+    // 在第一个会话的整个录制期间都能算出同一个路径，接着 avio_open(WRITE) 把它正在
+    // 写的文件截断——两段素材一起废掉。
+    config::WpsRecOutputConfig output;
+    output.directory = std::filesystem::temp_directory_path() / "wpsrec-outputpath-test";
+    output.nameTemplate = "inprogress";
+    output.container = "mp4";
+
+    std::error_code error;
+    std::filesystem::remove_all(output.directory, error);
+    std::filesystem::create_directories(output.directory, error);
+    ASSERT_FALSE(error);
+
+    {
+        // 只放 `.part`，故意不放成品名。
+        std::ofstream inProgress{output.directory / "inprogress.mp4.part"};
+        ASSERT_TRUE(inProgress.good());
+    }
+
+    const auto resolved = session::resolveOutputPath(output, fixedTime());
+    ASSERT_TRUE(resolved.ok()) << resolved.status().message();
+    EXPECT_EQ(resolved.value().filename(), "inprogress-1.mp4")
+        << "正在录的 .part 也算占用：换个名字，别截断别人正在写的文件";
+
+    std::filesystem::remove_all(output.directory, error);
+}
+
 TEST(OutputPathTest, RefusesToGuessWhenExistenceCannotBeChecked)
 {
     // 老写法是 `while (exists(candidate, error) && !error && ...)`：error 一置位

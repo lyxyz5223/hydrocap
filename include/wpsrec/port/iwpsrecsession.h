@@ -19,10 +19,14 @@
  *   ② flush 编码器 把延迟帧逼出来交给封装器；**此后不得再向该编码器喂任何帧**
  *                 （flush 后编码器进入 drained 态，再 encode 一律 FailedPrecondition）；
  *   ③ close → finalize  先释放编码器，再写 trailer。
+ *   ④ 发布产物          把录制期的工作文件 `<目标名>.part` 变成目标路径上的成品
+ *                       （目标容器是 mkv 就改名，其它容器做流拷贝换封装）。必须在 finalize
+ *                       之后——提前换封装会搬出一个没有尾部索引的文件。
  *   判据是 isOpen() && !isDrained()：编码阶段每次喂帧前都要检查，flush 之后必须为 false。
  *   顺序反过来（先 finalize 再 flush）会把 flush 出来的包写进已收尾的文件；②之后继续喂帧
  *   则撞上 drained 的编码器——两种都会在真机上炸、在替身上"看起来正常"，所以写进了契约。
- *   失败时走 abort()：删掉半成品、状态转 Failed，不产出"能播但缺尾巴"的文件。
+ *   失败时走 abort()、状态转 Failed，目标路径上不留半截成品；但 `<目标名>.part` 会保留——
+ *   它是流式容器，进程被强杀或收尾失败时里面已写的内容仍然可播，删掉等于丢素材。
  *
  * 回调线程：回调在**触发事件的线程**上同步执行（录制期间是采集线程，stop() 期间是调用
  *   stop() 的线程），实现方不得在回调里调用 start/pause/resume/stop——
@@ -177,11 +181,13 @@ public:
     virtual WpsRecStatus resume() = 0;
 
     /**
-     * @brief 停止录制，同步完成"停采集 → flush 编码器 → close → 写 trailer"。
+     * @brief 停止录制，同步完成"停采集 → flush 编码器 → close → 写 trailer → 发布产物"。
      * @return 成功时携带产物描述；失败时携带错误原因。
      * @pre 状态为 Recording 或 Paused。
-     * @post 成功：状态为 Completed，编码器已 close、封装器已 finalize，产物可播；
-     *       失败：状态为 Failed，封装器已 abort（半成品被删除）。
+     * @post 成功：状态为 Completed，编码器已 close、封装器已 finalize，`result.output` 上的
+     *       成品可播；
+     *       失败：状态为 Failed，封装器已 abort，目标路径上不留半截成品（录制期的
+     *       `<result.output>.part` 会保留，它是已录内容的唯一载体）。
      * @note Finalizing 是 stop() 自己设的中间态：它整段持着生命周期锁，别的线程这时调
      *       stop() 只会排队，看到的是收尾之后的状态。所以它既不是"可接受的入参"，
      *       也不会真的被外部观察到——把它写进 @pre 只会让人以为"调了会被拒"。

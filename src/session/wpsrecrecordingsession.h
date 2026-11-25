@@ -233,6 +233,20 @@ private:
     WpsRecStatus stopSources();
 
     /**
+     * @brief 把录制期间写的 `<目标>.part` 变成用户要的成品。
+     * @return 成功返回 Ok；改名/重封装失败返回对应的错误。
+     * @pre `.part` 已经 finalize（写完 trailer 或至少有完整的数据）。
+     * @note 两条路径，由配置里的目标容器决定：
+     *         - mkv：`.part` 本身就是成品容器，finalize 已写出 cues，改名即可；
+     *         - 其它：流拷贝重封装进目标容器（不重编码，画质音质零损失）。
+     *       失败时源 `.part` 一律保留——它是崩溃恢复与事后修复的唯一依据。
+     *       目标路径上的半截文件由重封装器删（它知道目标是不是本次创建的），
+     *       本函数**不碰** target：会话层分不清"自己写的半截"与"别人的成品"，
+     *       无差别删除会在同一个成品名上抹掉另一个会话已经录完的文件。
+     */
+    WpsRecStatus publishOutput();
+
+    /**
      * @brief 取某一路"一格"的时长，用于接续与尾包补足。
      * @param[in] kind 媒体模态。
      * @return 纳秒；这一路还没交过帧时返回 0（视频退到配置帧率算出的间隔）。
@@ -316,7 +330,15 @@ private:
     port::IWpsRecEncoderFactory& m_encoders; /**< 编码器工厂（外部持有）。 */
     port::IWpsRecMuxerFactory& m_muxers;     /**< 封装器工厂（外部持有）。 */
     config::WpsRecRecordingConfig m_config;  /**< 录制配置。 */
-    std::filesystem::path m_outputPath;      /**< 本次录制的产物路径。 */
+    std::filesystem::path m_outputPath;      /**< 成品路径，用户要的那个（result.outputPath）。 */
+
+    /**
+     * @brief 录制期间实际写入的文件：`<目标名>.part`，容器固定 matroska。
+     * @note 带完整目标名（`a.mp4.part` 而不是 `a.part`）：崩溃之后能从文件名反推该收尾成
+     *       什么容器，不必去读配置。扩展名对容器选择没有影响——封装器是按 format 名开的，
+     *       恢复时也靠 MKV 的 EBML 魔数认格式。
+     */
+    std::filesystem::path m_workPath;
 
     mutable std::mutex m_stateMutex;                          /**< 保护 m_state/m_observer。 */
     port::WpsRecSessionState m_state{port::WpsRecSessionState::Idle}; /**< 当前状态。 */

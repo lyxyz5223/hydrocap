@@ -364,11 +364,20 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
     }
     m_outputPath = std::move(resolved).value();
 
+    // 录制期间写 `<目标名>.part`，容器固定 matroska：MKV 是流式容器，任意时刻断电都能播到
+    // 最后一个簇；mp4 的 moov 默认在文件末尾，进程被强杀时整段报废（D2）。
+    // 名字带完整目标名（a.mp4.part），崩溃后能从文件名反推该收尾成什么容器。
+    m_workPath = m_outputPath;
+    m_workPath += ".part";
+
     port::WpsRecMuxerConfig muxerConfig;
-    muxerConfig.path = m_outputPath;
-    muxerConfig.container = m_config.output.container;
-    muxerConfig.fastStart = m_config.output.fastStart;
+    muxerConfig.path = m_workPath;
+    muxerConfig.container = "mkv";
+    // matroska 没有 moov，这两个排布选项对它没有意义；交给会话决定纯属多余。
+    muxerConfig.fastStart = false;
     muxerConfig.fragmented = false;
+    // 收尾失败时不能把 `.part` 当垃圾删掉：MKV 缺索引也能播，里面是已经录到的东西。
+    muxerConfig.keepOnAbort = true;
 
     auto muxer = m_muxers.createMuxer(muxerConfig);
     if (!muxer.ok()) {
@@ -784,6 +793,14 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
         }
     }
 
+    // ④ 收尾：`.part` → 成品。必须在 finalize 之后——那时 `.part` 才有完整的尾部，
+    //    提前换封装会搬出一个缺末尾数据的文件。
+    const WpsRecStatus published = publishOutput();
+    if (!published.ok()) {
+        recordError(published);
+        return finishWithError();
+    }
+
     const port::WpsRecSessionResult result = buildResult();
 
     // 这里一个成员都不销毁。几个对象此刻都是惰性状态（源已停、编码器已 close、
@@ -805,6 +822,67 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
         runCallback(m_observerThrew, [&] { observer->onCompleted(result); });
     }
     return result;
+}
+
+WpsRecStatus WpsRecRecordingSession::publishOutput()
+{
+    const std::string& container = m_config.output.container;
+
+    // 目标就是 MKV：`.part` 已经是成品容器，finalize 也写完了 cues，改个名字就完事。
+    // 注意这不是"跳过收尾"，跳过的是**换封装**——改名仍然必须做，否则成品路径上什么都没有。
+    if (container == "mkv" || container == "matroska") {
+        std::error_code error;
+        // rename 在 POSIX 上是静默覆盖的，与"绝不覆盖成品"这条契约相反。正常路径走不到
+        // 这里（resolveOutputPath 已经避开了同名），但窗口是真实的：本会话 start 之后、
+        // stop 之前，另一个会话可能把同一个成品名写完了（模板精确到秒）。显式查一次，
+        // 报 AlreadyExists 而不是靠平台差异决定成败。
+        if (std::filesystem::exists(m_outputPath, error)) {
+            if (error) {
+                return WpsRecStatus{WpsRecErrorCode::IoError,
+                                    "cannot check whether the output file already exists: "
+                                        + error.message()};
+            }
+            return WpsRecStatus{WpsRecErrorCode::AlreadyExists,
+                                "output file already exists: " + m_outputPath.string()};
+        }
+        std::filesystem::rename(m_workPath, m_outputPath, error);
+        if (error) {
+            return WpsRecStatus{WpsRecErrorCode::IoError,
+                                "cannot rename " + m_workPath.string() + " to "
+                                    + m_outputPath.string() + ": " + error.message()};
+        }
+        return WpsRecStatus{};
+    }
+
+    auto remuxer = m_muxers.createRemuxer();
+    if (!remuxer.ok()) {
+        return withContext(remuxer.status(), "while creating the remuxer");
+    }
+
+    port::WpsRecRemuxConfig remuxConfig;
+    remuxConfig.source = m_workPath;
+    remuxConfig.target = m_outputPath;
+    remuxConfig.container = container;
+    remuxConfig.fastStart = m_config.output.fastStart;
+
+    const WpsRecStatus remuxed = remuxer.value()->remux(remuxConfig);
+    if (!remuxed.ok()) {
+        // 这里**不**删目标文件。重封装器的契约是"只删自己创建的目标"：它拿到
+        // AlreadyExists 时连打开都没做（目标里是别人的成品），无差别 remove 会把
+        // 上一段录制删掉——同秒启动两个会话时，A 先收尾、B 拿到 AlreadyExists，
+        // 这一行就变成不可逆的数据丢失。
+        // 目标路径上的半截文件由重封装器自己清理（它在 avio_open 之后失败时删的是
+        // 自己刚建的那个），会话层没有"是不是我建的"这个信息，因此不许碰它。
+        return withContext(remuxed, "while remuxing the segment into " + container);
+    }
+
+    if (!m_config.output.keepSegments) {
+        // 先成功再删，顺序不能反。删不掉不算失败：成品已经在了，`.part` 多留一份只是
+        // 占空间；反过来"成品没写好却先删了源"才是真正丢数据的那种错。
+        std::error_code error;
+        std::filesystem::remove(m_workPath, error);
+    }
+    return WpsRecStatus{};
 }
 
 port::WpsRecSessionState WpsRecRecordingSession::state() const noexcept
@@ -1267,7 +1345,9 @@ void WpsRecRecordingSession::teardown() noexcept
 
     // 同上：sink 对象留到析构，避免"已停的源"与"已销毁的 sink"之间出现窗口期。
     if (m_writer != nullptr && m_writer->running()) {
-        // 半成品（没写 moov 的 mp4）既不能播也不能续写，留着只会让人误以为录成功了。
+        // 半成品通常既不能播也不能续写，删掉免得让人误以为录成功了。`.part` 是例外：
+        // 工作封装器带 keepOnAbort，MKV 缺尾部索引也能播到最后一个簇，所以那里已经录到
+        // 的东西会被留下（D2），删掉才等于把一次失败的收尾变成数据丢失。
         m_writer->abort();
     } else if (m_muxer != nullptr) {
         // 写盘线程已经退出的两条路：start 阶段就失败（线程还没起），或 finalize 失败。

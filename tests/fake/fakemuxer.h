@@ -11,6 +11,8 @@
 #include "wpsrec/port/iwpsrecremuxer.h"
 
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <string_view>
@@ -29,6 +31,8 @@ public:
      * @brief 记录配置并进入打开状态。
      * @param[in] config 封装参数。
      * @return 首次调用返回 ok；重复调用返回 alreadyExists。
+     * @note createFileOnOpen() 打开时，这里会真的按 config.path 建一个空文件。
+     *       只给"验证收尾流程"的用例用：收尾要做改名/删除，没有文件就无从断言。
      */
     WpsRecStatus open(const port::WpsRecMuxerConfig& config) override
     {
@@ -37,6 +41,13 @@ public:
         }
         m_config = config;
         m_opened = true;
+        if (m_createFileOnOpen && !config.path.empty()) {
+            std::error_code error;
+            std::filesystem::create_directories(config.path.parent_path(), error);
+            // 内容无关紧要：替身只让"文件在不在"这条断言成立，不模拟容器格式。
+            std::ofstream stream{config.path, std::ios::binary | std::ios::trunc};
+            stream << "part";
+        }
         record("mux:open");
         return WpsRecStatus{};
     }
@@ -189,6 +200,14 @@ public:
     [[nodiscard]] bool aborted() const noexcept { return m_aborted; }
 
     /**
+     * @brief 让 open() 真的创建一个空文件。
+     * @param[in] value true 表示落盘，默认 false（只在内存里记账）。
+     * @note 验证收尾流程（改名为成品、删除 `.part`、remux 失败后保留 `.part`）时必须打开：
+     *       那些断言的对象是文件系统，替身不落盘就没有可断言的东西。
+     */
+    void setCreateFileOnOpen(bool value) noexcept { m_createFileOnOpen = value; }
+
+    /**
      * @brief 最近一次收到的封装参数。
      * @return 配置的常引用，会话解析出的路径与容器都在里面。
      */
@@ -226,6 +245,7 @@ private:
 
     WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
     std::set<std::thread::id>* m_threads{nullptr}; /**< 写包线程集合，可为空。 */
+    bool m_createFileOnOpen{false}; /**< open() 是否真的建一个空文件，默认不建。 */
     bool m_opened{false};
     bool m_headerWritten{false};
     bool m_finalized{false};
@@ -271,6 +291,15 @@ public:
             m_report->config = config;
         }
         record("mux:remux");
+        if (m_rejectExisting) {
+            // 模拟"另一个会话刚把成品写好了"：先把目标文件写出来，再返回 AlreadyExists。
+            // 真实的重封装器在这个场合连打开都不做，所以这里也不动 source。
+            std::ofstream occupied{config.target, std::ios::binary | std::ios::trunc};
+            occupied << m_existingContent;
+            m_existingContent.clear();
+            return WpsRecStatus{WpsRecErrorCode::AlreadyExists,
+                                "simulated: remux target already exists"};
+        }
         if (m_fail) {
             return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated remux failure"};
         }
@@ -282,6 +311,18 @@ public:
      * @param[in] value true 表示开始失败。
      */
     void failOnRemux(bool value) noexcept { m_fail = value; }
+
+    /**
+     * @brief 让之后每次 remux 都"发现目标已被占用"。
+     * @param[in] content 占位内容：会先写进 target，再返回 AlreadyExists。
+     * @note 用来复现"同秒启动两个会话、A 先收尾"的场合：那时 target 里是 A 的成品，
+     *       会话层**不许**碰它。替身不写这个文件就没法断言"有没有被删"。
+     */
+    void rejectWithExistingTarget(std::string content) noexcept
+    {
+        m_rejectExisting = true;
+        m_existingContent = std::move(content);
+    }
 
     /**
      * @brief 把调用记录写进外部对象。
@@ -322,6 +363,8 @@ private:
     WpsRecEventLog* m_log{nullptr};           /**< 事件日志，可为空。 */
     WpsRecRemuxReport* m_report{nullptr};     /**< 外部调用记录，可为空。 */
     bool m_fail{false};                       /**< 模拟失败开关。 */
+    bool m_rejectExisting{false};             /**< 模拟"目标已被别人占用"。 */
+    std::string m_existingContent;            /**< 占用时先写进目标的内容。 */
     int m_calls{0};                           /**< 被调用次数。 */
     port::WpsRecRemuxConfig m_config{};       /**< 最近一次请求。 */
 };
