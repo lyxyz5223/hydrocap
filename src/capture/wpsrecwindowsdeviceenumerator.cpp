@@ -1,6 +1,7 @@
 #include "capture/wpsrecwindowsdeviceenumerator.h"
 
 #include "capture/wpsrecgdiscreengrabber.h"
+#include "capture/wpsrecwasapierrors.h"
 
 #include <windows.h>
 
@@ -14,7 +15,6 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
 
-#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -43,18 +43,6 @@ std::string toUtf8(const wchar_t* text)
     }
     result.resize(static_cast<std::size_t>(length - 1));
     return result;
-}
-
-/**
- * @brief 把 HRESULT 写成可读的十六进制，用于错误信息。
- * @param[in] hr 待格式化的结果码。
- * @return 形如 "0x88890004" 的字符串。
- */
-std::string hresultText(HRESULT hr)
-{
-    char buffer[16]{};
-    std::snprintf(buffer, sizeof(buffer), "0x%08lX", static_cast<unsigned long>(hr));
-    return std::string{buffer};
 }
 
 /**
@@ -139,7 +127,10 @@ void fillNativeFormat(IMMDevice* device, port::WpsRecDeviceInfo& info)
  * @param[in] flow       数据方向：eCapture 是麦克风，eRender 是播放设备。
  * @param[in] loopback   写进设备描述的 isLoopback；eRender 一律 true。
  * @param[in,out] devices 输出列表，追加。
- * @return 成功返回 Ok（该方向一个设备都没有也算成功）；枚举失败返回 DeviceUnavailable。
+ * @return 成功返回 Ok（该方向一个设备都没有也算成功）；枚举失败返回按 HRESULT 映射的错误码。
+ * @note 错误码走 mapHresult（capture/wpsrecwasapierrors.h），与采集源同一份映射：
+ *       同一个 HRESULT 在枚举器里报"设备不可用"、在采集源里报"没有权限"，排障时会得出
+ *       互相矛盾的结论。E_ACCESSDENIED 尤其要区分出来——那是权限问题，不是设备问题。
  * @note 回环不是一个独立端点：录系统声音就是"用回环标志打开某个渲染端点"。
  *       所以 eRender 的设备全部标 isLoopback = true，与音频源的判定一致（options.loopback）。
  */
@@ -149,8 +140,8 @@ WpsRecStatus collectAudioEndpoints(IMMDeviceEnumerator* enumerator, EDataFlow fl
     IMMDeviceCollection* collection = nullptr;
     const HRESULT hr = enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection);
     if (FAILED(hr) || collection == nullptr) {
-        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
-                            "cannot enumerate audio endpoints: " + hresultText(hr)};
+        return WpsRecStatus{mapHresult(hr),
+                            "cannot enumerate audio endpoints: " + formatHresult(hr)};
     }
 
     // 默认设备拿不到不是错误：某些机器只插了非默认设备，或根本没有默认设备。
@@ -166,8 +157,8 @@ WpsRecStatus collectAudioEndpoints(IMMDeviceEnumerator* enumerator, EDataFlow fl
     const HRESULT countResult = collection->GetCount(&count);
     if (FAILED(countResult)) {
         collection->Release();
-        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
-                            "cannot read the audio endpoint count: " + hresultText(countResult)};
+        return WpsRecStatus{mapHresult(countResult),
+                            "cannot read the audio endpoint count: " + formatHresult(countResult)};
     }
 
     for (UINT index = 0; index < count; ++index) {
@@ -283,8 +274,10 @@ public:
         const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool comInitialized = SUCCEEDED(comResult);
         if (!comInitialized && comResult != RPC_E_CHANGED_MODE) {
-            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
-                                "CoInitializeEx failed: " + hresultText(comResult)};
+            // COM 起不来不是设备的问题：映射后多半是 Internal（原始码在 message 里），
+            // 而不是报"设备不可用"把用户支去买麦克风。
+            return WpsRecStatus{mapHresult(comResult),
+                                "CoInitializeEx failed: " + formatHresult(comResult)};
         }
 
         IMMDeviceEnumerator* enumerator = nullptr;
@@ -296,9 +289,9 @@ public:
             if (comInitialized) {
                 CoUninitialize();
             }
-            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+            return WpsRecStatus{mapHresult(createResult),
                                 "cannot create the audio device enumerator: "
-                                    + hresultText(createResult)};
+                                    + formatHresult(createResult)};
         }
 
         // 麦克风在前、系统回放在后：UI 的默认选择是麦克风，列表顺序跟着这个偏好走。

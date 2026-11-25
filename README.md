@@ -46,6 +46,7 @@ wpsrecorder/
 │     ├─ wpsrecdesktopvideosource.* IWpsRecVideoSource 实现：节奏 / pts / 停止语义
 │     ├─ wpsrecsteadyclock.*        单调时钟
 │     ├─ wpsrecwasapiaudiosource.*  IWpsRecAudioSource 实现：共享模式、回环/麦克风、按采样数推 pts
+│     ├─ wpsrecwasapierrors.h       HRESULT → 错误码映射（枚举器与采集源共用一份）
 │     ├─ wpsrecwindowsdeviceenumerator.* 显示器枚举 + WASAPI 端点枚举（麦克风 / 系统回放）
 │     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
 ├─ tools/snapshot/             wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
