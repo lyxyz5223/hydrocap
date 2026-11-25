@@ -626,5 +626,48 @@ TEST(NamingConventionTest, EnumValuesUseUpperCamel)
     EXPECT_GT(checked, 40U) << "未扫描到枚举值，检查扫描逻辑是否失效";
 }
 
+TEST(NamingConventionTest, FakeEventNamesCarryKindPrefix)
+{
+    // 会话测试靠事件名区分"谁在什么阶段做了什么"：video:encode / audio:flush / mux:finalize。
+    // 前缀本身是纯约定，没有机制强制：谁写一条不带前缀的事件，按名字查询的断言就会静默
+    // 变弱（indexOf 找不到就返回 size()，EXPECT 直接放过）。所以拿替身源码里的
+    // record("…") 字面量当输入，把约定变成断言。
+    //
+    // 边界：正则只认字面量。若将来写成 record(name)（变量/拼接），这条守卫会静默漏掉它。
+    // 目前 14 处全是字面量；真需要动态事件名时，得改成运行时登记或让 record 自己校验。跨过去之前先想清楚这一点。
+    const fs::path fakeRoot = fs::path{WPSREC_SOURCE_DIR} / "tests" / "fake";
+    const auto files = collectFiles(fakeRoot, {".h"});
+    ASSERT_FALSE(files.empty()) << "未找到替身头文件，检查 WPSREC_SOURCE_DIR 是否配置正确";
+
+    // 自定义定界符：正则里的 `")` 会提前结束默认的 R"(…)"。
+    const std::regex recordCall(R"re(record\("([^"]*)"\))re");
+    std::size_t checked = 0;
+    for (const auto& file : files) {
+        std::ifstream in(file, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string text = ss.str();
+
+        for (auto it = std::sregex_iterator(text.begin(), text.end(), recordCall);
+             it != std::sregex_iterator(); ++it) {
+            const std::string event = (*it)[1].str();
+            ++checked;
+            const auto colon = event.find(':');
+            EXPECT_NE(colon, std::string::npos)
+                << file.string() << " 事件名 " << event
+                << " 缺少 kind 前缀（形如 video:encode / audio:flush / mux:finalize）";
+            if (colon == std::string::npos) {
+                continue;
+            }
+            EXPECT_GT(colon, 0U) << file.string() << " 事件名 " << event << " 的 kind 前缀为空";
+            EXPECT_LT(colon + 1, event.size())
+                << file.string() << " 事件名 " << event << " 冒号后面没有内容";
+        }
+    }
+    EXPECT_GE(checked, 13U)
+        << "扫描到的事件名只有 " << checked
+        << " 条（实际应有 14 条）：要么正则失效，要么有人删/改了替身里的事件名，核对一下";
+}
+
 } // namespace
 } // namespace wpsrec

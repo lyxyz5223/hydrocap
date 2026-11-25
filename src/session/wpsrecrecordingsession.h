@@ -5,12 +5,18 @@
  * @brief 会话编排：把采集源、编码器、封装器按固定顺序串起来，对外只暴露 IWpsRecRecordingSession。
  *
  * 这一层是本工程唯一"知道全部顺序"的地方：
- *   Preparing：建目录 → 开封装器 → 建采集源 → 按源的真实格式开编码器 → addStream → writeHeader
- *   Recording：源推帧 → 编码 → 包写入封装器（全部在采集线程上同步完成）
- *   Finalizing：停采集 → flush 编码器 → close → finalize（见 iwpsrecsession.h 的"停止序列"）
+ *   Preparing：建目录 → 开封装器 →（视频源/编码器/addStream）→（音频源/编码器/addStream）
+ *              → writeHeader → 起写盘线程 → 先起音频源（预热等首块）再起视频源
+ *   Recording：源推帧 → 各自线程上编码 → 交写盘线程落盘
+ *   Finalizing：停两路采集 → flush 两个编码器 → close → （写盘线程上）finalize
  *
  * 它只依赖 wpsrec::api：不认识 Win32、不认识 FFmpeg，因此可以用三个假工厂在没有屏幕、
  * 没有编码器的机器上跑完整的会话行为测试。
+ *
+ * 时间轴：**音频是主时钟**。先起音频、再起视频，视频 pts 按两个采集起点之差整体后移
+ * （`m_rebase[Video].offsetNs`），这样文件里的 0 秒就是音频的第一块。两种情况下偏移
+ * 保持 0、由视频当主时钟：没有音频轨，以及预热超时都没等到音频首块（此时那个起点
+ * 背后没有任何数据，硬按它平移会让文件开头空一段）。
  */
 
 #include "wpsrec/config/wpsrecrecordingconfig.h"
@@ -25,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -33,14 +40,17 @@
 
 namespace wpsrec::session {
 
+/** @brief 独占封装器的写盘线程（定义在 wpsrecpacketwriter.h）。 */
+class WpsRecPacketWriter;
+
 /**
  * @brief 录制会话实现。
  * @note 一个对象对应一次录制；状态到 Completed / Failed 之后只能重新创建。
  * @note 线程：start/pause/resume/stop 可在任意线程调用，四者由 m_lifecycleMutex 串成
  *       互斥的整体——只把状态检查放进锁里是不够的，"改完状态再去做动作"中间那个窗口，
  *       足以让 stop() 完整跑完收尾、然后 resume() 把采集源又启起来（僵尸采集线程）。
- *       录制期间的帧从采集线程进来，编码与写容器都在 m_pipelineMutex 内完成，
- *       因此封装器永远只有一个写者。
+ *       录制期间两路帧从各自的采集线程进来，各自在 m_pipelineMutexes[kind] 内编码，
+ *       包交给 m_writer 这条唯一的写盘线程落盘，因此封装器永远只有一个写者。
  * @note 回调重入：观察者回调期间，**本会话**的这四个方法一律返回 FailedPrecondition
  *       {"called from a session callback"}。判据是"这个回调属于哪个会话"，不是"本线程
  *       在不在回调里"：会话 A 的回调里调会话 B 的 stop() 撞不上同一把锁，拦它只会变成
@@ -96,23 +106,12 @@ public:
         return m_observerThrew.load(std::memory_order_relaxed);
     }
 
-#ifdef WPSREC_TEST_HOOKS
-    /**
-     * @brief 登记一条流的封装器索引，模拟"这条轨道已经在容器里"。
-     * @param[in] kind  媒体模态。
-     * @param[in] index 封装器分配的索引。
-     * @note 为什么需要它：会话目前只给视频调 addStream（音频要到 S5 才接），而
-     *       "音频包必须写到自己那条轨，不能被改写成视频轨"这条用例必须有第二条
-     *       在册的流才跑得起来。产品代码里没有这条路径——S5 把音频接进来之后，
-     *       索引由 openPipeline 自己登记，这个钩子应当删掉。
-     */
-    void registerStreamForTest(media::WpsRecMediaKind kind, int index);
-#endif
-
 private:
     /** @brief 采集线程 → 会话的入口：先判"还收不收帧"，再交给编码器。 */
     class FrameSink;
-    /** @brief 编码器 → 会话的入口：改写流索引并写进封装器。 */
+    /** @brief 音频采集线程 → 会话的入口。 */
+    class AudioFrameSink;
+    /** @brief 编码器 → 会话的入口：改写流索引并交给写盘线程。 */
     class PacketSink;
 
     /**
@@ -134,6 +133,15 @@ private:
     WpsRecStatus acceptFrame(const media::WpsRecVideoFrame& frame);
 
     /**
+     * @brief 接收一段音频并编码。
+     * @param[in] frame 音频采集线程给的帧。
+     * @return 编码器的状态；会话已停止或编码器已 flush 时返回 FailedPrecondition。
+     * @note 与 acceptFrame 的关系是"各走各的锁"：两路各有自己的编码器与流水线锁，
+     *       所以视频编码慢不会把音频采集线程堵住（音频断块就是爆音）。
+     */
+    WpsRecStatus acceptAudioFrame(const media::WpsRecAudioFrame& frame);
+
+    /**
      * @brief 把一个编码包写进封装器。
      * @param[in] packet 编码器交出的包。
      * @return 封装器的状态。
@@ -153,6 +161,8 @@ private:
      * @brief 把包写进它所属那条流的时间账。
      * @param[in] packet 刚被封装器接受、且已经被记账的包。
      * @note 只取最大值，不覆盖：一条流内部 pts 单调，但"后写入的包"不一定更晚。
+     * @note 尾包时长只跟着**最大 pts** 的那个包走（首包不论 pts 都是尾包）；pts 相同时
+     *       保留先到的那个，后到的同 pts 包不改写时长——否则尾包时长会随到达顺序漂移。
      *       调用时 m_pipelineMutex 已被持有（与 routePacket 同一路径）。
      */
     void noteStreamExtent(const media::WpsRecEncodedPacket& packet) noexcept;
@@ -167,11 +177,98 @@ private:
     [[nodiscard]] std::int64_t timelineEndNs() const noexcept;
 
     /**
-     * @brief 暂停后恢复时把源的 pts 接到会话时间轴上。
+     * @brief 取某一路的流水线锁。
+     * @param[in] kind 媒体模态。
+     * @return 该路锁的引用；枚举越界时返回视频那把（只为不让调用方处理异常）。
+     * @note 每路一把而不是全局一把：两路的编码互不阻塞，同一路内部仍然只有一个写者。
+     */
+    [[nodiscard]] std::mutex& pipelineMutexFor(media::WpsRecMediaKind kind) noexcept;
+
+    /**
+     * @brief 暂停后恢复时把视频帧的 pts 接到会话时间轴上。
      * @param[in] frame 采集源刚给的第一帧。
      * @return 时间戳已平移的帧；不需要平移时原样返回。
      */
     [[nodiscard]] media::WpsRecVideoFrame rebaseIfNeeded(const media::WpsRecVideoFrame& frame);
+
+    /**
+     * @brief 暂停后恢复时把音频帧的 pts 接到会话时间轴上。
+     * @param[in] frame 音频源刚给的第一块。
+     * @return 时间戳已平移的帧；不需要平移时原样返回。
+     * @note 两路用**同一个 anchor**（暂停时算出的时间轴终点），所以恢复后音视频仍然对齐。
+     */
+    [[nodiscard]] media::WpsRecAudioFrame rebaseIfNeeded(const media::WpsRecAudioFrame& frame);
+
+    /**
+     * @brief 取某一路本次要叠加的 pts 偏移，并在第一次调用时把它定下来。
+     * @param[in] kind 媒体模态。
+     * @param[in] pts  这一帧的原始 pts。
+     * @return 偏移量（ns），调用方把 pts 加上它。
+     * @note 初始化阶段（录制开始）偏移由 openPipeline 直接写入；只有暂停恢复才走这里
+     *       的"按首帧反算"。两条路径共用同一个成员，后面的帧自然延续同一偏移。
+     */
+    [[nodiscard]] std::int64_t resolveOffsetNs(media::WpsRecMediaKind kind, std::int64_t pts);
+
+    /**
+     * @brief 记下"这一路已经交到编码器哪一帧"，用于暂停恢复的接续基准。
+     * @param[in] kind     媒体模态。
+     * @param[in] pts      已平移过的 pts。
+     * @param[in] duration 这一帧的时长；0 表示未知，按格式推算。
+     */
+    void noteInputFrame(media::WpsRecMediaKind kind,
+                        std::int64_t pts,
+                        std::int64_t duration) noexcept;
+
+    /**
+     * @brief 起两路采集源：先音频（预热等首块），再视频。
+     * @return 成功返回 Ok；任一路启动失败原样返回它的错误。
+     * @note 顺序不是偏好：音频起点是文件时间轴的 0，视频的偏移要靠它算出来。
+     */
+    WpsRecStatus startSources();
+
+    /**
+     * @brief 停两路采集源，幂等；返回后两条采集线程都已退出。
+     * @return 成功返回 Ok；任一路报错时返回它，并附上"停的是哪一路"。
+     */
+    WpsRecStatus stopSources();
+
+    /**
+     * @brief 取某一路"一格"的时长，用于接续与尾包补足。
+     * @param[in] kind 媒体模态。
+     * @return 纳秒；这一路还没交过帧时返回 0（视频退到配置帧率算出的间隔）。
+     */
+    [[nodiscard]] std::int64_t fallbackDurationNs(media::WpsRecMediaKind kind) const noexcept;
+
+    /**
+     * @brief 这条轨道是否装配起来了。
+     * @param[in] kind 媒体模态。
+     * @return true 表示这一路有采集源。
+     */
+    [[nodiscard]] bool isKindEnabled(media::WpsRecMediaKind kind) const noexcept;
+
+    /**
+     * @brief 等音频首块**处理完**（已交给编码器与封装器），最多等 kAudioPreheatTimeout。
+     * @return true 表示首块在超时前处理完；false 表示等满超时，一块都没来。
+     * @note 信号是在编码之后放的（见 acceptAudioFrame），写盘又是同步交接，所以返回 true
+     *       时首块已经落在封装器里了——调用方可以在 start() 之后立刻读包表，不必等到 stop()。
+     *       编码器拒绝首块时同样放信号：那种情况等下去也没有结果，只是白等满 300 ms。
+     *       超时**不算失败**，但结果要分两种情况处理：回环空闲时设备可能一块都不出
+     *       （见 `docs/04` §7 的实测），这时"音频起点"背后没有任何数据，视频就不该
+     *       按它后移（由 startSources 决定），否则文件开头会白空 0.3 秒。
+     */
+    [[nodiscard]] bool waitForFirstAudioFrame();
+
+    /**
+     * @brief 视频轨是否启用。
+     * @return true 表示有视频源与视频编码器。
+     */
+    [[nodiscard]] bool videoEnabled() const noexcept { return m_source != nullptr; }
+
+    /**
+     * @brief 音频轨是否启用。
+     * @return true 表示有音频源与音频编码器。
+     */
+    [[nodiscard]] bool audioEnabled() const noexcept { return m_audioSource != nullptr; }
 
     /**
      * @brief 记录首个错误并让会话转入 Failed。
@@ -230,17 +327,25 @@ private:
     // 别的会话的回调里调本会话则不受影响。
     std::mutex m_lifecycleMutex;                            /**< 生命周期动作互斥。 */
 
-    std::mutex m_pipelineMutex;                            /**< 串行化 encode/flush/close。 */
-    std::unique_ptr<port::IWpsRecVideoSource> m_source;    /**< 采集源，start 时创建。 */
-    std::unique_ptr<port::IWpsRecVideoEncoder> m_encoder;  /**< 编码器，start 时创建。 */
-    std::unique_ptr<port::IWpsRecMuxer> m_muxer;           /**< 封装器，start 时创建。 */
-    // 存基类指针而不是具体类型：这两个小对象只在 .cpp 里定义，头文件里是不完整类型，
-    // unique_ptr 的异常清理路径需要完整类型才能实例化。
-    std::unique_ptr<port::IWpsRecVideoFrameSink> m_frameSink; /**< 采集源的出口。 */
-    std::unique_ptr<port::IWpsRecPacketSink> m_packetSink;    /**< 编码器的出口。 */
-
     static constexpr std::size_t s_mediaKindCount =
         static_cast<std::size_t>(media::WpsRecMediaKind::Data) + 1;
+
+    // 每路一把流水线锁，串行化"这一路的 encode 与 flush/close"。
+    // 不用一把全局锁：视频编码一慢，音频采集线程就被堵住，表现是爆音——两路必须并行。
+    // 封装器那一侧不靠这把锁，它由 m_writer 单线程独占。
+    std::array<std::mutex, s_mediaKindCount> m_pipelineMutexes{};
+
+    std::unique_ptr<port::IWpsRecVideoSource> m_source;      /**< 视频源，start 时创建。 */
+    std::unique_ptr<port::IWpsRecAudioSource> m_audioSource; /**< 音频源，start 时创建。 */
+    std::unique_ptr<port::IWpsRecVideoEncoder> m_encoder;    /**< 视频编码器。 */
+    std::unique_ptr<port::IWpsRecAudioEncoder> m_audioEncoder; /**< 音频编码器。 */
+    std::unique_ptr<port::IWpsRecMuxer> m_muxer;             /**< 封装器。 */
+    std::unique_ptr<WpsRecPacketWriter> m_writer; /**< 唯一触碰封装器的写盘线程。 */
+    // 存基类指针而不是具体类型：这几个小对象只在 .cpp 里定义，头文件里是不完整类型，
+    // unique_ptr 的异常清理路径需要完整类型才能实例化。
+    std::unique_ptr<port::IWpsRecVideoFrameSink> m_frameSink;   /**< 视频源的出口。 */
+    std::unique_ptr<port::IWpsRecAudioFrameSink> m_audioFrameSink; /**< 音频源的出口。 */
+    std::unique_ptr<port::IWpsRecPacketSink> m_packetSink;      /**< 两个编码器共用的包出口。 */
 
     /** @brief 一条流在封装器里的位置。索引即 media::WpsRecMediaKind 的取值。 */
     struct WpsRecStreamSlot {
@@ -254,9 +359,33 @@ private:
     std::array<WpsRecStreamSlot, s_mediaKindCount> m_streamSlots{};
 
     std::atomic<bool> m_acceptingFrames{false};  /**< false 表示 stop/pause 已开始，别再喂帧。 */
-    std::atomic<bool> m_needsRebase{false};      /**< 下一帧是否需要接上暂停前的时间轴。 */
-    std::atomic<std::int64_t> m_ptsOffsetNs{0};  /**< 暂停恢复时叠加的时间偏移。 */
-    std::atomic<std::int64_t> m_intervalNs{0};   /**< 一帧的时长（纳秒），用于 pts 续接。 */
+    std::atomic<std::int64_t> m_intervalNs{0};   /**< 视频一帧的时长（ns），用于接续与 stats。 */
+
+    /**
+     * @brief 一路的时间轴接续状态。
+     * @note 基准用的是**输入帧**的时间轴，不是输出包的 pts：两者只在"编码器零延迟"时相等，
+     *       换成带 B 帧 / lookahead 的编码器，恢复帧的 pts 可能被算到编码器里还没吐出来的
+     *       那一帧之前，编码器就收到非单调输入。
+     */
+    struct WpsRecStreamRebase {
+        std::atomic<bool> needsRebase{false};             /**< 下一帧是否按 anchor 反算偏移。 */
+        std::atomic<std::int64_t> offsetNs{0};            /**< 当前叠加的偏移。 */
+        std::atomic<std::int64_t> lastInputPtsNs{0};      /**< 交给编码器的最后一帧（已平移）。 */
+        std::atomic<std::int64_t> lastInputDurationNs{0}; /**< 那一帧的时长，接续时当一格用。 */
+        std::atomic<std::int64_t> inputCount{0};          /**< 已交给编码器的帧数。 */
+    };
+
+    // 两路各记各的：视频的一格是 33 ms，音频的一块是 10 ms，混用会把恢复点算错。
+    std::array<WpsRecStreamRebase, s_mediaKindCount> m_rebase{};
+    // 暂停时算出的"恢复后从哪儿接着写"。两路共用同一个值，音视频才不会在恢复后错开。
+    std::atomic<std::int64_t> m_resumeAnchorNs{0};
+    std::atomic<bool> m_hasResumeAnchor{false};
+
+    // 音频预热：等首块。判据用标志位 + 条件变量，不用"计数 > 0"——首块 pts 可以是 0，
+    // 拿 0 当哨兵会让每一次都重设。
+    std::mutex m_preheatMutex;              /**< 保护 m_audioFirstFrameArrived。 */
+    std::condition_variable m_preheatCv;    /**< 首块处理完。 */
+    bool m_audioFirstFrameArrived{false};   /**< 首块是否已处理完（编码 + 写盘之后才置位）。 */
 
     // 只数**视频**包。frameCount 与 fps 在接口里的定义都是"视频帧"：
     // 音频包（48 kHz / 1024 采样 ≈ 47 包/秒）混进来会让两个值同时偏大两三倍。
@@ -267,18 +396,13 @@ private:
     struct WpsRecStreamExtent {
         std::atomic<bool> seen{false};               /**< 这条流是否写过包。 */
         std::atomic<std::int64_t> lastPtsNs{0};      /**< 已写入包里的**最大** pts。 */
-        std::atomic<std::int64_t> lastDurationNs{0}; /**< 最大 pts 那个包的时长。 */
+        std::atomic<std::int64_t> lastDurationNs{0}; /**< 最大 pts 那个包的时长（pts 相同时取先到的）。 */
     };
 
     // 每条流各自记账，不合并成一个"最后写进去的包"：音视频流各有自己的时间基与零点，
     // 交错写入时先后顺序由到达时间决定，后到的包 pts 完全可能更小。合并记就会出现
     // elapsed 倒退、fps 分母串流这类错——两路互不干扰，账就该各记各的。
     std::array<WpsRecStreamExtent, s_mediaKindCount> m_streamExtents{};
-    // 暂停恢复的接续基准用的是**输入帧**的时间轴，不是输出包的 pts。两者只在
-    // "编码器零延迟"时才相等：一旦换成带 B 帧 / lookahead 的编码器，恢复帧的 pts
-    // 可能被算到编码器里还没吐出来的那一帧之前，编码器就收到了非单调输入。
-    std::atomic<std::int64_t> m_lastInputPtsNs{0}; /**< 交给编码器的最后一帧的 pts（已 rebase）。 */
-    std::atomic<std::int64_t> m_inputFrameCount{0}; /**< 已交给编码器的帧数。 */
     std::atomic<std::uint64_t> m_droppedFrames{0}; /**< 因会话已停止而丢弃的帧数。 */
     std::atomic<bool> m_observerThrew{false};      /**< 观察者回调抛过异常（诊断用，不影响行为）。 */
 

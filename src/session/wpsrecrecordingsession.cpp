@@ -1,6 +1,8 @@
 #include "session/wpsrecrecordingsession.h"
 
 #include "session/wpsrecoutputpath.h"
+#include "session/wpsrecpacketwriter.h"
+#include "wpsrec/media/wpsrecaudioframe.h"
 #include "wpsrec/media/wpsrecencodedpacket.h"
 #include "wpsrec/media/wpsrecvideoframe.h"
 
@@ -40,6 +42,37 @@ std::uint64_t fileSize(const std::filesystem::path& path)
     const auto size = std::filesystem::file_size(path, error);
     return error ? 0U : static_cast<std::uint64_t>(size);
 }
+
+/**
+ * @brief 单调时钟的当前读数，单位纳秒。
+ * @return 任意起点的纳秒数。
+ * @note 只用来比较"音频比视频早起了多久"，不参与任何绝对时间换算，所以起点无所谓。
+ *       会话层只许用标准库，因此这里用 steady_clock 而不是采集层的 g_clock。
+ */
+std::int64_t steadyNowNs() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+/**
+ * @brief 等音频首块的上限。
+ * @note 300 ms 是**上限**，不是"通常会等多久"：
+ *         - 有声音时共享模式的设备一个周期通常 10 ms，首块几乎立刻就到；
+ *         - 回环空闲时设备可能一块都不出（`docs/04` §7 有实测：静默时采集线程仍在跑，
+ *           但一块都没交上来），这时会真的等满 300 ms。
+ *       所以超时不是防御代码，是这台机器上会走到的正常分支。超时只影响"预热"，
+ *       不判失败，也不再据此平移视频（见 startSources）。
+ */
+constexpr auto kAudioPreheatTimeout = std::chrono::milliseconds{300};
+
+/**
+ * @brief 视频起点比音频晚多少才算"需要平移"。
+ * @note 小于 1 ms 的差距按 0 处理：两次读时钟之间的抖动不该给每个视频包都加上几微秒，
+ *       那只会让时间戳更难对账，对同步毫无意义。
+ */
+constexpr std::int64_t kMinVideoOffsetNs = 1'000'000;
 
 /**
  * @brief 当前线程正在执行哪个会话的观察者回调；nullptr 表示不在任何回调里。
@@ -114,7 +147,7 @@ WpsRecStatus callbackReentryStatus()
 } // namespace
 
 /**
- * @brief 采集线程进来的唯一入口。
+ * @brief 视频采集线程进来的唯一入口。
  */
 class WpsRecRecordingSession::FrameSink final : public port::IWpsRecVideoFrameSink {
 public:
@@ -142,7 +175,35 @@ private:
 };
 
 /**
- * @brief 编码器出来的唯一入口。
+ * @brief 音频采集线程进来的唯一入口。
+ */
+class WpsRecRecordingSession::AudioFrameSink final : public port::IWpsRecAudioFrameSink {
+public:
+    /**
+     * @brief 绑定会话。
+     * @param[in] session 所属会话，生命周期必须长于本对象。
+     */
+    explicit AudioFrameSink(WpsRecRecordingSession& session) noexcept
+        : m_session(session)
+    {
+    }
+
+    /**
+     * @brief 把一段音频交给会话编码。
+     * @param[in] frame 音频采集线程给的帧。
+     * @return 会话的状态。
+     */
+    WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    {
+        return m_session.acceptAudioFrame(frame);
+    }
+
+private:
+    WpsRecRecordingSession& m_session; /**< 所属会话。 */
+};
+
+/**
+ * @brief 编码器出来的唯一入口：两个编码器共用它。
  */
 class WpsRecRecordingSession::PacketSink final : public port::IWpsRecPacketSink {
 public:
@@ -156,9 +217,9 @@ public:
     }
 
     /**
-     * @brief 把包写进封装器。
+     * @brief 把包交给写盘线程。
      * @param[in] packet 编码器交出的包。
-     * @return 封装器的状态。
+     * @return 写盘线程转达的封装器状态。
      */
     WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
     {
@@ -235,6 +296,21 @@ WpsRecStatus WpsRecRecordingSession::start()
         return assembled;
     }
 
+    // 采集源在 start() 期间就可能把首块交上来（音频预热等的那一块），而那一块可能在
+    // 编码器/写盘那一侧被拒（格式不符、磁盘写不进去）。这时 recordError 已经把会话切到
+    // Failed，可 openPipeline() 自己看到的每一步都是 Ok。若照旧 transition(Recording)，
+    // 失败会被状态机"复活"成 Recording：start() 报成功、观察者收到 Failed→Recording，
+    // 首个错误要等到 stop() 才露面。这里直接把原因交回去，并放弃已经开好的半成品。
+    if (hasError()) {
+        WpsRecStatus error = firstError();
+        if (error.ok()) {
+            error = WpsRecStatus{WpsRecErrorCode::Internal,
+                                 "session failed during start without a recorded error"};
+        }
+        teardown();
+        return error;
+    }
+
     transition(port::WpsRecSessionState::Recording);
     return WpsRecStatus{};
 }
@@ -242,17 +318,35 @@ WpsRecStatus WpsRecRecordingSession::start()
 WpsRecStatus WpsRecRecordingSession::openPipeline()
 {
     // 每次 start 都从"一条流都没登记"开始：上一次失败重来时残留的索引，
-    // 会让包写进这一次容器里并不存在的轨。
+    // 会让包写进这一次容器里并不存在的轨。下面这些账同属"本次会话"，
+    // 一并清零——状态机挡住了重入，此刻它们本就该是初值，清零只是别让将来
+    // 放开重启（S6 的恢复式收尾）时读到上一个会话的统计。
     m_streamSlots = {};
+    for (auto& rebase : m_rebase) {
+        rebase.needsRebase.store(false, std::memory_order_relaxed);
+        rebase.offsetNs.store(0, std::memory_order_relaxed);
+        rebase.lastInputPtsNs.store(0, std::memory_order_relaxed);
+        rebase.lastInputDurationNs.store(0, std::memory_order_relaxed);
+        rebase.inputCount.store(0, std::memory_order_relaxed);
+    }
+    for (auto& extent : m_streamExtents) {
+        extent.seen.store(false, std::memory_order_relaxed);
+        extent.lastPtsNs.store(0, std::memory_order_relaxed);
+        extent.lastDurationNs.store(0, std::memory_order_relaxed);
+    }
+    m_videoPacketCount.store(0, std::memory_order_relaxed);
+    m_payloadBytes.store(0, std::memory_order_relaxed);
+    m_droppedFrames.store(0, std::memory_order_relaxed);
+    m_hasResumeAnchor.store(false, std::memory_order_relaxed);
+    m_resumeAnchorNs.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(m_preheatMutex);
+        m_audioFirstFrameArrived = false;
+    }
 
     std::string reason;
     if (!config::validate(m_config, &reason)) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument, reason};
-    }
-    if (m_config.audio.enabled) {
-        // 明确拒绝而不是"悄悄只录画面"：用户要的是带声音的录像，产出无声文件比报错更糟。
-        return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "audio track is not implemented yet (S5); set audio.enabled=false"};
     }
 
     std::error_code error;
@@ -287,54 +381,201 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
         return withContext(status, "while opening the output file");
     }
 
-    auto source = m_sources.createVideoSource(m_config.video);
-    if (!source.ok()) {
-        return withContext(source.status(), "while creating the video source");
-    }
-    m_source = std::move(source).value();
+    // ① 视频轨（可选）。编码器必须按采集源**实际**协商出的格式打开，而不是配置里的
+    //    期望格式：两者不一致时（区域裁剪、DPI 缩放、设备默认值）按配置开会得到花屏。
+    if (m_config.video.enabled) {
+        auto source = m_sources.createVideoSource(m_config.video);
+        if (!source.ok()) {
+            return withContext(source.status(), "while creating the video source");
+        }
+        m_source = std::move(source).value();
 
-    // 编码器必须按采集源**实际**协商出的格式打开，而不是配置里的期望格式：
-    // 两者不一致时（区域裁剪、DPI 缩放、设备默认值）按配置开会得到花屏或直接失败。
-    const media::WpsRecVideoFormat format = m_source->format();
-    if (!format.valid()) {
-        return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
-                           "video source reported an invalid frame format"};
-    }
-    m_intervalNs.store(media::frameInterval(format.frameRate).count(), std::memory_order_relaxed);
+        // 视频源与音频源走同一条准备路径。当前实现（GDI）构造时就定下了格式，默认的
+        // prepare() 直接返回 Ok；但**调用方不该依赖这一点**——换 DXGI/WGC 之后，屏幕尺寸
+        // 与像素格式同样要打开设备才知道，那时这一行就是唯一还成立的地方。
+        const WpsRecStatus prepared = m_source->prepare();
+        if (!prepared.ok()) {
+            return withContext(prepared, "while preparing the video source");
+        }
 
-    auto encoder = m_encoders.createVideoEncoder(std::string_view{});
-    if (!encoder.ok()) {
-        return withContext(encoder.status(), "while creating the video encoder");
-    }
-    m_encoder = std::move(encoder).value();
+        const media::WpsRecVideoFormat format = m_source->format();
+        if (!format.valid()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                "video source reported an invalid frame format"};
+        }
+        m_intervalNs.store(media::frameInterval(format.frameRate).count(),
+                           std::memory_order_relaxed);
 
-    status = m_encoder->open(format, m_config.video.encoder);
-    if (!status.ok()) {
-        return withContext(status, "while opening the video encoder");
+        auto encoder = m_encoders.createVideoEncoder(std::string_view{});
+        if (!encoder.ok()) {
+            return withContext(encoder.status(), "while creating the video encoder");
+        }
+        m_encoder = std::move(encoder).value();
+
+        status = m_encoder->open(format, m_config.video.encoder);
+        if (!status.ok()) {
+            return withContext(status, "while opening the video encoder");
+        }
+
+        auto stream = m_muxer->addStream(m_encoder->parameters());
+        if (!stream.ok()) {
+            return withContext(stream.status(), "while adding the video stream");
+        }
+        m_streamSlots[static_cast<std::size_t>(media::WpsRecMediaKind::Video)].index =
+            stream.value();
     }
 
-    auto stream = m_muxer->addStream(m_encoder->parameters());
-    if (!stream.ok()) {
-        return withContext(stream.status(), "while adding the video stream");
+    // ② 音频轨（可选）。与视频同一条规矩：按源的真实格式开编码器，重采样在编码器内部。
+    if (m_config.audio.enabled) {
+        auto source = m_sources.createAudioSource(m_config.audio);
+        if (!source.ok()) {
+            return withContext(source.status(), "while creating the audio source");
+        }
+        m_audioSource = std::move(source).value();
+
+        // 音频源的真实格式（设备混音格式）只有打开设备之后才知道，而编码器与流描述必须在
+        // 采集线程开始推帧之前按这个格式定好。prepare() 只协商格式、不启动采集；失败时
+        // 必须立刻返回，否则会拿 format() 的默认值（48 kHz / 立体声 / s16）去开编码器，
+        // 与设备真实格式不符时第一块音频就会被编码器拒掉。
+        const WpsRecStatus prepared = m_audioSource->prepare();
+        if (!prepared.ok()) {
+            return withContext(prepared, "while preparing the audio source");
+        }
+
+        const media::WpsRecAudioFormat format = m_audioSource->format();
+        if (!format.valid()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                "audio source reported an invalid format"};
+        }
+
+        auto encoder = m_encoders.createAudioEncoder(std::string_view{});
+        if (!encoder.ok()) {
+            return withContext(encoder.status(), "while creating the audio encoder");
+        }
+        m_audioEncoder = std::move(encoder).value();
+
+        status = m_audioEncoder->open(format, m_config.audio.encoder);
+        if (!status.ok()) {
+            return withContext(status, "while opening the audio encoder");
+        }
+
+        auto stream = m_muxer->addStream(m_audioEncoder->parameters());
+        if (!stream.ok()) {
+            return withContext(stream.status(), "while adding the audio stream");
+        }
+        m_streamSlots[static_cast<std::size_t>(media::WpsRecMediaKind::Audio)].index =
+            stream.value();
     }
-    m_streamSlots[static_cast<std::size_t>(media::WpsRecMediaKind::Video)].index = stream.value();
 
     status = m_muxer->writeHeader();
     if (!status.ok()) {
         return withContext(status, "while writing the container header");
     }
 
+    // ③ 写盘线程。头写完之后才起：它只负责 writePacket/finalize/abort，不参与建流。
+    m_writer = std::make_unique<WpsRecPacketWriter>(*m_muxer);
+    status = m_writer->start();
+    if (!status.ok()) {
+        return withContext(status, "while starting the packet writer");
+    }
+
     m_packetSink = std::make_unique<PacketSink>(*this);
     m_frameSink = std::make_unique<FrameSink>(*this);
+    m_audioFrameSink = std::make_unique<AudioFrameSink>(*this);
 
     // 先开门再启动源：采集线程的第一帧可能立刻就回来，此时流水线必须已经就绪。
     m_acceptingFrames.store(true, std::memory_order_release);
-    status = m_source->start(*m_frameSink);
+    status = startSources();
     if (!status.ok()) {
         m_acceptingFrames.store(false, std::memory_order_release);
-        return withContext(status, "while starting the video source");
+        return status;
     }
     return WpsRecStatus{};
+}
+
+WpsRecStatus WpsRecRecordingSession::startSources()
+{
+    std::int64_t audioOriginNs = 0;
+    bool audioProducedFirstFrame = false;
+    if (m_audioSource != nullptr) {
+        // 音频先起：它是主时钟，文件里的 0 秒就是它的第一块。
+        const WpsRecStatus started = m_audioSource->start(*m_audioFrameSink);
+        if (!started.ok()) {
+            return withContext(started, "while starting the audio source");
+        }
+        audioOriginNs = steadyNowNs();
+        audioProducedFirstFrame = waitForFirstAudioFrame();
+    }
+
+    if (m_source != nullptr) {
+        // 视频的起点要比音频晚多少，必须在**开采集之前**写进偏移：采集线程的第一帧
+        // 可能在 start() 返回前就到达，那时再改偏移就晚了——首帧会落在 0，后面的帧
+        // 却整体后移，等于在开头插了一个洞。
+        //
+        // 只有音频真的交出过首块时才平移。等满超时还没出块，说明这段回环一个字都没录到
+        // （静默、或设备根本没起来）：那个"起点"只是 start() 返回的时刻，背后没有任何
+        // 音频数据，按它平移会把文件开头白空 0.3 秒。此时视频就是主时钟，偏移保持 0；
+        // 音频若之后才来，它自己的 pts 从 0 起，会落在视频之后——那是真实顺序，不该粉饰。
+        if (m_audioSource != nullptr && audioProducedFirstFrame) {
+            const std::int64_t videoOriginNs = steadyNowNs();
+            std::int64_t offsetNs = std::max<std::int64_t>(0, videoOriginNs - audioOriginNs);
+            if (offsetNs < kMinVideoOffsetNs) {
+                offsetNs = 0;
+            }
+            m_rebase[static_cast<std::size_t>(media::WpsRecMediaKind::Video)].offsetNs.store(
+                offsetNs, std::memory_order_relaxed);
+        }
+        const WpsRecStatus started = m_source->start(*m_frameSink);
+        if (!started.ok()) {
+            if (m_audioSource != nullptr) {
+                (void)m_audioSource->stop(); // 别留下一条还在跑的音频采集线程
+            }
+            return withContext(started, "while starting the video source");
+        }
+    }
+    return WpsRecStatus{};
+}
+
+bool WpsRecRecordingSession::waitForFirstAudioFrame()
+{
+    std::unique_lock lock(m_preheatMutex);
+    // wait_for 返回谓词结果：true 表示首块在超时前到了，false 表示等满了。
+    // 这个返回值决定要不要按"音频已经走过的那段"平移视频（见 startSources）。
+    return m_preheatCv.wait_for(lock, kAudioPreheatTimeout,
+                                [this] { return m_audioFirstFrameArrived; });
+}
+
+/**
+ * @brief 停两路采集源，首次失败时附上"停的是哪一路"。
+ * @return 成功返回 Ok；任一路失败时返回它（stop() 的值优先于异步错误）。
+ * @note 每路要看**两个**来源：stop() 的返回值，以及 join 之后才敢读的 lastError()。
+ *       stop() 按接口约定恒为 Ok（幂等），采集线程内部的失败（设备中途被拔、GetBuffer
+ *       报错、抓屏失败）既没有一个"帧"可以搭载，也不会被 stop() 报出来——只记在
+ *       lastError() 上。漏了这一步，产物会带着截断的轨道正常收尾，还被认为是成功。
+ *       先读 stop() 再读 lastError()：lastError() 的契约要求线程已经停下才读。
+ */
+WpsRecStatus WpsRecRecordingSession::stopSources()
+{
+    WpsRecStatus first;
+    if (m_source != nullptr) {
+        const WpsRecStatus stopped = m_source->stop();
+        const WpsRecStatus captured = m_source->lastError();
+        if (!stopped.ok()) {
+            first = withContext(stopped, "while stopping the video source");
+        } else if (!captured.ok()) {
+            first = withContext(captured, "reported by the video capture thread");
+        }
+    }
+    if (m_audioSource != nullptr) {
+        const WpsRecStatus stopped = m_audioSource->stop();
+        const WpsRecStatus captured = m_audioSource->lastError();
+        if (!stopped.ok() && first.ok()) {
+            first = withContext(stopped, "while stopping the audio source");
+        } else if (stopped.ok() && !captured.ok() && first.ok()) {
+            first = withContext(captured, "reported by the audio capture thread");
+        }
+    }
+    return first;
 }
 
 WpsRecStatus WpsRecRecordingSession::pause()
@@ -356,18 +597,38 @@ WpsRecStatus WpsRecRecordingSession::pause()
     // 暂停**不 flush**：flush 会结束这次编码会话（延迟编码器收到 EOS 后回不去），
     // 那样 resume 就只能新建编码器 + 新建分段。暂停要做的只是"别再来帧"。
     m_acceptingFrames.store(false, std::memory_order_release);
-    if (m_source != nullptr) {
-        // 上下文要加在返回给调用方的那个状态上，不只是加在日志里：
-        // 否则 recordError 记的是"哪一步"，调用方拿到的却是一句光秃秃的原因。
-        const WpsRecStatus stopped = withContext(m_source->stop(), "while pausing the video source");
-        if (!stopped.ok()) {
-            recordError(stopped);
-            return stopped;
-        }
+
+    // 上下文要加在返回给调用方的那个状态上，不只是加在日志里：
+    // 否则 recordError 记的是"哪一步"，调用方拿到的却是一句光秃秃的原因。
+    // 所以 recordError 与 return 必须是同一个带上下文的值——分两次拼装就会出现
+    // "观察者收到的说明比调用方多一句"的错位。
+    const WpsRecStatus stopped = stopSources();
+    if (!stopped.ok()) {
+        const WpsRecStatus failing = withContext(stopped, "while pausing the capture sources");
+        recordError(failing);
+        return failing;
     }
 
-    // 恢复时采集源的 pts 会从 0 重新开始（pacer 重新对齐），会话负责把时间轴接上。
-    m_needsRebase.store(true, std::memory_order_release);
+    // 恢复时采集源的 pts 会从 0 重新开始（pacer 重新对齐、WASAPI 重新计数），
+    // 会话负责把两路都接到同一个位置上——共用 anchor 才不会在恢复后音画错开。
+    std::int64_t anchorNs = 0;
+    for (const auto kind : {media::WpsRecMediaKind::Video, media::WpsRecMediaKind::Audio}) {
+        const auto& rebase = m_rebase[static_cast<std::size_t>(kind)];
+        if (rebase.inputCount.load(std::memory_order_relaxed) == 0) {
+            continue; // 这条流一个字都没录过，没有"接在谁后面"这回事
+        }
+        const std::int64_t durationNs = fallbackDurationNs(kind);
+        anchorNs = std::max(anchorNs, rebase.lastInputPtsNs.load(std::memory_order_relaxed)
+                                          + durationNs);
+    }
+    m_resumeAnchorNs.store(anchorNs, std::memory_order_relaxed);
+    m_hasResumeAnchor.store(true, std::memory_order_release);
+    for (const auto kind : {media::WpsRecMediaKind::Video, media::WpsRecMediaKind::Audio}) {
+        if (isKindEnabled(kind)) {
+            m_rebase[static_cast<std::size_t>(kind)].needsRebase.store(
+                true, std::memory_order_release);
+        }
+    }
     return WpsRecStatus{};
 }
 
@@ -387,16 +648,44 @@ WpsRecStatus WpsRecRecordingSession::resume()
     }
     notifyState(port::WpsRecSessionState::Recording);
 
-    if (m_source == nullptr || m_frameSink == nullptr) {
-        return WpsRecStatus{WpsRecErrorCode::Internal, "no video source to resume"};
+    if (m_source == nullptr && m_audioSource == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::Internal, "no capture source to resume"};
+    }
+    if (m_frameSink == nullptr || m_audioFrameSink == nullptr || m_packetSink == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::Internal, "pipeline sinks are not ready"};
     }
 
     m_acceptingFrames.store(true, std::memory_order_release);
-    const WpsRecStatus started = withContext(m_source->start(*m_frameSink), "while resuming the video source");
-    if (!started.ok()) {
-        m_acceptingFrames.store(false, std::memory_order_release);
-        recordError(started);
-        return started;
+
+    // 与 startSources 同一顺序：音频先起、视频后起。这里的顺序不影响偏移（偏移由
+    // resume 时的 anchor 决定），但保持在一条"音频是主时钟"的路径上，读起来才不打架。
+    if (m_audioSource != nullptr) {
+        const WpsRecStatus started =
+            withContext(m_audioSource->start(*m_audioFrameSink), "while resuming the audio source");
+        if (!started.ok()) {
+            m_acceptingFrames.store(false, std::memory_order_release);
+            recordError(started);
+            return started;
+        }
+    }
+    if (m_source != nullptr) {
+        const WpsRecStatus started =
+            withContext(m_source->start(*m_frameSink), "while resuming the video source");
+        if (!started.ok()) {
+            m_acceptingFrames.store(false, std::memory_order_release);
+            if (m_audioSource != nullptr) {
+                (void)m_audioSource->stop();
+            }
+            recordError(started);
+            return started;
+        }
+    }
+
+    // 与 start() 同样的时序：恢复后首块也可能在采集源 start() 期间就被下游拒掉，
+    // 而那一路的 start() 仍返回 Ok。此刻会话已经是 Failed（recordError 切的），
+    // 再报成功只会让调用方以为"已经恢复录制"。原因交给它，资源留给 stop() 收。
+    if (hasError()) {
+        return firstError();
     }
     return WpsRecStatus{};
 }
@@ -438,14 +727,11 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
 
     notifyState(port::WpsRecSessionState::Finalizing);
 
-    // ① 停采集。这一句返回之后采集线程已经退出，不会再有帧进来——
+    // ① 停采集。两条采集线程都退出之后，不会再有帧进来——
     //    这正是"flush 之后不再喂帧"的第一道保险。
     m_acceptingFrames.store(false, std::memory_order_release);
-    if (m_source != nullptr) {
-        const WpsRecStatus stopped = m_source->stop();
-        if (!stopped.ok()) {
-            recordError(withContext(stopped, "while stopping the video source"));
-        }
+    if (const WpsRecStatus stopped = stopSources(); !stopped.ok()) {
+        recordError(stopped);
     }
 
     // 采集线程可能刚刚因为写盘失败退出：先看一眼，失败就不再 flush/finalize。
@@ -453,36 +739,45 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
         return finishWithError();
     }
 
-    // ② flush。放在 pipeline 锁内，保证此刻没有在途的 encode；
-    //    锁外再记录错误，避免在持锁时回调观察者。
+    // ② flush 并关闭两个编码器。两路各自持自己的流水线锁：这样即使某一路的采集线程
+    //    还没完全退出（替身源没有线程可 join），也不会与 flush 并发操作同一台编码器。
     WpsRecStatus flushed;
-    {
-        std::lock_guard lock(m_pipelineMutex);
-        if (m_encoder != nullptr && m_encoder->isOpen() && !m_encoder->isDrained()) {
+    const auto flushAndClose = [this, &flushed](media::WpsRecMediaKind kind,
+                                                port::IWpsRecEncoder* encoder) {
+        std::lock_guard lock(pipelineMutexFor(kind));
+        if (encoder == nullptr) {
+            return;
+        }
+        if (encoder->isOpen() && !encoder->isDrained()) {
             // 编码器还开着却没有出口，说明装配顺序被破坏了（正常路径里 packetSink 与
             // encoder 一起建）。宁可报错，也不要跳过 flush 把延迟帧静默丢掉。
             if (m_packetSink == nullptr) {
                 flushed = WpsRecStatus{WpsRecErrorCode::Internal,
                                        "encoder is open but the packet sink is missing"};
             } else {
-                flushed = m_encoder->flush(*m_packetSink);
+                const WpsRecStatus status = encoder->flush(*m_packetSink);
+                if (!status.ok() && flushed.ok()) {
+                    flushed = status;
+                }
             }
         }
-        if (m_encoder != nullptr) {
-            m_encoder->close();
-        }
-    }
+        encoder->close();
+    };
+    flushAndClose(media::WpsRecMediaKind::Video, m_encoder.get());
+    flushAndClose(media::WpsRecMediaKind::Audio, m_audioEncoder.get());
+
     if (!flushed.ok()) {
-        recordError(withContext(flushed, "while flushing the encoder"));
+        recordError(withContext(flushed, "while flushing the encoders"));
         return finishWithError();
     }
     if (hasError()) {
         return finishWithError();
     }
 
-    // ③ 写 trailer。成功之后文件就是成品，不再回头修改。
-    if (m_muxer != nullptr) {
-        const WpsRecStatus finalized = m_muxer->finalize();
+    // ③ 写 trailer。finalize 必须在写盘线程上跑——封装器只被那一条线程碰过。
+    //    成功之后文件就是成品，不再回头修改。
+    if (m_writer != nullptr) {
+        const WpsRecStatus finalized = m_writer->finalize();
         if (!finalized.ok()) {
             recordError(withContext(finalized, "while writing the container trailer"));
             return finishWithError();
@@ -491,10 +786,10 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
 
     const port::WpsRecSessionResult result = buildResult();
 
-    // 这里一个成员都不销毁。三个对象此刻都是惰性状态（源已停、编码器已 close、
-    // 封装器已 finalize），留着它们的唯一作用是让"录制结束后还能查产物/查统计"成立；
-    // 真正的释放交给析构。曾经在这里 reset 过，结果测试拿到的是野指针读出的随机值——
-    // 那不是测试的问题，是"对象在调用方还想看它的时候就消失"本身不合理。
+    // 这里一个成员都不销毁。几个对象此刻都是惰性状态（源已停、编码器已 close、
+    // 写盘线程已退出、封装器已 finalize），留着它们的唯一作用是让"录制结束后还能查
+    // 产物/查统计"成立；真正的释放交给析构。曾经在这里 reset 过，结果测试拿到的是
+    // 野指针读出的随机值——那不是测试的问题，是"对象在调用方还想看它的时候就消失"本身不合理。
 
     transition(port::WpsRecSessionState::Completed);
 
@@ -543,8 +838,7 @@ port::WpsRecSessionStats WpsRecRecordingSession::stats() const noexcept
     //   fps 的分子只数视频包，分母就必须是**视频自己的**时间，并且要把最后一帧自己占的
     //       那一格算进去——3 帧 @30fps 除以 67 ms 会得到 45 fps，实际是 30。
     //   bitrateKbps 的分子是整份文件的字节数（含音频），分母就该是整份素材的时长。
-    const double videoSeconds =
-        static_cast<double>(videoNs + interval) / 1'000'000'000.0;
+    const double videoSeconds = static_cast<double>(videoNs + interval) / 1'000'000'000.0;
     if (videoSeconds > 0.0) {
         stats.fps = static_cast<double>(packets) / videoSeconds;
     }
@@ -563,8 +857,6 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
     // 第二个判据在当前收尾顺序下是冗余的（flush 紧接着 close，两者同一把锁，中间没有
     // 可观测窗口），但它不是废代码：判据来自接口，而不是"我记得刚才 close 过了"。
     // 一旦 S6 把 flush 与 close 拆开（分段收尾要留着编码器读参数集），它就成了唯一防线。
-    // 变异验证的结果也说明这点：删掉 isDrained() 判据，全部用例仍绿——所以别把它当测试
-    // 覆盖过的分支，它防的是将来的改动。
     if (!m_acceptingFrames.load(std::memory_order_acquire)) {
         m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
         return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
@@ -573,7 +865,7 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
 
     WpsRecStatus status;
     {
-        std::lock_guard lock(m_pipelineMutex);
+        std::lock_guard lock(pipelineMutexFor(media::WpsRecMediaKind::Video));
         if (m_encoder == nullptr || !m_encoder->isOpen() || m_encoder->isDrained()) {
             m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
@@ -587,8 +879,8 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
         // 接续基准记的是"编码器已经拿到的最后一帧"，所以用 rebase 之后的 pts。
         // 用输出包的 pts 只有当编码器逐帧出包时才等价（h264_mf 基线档成立）；
         // 换成带重排或 lookahead 的编码器，包会晚于帧，基准就跟不上了。
-        m_lastInputPtsNs.store(adjusted.pts().count(), std::memory_order_relaxed);
-        m_inputFrameCount.fetch_add(1, std::memory_order_relaxed);
+        noteInputFrame(media::WpsRecMediaKind::Video, adjusted.pts().count(),
+                       adjusted.duration().count());
         status = m_encoder->encode(adjusted, *m_packetSink);
     }
 
@@ -598,12 +890,68 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
     return status;
 }
 
+WpsRecStatus WpsRecRecordingSession::acceptAudioFrame(const media::WpsRecAudioFrame& frame)
+{
+    if (!m_acceptingFrames.load(std::memory_order_acquire)) {
+        m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                            "session is not accepting frames"};
+    }
+
+    // 先编码、后放预热信号：等待方醒来时这一块已经处理完，而 write() 是同步交接
+    // （写完才返回），所以 start() 返回就代表"这一段产生的输出已经写完"——"start 之后
+    // 立刻读包表"不需要再靠调用方的约定去守。注意不是"一定有包"：AAC 要攒满 1024 采样
+    // 才出帧，设备一块通常 480，常见情况下首块 encode 只填 FIFO（docs/06 §7.3）。
+    // 早退分支同样放信号，否则 start() 要白等满 300 ms 才知道没有结果。
+    const WpsRecStatus status = [this, &frame]() -> WpsRecStatus {
+        std::lock_guard lock(pipelineMutexFor(media::WpsRecMediaKind::Audio));
+        if (m_audioEncoder == nullptr || !m_audioEncoder->isOpen() || m_audioEncoder->isDrained()) {
+            m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                                "audio encoder session already closed"};
+        }
+        if (m_packetSink == nullptr) {
+            return WpsRecStatus{WpsRecErrorCode::Internal, "packet sink is not ready"};
+        }
+
+        const media::WpsRecAudioFrame adjusted = rebaseIfNeeded(frame);
+        // 音频帧通常不带 duration（采集端没有硬件时间戳），用采样数换算这一段占了多久。
+        // 不补的话，暂停时算 anchor 用到的那"一格"就是 0，恢复点比实际短一块——
+        // 纯音频会话里 anchor 直接等于最后一块的起点，恢复后音画（这里只有音频自己）
+        // 会往回缩几十毫秒。
+        const std::int64_t blockNs = adjusted.duration().count() > 0
+            ? adjusted.duration().count()
+            : adjusted.durationFromSamples().count();
+        noteInputFrame(media::WpsRecMediaKind::Audio, adjusted.pts().count(), blockNs);
+        return m_audioEncoder->encode(adjusted, *m_packetSink);
+    }();
+
+    {
+        std::lock_guard lock(m_preheatMutex);
+        m_audioFirstFrameArrived = true;
+    }
+    m_preheatCv.notify_all();
+
+    if (!status.ok()) {
+        recordError(status);
+    }
+    return status;
+}
+
+std::mutex& WpsRecRecordingSession::pipelineMutexFor(media::WpsRecMediaKind kind) noexcept
+{
+    const auto index = static_cast<std::size_t>(kind);
+    // 枚举越界（负值转 size_t 会变成天文数字）时退回视频那把：这里不该抛异常，
+    // 也无法凭空造一把锁出来，而调用方一定已经判过模态。
+    return m_pipelineMutexes[index < m_pipelineMutexes.size() ? index : 0U];
+}
+
 WpsRecStatus WpsRecRecordingSession::routePacket(const media::WpsRecEncodedPacket& packet)
 {
-    // 本函数只在 encode()/flush() 内部被调用，那两条路径已经持有 m_pipelineMutex，
-    // 所以这里不能再加锁（同一线程重复加非递归锁会自锁）。
-    if (m_muxer == nullptr) {
-        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "muxer is not open"};
+    // 本函数只在 encode()/flush() 内部被调用，那两条路径已经持有**这一路**的流水线锁；
+    // 封装器那一侧由 m_writer 独占，所以这里不需要再加锁。
+    if (m_writer == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "packet writer is not running"};
     }
 
     // 编码器填的是它**自己的局部编号**，与封装器分配的全局索引无关：单轨时两者恰好
@@ -626,13 +974,15 @@ WpsRecStatus WpsRecRecordingSession::routePacket(const media::WpsRecEncodedPacke
     }
     const media::WpsRecEncodedPacket& outgoing = rewritten ? *rewritten : packet;
 
-    const WpsRecStatus status = m_muxer->writePacket(outgoing);
+    // 写盘是同步交接：返回 Ok 就代表这个包已经交给封装器了，所以下面几行计数
+    // 与"真的写进去了"是同一时刻成立的。
+    const WpsRecStatus status = m_writer->write(outgoing);
     if (!status.ok()) {
         return status; // 由 encode()/flush() 的调用方记录，避免在锁内回调观察者
     }
 
     // 只数视频包：frameCount（"视频帧数"）和 fps（"实际采集帧率"）都按视频定义，
-    // 音频包若也加进来，S5 之后两个值会同时偏大——这是接口承诺与实现打架，不是显示问题。
+    // 音频包若也加进来，两个值会同时偏大（48 kHz / 1024 采样 ≈ 47 包/秒）。
     if (outgoing.kind() == media::WpsRecMediaKind::Video) {
         m_videoPacketCount.fetch_add(1, std::memory_order_relaxed);
     }
@@ -651,18 +1001,6 @@ int WpsRecRecordingSession::streamIndexFor(media::WpsRecMediaKind kind) const no
     return m_streamSlots[slot].index;
 }
 
-#ifdef WPSREC_TEST_HOOKS
-void WpsRecRecordingSession::registerStreamForTest(media::WpsRecMediaKind kind, int index)
-{
-    // 加锁而不是直接赋：真采集线程可能正在 routePacket 里查这张表。
-    std::lock_guard lock(m_pipelineMutex);
-    const auto slot = static_cast<std::size_t>(kind);
-    if (slot < m_streamSlots.size()) {
-        m_streamSlots[slot].index = index;
-    }
-}
-#endif
-
 void WpsRecRecordingSession::noteStreamExtent(const media::WpsRecEncodedPacket& packet) noexcept
 {
     const std::size_t index = static_cast<std::size_t>(packet.kind());
@@ -673,44 +1011,37 @@ void WpsRecRecordingSession::noteStreamExtent(const media::WpsRecEncodedPacket& 
 
     auto& extent = m_streamExtents[index];
     const std::int64_t pts = packet.pts().count();
+    // 这条流有没有记过包。首包必须记时长，即使它的 pts 恰好是 0（等于 lastPtsNs 的初值）：
+    // 只看"pts 是否严格变大"会把首包当成"没超过旧值"而漏掉它的时长。
+    const bool firstPacket = !extent.seen.load(std::memory_order_relaxed);
 
-    // 取最大值而不是覆盖。这条路径由 m_pipelineMutex 串成单写者，load+store 本可以；
-    // 但 stats() 在别的线程随时读，S5 若把写盘挪进独立线程，load+store 会丢更新，
-    // 而丢的正好是"最新进度"——所以用 CAS 把它写成与线程数无关的形式。
+    // 取最大值而不是覆盖。这条路径由 m_pipelineMutexes[kind] 与写盘线程串成单写者，
+    // load+store 本可以；但 stats() 在别的线程随时读，用 CAS 把它写成与线程数无关的形式。
     std::int64_t seen = extent.lastPtsNs.load(std::memory_order_relaxed);
     while (pts > seen &&
            !extent.lastPtsNs.compare_exchange_weak(seen, pts, std::memory_order_relaxed)) {
     }
 
     // 时长只跟着"最大 pts 那个包"走：它是这条流的尾巴，别处的时长没有意义。
-    // 循环结束时 seen 是最终值——CAS 成功即刚写进去的 pts，失败则是别人写的更大值。
-    if (pts >= seen) {
+    // 判据看 CAS 之后的 seen，三种情形：
+    //   * 成功：seen 仍是**比较前**的旧值，必然小于 pts → pts > seen 成立，这个包就是尾包；
+    //   * 失败于更大值：seen 被换成更大的 pts → pts > seen 不成立，时长不该覆盖；
+    //   * 循环没进（pts 不大于 seen）：只有 pts == seen 会走到这里，即**同 pts 的另一个包**。
+    //     用 pts >= seen 会让它盖掉先到那个包的时长；同 pts 时"哪个才是尾包"本来就没定义，
+    //     按写入顺序改写只会让尾包时长随到达顺序漂移。所以只认严格更大，或这条流的首个包
+    //     （首包 pts 可能正好是 0，等于 lastPtsNs 的初值，严格更大判不出来）。
+    if (firstPacket || pts > seen) {
         extent.lastDurationNs.store(packet.duration().count(), std::memory_order_relaxed);
     }
-    extent.seen.store(true, std::memory_order_relaxed);
+    // 放最后、且用 release：别的线程（stats()/buildResult()）先 acquire 这个标志，
+    // 再读 lastPtsNs / lastDurationNs，才不会看到"seen 已为 true 而两个值还是初值"。
+    extent.seen.store(true, std::memory_order_release);
 }
 
 media::WpsRecVideoFrame WpsRecRecordingSession::rebaseIfNeeded(const media::WpsRecVideoFrame& frame)
 {
-    if (m_needsRebase.exchange(false, std::memory_order_acq_rel)) {
-        // 暂停期间采集源重新对齐了零点，恢复后的第一帧 pts 会回到 0 附近。
-        // 目标位置是"上一个**输入帧**之后一格"，用这一帧的真实 pts 反算偏移，
-        // 避免多算一段空档。
-        //
-        // 基准必须是输入帧而不是输出包：编码器若有延迟（B 帧、lookahead、硬件 MFT），
-        // 最后一帧交给编码器了但包还没出来，按包的 pts 接会落到那帧之前，
-        // 编码器就收到非单调输入——表现是恢复后画面卡一下或时间戳告警。
-        // 但**一帧都没进过编码器**时（暂停后立刻恢复），时间轴还是空白的：
-        // 首帧该落在 0，而不是"上一帧(0) + 一格"——那样整段录制会平白多出 33 ms。
-        const std::int64_t lastInputPts = m_lastInputPtsNs.load(std::memory_order_relaxed);
-        const media::WpsRecMediaTime target =
-            m_inputFrameCount.load(std::memory_order_relaxed) == 0
-                ? media::WpsRecMediaTime{0}
-                : media::WpsRecMediaTime{lastInputPts} + media::WpsRecMediaTime{m_intervalNs.load()};
-        m_ptsOffsetNs.store((target - frame.pts()).count(), std::memory_order_release);
-    }
-
-    const std::int64_t offset = m_ptsOffsetNs.load(std::memory_order_acquire);
+    const std::int64_t offset =
+        resolveOffsetNs(media::WpsRecMediaKind::Video, frame.pts().count());
     if (offset == 0) {
         return frame;
     }
@@ -728,6 +1059,67 @@ media::WpsRecVideoFrame WpsRecRecordingSession::rebaseIfNeeded(const media::WpsR
                                    planes,
                                    count,
                                    frame.duration());
+}
+
+media::WpsRecAudioFrame WpsRecRecordingSession::rebaseIfNeeded(const media::WpsRecAudioFrame& frame)
+{
+    const std::int64_t offset =
+        resolveOffsetNs(media::WpsRecMediaKind::Audio, frame.pts().count());
+    if (offset == 0) {
+        return frame;
+    }
+    return media::WpsRecAudioFrame(frame.format(),
+                                   frame.pts() + media::WpsRecMediaTime{offset},
+                                   frame.buffer(),
+                                   frame.frameCount(),
+                                   frame.duration());
+}
+
+std::int64_t WpsRecRecordingSession::resolveOffsetNs(media::WpsRecMediaKind kind, std::int64_t pts)
+{
+    auto& rebase = m_rebase[static_cast<std::size_t>(kind)];
+    if (rebase.needsRebase.exchange(false, std::memory_order_acq_rel)) {
+        // 暂停期间采集源重新对齐了零点，恢复后的第一帧 pts 会回到 0 附近。
+        // 目标位置是两路共用的 anchor（暂停时算出的时间轴终点），用这一帧的真实 pts
+        // 反算偏移：把真实 pts 写死成 0 会把源的启动延迟变成一段空洞。
+        const std::int64_t anchor = m_hasResumeAnchor.load(std::memory_order_acquire)
+            ? m_resumeAnchorNs.load(std::memory_order_relaxed)
+            : 0;
+        rebase.offsetNs.store(anchor - pts, std::memory_order_release);
+    }
+    return rebase.offsetNs.load(std::memory_order_acquire);
+}
+
+void WpsRecRecordingSession::noteInputFrame(media::WpsRecMediaKind kind,
+                                            std::int64_t pts,
+                                            std::int64_t duration) noexcept
+{
+    auto& rebase = m_rebase[static_cast<std::size_t>(kind)];
+    rebase.lastInputPtsNs.store(pts, std::memory_order_relaxed);
+    rebase.lastInputDurationNs.store(duration, std::memory_order_relaxed);
+    rebase.inputCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::int64_t WpsRecRecordingSession::fallbackDurationNs(media::WpsRecMediaKind kind) const noexcept
+{
+    const auto& rebase = m_rebase[static_cast<std::size_t>(kind)];
+    const std::int64_t duration = rebase.lastInputDurationNs.load(std::memory_order_relaxed);
+    if (duration > 0) {
+        return duration;
+    }
+    // 帧本身没带时长时按这一路的一格补：视频用帧间隔。
+    // 音频这里返回 0 不是遗漏——acceptAudioFrame 已经用 durationFromSamples() 把每块的
+    // 时长算给了 noteInputFrame；走到这里说明"一块都还没交过"，而 anchor 那边由
+    // inputCount == 0 直接跳过，不需要凭空造一格出来。
+    if (kind == media::WpsRecMediaKind::Video) {
+        return m_intervalNs.load(std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+bool WpsRecRecordingSession::isKindEnabled(media::WpsRecMediaKind kind) const noexcept
+{
+    return kind == media::WpsRecMediaKind::Video ? videoEnabled() : audioEnabled();
 }
 
 void WpsRecRecordingSession::recordError(const WpsRecStatus& status)
@@ -827,16 +1219,20 @@ port::WpsRecSessionResult WpsRecRecordingSession::buildResult() const
 
 std::int64_t WpsRecRecordingSession::timelineEndNs() const noexcept
 {
-    const auto interval = m_intervalNs.load(std::memory_order_relaxed);
     std::int64_t endNs = 0;
-    for (const auto& extent : m_streamExtents) {
-        if (!extent.seen.load(std::memory_order_relaxed)) {
+    for (std::size_t index = 0; index < m_streamExtents.size(); ++index) {
+        const auto& extent = m_streamExtents[index];
+        // acquire 与 noteStreamExtent 里 seen 的 release 配对：读到 true 就意味着
+        // lastPtsNs / lastDurationNs 已经是至少一个包写完之后的值，不会是初值。
+        if (!extent.seen.load(std::memory_order_acquire)) {
             continue; // 这条流没有包：不能拿"区间补足"给它凭空造出时长。
         }
         const auto lastPts = extent.lastPtsNs.load(std::memory_order_relaxed);
         const auto lastDuration = extent.lastDurationNs.load(std::memory_order_relaxed);
-        // 尾包没有时长时（部分编码器不填）用帧间隔补：否则产物时长会比画面短一格。
-        const auto tail = lastDuration > 0 ? lastDuration : interval;
+        // 尾包没有时长时（部分编码器不填）用这一路的一格补：否则产物时长会比画面短一格。
+        const auto tail = lastDuration > 0
+            ? lastDuration
+            : fallbackDurationNs(static_cast<media::WpsRecMediaKind>(index));
         endNs = std::max(endNs, lastPts + tail);
     }
     return endNs;
@@ -856,19 +1252,27 @@ void WpsRecRecordingSession::teardown() noexcept
 {
     m_acceptingFrames.store(false, std::memory_order_release);
 
-    if (m_source != nullptr && m_source->running()) {
-        (void)m_source->stop();
-    }
-    {
-        std::lock_guard lock(m_pipelineMutex);
-        if (m_encoder != nullptr && m_encoder->isOpen()) {
-            m_encoder->close();
+    (void)stopSources();
+
+    // 两个编码器各自在自己的锁里关闭：与 stop() 里的 flush 同一条规矩。
+    for (const auto kind : {media::WpsRecMediaKind::Video, media::WpsRecMediaKind::Audio}) {
+        std::lock_guard lock(pipelineMutexFor(kind));
+        port::IWpsRecEncoder* encoder = kind == media::WpsRecMediaKind::Video
+            ? static_cast<port::IWpsRecEncoder*>(m_encoder.get())
+            : static_cast<port::IWpsRecEncoder*>(m_audioEncoder.get());
+        if (encoder != nullptr && encoder->isOpen()) {
+            encoder->close();
         }
     }
 
     // 同上：sink 对象留到析构，避免"已停的源"与"已销毁的 sink"之间出现窗口期。
-    if (m_muxer != nullptr) {
+    if (m_writer != nullptr && m_writer->running()) {
         // 半成品（没写 moov 的 mp4）既不能播也不能续写，留着只会让人误以为录成功了。
+        m_writer->abort();
+    } else if (m_muxer != nullptr) {
+        // 写盘线程已经退出的两条路：start 阶段就失败（线程还没起），或 finalize 失败。
+        // 前者没有人写过头，后者线程已退出——此刻没有别的线程碰封装器，主调线程直接
+        // 放弃是对的，否则 finalize 失败留下的半成品会一直躺在磁盘上。
         m_muxer->abort();
     }
 

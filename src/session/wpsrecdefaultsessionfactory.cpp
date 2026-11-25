@@ -24,17 +24,9 @@ WpsRecResult<std::unique_ptr<port::IWpsRecRecordingSession>> WpsRecDefaultSessio
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument, std::move(reason)};
     }
 
-    // S4 只做视频。与其产出一个"能播但没有声音"的文件让用户以为录上了，
-    // 不如在创建会话时就说清楚：音频属于 S5。
-    if (config.audio.enabled) {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "audio track is not implemented yet (S5); set audio.enabled=false"};
-    }
-    if (!config.video.enabled) {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "video track must be enabled: audio-only recording is not implemented"};
-    }
-
+    // 装配顺序、设备与编码器的可用性都不在这里判：create() 不碰任何设备，
+    // 那些错误必须由 start() 交回调用方（见 IWpsRecSessionFactory::create 的约定）。
+    // 这里只拦结构性错误，validate() 已经做完这一层。
     auto session = std::make_unique<WpsRecRecordingSession>(m_sources, m_encoders, m_muxers, config);
     return std::unique_ptr<port::IWpsRecRecordingSession>{std::move(session)};
 }

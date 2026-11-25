@@ -6,9 +6,13 @@
  * @note 它也演示了封装器对模态无感：视频包、音频包走同一条 writePacket。
  */
 
+#include "fake/fakeeventlog.h"
 #include "wpsrec/port/iwpsrecmuxer.h"
 
-#include <string>
+#include <atomic>
+#include <set>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace wpsrec::test {
@@ -30,7 +34,7 @@ public:
         }
         m_config = config;
         m_opened = true;
-        record("open");
+        record("mux:open");
         return WpsRecStatus{};
     }
 
@@ -51,7 +55,7 @@ public:
             return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid codec parameters"};
         }
         m_streams.push_back(parameters);
-        record("addStream");
+        record("mux:addStream");
         return static_cast<int>(m_streams.size()) - 1;
     }
 
@@ -68,7 +72,7 @@ public:
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "header already written"};
         }
         m_headerWritten = true;
-        record("writeHeader");
+        record("mux:writeHeader");
         return WpsRecStatus{};
     }
 
@@ -94,7 +98,10 @@ public:
             return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "stream index out of range"};
         }
         m_packets.push_back(packet);
-        record("writePacket");
+        if (m_threads != nullptr) {
+            m_threads->insert(std::this_thread::get_id());
+        }
+        record("mux:writePacket");
         return WpsRecStatus{};
     }
 
@@ -114,7 +121,7 @@ public:
             return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated trailer failure"};
         }
         m_finalized = true;
-        record("finalize");
+        record("mux:finalize");
         return WpsRecStatus{};
     }
 
@@ -126,7 +133,7 @@ public:
      */
     void abort() noexcept override
     {
-        record("abort");
+        record("mux:abort");
         m_aborted = true;
     }
 
@@ -179,52 +186,45 @@ public:
     [[nodiscard]] bool aborted() const noexcept { return m_aborted; }
 
     /**
-     * @brief 测试专用：在文件头已写之后补一条流，返回它的索引。
-     * @param[in] parameters 流的参数集。
-     * @return 新流的索引（等于 streams().size() - 1）。
-     * @note 存在的理由：会话目前只给视频调 addStream（音频要到 S5 才接），而
-     *       "音频包必须写到自己那条轨"这条用例需要第二条在册的流。它绕过
-     *       "流必须在 writeHeader() 之前加"的时序检查，但**不**绕过 writePacket 的
-     *       越界校验——用例要验的正是后者。S5 接上音频后这方法应删掉。
+     * @brief 让本对象把写包的线程记进一份外部集合。
+     * @param[in] threads 目标集合，可为空；生命周期由调用方保证。
+     * @note 会话必须有"封装器只被一条线程碰"的性质，而这条性质在包内容上看不出来——
+     *       只有当写盘线程存在时它才成立。用外部集合而不是内部成员，是为了不改动
+     *       那些只关心包内容的用例。
      */
-    int appendStreamForTest(const media::WpsRecCodecParameters& parameters)
-    {
-        m_streams.push_back(parameters);
-        return static_cast<int>(m_streams.size()) - 1;
-    }
+    void setThreadLog(std::set<std::thread::id>* threads) noexcept { m_threads = threads; }
 
     /**
      * @brief 让本对象把生命周期事件写进一份外部日志。
      * @param[in] log 事件日志，可为空表示不记录；生命周期由调用方保证。
      * @note 与编码器替身共用同一份日志，才能断言"flush 在 finalize 之前"这种跨对象的顺序。
+     *       事件名带 `mux:` 前缀：封装器的 open 与编码器的 open 同名，混在一起就分不清了。
+     *       这份日志还会被写盘线程写（writePacket / finalize 都由它执行），必须线程安全。
      */
-    void setEventLog(std::vector<std::string>* log) noexcept { m_log = log; }
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
 
 private:
     /**
      * @brief 记录一条生命周期事件。
-     * @param[in] event 事件名。
+     * @param[in] event 事件名，带 `mux:` 前缀。
      */
     void record(const char* event) const noexcept
     {
-        if (m_log == nullptr) {
-            return;
-        }
-        try {
-            m_log->emplace_back(event);
-        } catch (...) {
-            // 替身只服务于测试，记录失败不该把被测对象拖进异常路径。
+        if (m_log != nullptr) {
+            m_log->record(event);
         }
     }
 
-    std::vector<std::string>* m_log{nullptr}; /**< 事件日志，可为空。 */
+    WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
+    std::set<std::thread::id>* m_threads{nullptr}; /**< 写包线程集合，可为空。 */
     bool m_opened{false};
     bool m_headerWritten{false};
     bool m_finalized{false};
     bool m_aborted{false};
-    bool m_failOnWrite{false};
-    bool m_failOnFinalize{false};
-    port::WpsRecMuxerConfig m_config{};
+    // 两个开关是原子量：会话的包现在由写盘线程交给封装器，而测试在另一条线程上翻开关。
+    std::atomic<bool> m_failOnWrite{false};
+    std::atomic<bool> m_failOnFinalize{false};
+    port::WpsRecMuxerConfig m_config{}; /**< open() 收到的参数，测试用来查产物路径。 */
     std::vector<media::WpsRecCodecParameters> m_streams;
     std::vector<media::WpsRecEncodedPacket> m_packets;
 };

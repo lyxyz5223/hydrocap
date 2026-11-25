@@ -8,9 +8,6 @@
 #include "fake/fakesession.h"
 
 #include "session/wpsrecdefaultsessionfactory.h"
-// 只有"登记一条测试用的音频流"会用到具体类（WPSREC_TEST_HOOKS 下的注入点）。
-// 其余断言一律走接口：宿主拿到的就是 unique_ptr<IWpsRecRecordingSession>。
-#include "session/wpsrecrecordingsession.h"
 #include "wpsrec/media/wpsrecaudioformat.h"
 #include "wpsrec/media/wpsreccodecparameters.h"
 #include "wpsrec/media/wpsrecframebuffer.h"
@@ -33,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace wpsrec {
@@ -280,6 +278,7 @@ public:
 
         encoders.setEventLog(&events);
         muxers.setEventLog(&events);
+        muxers.setThreadLog(&writeThreads);
     }
 
     /**
@@ -309,49 +308,51 @@ public:
     }
 
     /**
-     * @brief 测试专用：往封装器里补一条音频流，并让会话认这条轨。
-     * @return 音频流的索引；拿不到具体类（钩子没编进来）时返回 -1。
-     * @note 会话目前只给视频 addStream（音频要到 S5 才接），而"音频包必须写到自己那条
-     *       轨、不能被改写成视频轨"这条用例需要第二条在册的流。dynamic_cast 只服务于
-     *       这个注入点——其余断言一律走接口，宿主拿到的也只有接口。
+     * @brief 打开音频轨（默认 48 kHz / 立体声 / s16），必须在 create() 之前调用。
+     * @param[in] enabled true 表示这次录制带声音。
      */
-    int registerAudioStreamForTest()
+    void enableAudio(bool enabled = true)
     {
-        auto* muxer = muxers.lastMuxer();
-        auto* concrete = dynamic_cast<session::WpsRecRecordingSession*>(session.get());
-        if (muxer == nullptr || concrete == nullptr) {
-            return -1;
+        config.audio.enabled = enabled;
+        config.audio.format = media::WpsRecAudioFormat{48000, 2, media::WpsRecSampleFormat::S16,
+                                                       media::WpsRecChannelLayout::Stereo};
+    }
+
+    /**
+     * @brief 让假音频源推一块音频。
+     * @param[in] frames 每声道采样数，默认 480（48 kHz 下的 10 ms）。
+     * @param[in] pts    这一块的起始时间戳。
+     * @return 采集源（即会话入口）返回的状态。
+     */
+    WpsRecStatus emitAudio(std::int64_t frames, WpsRecMediaTime pts)
+    {
+        auto* source = sources.lastAudioSource();
+        if (source == nullptr) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "no audio source"};
         }
-
-        media::WpsRecCodecParameters audio;
-        audio.kind = media::WpsRecMediaKind::Audio;
-        audio.codecId = "aac";
-        audio.audioFormat = media::WpsRecAudioFormat{}; // 48 kHz / 立体声 / s16，默认就自洽
-
-        const int index = muxer->appendStreamForTest(audio);
-        concrete->registerStreamForTest(media::WpsRecMediaKind::Audio, index);
-        return index;
+        return source->emitFrames(frames, pts);
     }
 
     /**
      * @brief 取事件日志里某个事件首次出现的位置。
-     * @param[in] name 事件名。
+     * @param[in] name 事件名（带 kind 前缀，精确匹配）。
      * @return 下标；没出现时返回 events.size()。
+     * @note 查询走日志自己的加锁接口：会话有三条线程会往里写事件，
+     *       测试线程直接遍历内部的 vector 同样是数据竞争。
      */
     [[nodiscard]] std::size_t indexOf(const std::string& name) const
     {
-        const auto it = std::find(events.begin(), events.end(), name);
-        return it == events.end() ? events.size() : static_cast<std::size_t>(it - events.begin());
+        return events.indexOf(name);
     }
 
     /**
      * @brief 统计某个事件出现的次数。
-     * @param[in] name 事件名。
+     * @param[in] name 事件名（带 kind 前缀，精确匹配）。
      * @return 次数。
      */
     [[nodiscard]] std::size_t countOf(const std::string& name) const
     {
-        return static_cast<std::size_t>(std::count(events.begin(), events.end(), name));
+        return events.countOf(name);
     }
 
     /**
@@ -370,10 +371,259 @@ public:
     test::WpsRecFakeMuxerFactory muxers;     /**< 封装器工厂替身。 */
     session::WpsRecDefaultSessionFactory factory; /**< 被测会话的工厂。 */
     config::WpsRecRecordingConfig config;    /**< 录制配置。 */
-    std::vector<std::string> events;         /**< 编码器与封装器共用的事件日志。 */
+    test::WpsRecEventLog events;             /**< 编码器与封装器共用的事件日志（线程安全）。 */
+    std::set<std::thread::id> writeThreads;  /**< 真正调用过 writePacket 的线程。 */
     RecordingObserver observer;              /**< 观察者。 */
     std::unique_ptr<port::IWpsRecRecordingSession> session; /**< 被测会话。 */
 };
+
+/**
+ * @brief stop() 报错的视频源：专门造"暂停时停采集失败"这条路径。
+ * @note 真源把采集线程里的失败藏在 lastError() 里、stop() 恒返回 Ok（见 capture 层头文件），
+ *       而 port 接口允许 stop() 失败。这个替身只实现接口允许、现有替身没覆盖的那一半：
+ *       用来钉住"stopSources 的失败必须以带上下文的同一个状态交回调用方"。
+ */
+class StopFailingVideoSource final : public port::IWpsRecVideoSource {
+public:
+    /**
+     * @brief 用指定格式构造。
+     * @param[in] format 报给会话的帧格式。
+     */
+    explicit StopFailingVideoSource(media::WpsRecVideoFormat format)
+        : m_format(format)
+    {
+    }
+
+    /**
+     * @brief 取后端标识。
+     * @return 固定返回 "fake.stop-failing"。
+     */
+    [[nodiscard]] std::string_view sourceId() const noexcept override { return "fake.stop-failing"; }
+
+    /**
+     * @brief 判断是否已 start。
+     * @return true 表示持有 sink。
+     */
+    [[nodiscard]] bool running() const noexcept override
+    {
+        return m_sink.load(std::memory_order_acquire) != nullptr;
+    }
+
+    /**
+     * @brief 绑定下游 sink。
+     * @param[in] sink 下游出口。
+     * @return 首次调用返回 ok；重复调用返回 failedPrecondition。
+     */
+    WpsRecStatus start(port::IWpsRecVideoFrameSink& sink) override
+    {
+        port::IWpsRecVideoFrameSink* expected = nullptr;
+        if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+        }
+        return WpsRecStatus{};
+    }
+
+    /**
+     * @brief 解绑 sink 并报"设备没了"。
+     * @return 恒为 DeviceUnavailable。
+     */
+    WpsRecStatus stop() override
+    {
+        m_sink.store(nullptr, std::memory_order_release);
+        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "capture device disappeared"};
+    }
+
+    /**
+     * @brief 取当前格式。
+     * @return 构造时传入的格式。
+     */
+    [[nodiscard]] media::WpsRecVideoFormat format() const override { return m_format; }
+
+    /**
+     * @brief 取能力声明。
+     * @return 支持区域抓取的最小能力集。
+     */
+    [[nodiscard]] port::WpsRecVideoSourceCaps capabilities() const noexcept override
+    {
+        port::WpsRecVideoSourceCaps caps;
+        caps.supportsRegion = true;
+        return caps;
+    }
+
+private:
+    media::WpsRecVideoFormat m_format;                        /**< 报给会话的格式。 */
+    std::atomic<port::IWpsRecVideoFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
+};
+
+/**
+ * @brief 只造"stop() 会失败"的视频源的采集源工厂。
+ */
+class StopFailingSourceFactory final : public port::IWpsRecSourceFactory {
+public:
+    /**
+     * @brief 造一个 stop() 恒失败的视频源。
+     * @param[in] trackConfig 视频轨道配置，format 原样用作源格式。
+     * @return 成功时携带源对象。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
+        const config::WpsRecVideoTrackConfig& trackConfig) override
+    {
+        return std::unique_ptr<port::IWpsRecVideoSource>{
+            std::make_unique<StopFailingVideoSource>(trackConfig.format)};
+    }
+
+    /**
+     * @brief 本工厂不提供音频源。
+     * @return NotSupported。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
+        const config::WpsRecAudioTrackConfig& /*trackConfig*/) override
+    {
+        return WpsRecStatus{WpsRecErrorCode::NotSupported, "this fake only provides video"};
+    }
+};
+
+/**
+ * @brief 首块会被编码器拒绝、但 start() 照样返回 Ok 的音频源。
+ * @note 真源就是这个形状：start() 只负责打开设备，采集线程里的失败记在自己的
+ *       lastError() 上、不回传给 start()（见 capture 层头文件的 stop()/lastError() 说明）。
+ *       用它把"会话在 start() 内部就已经失败"变成确定的时序。
+ */
+class FirstBlockRejectedAudioSource final : public port::IWpsRecAudioSource {
+public:
+    /**
+     * @brief 用指定格式构造。
+     * @param[in] format 报给会话的格式（编码器按它 open）。
+     */
+    explicit FirstBlockRejectedAudioSource(media::WpsRecAudioFormat format)
+        : m_format(format)
+    {
+    }
+
+    /**
+     * @brief 取后端标识。
+     * @return 固定返回 "fake.first-rejected"。
+     */
+    [[nodiscard]] std::string_view sourceId() const noexcept override
+    {
+        return "fake.first-rejected";
+    }
+
+    /**
+     * @brief 判断是否已 start。
+     * @return true 表示持有 sink。
+     */
+    [[nodiscard]] bool running() const noexcept override
+    {
+        return m_sink.load(std::memory_order_acquire) != nullptr;
+    }
+
+    /**
+     * @brief 绑定 sink，并立刻交出一块"格式与 open() 时不同"的音频。
+     * @param[in] sink 下游出口。
+     * @return 恒为 ok：这一块被下游拒绝的事按接口约定由源自己承担（真源记在 lastError() 上）。
+     */
+    WpsRecStatus start(port::IWpsRecAudioFrameSink& sink) override
+    {
+        port::IWpsRecAudioFrameSink* expected = nullptr;
+        if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+        }
+
+        // 8 kHz / 单声道：与会话按 format() 打开的编码器不符，编码器必然拒绝这一块。
+        const media::WpsRecAudioFormat mismatched{8000, 1, media::WpsRecSampleFormat::S16,
+                                                  media::WpsRecChannelLayout::Mono};
+        constexpr std::int64_t frames = 80; // 8 kHz 下 10 ms
+        auto buffer = media::WpsRecFrameBuffer::allocate(
+            static_cast<std::size_t>(frames) * mismatched.bytesPerFrame());
+        const media::WpsRecAudioFrame frame(mismatched, media::WpsRecMediaTime{0}, buffer, frames);
+        (void)sink.onAudioFrame(frame);
+        return WpsRecStatus{};
+    }
+
+    /**
+     * @brief 解绑 sink，幂等。
+     * @return 恒为 ok。
+     */
+    WpsRecStatus stop() override
+    {
+        m_sink.store(nullptr, std::memory_order_release);
+        return WpsRecStatus{};
+    }
+
+    /**
+     * @brief 取当前格式。
+     * @return 构造时传入的格式。
+     */
+    [[nodiscard]] media::WpsRecAudioFormat format() const override { return m_format; }
+
+    /**
+     * @brief 取能力声明。
+     * @return 回环标志与格式里的采样率/通道数。
+     */
+    [[nodiscard]] port::WpsRecAudioSourceCaps capabilities() const noexcept override
+    {
+        port::WpsRecAudioSourceCaps caps;
+        caps.isLoopback = true;
+        caps.nativeSampleRate = m_format.sampleRate;
+        caps.nativeChannels = m_format.channels;
+        return caps;
+    }
+
+private:
+    media::WpsRecAudioFormat m_format;                     /**< 报给会话的格式。 */
+    std::atomic<port::IWpsRecAudioFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
+};
+
+/**
+ * @brief 只造"首块会被拒绝"的音频源的采集源工厂。
+ */
+class FirstBlockRejectedSourceFactory final : public port::IWpsRecSourceFactory {
+public:
+    /**
+     * @brief 本工厂不提供视频源。
+     * @return NotSupported。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
+        const config::WpsRecVideoTrackConfig& /*trackConfig*/) override
+    {
+        return WpsRecStatus{WpsRecErrorCode::NotSupported, "this fake only provides audio"};
+    }
+
+    /**
+     * @brief 造一个 start() 里就会交出一块坏音频的源。
+     * @param[in] trackConfig 音频轨道配置，format 原样用作源格式。
+     * @return 成功时携带源对象。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
+        const config::WpsRecAudioTrackConfig& trackConfig) override
+    {
+        return std::unique_ptr<port::IWpsRecAudioSource>{
+            std::make_unique<FirstBlockRejectedAudioSource>(trackConfig.format)};
+    }
+};
+
+TEST(RecordingSessionTest, FailureInTheCaptureThreadFailsTheRecording)
+{
+    // 真实采集源的失败长这样：设备中途失效时采集线程自己停下（不再有帧），stop() 按接口
+    // 约定仍返回 Ok，原因只留在 lastError() 上。会话若只看 stop() 的返回值，这段录制会
+    // 带着截断的轨道正常收尾，产物还被当成成功——这条用例钉的就是"必须去看 lastError()"。
+    Harness harness;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    harness.sources.lastVideoSource()->setLastError(
+        WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "device was unplugged"});
+
+    const auto stopped = harness.session->stop();
+
+    ASSERT_FALSE(stopped.ok()) << "采集线程的失败必须让 stop() 报错，否则截断的产物被当成成功";
+    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(harness.countOf("mux:abort"), 1U) << "失败收尾必须放弃半成品";
+    EXPECT_FALSE(harness.muxers.lastMuxer()->finalized()) << "半成品不该被写成完整文件";
+}
 
 TEST(RecordingSessionTest, StartsIdleAndRejectsStopBeforeStart)
 {
@@ -401,8 +651,8 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
     EXPECT_EQ(states[1], WpsRecSessionState::Recording);
 
     // 流水线按固定顺序装配：先开封装器，再开编码器，最后才启动采集。
-    EXPECT_LT(harness.indexOf("open"), harness.indexOf("addStream"));
-    EXPECT_LT(harness.indexOf("addStream"), harness.indexOf("writeHeader"));
+    EXPECT_LT(harness.indexOf("mux:open"), harness.indexOf("mux:addStream"));
+    EXPECT_LT(harness.indexOf("mux:addStream"), harness.indexOf("mux:writeHeader"));
     EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 1U);
 
     const auto second = harness.session->start();
@@ -422,10 +672,10 @@ TEST(RecordingSessionTest, StopFlushesBeforeFinalizeAndClosesEncoder)
     const auto stopped = harness.session->stop();
 
     // 先看顺序：顺序错了往往连 stop() 的返回值都会变，但只看到"stop 失败"是查不出原因的。
-    // 核心断言：encode×3 → flush → close → finalize，顺序不可换。
-    const std::size_t flush = harness.indexOf("flush");
-    const std::size_t finalize = harness.indexOf("finalize");
-    const std::size_t close = harness.indexOf("close");
+    // 核心断言：video:encode×3 → video:flush → video:close → mux:finalize，顺序不可换。
+    const std::size_t flush = harness.indexOf("video:flush");
+    const std::size_t finalize = harness.indexOf("mux:finalize");
+    const std::size_t close = harness.indexOf("video:close");
 
     ASSERT_NE(flush, harness.events.size()) << "停止时没有 flush，延迟帧会丢";
     ASSERT_NE(finalize, harness.events.size()) << "停止时没有 finalize，文件不可播";
@@ -433,16 +683,15 @@ TEST(RecordingSessionTest, StopFlushesBeforeFinalizeAndClosesEncoder)
     EXPECT_LT(close, finalize) << "finalize 必须是最后一步";
 
     // flush 之前不能再出现 encode：这里用"flush 之后没有 encode"来表达同一件事。
-    const auto afterFlush = std::find(harness.events.begin() + static_cast<std::ptrdiff_t>(flush) + 1,
-                                      harness.events.end(), std::string{"encode"});
-    EXPECT_EQ(afterFlush, harness.events.end()) << "flush 之后不得再向编码器喂帧";
+    EXPECT_FALSE(harness.events.occursAfter(flush, "video:encode"))
+        << "flush 之后不得再向编码器喂帧";
 
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
 
-    EXPECT_EQ(harness.countOf("encode"), 3U);
-    EXPECT_EQ(harness.countOf("flush"), 1U);
-    EXPECT_EQ(harness.countOf("abort"), 0U);
+    EXPECT_EQ(harness.countOf("video:encode"), 3U);
+    EXPECT_EQ(harness.countOf("video:flush"), 1U);
+    EXPECT_EQ(harness.countOf("mux:abort"), 0U);
 
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
     EXPECT_FALSE(harness.muxers.lastMuxer()->aborted());
@@ -519,12 +768,9 @@ TEST(RecordingSessionTest, ConcurrentFramesAreNeverEncodedAfterFlush)
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
 
-    const std::size_t flush = harness.indexOf("flush");
+    const std::size_t flush = harness.indexOf("video:flush");
     ASSERT_NE(flush, harness.events.size());
-    const auto afterFlush =
-        std::find(harness.events.begin() + static_cast<std::ptrdiff_t>(flush) + 1,
-                  harness.events.end(), std::string{"encode"});
-    EXPECT_EQ(afterFlush, harness.events.end())
+    EXPECT_FALSE(harness.events.occursAfter(flush, "video:encode"))
         << "并发收尾时 flush 之后仍有帧被编码：停止序列只在不并发时成立";
 }
 
@@ -561,7 +807,7 @@ TEST(RecordingSessionTest, PauseResumeKeepsTimelineMonotonic)
 
     ASSERT_TRUE(harness.session->pause().ok());
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Paused);
-    EXPECT_EQ(harness.countOf("flush"), 0U) << "暂停不能 flush：那会结束这次编码会话";
+    EXPECT_EQ(harness.countOf("video:flush"), 0U) << "暂停不能 flush：那会结束这次编码会话";
 
     ASSERT_TRUE(harness.session->resume().ok());
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Recording);
@@ -579,7 +825,93 @@ TEST(RecordingSessionTest, PauseResumeKeepsTimelineMonotonic)
         EXPECT_GT(packets[index].pts(), packets[index - 1].pts())
             << "第 " << index << " 个包的 pts 没有前进：暂停把时间轴拉回去了";
     }
-    EXPECT_EQ(harness.countOf("flush"), 1U) << "整个会话只应在收尾时 flush 一次";
+    EXPECT_EQ(harness.countOf("video:flush"), 1U) << "整个会话只应在收尾时 flush 一次";
+}
+
+TEST(RecordingSessionTest, StartFailsWhenTheFirstAudioBlockIsRejectedDuringPreheat)
+{
+    // 采集源在 start() 里就把首块交上来，这一块被编码器拒绝（格式不符）：recordError 已经
+    // 把会话切到 Failed，而 openPipeline() 自己每一步都是 Ok。此时若照旧
+    // transition(Recording)，失败就被"复活"成录制中——start() 报成功、观察者收到
+    // Failed → Recording，首个错误要等到 stop() 才露面。
+    FirstBlockRejectedSourceFactory sources;
+    test::WpsRecFakeEncoderFactory encoders;
+    test::WpsRecFakeMuxerFactory muxers;
+    session::WpsRecDefaultSessionFactory factory(sources, encoders, muxers);
+
+    config::WpsRecRecordingConfig config;
+    config.video.enabled = false;
+    config.audio.enabled = true;
+    config.audio.format = media::WpsRecAudioFormat{48000, 2, media::WpsRecSampleFormat::S16,
+                                                   media::WpsRecChannelLayout::Stereo};
+    config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-fake";
+    config.output.nameTemplate = "fake";
+    config.output.container = "mp4";
+    config.output.fastStart = true;
+
+    auto created = factory.create(config);
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    auto session = std::move(created).value();
+    RecordingObserver observer;
+    session->attach(&observer);
+
+    const WpsRecStatus started = session->start();
+    EXPECT_FALSE(started.ok()) << "首块被拒时会话已经是 Failed，start() 不该报成功";
+    EXPECT_EQ(started.code(), WpsRecErrorCode::InvalidArgument)
+        << "原因要原样透出（编码器给的是无效帧），不能被换成一句笼统的失败";
+    EXPECT_EQ(session->state(), WpsRecSessionState::Failed);
+
+    const auto states = observer.states();
+    EXPECT_EQ(std::count(states.begin(), states.end(), WpsRecSessionState::Recording), 0)
+        << "观察者收到了 Recording：失败被 transition(Recording) 又翻回来了";
+    EXPECT_EQ(observer.errors().size(), 1U) << "只该上报首个错误";
+}
+
+TEST(RecordingSessionTest, PauseReportsTheStopFailureWithTheSameContextAsTheObserver)
+{
+    // pause() 停采集失败时，调用方与观察者必须拿到**同一句**说明：只给调用方一句
+    // 光秃秃的 "capture device disappeared"，他不知道停在哪一步；两边不一致更糟——
+    // 日志里有一条带上下文的、手里却没有，对账时无从下手。
+    StopFailingSourceFactory sources;
+    test::WpsRecFakeEncoderFactory encoders;
+    test::WpsRecFakeMuxerFactory muxers;
+    session::WpsRecDefaultSessionFactory factory(sources, encoders, muxers);
+
+    config::WpsRecRecordingConfig config;
+    config.video.enabled = true;
+    config.video.format = kFormat;
+    config.audio.enabled = false;
+    config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-fake";
+    config.output.nameTemplate = "fake";
+    config.output.container = "mp4";
+    config.output.fastStart = true;
+
+    auto created = factory.create(config);
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    auto session = std::move(created).value();
+    RecordingObserver observer;
+    session->attach(&observer);
+    ASSERT_TRUE(session->start().ok());
+
+    const WpsRecStatus paused = session->pause();
+    ASSERT_FALSE(paused.ok()) << "采集源 stop() 失败，pause() 不该报成功";
+    EXPECT_EQ(paused.code(), WpsRecErrorCode::DeviceUnavailable)
+        << "错误码要原样透出，不能由会话自己换一个";
+    EXPECT_NE(paused.message().find("while pausing the capture sources"), std::string_view::npos)
+        << "返回给调用方的状态缺了上下文：只有\"失败了\"，没有\"停在哪一步\"";
+    EXPECT_EQ(session->state(), WpsRecSessionState::Failed);
+
+    const auto errors = observer.errors();
+    ASSERT_EQ(errors.size(), 1U) << "只该上报首个错误";
+    EXPECT_EQ(errors.front().message(), paused.message())
+        << "观察者与调用方收到的说明不是同一句，两边对不上账";
+    EXPECT_EQ(errors.front().code(), paused.code());
+
+    // 失败态下再 stop()：清掉半成品，同时把同一个原因交回来（别被后续错误盖掉）。
+    const auto stopped = session->stop();
+    ASSERT_FALSE(stopped.ok());
+    EXPECT_EQ(stopped.status().message(), paused.message())
+        << "首个错误被盖掉了，真正的原因就再也查不到";
 }
 
 TEST(RecordingSessionTest, RebaseUsesTheInputTimelineWhenTheEncoderDelaysPackets)
@@ -618,31 +950,35 @@ TEST(RecordingSessionTest, RebaseUsesTheInputTimelineWhenTheEncoderDelaysPackets
 TEST(RecordingSessionTest, AudioPacketsDoNotCountAsVideoFrames)
 {
     // 接口把 frameCount 写成"视频帧数（纯音频会话为 0）"、fps 写成"实际采集帧率"。
-    // S5 之后音频包走同一条 routePacket，如果计数还是"每个包 +1"，两个值会同时偏大
+    // 音频包走同一条 routePacket，如果计数还是"每个包 +1"，两个值会同时偏大
     // 两三倍（48 kHz / 1024 采样 ≈ 47 包/秒）。
     Harness harness;
+    harness.enableAudio();
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    // 音频得有一条自己的轨：没有在册的流时，会话会拒绝路由音频包（见
-    // UnregisteredMediaKindIsRejectedInsteadOfRidingTheVideoStream）。
-    ASSERT_EQ(harness.registerAudioStreamForTest(), 1) << "视频已经占了 0";
+    // 音频轨由 openPipeline 自己 addStream：视频占 0，音频必须是另一条。
+    ASSERT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U);
 
-    auto* encoder = harness.encoders.lastVideoEncoder();
-    ASSERT_NE(encoder, nullptr);
-    encoder->setExtraAudioPacketsPerFrame(2);
-
+    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(harness.emit(index).ok());
+        ASSERT_TRUE(harness.emitAudio(480, interval * index).ok());
     }
 
-    // 9 个包写进了封装器（3 视频 + 6 音频），但视频帧只有 3。
-    ASSERT_EQ(harness.muxers.lastMuxer()->packets().size(), 9U);
+    // 4 个音频包（预热一块 + 手动三块）与 3 个视频包都写进了封装器，视频帧只有 3。
+    std::size_t videoPackets = 0;
+    std::size_t audioPackets = 0;
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        (packet.kind() == media::WpsRecMediaKind::Video ? videoPackets : audioPackets) += 1;
+    }
+    EXPECT_EQ(videoPackets, 3U);
+    EXPECT_GE(audioPackets, 4U);
 
     const auto stats = harness.session->stats();
     EXPECT_NEAR(stats.fps, 30.0, 0.5)
         << "fps 按视频帧算：3 帧覆盖 0.1 s（最后一帧 pts 66.7 ms 加上它自己那一格），"
-           "得 30；把 9 个包算进来会变成 90";
+           "得 30；把音频包算进来会变成 90 以上";
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok());
@@ -656,25 +992,23 @@ TEST(RecordingSessionTest, InterleavedAudioPacketsDoNotRewindTheElapsedTime)
     // 完全可能是音频，而它的 pts 更早。若进度只记一个"最后一个包"，elapsed 会从
     // 66.7 ms 掉回 56.7 ms——进度条和计时器就开始倒退。
     Harness harness;
+    harness.enableAudio();
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    ASSERT_EQ(harness.registerAudioStreamForTest(), 1) << "视频已经占了 0";
-
-    auto* encoder = harness.encoders.lastVideoEncoder();
-    ASSERT_NE(encoder, nullptr);
-    encoder->setExtraAudioPacketsPerFrame(1);
-    encoder->setExtraAudioPtsOffsetNs(-10'000'000); // 音频包比同帧视频早 10 ms
+    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
 
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(harness.emit(index).ok());
+        if (index > 0) {
+            // 音频块比同帧视频早 10 ms，且是后写进去的——正是"后到的包 pts 更小"的场景。
+            ASSERT_TRUE(harness.emitAudio(480, interval * index - WpsRecMediaTime{10'000'000}).ok());
+        }
     }
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
-
-    // 最后写入的是第 3 帧的音频包（56.7 ms），而视频已经到 66.7 ms。
+    // 最后写入的是音频块（56.7 ms），而视频已经到 66.7 ms。
     const auto& packets = harness.muxers.lastMuxer()->packets();
-    ASSERT_EQ(packets.size(), 6U);
+    ASSERT_GE(packets.size(), 5U);
     ASSERT_EQ(packets.back().kind(), media::WpsRecMediaKind::Audio);
     EXPECT_EQ(packets.back().pts(), interval * 2 - WpsRecMediaTime{10'000'000});
 
@@ -693,28 +1027,46 @@ TEST(RecordingSessionTest, InterleavedAudioPacketsDoNotRewindTheElapsedTime)
            "视频 66.7+33.3 胜过音频 56.7+21，也才和容器 mvhd 对得上";
 }
 
+TEST(RecordingSessionTest, SamePtsPacketDoesNotRewriteTheTailDuration)
+{
+    // 尾包时长属于"最大 pts 那个包"。采集端在一次时钟重置后完全可能连交两块 pts 相同、
+    // 采样数不同的音频；后到那块若也改写时长，尾包时长就取决于到达顺序，elapsed 与
+    // result.duration 会随之长短一截——同一段素材两次录制给出两个时长。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.video.enabled = false; // 只看音频自己的账，别让视频把结果盖住
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    // start() 的预热那块已经写下 pts = 0、480 采样（10 ms），它是这条流的首包。
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    // 同 pts、960 采样（20 ms）：pts 没变大，它不该成为尾包。
+    ASSERT_TRUE(harness.emitAudio(960, WpsRecMediaTime{0}).ok());
+
+    EXPECT_EQ(harness.session->stats().elapsed, WpsRecMediaTime{10'000'000})
+        << "同 pts 的后到包改写了尾包时长：先到那块的 10 ms 被 20 ms 盖掉了";
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+    EXPECT_EQ(stopped.value().duration, WpsRecMediaTime{10'000'000});
+}
+
 TEST(RecordingSessionTest, AudioPacketsGoToTheirOwnStream)
 {
     // 编码器填的是**自己的局部编号**（音频编码器的第一路同样是 0），只有单轨时才恰好
     // 等于 addStream() 的返回值。会话若拿视频的索引去改写所有包，AAC 包就会被写进
     // H.264 轨：文件能生成、能播，但没声音。封装器只校验索引在不在范围内，帮不上忙。
     Harness harness;
+    harness.enableAudio();
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    const int audioStream = harness.registerAudioStreamForTest();
-    ASSERT_EQ(audioStream, 1) << "视频占了 0，音频必须落到另一条轨";
-
-    auto* encoder = harness.encoders.lastVideoEncoder();
-    ASSERT_NE(encoder, nullptr);
-    encoder->setExtraAudioPacketsPerFrame(1);
-
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(harness.emit(index).ok());
+        ASSERT_TRUE(harness.emitAudio(480, media::frameInterval(kFormat.frameRate) * index).ok());
     }
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
-    ASSERT_EQ(packets.size(), 6U) << "3 帧各带 1 个音频包";
 
     int videoPackets = 0;
     int audioPackets = 0;
@@ -723,14 +1075,148 @@ TEST(RecordingSessionTest, AudioPacketsGoToTheirOwnStream)
             EXPECT_EQ(packet.streamIndex(), 0) << "视频包被改到了别的轨";
             ++videoPackets;
         } else if (packet.kind() == media::WpsRecMediaKind::Audio) {
-            EXPECT_EQ(packet.streamIndex(), audioStream) << "音频包被写进了视频轨";
+            EXPECT_EQ(packet.streamIndex(), 1) << "音频包被写进了视频轨";
             ++audioPackets;
         } else {
             ADD_FAILURE() << "本用例不该出现别的模态";
         }
     }
     EXPECT_EQ(videoPackets, 3);
-    EXPECT_EQ(audioPackets, 3);
+    EXPECT_EQ(audioPackets, 4) << "3 块手动推的 + 预热那 1 块";
+}
+
+TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
+{
+    // 暂停恢复时两路源的 pts 都会回到 0。若各按各的"上一帧 + 一格"接续，
+    // 视频与音频就会各自落在不同的位置上——每暂停一次，音画就错开一次。
+    // 所以两路必须共用同一个 anchor：暂停时算出的时间轴终点。
+    Harness harness;
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    ASSERT_TRUE(harness.emit(0).ok());   // 视频 0
+    ASSERT_TRUE(harness.emit(1).ok());   // 视频 33.3
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());          // 音频 0
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{10'000'000}).ok()); // 音频 10
+
+    ASSERT_TRUE(harness.session->pause().ok());
+    ASSERT_TRUE(harness.session->resume().ok());
+
+    // 恢复后两路都从 0 重新开始（源的行为），会话必须把它们接到同一个位置上。
+    ASSERT_TRUE(harness.emit(0).ok());
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+
+    const auto& packets = harness.muxers.lastMuxer()->packets();
+    ASSERT_GE(packets.size(), 6U);
+
+    WpsRecMediaTime resumedVideo{-1};
+    WpsRecMediaTime resumedAudio{-1};
+    for (const auto& packet : packets) {
+        if (packet.pts() < interval * 2) {
+            continue; // 暂停前的包
+        }
+        if (packet.kind() == media::WpsRecMediaKind::Video && resumedVideo.count() < 0) {
+            resumedVideo = packet.pts();
+        } else if (packet.kind() == media::WpsRecMediaKind::Audio && resumedAudio.count() < 0) {
+            resumedAudio = packet.pts();
+        }
+    }
+
+    // 暂停前的终点：视频 33.3 + 33.3 = 66.7，音频 10 + 10 = 20 → anchor = 66.7。
+    const WpsRecMediaTime expected = interval * 2;
+    EXPECT_EQ(resumedVideo, expected) << "视频没有接在暂停前的终点之后";
+    EXPECT_EQ(resumedAudio, expected)
+        << "音频与视频接到了不同的位置，恢复之后音画就错开了";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioStartupDelay)
+{
+    // 音频先起、等到首块，再起视频。视频的 pts 必须整体后移"音频已经走过的那一段"，
+    // 否则文件里的 0 秒对不上：音频已经有内容了，视频却从 0 开始，声音就整体提前。
+    //
+    // 这段差距用假源的启动延迟造出来（真设备打开声卡也要几十毫秒），而不是靠等满
+    // 300 ms 超时——超时是另一条路径，见 AudioPreheatTimeoutKeepsTheVideoClockAtZero。
+    Harness harness;
+    harness.sources.setAudioStartDelay(std::chrono::milliseconds{60});
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    // 音频的首块在 start() 里就交出去了，所以这里不能看 packets.front()，要按模态找。
+    WpsRecMediaTime videoPts{-1};
+    WpsRecMediaTime audioPts{-1};
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+            videoPts = packet.pts();
+        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+            audioPts = packet.pts();
+        }
+    }
+    ASSERT_GE(videoPts.count(), 0) << "没有视频包";
+    ASSERT_GE(audioPts.count(), 0) << "没有音频包";
+    EXPECT_GE(videoPts.count(), 50'000'000)
+        << "视频首帧没有后移：它应该落在音频已经走过的那段之后";
+    EXPECT_LE(videoPts.count(), 1'500'000'000) << "平移量不该比启动延迟大太多";
+    EXPECT_EQ(audioPts, WpsRecMediaTime{0}) << "音频是主时钟，自己的起点不动";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, AudioPreheatTimeoutKeepsTheVideoClockAtZero)
+{
+    // 回环空闲时设备可能一块都不出（`docs/04` §7 有实测：采集线程在跑、一块没交上来）。
+    // 等满 300 ms 之后，那个"起点"背后没有任何音频数据，再按它平移视频，结果就是
+    // 文件开头白空 0.3 秒。音频没有首块时，视频就是主时钟。
+    Harness harness;
+    harness.sources.setAudioEmitOnStart(false); // 预热会一直等到超时
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    const auto& packets = harness.muxers.lastMuxer()->packets();
+    ASSERT_FALSE(packets.empty());
+    ASSERT_EQ(packets.front().kind(), media::WpsRecMediaKind::Video);
+    EXPECT_EQ(packets.front().pts(), WpsRecMediaTime{0})
+        << "音频一块都没出时仍按 start 返回的时刻平移了视频，文件开头会白空一段";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, StartReturnsOnlyAfterTheFirstAudioBlockIsProcessed)
+{
+    // 预热信号的含义是"这一段已经处理完（它产生的输出都已落盘）"，不是"这一段到了"。
+    // 信号若放在编码之前，start() 会在首块还没处理完时就返回，调用方"start 之后立刻读包表"
+    // 就只能靠运气。
+    //
+    // 这里验的不是"一定有包"：假编码器一块出一包，所以能看见包；真 AAC 要攒满 1024 采样才吐
+    // 第一帧（docs/06 §7.3），而设备一块通常 480，start() 返回时音频轨可能还是空的。
+    // 看见包就证明编码与写盘都走完了——写盘是同步交接，write() 返回即已落盘。
+    //
+    // 两个延迟缺一不可：start 延迟让首块由独立线程晚一点交（否则 emitFrames 在
+    // 音频源的 start() 里就同步跑完了，两种情况都一样）；编码延迟把"信号放早了"
+    // 的窗口拉成 80 ms，让差别从偶发变成必然。
+    Harness harness;
+    harness.sources.setAudioStartDelay(std::chrono::milliseconds{10});
+    harness.encoders.setAudioEncodeDelay(std::chrono::milliseconds{80});
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+
+    // 一帧视频都没 emit：此刻封装器里若有包，只可能是预热那段音频。
+    const auto& packets = harness.muxers.lastMuxer()->packets();
+    ASSERT_FALSE(packets.empty()) << "start() 返回时首块音频还没处理完：预热信号放早了";
+    EXPECT_EQ(packets.front().kind(), media::WpsRecMediaKind::Audio);
+
+    ASSERT_TRUE(harness.session->stop().ok());
 }
 
 TEST(RecordingSessionTest, UnregisteredMediaKindIsRejectedInsteadOfRidingTheVideoStream)
@@ -798,7 +1284,7 @@ TEST(RecordingSessionTest, FinalizeFailureFailsTheSessionAndDiscardsTheFile)
     EXPECT_FALSE(stopped.ok());
     EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
-    EXPECT_EQ(harness.countOf("finalize"), 0U) << "失败的 finalize 不该记成收尾成功";
+    EXPECT_EQ(harness.countOf("mux:finalize"), 0U) << "失败的 finalize 不该记成收尾成功";
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted()) << "收尾失败必须放弃半成品";
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized());
 }
@@ -868,7 +1354,7 @@ TEST(RecordingSessionTest, SourceCreationFailureRemovesThePartialFile)
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
 
     // 文件是在源之前建的：这条断言保证"失败发生在 open 之后"，否则本用例等于没测。
-    ASSERT_NE(harness.indexOf("open"), harness.events.size()) << "封装器没有被打开过";
+    ASSERT_NE(harness.indexOf("mux:open"), harness.events.size()) << "封装器没有被打开过";
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted()) << "已建出来的空壳文件必须放弃";
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized());
 
@@ -1028,16 +1514,85 @@ TEST(RecordingSessionTest, CallbackGuardOnlyBlocksTheSessionThatIsCalling)
     EXPECT_EQ(b.session->state(), WpsRecSessionState::Completed) << "B 应该被正常收尾";
 }
 
-TEST(RecordingSessionTest, RejectsAudioTrackUntilS5)
+TEST(RecordingSessionTest, WritesGoThroughOneWriterThread)
 {
+    // 封装器的契约是"同一线程按 DTS 交错写"。会话若让两条采集线程各写各的，
+    // 在小文件上往往看不出来——只有长录制才会偶发错位，那时候已经没法定位了。
+    // 这条用例从**会话**角度钉住它：两路都开，包也必须只被一条线程写进去。
     Harness harness;
-    harness.config.audio.enabled = true;
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
 
-    const auto created = harness.factory.create(harness.config);
-    EXPECT_FALSE(created.ok());
-    EXPECT_EQ(created.status().code(), WpsRecErrorCode::NotSupported);
-    EXPECT_NE(created.status().message().find("S5"), std::string_view::npos)
-        << "错误信息要说清是「还没实现」而不是「参数不对」";
+    ASSERT_TRUE(harness.emit(0).ok());
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emit(1).ok());
+
+    ASSERT_TRUE(harness.session->stop().ok());
+
+    // 这个集合是裸 std::set，只有写盘线程往里插。收工之后再读才安全：
+    // emit 期间靠 write() 的同步交接还能成立，但"边录边读"没有任何保证，
+    // 将来谁照这条用例写一个边录边读的断言就是数据竞争。
+    ASSERT_EQ(harness.writeThreads.size(), 1U) << "封装器被不止一条线程写过";
+    EXPECT_NE(*harness.writeThreads.begin(), std::this_thread::get_id())
+        << "写盘不该发生在调用方线程上——那说明写盘线程被绕过了";
+}
+
+TEST(RecordingSessionTest, StopFlushesAndClosesTheAudioEncoderToo)
+{
+    // 两路编码器都要走完 flush → close，且音频包必须在 finalize 之前全部落盘，
+    // 否则最后那 21 ms 声音会被截掉。
+    Harness harness;
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    ASSERT_TRUE(harness.emit(0).ok());
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+
+    EXPECT_EQ(harness.countOf("audio:flush"), 1U) << "音频编码器没有 flush";
+    EXPECT_EQ(harness.countOf("audio:close"), 1U) << "音频编码器没有 close";
+
+    const std::size_t finalize = harness.indexOf("mux:finalize");
+    ASSERT_NE(finalize, harness.events.size());
+    const std::size_t audioFlush = harness.indexOf("audio:flush");
+    ASSERT_NE(audioFlush, harness.events.size()) << "音频编码器没有 flush";
+    EXPECT_LT(audioFlush, finalize) << "音频的 flush 必须发生在 finalize 之前";
+    EXPECT_EQ(harness.events.back(), "mux:finalize") << "finalize 必须是最后一步";
+
+    EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
+    EXPECT_FALSE(harness.muxers.lastMuxer()->aborted());
+}
+
+TEST(RecordingSessionTest, AudioOnlySessionWritesOneStream)
+{
+    // 配置允许"只录声音"（validate 只要求至少一路轨道），会话必须照办：
+    // 不建视频源、只 addStream 音频，产物一条流、视频帧数为 0。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.video.enabled = false;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    EXPECT_EQ(harness.sources.createdVideoSources(), 0) << "视频没启用就不该去建源";
+    ASSERT_EQ(harness.muxers.lastMuxer()->streams().size(), 1U);
+    EXPECT_EQ(harness.muxers.lastMuxer()->streams().front().kind, media::WpsRecMediaKind::Audio);
+
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{10'000'000}).ok());
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+    EXPECT_EQ(stopped.value().frameCount, 0U) << "纯音频会话没有视频帧";
+    EXPECT_EQ(harness.session->stats().fps, 0.0);
+
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Audio);
+        EXPECT_EQ(packet.streamIndex(), 0);
+    }
 }
 
 TEST(RecordingSessionTest, StatsDescribeTheEncodedPackets)

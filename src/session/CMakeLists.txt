@@ -17,12 +17,4 @@ target_link_libraries(wpsrec_session PUBLIC wpsrec::api)
 # 内部头按 src/ 为根，写成 "session/xxx.h"，与公共头的 "wpsrec/xxx.h" 区分开
 target_include_directories(wpsrec_session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
-# 测试专用注入点：只在构建测试时打开（与 src/mux 同一套约定）。
-# 这里只有一个 registerStreamForTest()：会话目前只给视频 addStream，而"音频包必须写到
-# 自己那条轨"这条用例需要第二条在册的流。S5 接上音频后由 openPipeline 自己登记，
-# 这个宏与那个方法一起删掉。
-if(WPSREC_BUILD_TESTS)
-    target_compile_definitions(wpsrec_session PUBLIC WPSREC_TEST_HOOKS)
-endif()
-
 wpsrec_set_warnings(wpsrec_session)

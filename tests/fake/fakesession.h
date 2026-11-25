@@ -17,9 +17,12 @@
 
 #include "wpsrec/port/iwpsrecfactories.h"
 
+#include <chrono>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -48,13 +51,22 @@ public:
     }
 
     /**
-     * @brief 音频源尚未实现。
-     * @return 恒返回 NotSupported。
+     * @brief 造一个假音频源。
+     * @param[in] trackConfig 音频轨道配置；format 会被原样用作源格式。
+     * @return 成功时携带源对象；设置过音频失败注入时返回注入的错误。
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
-        const config::WpsRecAudioTrackConfig& /*trackConfig*/) override
+        const config::WpsRecAudioTrackConfig& trackConfig) override
     {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported, "audio capture is S5"};
+        if (!m_audioFailure.ok()) {
+            return m_audioFailure;
+        }
+        ++m_createdAudio;
+        auto source = std::make_unique<WpsRecFakeAudioSource>(trackConfig.format);
+        source->setEmitOnStart(m_audioEmitOnStart);
+        source->setStartDelay(m_audioStartDelay);
+        m_lastAudio = source.get();
+        return std::unique_ptr<port::IWpsRecAudioSource>{std::move(source)};
     }
 
     /**
@@ -64,10 +76,38 @@ public:
     void failWith(const WpsRecStatus& status) { m_failure = status; }
 
     /**
+     * @brief 让下一次 createAudioSource 失败。
+     * @param[in] status 要返回的错误；传 Ok 取消注入。
+     */
+    void failAudioWith(const WpsRecStatus& status) { m_audioFailure = status; }
+
+    /**
+     * @brief 造出来的音频源在 start() 时是否自动交出一块。
+     * @param[in] value false 表示要测试自己驱动首块（会话的预热会等满超时）。
+     */
+    void setAudioEmitOnStart(bool value) noexcept { m_audioEmitOnStart = value; }
+
+    /**
+     * @brief 造出来的音频源在 start() 里先等多久再交首块。
+     * @param[in] delay 等待时长；0 表示立刻交（默认）。
+     * @note 用来模拟真实设备打开要花的几十毫秒——会话会把这段差算进视频的偏移。
+     */
+    void setAudioStartDelay(std::chrono::milliseconds delay) noexcept
+    {
+        m_audioStartDelay = delay;
+    }
+
+    /**
      * @brief 最近一次造出的视频源。
      * @return 裸指针，仅供测试驱动；会话析构后失效。
      */
     [[nodiscard]] WpsRecFakeVideoSource* lastVideoSource() const noexcept { return m_last; }
+
+    /**
+     * @brief 最近一次造出的音频源。
+     * @return 裸指针，仅供测试驱动；会话析构后失效。
+     */
+    [[nodiscard]] WpsRecFakeAudioSource* lastAudioSource() const noexcept { return m_lastAudio; }
 
     /**
      * @brief 已创建的视频源数量。
@@ -75,10 +115,21 @@ public:
      */
     [[nodiscard]] int createdVideoSources() const noexcept { return m_created; }
 
+    /**
+     * @brief 已创建的音频源数量。
+     * @return 计数器。
+     */
+    [[nodiscard]] int createdAudioSources() const noexcept { return m_createdAudio; }
+
 private:
-    WpsRecStatus m_failure;                    /**< 失败注入。 */
-    WpsRecFakeVideoSource* m_last{nullptr};    /**< 最近造出的源。 */
-    int m_created{0};                          /**< 已创建数量。 */
+    WpsRecStatus m_failure;                    /**< 视频失败注入。 */
+    WpsRecStatus m_audioFailure;               /**< 音频失败注入。 */
+    bool m_audioEmitOnStart{true};             /**< 音频源 start 时是否自动出一块。 */
+    std::chrono::milliseconds m_audioStartDelay{0}; /**< 音频源 start 里先等多久。 */
+    WpsRecFakeVideoSource* m_last{nullptr};    /**< 最近造出的视频源。 */
+    WpsRecFakeAudioSource* m_lastAudio{nullptr}; /**< 最近造出的音频源。 */
+    int m_created{0};                          /**< 已创建的视频源数量。 */
+    int m_createdAudio{0};                     /**< 已创建的音频源数量。 */
 };
 
 /**
@@ -101,20 +152,35 @@ public:
     }
 
     /**
-     * @brief 音频编码器尚未实现。
-     * @return 恒返回 NotSupported。
+     * @brief 造一个假音频编码器。
+     * @param[in] codecId 编码标识，替身不区分。
+     * @return 成功时携带编码器。
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>> createAudioEncoder(
         std::string_view /*codecId*/) override
     {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported, "audio encoding is S5"};
+        auto encoder = std::make_unique<WpsRecFakeAudioEncoder>();
+        encoder->setEventLog(m_log);
+        encoder->setEncodeDelay(m_audioEncodeDelay);
+        m_lastAudio = encoder.get();
+        return std::unique_ptr<port::IWpsRecAudioEncoder>{std::move(encoder)};
     }
 
     /**
      * @brief 设置事件日志。
      * @param[in] log 与封装器共用的日志，可为空。
      */
-    void setEventLog(std::vector<std::string>* log) noexcept { m_log = log; }
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+
+    /**
+     * @brief 让之后造出的音频编码器每次编码都先等一段时间。
+     * @param[in] delay 等待时长，0 表示不等待（默认）。
+     * @note 编码器是 start() 里才造的，所以只能通过工厂在 create() 之前预设。
+     */
+    void setAudioEncodeDelay(std::chrono::milliseconds delay) noexcept
+    {
+        m_audioEncodeDelay = delay;
+    }
 
     /**
      * @brief 最近一次造出的视频编码器。
@@ -122,10 +188,17 @@ public:
      */
     [[nodiscard]] WpsRecFakeVideoEncoder* lastVideoEncoder() const noexcept { return m_last; }
 
+    /**
+     * @brief 最近一次造出的音频编码器。
+     * @return 裸指针，仅供测试检查；会话析构后失效。
+     */
+    [[nodiscard]] WpsRecFakeAudioEncoder* lastAudioEncoder() const noexcept { return m_lastAudio; }
+
 private:
-    std::vector<std::string>* m_log{nullptr};        /**< 事件日志。 */
-    WpsRecFakeVideoEncoder* m_last{nullptr};         /**< 最近造出的编码器。 */
-};
+    WpsRecEventLog* m_log{nullptr};                  /**< 事件日志，线程安全由日志自己保证。 */
+    std::chrono::milliseconds m_audioEncodeDelay{0}; /**< 造音频编码器时套用的编码延迟。 */
+    WpsRecFakeVideoEncoder* m_last{nullptr};         /**< 最近造出的视频编码器。 */
+    WpsRecFakeAudioEncoder* m_lastAudio{nullptr};    /**< 最近造出的音频编码器。 */};
 
 /**
  * @brief 封装器工厂替身：造 WpsRecFakeMuxer，并把事件日志接上。
@@ -142,6 +215,7 @@ public:
     {
         auto muxer = std::make_unique<WpsRecFakeMuxer>();
         muxer->setEventLog(m_log);
+        muxer->setThreadLog(m_threads);
         m_last = muxer.get();
         m_lastConfig = muxerConfig;
         return std::unique_ptr<port::IWpsRecMuxer>{std::move(muxer)};
@@ -151,7 +225,13 @@ public:
      * @brief 设置事件日志。
      * @param[in] log 与编码器共用的日志，可为空。
      */
-    void setEventLog(std::vector<std::string>* log) noexcept { m_log = log; }
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+
+    /**
+     * @brief 设置"写包线程"集合。
+     * @param[in] threads 目标集合，可为空。
+     */
+    void setThreadLog(std::set<std::thread::id>* threads) noexcept { m_threads = threads; }
 
     /**
      * @brief 最近一次造出的封装器。
@@ -166,7 +246,8 @@ public:
     [[nodiscard]] const port::WpsRecMuxerConfig& lastConfig() const noexcept { return m_lastConfig; }
 
 private:
-    std::vector<std::string>* m_log{nullptr};  /**< 事件日志。 */
+    WpsRecEventLog* m_log{nullptr};            /**< 事件日志，线程安全由日志自己保证。 */
+    std::set<std::thread::id>* m_threads{nullptr}; /**< 写包线程集合。 */
     WpsRecFakeMuxer* m_last{nullptr};          /**< 最近造出的封装器。 */
     port::WpsRecMuxerConfig m_lastConfig{};    /**< 最近一次封装参数。 */
 };

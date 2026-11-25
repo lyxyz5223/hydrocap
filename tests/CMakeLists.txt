@@ -11,6 +11,8 @@ set(WPSREC_TEST_SOURCES
     unit/testnamingconvention.cpp
     contract/videoencodercontract.cpp
     contract/testvideoencodercontract.cpp
+    contract/audioencodercontract.cpp
+    contract/testaudioencodercontract.cpp
     contract/muxercontract.cpp
     contract/testmuxercontract.cpp
 )

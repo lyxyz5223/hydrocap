@@ -11,13 +11,17 @@
  * 将来 libavcodec 实现要跑同一套契约，届时把工厂换成真实现即可。
  */
 
+#include "fake/fakeeventlog.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace wpsrec::test {
@@ -64,7 +68,7 @@ public:
         m_config = config;
         m_open = true;
         m_drained = false;
-        record("open");
+        record("video:open");
 
         m_parameters = media::WpsRecCodecParameters{};
         m_parameters.kind = media::WpsRecMediaKind::Video;
@@ -101,7 +105,7 @@ public:
         }
 
         ++m_encodedFrames;
-        record("encode");
+        record("video:encode");
         const bool keyframe = ((m_encodedFrames - 1) % m_keyframeInterval) == 0;
 
         WpsRecStatus status;
@@ -142,7 +146,7 @@ public:
             }
         }
         m_drained = true;
-        record("flush");
+        record("video:flush");
         return WpsRecStatus{};
     }
 
@@ -151,7 +155,7 @@ public:
      */
     void close() noexcept override
     {
-        record("close");
+        record("video:close");
         m_open = false;
         m_drained = false;
         m_pending.clear();
@@ -182,9 +186,10 @@ public:
      * @brief 让本对象把生命周期事件写进一份外部日志。
      * @param[in] log 事件日志，可为空表示不记录；生命周期由调用方保证。
      * @note 会话测试靠它断言"停止序列"：flush 必须发生在最后一次 encode 之后、
-     *       finalize 之前，且 flush 之后不许再出现 encode。
+     *       finalize 之前，且 flush 之后不许再出现 encode。日志本身要线程安全——
+     *       会话里视频在调用方线程编码、音频在采集线程编码，两条线共用这一份日志。
      */
-    void setEventLog(std::vector<std::string>* log) noexcept { m_log = log; }
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
 
     /**
      * @brief 让包延迟 frames 帧才吐出来，模拟带重排 / lookahead 的编码器。
@@ -286,21 +291,17 @@ private:
 
     /**
      * @brief 记录一条生命周期事件。
-     * @param[in] event 事件名。
+     * @param[in] event 事件名，带 `video:` 前缀：多路编码器与封装器共用一份日志时，
+     *                  只有名字能确定"这条事件出自谁"。加锁与异常处理都在日志内部。
      */
     void record(const char* event) const noexcept
     {
-        if (m_log == nullptr) {
-            return;
-        }
-        try {
-            m_log->emplace_back(event);
-        } catch (...) {
-            // 替身只服务于测试，记录失败不该把被测对象拖进异常路径。
+        if (m_log != nullptr) {
+            m_log->record(event);
         }
     }
 
-    std::vector<std::string>* m_log{nullptr}; /**< 事件日志，可为空。 */
+    WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
     bool m_open{false};
     bool m_drained{false}; /**< 是否已 flush；冲刷后不再接受新帧，与真实现一致。 */
     int m_encodedFrames{0};
@@ -364,6 +365,7 @@ public:
         m_parameters.audioFormat = format;
         m_parameters.timebase = media::g_millisecondTimebase;
         m_parameters.extraData = {std::byte{0x12}, std::byte{0x10}}; // 假 AudioSpecificConfig
+        record("audio:open");
         return WpsRecStatus{};
     }
 
@@ -385,19 +387,39 @@ public:
         if (!frame.valid()) {
             return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid frame"};
         }
+        if (frame.format() != m_format) {
+            // 与视频替身同一判据：中途换采样率/声道会让下游收到与流描述不符的音频。
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                "frame format does not match the format passed to open()"};
+        }
 
         ++m_encodedFrames;
+        if (m_encodeDelay.count() > 0) {
+            // 拖慢编码，把"预热信号放早了"从偶发变成必然：会话若在编码之前放信号，
+            // start() 就会在首块还没落盘时返回。
+            std::this_thread::sleep_for(m_encodeDelay);
+        }
         auto payload = media::WpsRecFrameBuffer::allocate(16);
         std::fill(payload->data(), payload->data() + payload->size(), std::uint8_t{0xCD});
 
+        // 采集端只在拿到硬件时间戳时才填 duration；没填时按采样数推算，
+        // 否则会话的尾包补足会拿到 0，产物时长少一格。
+        const media::WpsRecMediaTime duration =
+            frame.duration().count() > 0 ? frame.duration() : frame.durationFromSamples();
+
+        // 流号填 0 而不是 1：编码器只知道自己那一路的**局部**编号（真 AAC 编码器的
+        // m_streamIndex 也是从 0 起，见 wpsreclibavaudioencoder.cpp），改成容器里的
+        // 全局索引是会话 routePacket 的活。这里若直接填 1，会话照抄一遍也还是 1，
+        // `AudioPacketsGoToTheirOwnStream` 就变成"断言替身自己填的数"，测不出改写逻辑。
         const media::WpsRecEncodedPacket packet(media::WpsRecMediaKind::Audio,
-                                                1,
+                                                0,
                                                 payload,
                                                 payload->size(),
                                                 frame.pts(),
                                                 frame.pts(),
-                                                frame.duration(),
+                                                duration,
                                                 true);
+        record("audio:encode");
         return sink.onPacket(packet);
     }
 
@@ -413,14 +435,19 @@ public:
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder not open"};
         }
         m_drained = true;
+        record("audio:flush");
         return WpsRecStatus{};
     }
 
     /**
      * @brief 关闭编码器，幂等。
+     * @note 无条件记事件，与视频替身一致：替身是观测工具，不是语义模型。
+     *       若只在 m_open 时记录，"关一个从没打开的编码器""close 被调两次"
+     *       在音频侧就看不见了，断言也就少了一双眼睛。
      */
     void close() noexcept override
     {
+        record("audio:close");
         m_open = false;
         m_drained = false;
     }
@@ -434,10 +461,43 @@ public:
         return m_parameters;
     }
 
+    /**
+     * @brief 让本对象把生命周期事件写进一份外部日志。
+     * @param[in] log 事件日志，可为空表示不记录；生命周期由调用方保证。
+     * @note 事件名带 "audio:" 前缀：两路编码器共用一份日志时，断言才能分清是谁的 flush。
+     *       这份日志会被三条线程同时写（调用方编码视频、采集线程编码音频、写盘线程收包），
+     *       所以它必须是线程安全的类型，不能是裸的 vector。
+     */
+    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+
+    /**
+     * @brief 测试钩子：让每次 encode 先等一段时间。
+     * @param[in] delay 等待时长，0 表示不等待（默认，与原行为一致）。
+     * @note 用途只有一个：把"预热信号必须放在编码之后"变成必然成立的断言。
+     *       编码一慢，如果会话还在编码之前放信号，start() 就会在首块没处理完时返回。
+     * @warning 这段等待睡在 encode() 里，而 encode() 是持音频流水线锁被调用的，所以它也会
+     *          拖慢 stop() 的音频 flush/close（要等这把锁）。目前只有一条用例用它，
+     *          不影响别的用例；复用前先想清楚"整条流水线都被拖慢"是不是你要的。
+     */
+    void setEncodeDelay(std::chrono::milliseconds delay) noexcept { m_encodeDelay = delay; }
+
+    /**
+     * @brief 记录一条生命周期事件。
+     * @param[in] event 事件名，带 `audio:` 前缀。
+     */
+    void record(const char* event) const noexcept
+    {
+        if (m_log != nullptr) {
+            m_log->record(event);
+        }
+    }
+
 private:
+    WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
     bool m_open{false};
     bool m_drained{false}; /**< 是否已 flush；冲刷后不再接受新段，与真实现一致。 */
     int m_encodedFrames{0};
+    std::chrono::milliseconds m_encodeDelay{0}; /**< 每次 encode 的等待时长，0 表示不等。 */
     media::WpsRecAudioFormat m_format{};
     port::WpsRecEncoderConfig m_config{};
     media::WpsRecCodecParameters m_parameters{};

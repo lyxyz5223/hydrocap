@@ -13,10 +13,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace wpsrec::test {
@@ -66,6 +68,7 @@ public:
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
         }
+        m_lastError = WpsRecStatus{}; // 与真实源一致：每一轮从"没有错误"开始
         return WpsRecStatus{};
     }
 
@@ -149,18 +152,39 @@ public:
      */
     void setStartHook(std::function<void()> hook) { m_startHook = std::move(hook); }
 
+    /**
+     * @brief 测试驱动：摆出"采集线程里发生了失败"这个状态。
+     * @param[in] status 错误状态；传 Ok 表示清掉。
+     * @note 替身没有采集线程，所以由测试直接把结果放到 lastError() 上；这正好对应真实源
+     *       的行为：stop() 仍返回 Ok，失败只在这个读数里。start() 会清零，与真实源一致。
+     */
+    void setLastError(WpsRecStatus status) { m_lastError = std::move(status); }
+
+    /**
+     * @brief 取采集线程里的失败。
+     * @return 由 setLastError() 摆出的状态；没摆过时返回 Ok。
+     */
+    [[nodiscard]] WpsRecStatus lastError() const override { return m_lastError; }
+
 private:
     media::WpsRecVideoFormat m_format;
     std::atomic<port::IWpsRecVideoFrameSink*> m_sink{nullptr};
     std::function<void()> m_startHook; /**< 可为空的 start 钩子。 */
     int m_emitted{0};
+    WpsRecStatus m_lastError{}; /**< 由测试摆出的异步失败，start() 清零。 */
 };
 
 /**
  * @brief 音频源替身：由测试主动驱动 emitFrames()。
+ * @note start() 默认会先交出一块（10 ms / 480 采样）：真设备的首块在 start 返回前后就到，
+ *       会话的音频预热等的正是它。不这样做的话，每条带音频的用例都要白等一次 300 ms 超时，
+ *       既慢又测不到"等到了首块"这条路径。需要精确控制时间轴的用例可以关掉它。
  */
 class WpsRecFakeAudioSource final : public port::IWpsRecAudioSource {
 public:
+    /** @brief start() 自动交出的那块音频的采样数（48 kHz 下正好 10 ms）。 */
+    static constexpr std::int64_t kPreheatFrames = 480;
+
     /**
      * @brief 用指定格式构造。
      * @param[in] format 推帧时使用的格式。
@@ -180,30 +204,58 @@ public:
      * @brief 判断是否已 start。
      * @return true 表示持有 sink。
      */
-    [[nodiscard]] bool running() const noexcept override { return m_sink != nullptr; }
-
-    /**
-     * @brief 绑定下游 sink。
-     * @param[in] sink 下游出口。
-     * @return 首次调用返回 ok；重复调用返回 failedPrecondition。
-     */
-    WpsRecStatus start(port::IWpsRecAudioFrameSink& sink) override
+    [[nodiscard]] bool running() const noexcept override
     {
-        if (m_sink != nullptr) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
-        }
-        m_sink = &sink;
-        return WpsRecStatus{};
+        return m_sink.load(std::memory_order_acquire) != nullptr;
     }
 
     /**
-     * @brief 解绑 sink，幂等。
+     * @brief 绑定下游 sink，并按需延迟交出一块。
+     * @param[in] sink 下游出口。
+     * @return 首次调用返回 ok；重复调用返回 failedPrecondition；首块被下游拒绝时透传该错误。
+     * @note 设了启动延迟时，首块由一条**独立线程**在延迟之后交出来，start() 立刻返回：
+     *       真实的 WASAPI 源就是这样——start() 打开设备后返回，首块由采集线程晚几十
+     *       毫秒才送到。若在 start() 里同步睡够再交，那段时间会落在会话"记音频起点"
+     *       之前，等于没有延迟（会话算出来的起点差恒为 0）。
+     */
+    WpsRecStatus start(port::IWpsRecAudioFrameSink& sink) override
+    {
+        port::IWpsRecAudioFrameSink* expected = nullptr;
+        if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+        }
+        if (!m_emitOnStart) {
+            return WpsRecStatus{};
+        }
+        if (m_startDelay.count() > 0) {
+            m_thread = std::thread([this, delay = m_startDelay] {
+                std::this_thread::sleep_for(delay);
+                (void)emitFrames(kPreheatFrames, media::WpsRecMediaTime{0});
+            });
+            return WpsRecStatus{};
+        }
+        return emitFrames(kPreheatFrames, media::WpsRecMediaTime{0});
+    }
+
+    /**
+     * @brief 解绑 sink，幂等；返回前把延迟出块的那条线程收回来。
      * @return 恒为 ok。
      */
     WpsRecStatus stop() override
     {
-        m_sink = nullptr;
+        m_sink.store(nullptr, std::memory_order_release);
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
         return WpsRecStatus{};
+    }
+
+    ~WpsRecFakeAudioSource() override
+    {
+        m_sink.store(nullptr, std::memory_order_release);
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
     }
 
     /**
@@ -233,7 +285,9 @@ public:
      */
     WpsRecStatus emitFrames(std::int64_t frameCount, media::WpsRecMediaTime pts)
     {
-        if (m_sink == nullptr) {
+        // 先取局部：延迟出块的那条线程可能与 stop() 并发，直接用成员会踩空指针。
+        port::IWpsRecAudioFrameSink* sink = m_sink.load(std::memory_order_acquire);
+        if (sink == nullptr) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source not started"};
         }
         auto buffer = media::WpsRecFrameBuffer::allocate(
@@ -241,12 +295,45 @@ public:
         std::memset(buffer->data(), 0x00, buffer->size());
 
         const media::WpsRecAudioFrame frame(m_format, pts, buffer, frameCount);
-        return m_sink->onAudioFrame(frame);
+        ++m_emitted;
+        return sink->onAudioFrame(frame);
     }
+
+    /**
+     * @brief 已推送的块数。
+     * @return 计数器。
+     */
+    [[nodiscard]] int emitted() const noexcept { return m_emitted; }
+
+    /**
+     * @brief 取当前绑定的下游出口。
+     * @return 未 start 或已 stop 时为空。
+     */
+    [[nodiscard]] port::IWpsRecAudioFrameSink* sink() const noexcept
+    {
+        return m_sink.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief 测试钩子：start() 是否自动交出一块。
+     * @param[in] value false 表示要测试自己驱动第一块（默认 true）。
+     */
+    void setEmitOnStart(bool value) noexcept { m_emitOnStart = value; }
+
+    /**
+     * @brief 测试钩子：start() 里先等多久再交首块。
+     * @param[in] delay 等待时长，0 表示不等（默认 0）。
+     * @note 用来模拟真实设备打开要花的几十毫秒：会话会把这段时间算进视频的偏移。
+     */
+    void setStartDelay(std::chrono::milliseconds delay) noexcept { m_startDelay = delay; }
 
 private:
     media::WpsRecAudioFormat m_format;
-    port::IWpsRecAudioFrameSink* m_sink{nullptr};
+    std::atomic<port::IWpsRecAudioFrameSink*> m_sink{nullptr};
+    bool m_emitOnStart{true}; /**< start 时是否自动出一块。 */
+    std::chrono::milliseconds m_startDelay{0}; /**< start 里过多久才出首块（0 表示同步出）。 */
+    std::thread m_thread;     /**< 延迟出首块用的线程，仅 startDelay > 0 时创建。 */
+    int m_emitted{0};         /**< 已推送块数。 */
 };
 
 } // namespace wpsrec::test

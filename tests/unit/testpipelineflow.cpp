@@ -105,6 +105,8 @@ TEST(PipelineFlowTest, AudioPathIsIndependentFromVideoPath)
 
     test::WpsRecFakeVideoSource videoSource{kVideoFormat};
     test::WpsRecFakeAudioSource audioSource{audioFormat};
+    // 这条用例手工拼链，没有会话的预热逻辑；关掉"start 自动出一块"才能精确控制包数。
+    audioSource.setEmitOnStart(false);
     ASSERT_TRUE(videoSource.start(videoStage).ok());
     ASSERT_TRUE(audioSource.start(audioStage).ok());
 
