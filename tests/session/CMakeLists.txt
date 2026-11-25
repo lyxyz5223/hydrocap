@@ -29,7 +29,8 @@ gtest_discover_tests(wpsrec_session_tests DISCOVERY_TIMEOUT 60)
 
 if (TARGET wpsrec_codec AND TARGET wpsrec_mux)
     add_executable(wpsrec_session_e2e_tests
-        testlibavsession.cpp)
+        testlibavsession.cpp
+        testrecoverpart.cpp)
 
     target_link_libraries(wpsrec_session_e2e_tests PRIVATE
         wpsrec::session
@@ -43,6 +44,14 @@ if (TARGET wpsrec_codec AND TARGET wpsrec_mux)
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/tests)
     wpsrec_set_warnings(wpsrec_session_e2e_tests)
+
+    # AC-22 的强杀用例要启动一个真实进程。把它的路径编进来，而不是在运行时猜相对目录：
+    # 测试 exe 与工具 exe 的布局会随构建类型变，猜错的表现是"跳过"——那等于没测。
+    if (TARGET wpsrec_record_probe)
+        target_compile_definitions(wpsrec_session_e2e_tests PRIVATE
+            WPSREC_RECORD_PROBE_EXE="$<TARGET_FILE:wpsrec_record_probe>")
+        add_dependencies(wpsrec_session_e2e_tests wpsrec_record_probe)
+    endif()
 
     # 必须在 gtest_discover_tests 之前：发现阶段要运行一次测试程序，
     # 那时 DLL 就得在 exe 旁边，否则列不出用例。
