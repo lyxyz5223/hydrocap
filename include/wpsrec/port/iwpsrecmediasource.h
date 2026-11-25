@@ -10,6 +10,11 @@
  *   * stop 在未运行状态调用 → Ok（幂等）
  *   * 源保证在 stop() 返回之后不会再回调 sink
  *   * 源自己决定采样节奏；接口不提供"取下一帧"，避免调用方被迫写调度循环
+ *
+ * 可选准备阶段：
+ *   prepare() 只协商参数、不推帧、不点亮 running()。调用方若要在 start() 之前就拿到
+ *   真实格式（例如先按格式打开编码器、再开始采集），必须先调用它。默认实现返回 Ok，
+ *   给"构造时格式就已确定"的源用。
  */
 
 #include "wpsrec/core/wpsrecstatus.h"
@@ -82,6 +87,33 @@ public:
      */
     virtual WpsRecStatus stop() = 0;
 
+    /**
+     * @brief 协商并确定源的实际参数，但不开始采集。
+     * @return 成功返回 Ok；设备不可用返回 DeviceUnavailable / DeviceBusy / PermissionDenied，
+     *         设备格式不受支持返回 NotSupported。
+     * @post 成功之后 format() 与 capabilities() 已反映真实参数；running() 仍为 false，
+     *       且不会产生任何帧回调。
+     * @note 幂等：已准备或已在采集时再次调用返回 Ok，不会重复占用设备。
+     * @note 存在的理由：编码器与封装器的流描述必须在采集线程开始推帧之前定下来，
+     *       而真实设备的格式往往只有打开设备之后才知道。没有这一步，调用方只能拿
+     *       format() 的默认值去开编码器，与设备真实格式不符时第一块音频就会被拒。
+     * @note 默认实现返回 Ok，适用于"构造时格式就固定"的源；这类源不调用 prepare()
+     *       也能在 start() 之后读到正确格式，但需要"先开编码器后 start"的调用方
+     *       仍应统一走 prepare()，以保证两种源的行为一致。
+     */
+    [[nodiscard]] virtual WpsRecStatus prepare() { return WpsRecStatus{}; }
+
+    /**
+     * @brief 取采集线程里发生的第一个异步错误。
+     * @return 错误状态；没有错误（含从未启动、实现不区分异步错误）时返回 Ok。
+     * @note **必须**在 stop() 返回之后调用才有意义：采集线程在 stop() 之前随时可能改写它。
+     * @note 存在的理由：stop() 恒为 Ok（接口要求的幂等语义），设备中途失效这类错误又没有
+     *       "一帧"可以搭载，若接口上不给读数，会话层就永远看不到它——录制会带着截断的音轨
+     *       正常收尾，产物还被当成成功。默认实现返回 Ok，是给"没有异步失败的实现"用的，
+     *       不是给真实后端偷懒用的。
+     */
+    [[nodiscard]] virtual WpsRecStatus lastError() const { return WpsRecStatus{}; }
+
 protected:
     IWpsRecMediaSource() = default;
 };
@@ -111,7 +143,8 @@ public:
 
     /**
      * @brief 取实际生效的帧格式。
-     * @return 采集端协商后的格式；start 之前返回默认值。
+     * @return 采集端协商后的格式；prepare() 或 start() 成功之后即可读，
+     *         两者都未成功时返回默认值。
      * @note 调用方应先用 capabilities() 判断能力，再决定是否要求重配。
      */
     [[nodiscard]] virtual media::WpsRecVideoFormat format() const = 0;
@@ -146,7 +179,8 @@ public:
 
     /**
      * @brief 取实际生效的音频格式。
-     * @return 采集端协商后的格式；start 之前返回默认值。
+     * @return 采集端协商后的格式；prepare() 或 start() 成功之后即可读，
+     *         两者都未成功时返回默认值（48 kHz / 立体声 / s16）。
      */
     [[nodiscard]] virtual media::WpsRecAudioFormat format() const = 0;
 
