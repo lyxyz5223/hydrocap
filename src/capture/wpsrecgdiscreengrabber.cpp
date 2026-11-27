@@ -111,10 +111,19 @@ public:
             }
         }
 
-        // CAPTUREBLT：把分层窗口（含带阴影的菜单、部分覆盖层）也合成进来。
-        // 不加它，托盘图标、工具提示之类会抓成黑块；代价是每次拷贝要经过一次窗口合成。
+        // 不能用 CAPTUREBLT：它会让合成引擎在每次抓屏前隐藏鼠标光标、抓完再恢复，
+        // 30 fps 下就是每秒把光标藏起来 30 次——用户看到的就是鼠标闪烁
+        // （Raymond Chen《The Case of the Disappearing Cursor》）。FFmpeg 的 gdigrab 后来
+        // 也专门加了 use_captureblt 开关来关掉它。
+        //
+        // 这里不需要它：目标平台（Windows 10 1809+ / Windows 11）DWM 强制开启，桌面 DC
+        // 读到的本来就是合成后的结果，分层窗口已经在里面。实测一个 alpha=128 的分层窗口，
+        // 带与不带 CAPTUREBLT 抓到的像素完全相同（244,117,248）。
+        //
+        // 光标由下面的 drawCursor() 自己画进画面，也不依赖这个标志——CAPTUREBLT 本来
+        // 就会先把光标藏起来再抓，指望它抓光标是抓不到的。
         if (BitBlt(m_res.memoryDc, 0, 0, region.width, region.height, m_res.screenDc, region.x,
-                   region.y, SRCCOPY | CAPTUREBLT)
+                   region.y, SRCCOPY)
             == FALSE) {
             return {WpsRecErrorCode::DeviceUnavailable,
                     "BitBlt 抓屏失败（会话已锁定或桌面不可访问）"};
