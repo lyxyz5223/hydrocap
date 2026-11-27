@@ -5,8 +5,11 @@ C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）
 + 重封装（remux 流拷贝）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop
 出可播文件，音频作主时钟把两路首包对齐，录制写 `<目标名>.part` 并在停止时换封装成目标容器，
 强杀后已写内容仍可播）+ CLI 入口（六个子命令、退出码、单行 JSON、后台录制的 worker + 命名管道 +
-`session.json`、启动时给无冲突的残留 `.part` 收尾、`--recover` 按策略处理冲突）已落地**。
-剩下：GUI 入口。
+`session.json`、启动时给无冲突的残留 `.part` 收尾、`--recover` 按策略处理冲突）+ GUI 入口
+（`wpsrecorder.exe`：开始/停止、录制计时、状态提示、停止后定位文件；窗口单实例、启动时收尾残留
+`.part`、录制期间写 `session.json` 供 `--status` 读取；录制锁只在使用期间持有，空闲时 CLI 照常可用）已落地**。
+`ctest` 309 条全绿，其中 GUI 控制器 9 条 + 主窗口 12 条在 `tests/gui`（见 `docs/02` §9.1）。
+剩下的 GUI 部分（设计 `docs/02` §7.1 的参数面板、区域框选、托盘与悬浮条、播放器与剪辑页）未做。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -45,19 +48,27 @@ wpsrecorder/
 │  │  ├─ wpsreclibavvideoencoder.*  IWpsRecVideoEncoder 实现：后端探测 / sws 转换 / 编码循环
 │  │  ├─ wpsreclibavaudioencoder.*  IWpsRecAudioEncoder 实现：swr 转换 / av_audio_fifo 攒帧 / 按采样数推 pts
 │  │  └─ wpsreclibavencoderfactory.*  工厂：编码名校验（视频 + 音频，无原生 aac 时退到 aac_mf）
-│  ├─ cli/                     命令行入口（S7 已完成）
-│  │  ├─ wpsrecliparser.*           argv → 子命令 + 配置；`--res` 同时落成采集区域
-│  │  ├─ wpsrecliexitcode.h         退出码的唯一来源：错误码 → 0/1/2/3/4/5/130
-│  │  ├─ wpsreclistatusjson.*       `--status` 的一行紧凑 JSON（字段顺序固定，可追加）
-│  │  ├─ wpsreclijson.*             只为上面两个服务的转义与取值
+│  ├─ ipc/                     跨进程契约（GUI 与 CLI 共用，只有 Win32 + 标准库）
+│  │  ├─ wpsreclijson.*             JSON 转义与取值（session.json 与 `--status` 共用一份）
 │  │  ├─ wpsreclisessionfile.*      `%LOCALAPPDATA%\wpsrecorder\session.json` 写读删 + 进程存活判定
 │  │  ├─ wpsreclipipe.*             命名管道一问一答（overlapped，可超时）
 │  │  ├─ wpsrecliprocess.*          进程工作集与 CPU 采样
 │  │  ├─ wpsrecrecoverypolicy.h     恢复策略枚举：keep / rename / overwrite / discard
 │  │  ├─ wpsreclirecovery.*         按策略给残留 `.part` 收尾，含删源失败告警
+│  │  └─ wpsreclisessionlock.*      两把具名锁：录制独占 / 窗口单实例（三态：拿到/被占/建不出）
+│  ├─ runtime/                 组合根：认识"真实实现是哪几个"的唯一地方
+│  │  └─ wpsrecruntime.*            装配采集 / 编码 / 封装 → `IWpsRecSessionFactory`
+│  ├─ cli/                     命令行入口（S7 已完成）
+│  │  ├─ wpsrecliparser.*           argv → 子命令 + 配置；`--res` 同时落成采集区域
+│  │  ├─ wpsrecliexitcode.h         退出码的唯一来源：错误码 → 0/1/2/3/4/5/130
+│  │  ├─ wpsreclistatusjson.*       `--status` 的一行紧凑 JSON（字段顺序固定，可追加）
 │  │  ├─ wpsrecliworker.*           后台录制者：会话 + 状态刷新 + 管道应答
 │  │  ├─ wpsreclicommands.*         六个子命令的实现与前置检查
 │  │  └─ wpsrecmain.cpp             `wmain` → UTF-8 argv → 分派（`src/` 下文件名必须带前缀）
+│  ├─ gui/                     图形入口（S7 完成，需求 B4 的四项；编成 wpsrec_gui 静态库 + 薄 exe）
+│  │  ├─ wpsrecguimain.cpp          窗口单实例 → 装配后端 → 拿录制锁收尾残留 `.part` → 开窗
+│  │  ├─ wpsrecmainwindow.*         界面与状态展示；控件 → `WpsRecRecordingConfig`
+│  │  └─ wpsrecsessioncontroller.*  会话 + 世代号过滤排队回调 + 后台收尾 + `session.json` 刷新
 │  └─ capture/                 屏幕采集
 │     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
 │     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
@@ -169,7 +180,7 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
 | CMake | ≥ 3.20 |
 | GoogleTest | 自备，或配置时加 `-DWPSREC_FETCH_GTEST=ON` 自动下载 |
 | FFmpeg | 编/解封装与编码适配层需要**开发包**（`include/` + `lib/`，共享版另需 `bin/` 下的 DLL）。不开则相关模块整体跳过 |
-| Qt6 | 暂不需要（GUI 与 Qt 抓屏替代方案才会用，见 `WPSREC_WITH_QT`） |
+| Qt6 | **只有 GUI 需要**（`-DWPSREC_BUILD_GUI=ON`，组件：Widgets）。不开则 `src/gui` 整个不进构建 |
 
 ## 3. 构建与测试
 
@@ -205,6 +216,21 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
 
 共享版会把 `avformat/avcodec/avutil/swresample/swscale` 五个 DLL 拷到测试程序旁边，
 因此 `ctest` 不需要额外的 `PATH` 配置。
+
+**GUI（`wpsrecorder.exe`）默认不构建**，要多带两个参数：
+
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
+      -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT=E:/C++/Libraries/ffmpeg-shared ^
+      -DWPSREC_BUILD_GUI=ON -DWPSREC_QT_ROOT=D:/Qt/6.7.2/msvc2019_64
+cmake --build build --target wpsrecorder
+```
+
+产物在 `build/src/gui/wpsrecorder.exe`。构建后会自动做两件事：拷 FFmpeg 的五个 DLL；
+找到 `windeployqt` 就把 Qt 运行库与 `platforms/qwindows.dll` 一起部署过去——双击即可运行，
+不需要额外配 `PATH`。**找不到时配置阶段会打一条 `CMake Warning`**（不是报错，exe 照样编得出来），
+因为那种 exe 双击只会弹"找不到 Qt6Widgets.dll"。换机器交付时对 Release 包重跑一次
+`windeployqt` 即可。
 
 只要接口、不跑测试：`-DWPSREC_BUILD_TESTS=OFF`。
 
@@ -278,7 +304,8 @@ wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
 
 `--record` 运行期间 `--status` 报 `"state":"recording"`，但时长/帧数读不到（前台录制没有控制
 管道，那两项是录制进程内部的账），内存与 CPU 仍从进程本身取真值，stderr 会说明是降级读数。
-此时 `--start` 报 5（已有录制），`--stop` 报 5 并提示在 `--record` 的窗口按 Ctrl+C。
+GUI 录制期间读到的也是这一份记录，同样是降级读数。
+此时 `--start` 报 5（已有录制），`--stop` 报 5 并提示怎么停（`--record` 按 Ctrl+C，GUI 点“停止”）。
 `--start` 等满 15 秒仍拿不到 worker 应答时：进程已退出就透传它的退出码，还活着就终止它再清
 状态文件——不会留下一个谁也停不掉的后台进程。
 
@@ -291,7 +318,33 @@ wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
 已知限制（1080p 下帧率达不到 30 的原因与实测数据）见 `docs/02` §8.7；
 `--recover` 的六个计数见同文档 §8.4。
 
-## 8. 已知环境坑（本机实测）
+## 8. GUI 用法
+
+`wpsrecorder.exe`（需求 B4 的最小集，见 `docs/02` §7）。
+
+1. 选保存目录（默认 `<视频库>/wpsrecorder`）；
+2. 点「开始录制」——先显示"正在准备…"（开设备与协商编码器在这段时间里同步跑），随后状态灯变红、计时开始、状态条显示帧数/丢帧/体积/帧率；
+3. 点「停止」——按钮立刻变成"正在收尾"，界面不卡（收尾在后台线程跑）；
+4. 完成后窗口显示成品路径，「打开文件夹」直达所在目录。
+
+录制中关窗会先问一句，确认后同步收尾再退出；直接关资源管理器里的窗口不会被吞掉。
+
+与 CLI 的关系（`docs/02` §8.6）：
+
+| 场景 | 行为 |
+| --- | --- |
+| GUI 正在录，`wpsrecorder_cli --status` | 读到同一条 `session.json`，报 `recording` + 内存/CPU；帧数与时长是降级读数（0） |
+| GUI 正在录，`--start` / `--record` / `--recover` | 退出码 5（录制锁在 GUI 手里），不抢占 |
+| **GUI 空闲**（窗口开着但没录），CLI 的 `--record` / `--start` / `--recover` | 都能跑。GUI 只在录制期间持有 `Local\wpsrecorder.session`，空闲时不占锁 |
+| CLI 正在录，打开 GUI | 窗口能打开（窗口锁是另一把 `Local\wpsrecorder.gui`）；点「开始录制」会提示"已有录制在进行" |
+| 再开一个 `wpsrecorder.exe` | 提示"已经打开了"，退出码 0 |
+| 上次被强杀留下 `.part` | 启动时先拿录制锁、再收尾无冲突的那部分并弹窗报告；锁被占就跳过（正在写的不是残骸）。冲突项两份都留，提示用 `--recover` 处理 |
+
+本轮**没做**的 GUI 部分：目标选择与预览、参数面板（分辨率/帧率/码率/音源）、倒计时、
+区域框选、托盘与自排除悬浮条、播放器与剪辑页。这些在 `docs/02` §7.1–§7.3 有设计，
+接口侧需要的新能力（音频设备下拉可用 `IWpsRecDeviceEnumerator`，其余要新接口）尚未接。
+
+## 9. 已知环境坑（本机实测）
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
