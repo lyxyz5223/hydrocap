@@ -1,0 +1,583 @@
+#include "cli/wpsreclicommands.h"
+
+#include "cli/wpsrecliexitcode.h"
+#include "cli/wpsreclijson.h"
+#include "cli/wpsreclipipe.h"
+#include "cli/wpsreclirecovery.h"
+#include "cli/wpsrecliruntime.h"
+#include "cli/wpsreclisessionfile.h"
+#include "cli/wpsrecliworker.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace wpsrec::cli {
+namespace {
+
+/** @brief 前台录制期间被 Ctrl+C 打断的标志。 */
+std::atomic<bool> g_interrupted{false};
+
+/**
+ * @brief 控制台中断处理。
+ * @param[in] type 事件类型。
+ * @return TRUE 表示已处理（不让系统直接杀进程）。
+ * @note 只置标志、不做收尾：处理函数运行在系统新建的线程上，在那里调 stop() 会和
+ *       主线程的会话状态机抢同一把锁，一旦排队就拖过系统给的 5 秒宽限，进程被强杀
+ *       ——那正是"Ctrl+C 后文件坏掉"的经典成因。
+ */
+BOOL WINAPI consoleInterruptHandler(DWORD type)
+{
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        g_interrupted.store(true, std::memory_order_relaxed);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/**
+ * @brief 路径转 UTF-8。
+ * @param[in] path 路径。
+ * @return UTF-8 文本。
+ */
+std::string toUtf8(const std::filesystem::path& path)
+{
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+/**
+ * @brief 前台录制的观察者：把状态与错误写 stderr。
+ */
+class WpsRecConsoleObserver final : public port::IWpsRecSessionObserver {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] verbose true 表示连统计也打（`--verbose`）。
+     */
+    explicit WpsRecConsoleObserver(bool verbose) : m_verbose(verbose) {}
+
+    void onStateChanged(port::WpsRecSessionState state) override
+    {
+        std::cerr << "[state] " << port::toString(state) << '\n';
+    }
+
+    void onStats(const port::WpsRecSessionStats& stats) override
+    {
+        if (!m_verbose) {
+            return;
+        }
+        std::cerr << "[stats] elapsed=" << stats.elapsed.count() / 1'000'000 << "ms frames="
+                  << stats.frameCount << " fps=" << stats.fps << '\n';
+    }
+
+    void onError(const WpsRecStatus& status) override
+    {
+        std::cerr << "[error] " << status.message() << '\n';
+    }
+
+    void onCompleted(const port::WpsRecSessionResult& result) override
+    {
+        std::cerr << "[done] " << toUtf8(result.outputPath) << '\n';
+    }
+
+private:
+    bool m_verbose{false}; /**< 是否打印逐秒统计。 */
+};
+
+/**
+ * @brief 打开单实例互斥体。
+ * @return 成功时携带句柄（调用方负责 CloseHandle）；已有实例时返回 nullptr 并置 conflict。
+ * @note `--record` 与 worker 共用它：两种录制都是"同一时刻只能有一个"。
+ */
+HANDLE acquireSingleInstance(bool& conflict)
+{
+    conflict = false;
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\wpsrecorder.session");
+    if (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        conflict = true;
+    }
+    return mutex;
+}
+
+/**
+ * @brief 等一个进程退出。
+ * @param[in] process 进程句柄。
+ * @param[in] timeoutMs 上限。
+ * @return true 表示已退出。
+ */
+bool waitForExit(HANDLE process, std::uint32_t timeoutMs)
+{
+    return WaitForSingleObject(process, timeoutMs) == WAIT_OBJECT_0;
+}
+
+/**
+ * @brief 按 PID 等退出（用于 --stop：它只拿得到 session.json 里的 PID）。
+ * @param[in] pid 进程号。
+ * @param[in] timeoutMs 上限。
+ * @return true 表示已退出（或确认没有这个进程）。
+ * @note 打不开进程时与 isProcessAlive() 同一口径：只有 ERROR_INVALID_PARAMETER 才算
+ *       "没有这个进程"，其它失败按"还活着"返回 false。
+ */
+bool waitForProcessExit(std::uint32_t pid, std::uint32_t timeoutMs)
+{
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    const bool exited = waitForExit(process, timeoutMs);
+    CloseHandle(process);
+    return exited;
+}
+
+/**
+ * @brief 把 worker 的原始退出码归一成需求定义的取值。
+ * @param[in] code worker 进程退出码。
+ * @return `{0,2,3,4,5,130}` 之一；0 不会出现在"没就绪"上下文里，返回 4；
+ *         其它值（`0xC0000135` 这类系统终止码）一律归 1。
+ * @note 不原样透传的理由：bash 的 `$?` 只保留低 8 位，3221225781 会变成 53，
+ *       比"未知码"更难判断。原始值仍然由调用方打到 stderr。
+ */
+int normalizeWorkerExitCode(DWORD code)
+{
+    switch (code) {
+    case 2:
+    case 3:
+    case 4:
+    case 5:
+    case 130:
+        return static_cast<int>(code);
+    case 0:
+        // 没就绪却正常退出：进程起来了但没开始录，属于输出侧失败。
+        return exitValue(WpsRecExitCode::OutputFailed);
+    default:
+        return exitValue(WpsRecExitCode::Failure);
+    }
+}
+
+/**
+ * @brief 回收残留 `.part` 并把过程写 stderr。
+ * @param[in] directory 输出目录。
+ * @param[in] muxers    封装器工厂。
+ * @note 启动流程固定用 `Keep`：只处理没有歧义的部分（没有同名成品），遇到冲突两份
+ *       都留着、只报告。要动手必须由用户显式运行 `--recover` 并给出策略。
+ * @note 失败不影响录制：能恢复一个是一个，恢复不了也还有 `.part` 本身可播。
+ */
+void recoverPartFiles(const std::filesystem::path& directory, port::IWpsRecMuxerFactory& muxers)
+{
+    const WpsRecRecoveryReport report =
+        recoverStaleParts(directory, muxers, WpsRecRecoveryPolicy::Keep, &std::cerr);
+    if (report.recovered > 0 || report.failed > 0 || report.conflicts > 0
+        || report.leftovers > 0) {
+        std::cerr << "[recover] 已收尾 " << report.recovered << "，失败 " << report.failed
+                  << "，冲突 " << report.conflicts << "，遗留 " << report.leftovers << '\n';
+    }
+    if (report.conflicts > 0) {
+        std::cerr << "[recover] 冲突项的两份文件都保留着；要处理请运行 --recover --dir \""
+                  << toUtf8(directory)
+                  << "\" 并指定 --rename / --overwrite / --discard\n";
+    }
+}
+
+/**
+ * @brief 把 argv 里的原始参数拼成"再起一个自己"的命令行。
+ * @param[in] pipeName 要追加的 `--pipe` 取值。
+ * @return 宽字符命令行，第一段是 exe 全路径（带引号）。
+ * @note 直接复用 GetCommandLineW 的后半段，而不是重新拼 options：少一处"参数表变了
+ *       但 worker 没跟着变"的漏项。`--worker` 与 `--pipe` 追加在最后。
+ */
+std::wstring buildWorkerCommandLine(const std::string& pipeName)
+{
+    wchar_t executable[MAX_PATH * 4]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+
+    std::wstring line;
+    line.push_back(L'"');
+    line.append(executable, length);
+    line.append(L"\"");
+
+    // 原始命令行里去掉第一个 token（程序名），其余原样带过去。
+    const wchar_t* original = GetCommandLineW();
+    const wchar_t* cursor = original;
+    if (*cursor == L'"') {
+        ++cursor;
+        while (*cursor != L'\0' && *cursor != L'"') {
+            ++cursor;
+        }
+        if (*cursor == L'"') {
+            ++cursor;
+        }
+    } else {
+        while (*cursor != L'\0' && *cursor != L' ') {
+            ++cursor;
+        }
+    }
+    line.append(cursor);
+    line.append(L" --worker --pipe \"");
+    const std::wstring widePipe(pipeName.begin(), pipeName.end());
+    line.append(widePipe);
+    line.append(L"\"");
+    return line;
+}
+
+} // namespace
+
+int runRecord(const WpsRecCliRequest& request)
+{
+    bool conflict = false;
+    const HANDLE mutex = acquireSingleInstance(conflict);
+    if (conflict) {
+        // 冲突时 mutex 句柄已经拿到（ERROR_ALREADY_EXISTS），必须自己关；
+        // worker 那边是同样写法，这里漏掉就是每个冲突分支泄漏一个句柄。
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        std::cerr << "已有录制在进行，不能再开始一个\n";
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+
+    auto runtime = createRuntime();
+    if (!runtime.ok()) {
+        std::cerr << runtime.status().message() << '\n';
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        return exitValue(exitCodeFor(runtime.status()));
+    }
+    recoverPartFiles(request.config.output.directory, *runtime.value()->muxers);
+
+    // 观察者必须在会话之前构造、之后析构：接口存的是裸指针，反了就是悬空。
+    WpsRecConsoleObserver observer{request.verbose};
+
+    auto created = runtime.value()->sessions->create(request.config);
+    if (!created.ok()) {
+        std::cerr << created.status().message() << '\n';
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        return exitValue(exitCodeFor(created.status()));
+    }
+    auto session = std::move(created).value();
+    // 挂上观察者：`--verbose` 的统计、状态切换、错误与成品路径都靠它写 stderr。
+    // attach() 的契约要求观察者活过会话，上面的声明顺序保证了这一点。
+    session->attach(&observer);
+
+    g_interrupted.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
+
+    const WpsRecStatus started = session->start();
+    if (!started.ok()) {
+        std::cerr << started.message() << '\n';
+        SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        return exitValue(exitCodeFor(started));
+    }
+
+    // 前台录制也写 session.json：`--status` 在 `--record` 期间同样要能看到"正在录"。
+    // 这条记录没有控制管道（`--record` 自己就是录制进程），所以必须显式标 foreground，
+    // 否则读侧会把"空 pipe"当成损坏文件，`--status` 直接报 idle。
+    WpsRecSessionRecord record;
+    record.pid = currentProcessId();
+    record.output = session->outputPath();
+    record.state = "recording";
+    record.foreground = true;
+    (void)writeSessionRecord(sessionFilePath(), record);
+
+    const auto deadline = std::chrono::steady_clock::now() + request.duration;
+    while (!g_interrupted.load(std::memory_order_relaxed)
+           && std::chrono::steady_clock::now() < deadline) {
+        if (session->state() == port::WpsRecSessionState::Failed) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+
+    const bool interrupted = g_interrupted.load(std::memory_order_relaxed);
+    // stop() 返回的是"结果或错误"，不是纯状态：成功时产物路径就在 value() 里。
+    const auto stopped = session->stop();
+    SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
+    removeSessionRecord(sessionFilePath());
+    if (mutex != nullptr) {
+        CloseHandle(mutex);
+    }
+
+    if (!stopped.ok()) {
+        std::cerr << stopped.status().message() << '\n';
+        return exitValue(exitCodeFor(stopped.status()));
+    }
+
+    std::cout << toUtf8(stopped.value().outputPath) << '\n';
+
+    // 指标写 stderr：stdout 按契约只有产物路径一行，不能多。这段是"排除帧率不达标"的依据：
+    // 写了多少帧、平均多少 fps、有多少帧被会话拒收，一次看全。
+    const port::WpsRecSessionStats stats = session->stats();
+    char line[256]{};
+    std::snprintf(line, sizeof(line), "[record] 时长 %.2f s，写入 %llu 帧，平均 %.1f fps，"
+                                      "拒收 %llu 帧，码率 %.0f kbps，%llu 字节\n",
+                  static_cast<double>(stats.elapsed.count()) / 1e9,
+                  static_cast<unsigned long long>(stats.frameCount), stats.fps,
+                  static_cast<unsigned long long>(stats.droppedFrames), stats.bitrateKbps,
+                  static_cast<unsigned long long>(stats.bytesWritten));
+    std::cerr << line;
+    return interrupted ? exitValue(WpsRecExitCode::Interrupted) : exitValue(WpsRecExitCode::Ok);
+}
+
+int runStart(const WpsRecCliRequest& request)
+{
+    // ① 已经有录制在跑就不再起第二个。判据是"PID 还活着"，不是"文件存在"：
+    //    被强杀的 worker 一定会留下 session.json，把文件当证据会让机器再也起不来。
+    WpsRecSessionRecord existing;
+    if (readSessionRecord(sessionFilePath(), existing)) {
+        if (isProcessAlive(existing.pid)) {
+            std::cerr << "已有录制在进行（pid " << existing.pid << "，输出 "
+                      << toUtf8(existing.output) << "）\n";
+            return exitValue(WpsRecExitCode::StateConflict);
+        }
+        std::cerr << "[start] 清理上次未正常结束的状态（pid " << existing.pid << "）\n";
+        removeSessionRecord(sessionFilePath());
+    }
+
+    // ② 回收残留 `.part`。必须放在"确认没有录制在跑"之后：那一步之前扫描会把
+    //    正在写的 `.part` 当成残骸。
+    auto runtime = createRuntime();
+    if (!runtime.ok()) {
+        std::cerr << runtime.status().message() << '\n';
+        return exitValue(exitCodeFor(runtime.status()));
+    }
+    recoverPartFiles(request.config.output.directory, *runtime.value()->muxers);
+
+    // ③ 起 worker。管道名在这里生成并写进命令行，--start 自己也要用它等就绪。
+    const std::string pipeName = makePipeName(currentProcessId());
+    const std::wstring commandLine = buildWorkerCommandLine(pipeName);
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+
+    // DETACHED_PROCESS：worker 不继承调用方的控制台，父进程退出后它也不会收到 Ctrl+C。
+    // CREATE_BREAKAWAY_FROM_JOB：脚本常把 CLI 放在 job 里跑，job 关闭时会连带杀掉子进程；
+    // 允许 breakaway 时尽量脱离（不允许就退回普通创建，不因此失败）。
+    const DWORD flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
+    std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
+    mutableLine.push_back(L'\0');
+    BOOL created = CreateProcessW(nullptr, mutableLine.data(), nullptr, nullptr, FALSE, flags,
+                                  nullptr, nullptr, &startup, &process);
+    if (created == FALSE) {
+        mutableLine.assign(commandLine.begin(), commandLine.end());
+        mutableLine.push_back(L'\0');
+        created = CreateProcessW(nullptr, mutableLine.data(), nullptr, nullptr, FALSE,
+                                 DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &startup,
+                                 &process);
+    }
+    if (created == FALSE) {
+        std::cerr << "无法启动后台录制进程\n";
+        return exitValue(WpsRecExitCode::OutputFailed);
+    }
+    CloseHandle(process.hThread);
+
+    // ④ 等"真的开始录"：管道能应答才算。进程创建成功不代表设备打得开。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    bool ready = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (waitForExit(process.hProcess, 0)) {
+            break; // worker 提前退出：设备打不开、输出目录不可写等
+        }
+        const auto response = pipeRequest(pipeName, "{\"cmd\":\"status\"}", 1000);
+        if (response.ok()) {
+            ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+
+    if (!ready) {
+        // 两种失败要分开处理：进程已经退出，还是活着但不应答。
+        // 后者不能就这么放手——它已经写过 session.json、可能已经开始录，而我刚把锚点删了；
+        // 之后再没有 --stop 能找到它（管道名只在这个进程的栈上），只能任务管理器强杀。
+        const bool exited = waitForExit(process.hProcess, 0);
+        DWORD exitCode = 0;
+        GetExitCodeProcess(process.hProcess, &exitCode);
+
+        const std::string reason = takeLastError();
+        if (!exited) {
+            (void)TerminateProcess(process.hProcess,
+                                   static_cast<UINT>(exitValue(WpsRecExitCode::Failure)));
+            (void)waitForExit(process.hProcess, 5000);
+        }
+        CloseHandle(process.hProcess);
+        // 无论哪条分支都清一次锚点：被终止的 worker 来不及自己删。
+        removeSessionRecord(sessionFilePath());
+
+        if (!reason.empty()) {
+            std::cerr << reason << '\n';
+        } else if (exited) {
+            std::cerr << "后台录制进程没有在 15 秒内就绪（退出码 " << exitCode << "）\n";
+        } else {
+            std::cerr << "后台录制进程 15 秒内没有应答，已终止；若它已经开始录，"
+                         "残留的 .part 可用 --recover 收尾\n";
+        }
+        // 已经退出的进程才谈得上"透传它的退出码"；被我们终止的那条路径没有原始码可用。
+        return exited ? normalizeWorkerExitCode(exitCode)
+                      : exitValue(WpsRecExitCode::OutputFailed);
+    }
+    CloseHandle(process.hProcess);
+
+    // ⑤ 输出成品路径，让脚本知道该去开哪个文件。
+    WpsRecSessionRecord record;
+    if (readSessionRecord(sessionFilePath(), record)) {
+        std::cout << toUtf8(record.output) << '\n';
+    }
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runStop()
+{
+    WpsRecSessionRecord record;
+    if (!readSessionRecord(sessionFilePath(), record)) {
+        std::cerr << "当前没有录制\n";
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+    if (!isProcessAlive(record.pid)) {
+        std::cerr << "当前没有录制（上次的状态文件已陈旧，已清理）\n";
+        removeSessionRecord(sessionFilePath());
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+    if (record.foreground) {
+        // 前台录制没有控制通道，进程在用户自己的控制台里等时长或 Ctrl+C。
+        // 这里不能"顺手杀掉"：那是用户正在录的那一份，杀掉等于替用户决定丢弃。
+        std::cerr << "当前是 --record 前台录制（pid " << record.pid
+                  << "），请在它的窗口按 Ctrl+C 结束\n";
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+
+    const auto response = pipeRequest(record.pipeName, "{\"cmd\":\"stop\"}", 20000);
+    if (!response.ok()) {
+        std::cerr << "无法联系录制进程：" << response.status().message() << '\n';
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+
+    bool ok = false;
+    std::int64_t code = exitValue(WpsRecExitCode::OutputFailed);
+    std::string message;
+    std::string output;
+    (void)jsonFindBool(response.value(), "ok", ok);
+    (void)jsonFindInteger(response.value(), "code", code);
+    (void)jsonFindString(response.value(), "message", message);
+    const bool hasOutput = jsonFindString(response.value(), "output", output);
+
+    // worker 应答之后还要走完 removeSessionRecord 与退出，给它一点时间，避免
+    // "stop 返回后立刻 start" 撞上一个还没退干净的进程。
+    if (!waitForProcessExit(record.pid, 15000)) {
+        std::cerr << "录制进程没有在 15 秒内退出\n";
+    }
+    removeSessionRecord(sessionFilePath());
+
+    if (!ok) {
+        std::cerr << (message.empty() ? std::string{"收尾失败"} : message) << '\n';
+        return static_cast<int>(code);
+    }
+    if (hasOutput) {
+        std::cout << output << '\n';
+    }
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runStatus()
+{
+    WpsRecSessionRecord record;
+    if (!readSessionRecord(sessionFilePath(), record) || !isProcessAlive(record.pid)) {
+        std::cout << buildIdleStatusJson() << '\n';
+        return exitValue(WpsRecExitCode::Ok);
+    }
+
+    // 前台录制没有管道可问，直接走下面的降级读数；不去发那个注定失败的请求。
+    if (!record.foreground) {
+        const auto response = pipeRequest(record.pipeName, "{\"cmd\":\"status\"}", 3000);
+        if (response.ok()) {
+            // 原样打印：worker 组的就是契约里的那一行，重新拼一次只会多一个不一致的机会。
+            std::cout << response.value() << '\n';
+            return exitValue(WpsRecExitCode::Ok);
+        }
+    }
+
+    // 降级：进程还在但管道不可用（前台 --record / worker 正忙 / 管道坏了）。
+    // 需求 D7 要求"仍输出合法 JSON"。时长与帧数拿不到（那是录制进程内部的账），
+    // 但内存与 CPU 能从进程本身读到。
+    WpsRecStatusSnapshot snapshot;
+    snapshot.state = record.state == "paused" ? port::WpsRecSessionState::Paused
+                                              : port::WpsRecSessionState::Recording;
+    snapshot.memoryMb = sampleProcess(record.pid).workingSetMb();
+    snapshot.output = record.output;
+    std::cerr << (record.foreground
+                      ? "[status] 前台录制（--record）没有控制通道，已降级为进程级读数\n"
+                      : "[status] 控制通道不可用，已降级为进程级读数\n");
+    std::cout << buildStatusJson(snapshot) << '\n';
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runRecover(const WpsRecCliRequest& request)
+{
+    // 与录制共用同一个互斥体：录制在跑时磁盘上的 `.part` 是"正在写的那份"，
+    // 此刻收尾会把它当残骸挪走。拿不到互斥体就直接报冲突，比扫一遍再判断可靠。
+    bool conflict = false;
+    const HANDLE mutex = acquireSingleInstance(conflict);
+    if (conflict) {
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        std::cerr << "已有录制在进行，不能给残留文件收尾（先 --stop）\n";
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+
+    auto runtime = createRuntime();
+    if (!runtime.ok()) {
+        std::cerr << runtime.status().message() << '\n';
+        if (mutex != nullptr) {
+            CloseHandle(mutex);
+        }
+        return exitValue(exitCodeFor(runtime.status()));
+    }
+
+    const WpsRecRecoveryReport report =
+        recoverStaleParts(request.recoveryDirectory, *runtime.value()->muxers,
+                          request.recoveryPolicy, &std::cerr);
+    if (mutex != nullptr) {
+        CloseHandle(mutex);
+    }
+
+    // stdout 一行 JSON，逐条过程在 stderr：脚本读这一行判断结果，不用去解析中文日志。
+    std::printf("{\"recovered\":%d,\"failed\":%d,\"conflicts\":%d,\"leftovers\":%d,"
+                "\"discarded\":%d,\"backups\":%d}\n",
+                report.recovered, report.failed, report.conflicts, report.leftovers,
+                report.discarded, report.backups);
+
+    if (report.failed > 0) {
+        return exitValue(WpsRecExitCode::OutputFailed);
+    }
+    if (report.conflicts > 0) {
+        std::cerr << "[recover] 有 " << report.conflicts
+                  << " 个冲突未处理，两份都保留了。指定 --rename / --overwrite / --discard "
+                     "才会动手\n";
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+} // namespace wpsrec::cli

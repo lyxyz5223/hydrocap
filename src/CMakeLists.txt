@@ -17,3 +17,8 @@ endif()
 if (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND)
     add_subdirectory(codec)
 endif()
+
+# 入口（S7）：CLI 只在四个实现模块都就绪时才进来，条件写在它自己的 CMakeLists 里。
+if (WPSREC_BUILD_CLI)
+    add_subdirectory(cli)
+endif()

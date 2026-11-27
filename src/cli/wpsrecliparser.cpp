@@ -1,0 +1,514 @@
+#include "cli/wpsrecliparser.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace wpsrec::cli {
+namespace {
+
+using WpsRecResultOfRequest = WpsRecResult<WpsRecCliRequest>;
+
+/**
+ * @brief 构造一条参数错误。
+ * @param[in] message 给用户看的说明。
+ * @return 带 InvalidArgument 的失败结果（映射到退出码 2）。
+ */
+WpsRecResultOfRequest usageError(std::string_view message)
+{
+    return WpsRecStatus{WpsRecErrorCode::InvalidArgument, std::string{message}};
+}
+
+/**
+ * @brief 严格解析一个非负整数。
+ * @param[in]  text  待解析文本。
+ * @param[out] value 解析结果。
+ * @return true 表示整串都是数字且没有溢出。
+ * @note 不用 std::stoi：它接受 "30abc" 这类前缀，还会抛异常。
+ */
+bool parseUnsigned(std::string_view text, long long& value)
+{
+    if (text.empty()) {
+        return false;
+    }
+    const char* first = text.data();
+    const char* last = text.data() + text.size();
+    const auto parsed = std::from_chars(first, last, value);
+    return parsed.ec == std::errc{} && parsed.ptr == last;
+}
+
+/**
+ * @brief 把 `WxH` 拆成宽高。
+ * @param[in]  text   形如 "1280x720"。
+ * @param[out] width  宽。
+ * @param[out] height 高。
+ * @return true 表示格式与取值范围都合法。
+ */
+bool parseSize(std::string_view text, std::int32_t& width, std::int32_t& height)
+{
+    const std::size_t separator = text.find_first_of("xX");
+    if (separator == std::string_view::npos) {
+        return false;
+    }
+    long long parsedWidth = 0;
+    long long parsedHeight = 0;
+    if (!parseUnsigned(text.substr(0, separator), parsedWidth)
+        || !parseUnsigned(text.substr(separator + 1), parsedHeight)) {
+        return false;
+    }
+    // H.264 的 4:2:0 要求宽高为偶数；奇数在这里就拒掉，不要等编码器 open 失败
+    // ——那时错误信息只剩一句 libav 的原文，用户看不出是分辨率的问题。
+    if (parsedWidth <= 0 || parsedHeight <= 0 || (parsedWidth % 2) != 0 || (parsedHeight % 2) != 0) {
+        return false;
+    }
+    if (parsedWidth > 16384 || parsedHeight > 16384) {
+        return false;
+    }
+    width = static_cast<std::int32_t>(parsedWidth);
+    height = static_cast<std::int32_t>(parsedHeight);
+    return true;
+}
+
+/**
+ * @brief 取容器名。
+ * @param[in] extension 带点的扩展名（不区分大小写）。
+ * @return 容器名；不支持时为空。
+ */
+std::string containerFromExtension(std::string extension)
+{
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    // `.mov` 本次不接受：它会被装成 mp4 容器，产出却叫 `.mp4`，输入与产出的扩展名对不上。
+    // 需求只要求 mp4 / mkv，先拒绝这个没人要求的输入，等需求完成后再把 mov 容器真正接上
+    // （见 docs/02 §8.7）。底层不受影响：containerFormatName() 仍认识 "mov"。
+    if (extension == ".mp4") {
+        return "mp4";
+    }
+    if (extension == ".mkv") {
+        return "mkv";
+    }
+    return {};
+}
+
+/**
+ * @brief 把 `--output` 的完整路径拆成目录 + 文件名模板 + 容器。
+ * @param[in]  path   用户给的路径。
+ * @param[out] config 待填的输出配置。
+ * @return 成功返回空状态；扩展名不支持返回 NotSupported。
+ */
+WpsRecStatus applyOutputPath(const std::filesystem::path& path, config::WpsRecOutputConfig& config)
+{
+    const std::string container = containerFromExtension(path.extension().string());
+    if (container.empty()) {
+        return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                            "不支持的容器扩展名：\"" + path.extension().string()
+                                + "\"（只支持 .mp4 / .mkv）"};
+    }
+    if (path.stem().empty()) {
+        return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                            "--output 缺少文件名：" + path.string()};
+    }
+
+    // 只给文件名时落到当前目录：脚本传相对路径是常态，凭空换到别的目录会让它找不到文件。
+    config.directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
+    // 文件名直接当模板用：模板展开只认 {date}/{time}/{datetime}，普通名字原样保留。
+    config.nameTemplate = path.stem().string();
+    config.container = container;
+    return {};
+}
+
+/**
+ * @brief 参数游标：统一处理 `--opt value` 与 `--opt=value` 两种写法。
+ */
+class WpsRecArgCursor {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] args 去掉程序名之后的参数。
+     */
+    explicit WpsRecArgCursor(const std::vector<std::string>& args) : m_args(args) {}
+
+    /**
+     * @brief 是否还有参数。
+     * @return true 表示可以继续取。
+     */
+    [[nodiscard]] bool hasNext() const noexcept { return m_index < m_args.size(); }
+
+    /**
+     * @brief 取下一个参数。
+     * @return 当前参数并把游标后移。
+     */
+    std::string next()
+    {
+        return m_args[m_index++];
+    }
+
+    /**
+     * @brief 取某个选项的取值。
+     * @param[in]  option 选项名（含 `--`），用于报错文案。
+     * @param[out] value  取到的值。
+     * @return 成功返回空状态；缺值返回 InvalidArgument。
+     * @note `--fps=30` 这种写法也支持：Windows 下脚本里拼接参数很常见。
+     */
+    WpsRecStatus valueFor(std::string_view option, std::string& value)
+    {
+        if (!hasNext()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                std::string(option) + " 缺少取值"};
+        }
+        value = next();
+        return {};
+    }
+
+private:
+    const std::vector<std::string>& m_args; /**< 参数表。 */
+    std::size_t m_index{0};                 /**< 当前下标。 */
+};
+
+/**
+ * @brief 把"期望分辨率"同时落到采集区域上。
+ * @param[in,out] config 录制配置。
+ * @param[in]     width  宽（偶数、> 0，调用方已校验）。
+ * @param[in]     height 高。
+ * @note 只写 `video.format` 是没用的，两处事实：
+ *       ① Win32 采集源按 `regionEnabled` 决定抓哪块，区域没开就是整屏
+ *          （capture/wpsrecwindowssourcefactory.cpp 的 resolveRegion）；
+ *       ② 编码器只认帧自己的格式（session/wpsrecrecordingsession.cpp 的 acceptFrame
+ *          用 `frame.format()`），配置里那份"期望格式"不参与。
+ *       所以 `--res 1280x720` 必须落成"抓左上角 1280x720 这块"，否则输出仍是整屏，
+ *       与 docs/01 的 AC-02（ffprobe 显示 1280x720）对不上。
+ */
+void applyResolution(config::WpsRecRecordingConfig& config, std::int32_t width,
+                     std::int32_t height)
+{
+    config.video.format.width = width;
+    config.video.format.height = height;
+    config.video.regionEnabled = true;
+    config.video.regionX = 0;
+    config.video.regionY = 0;
+    config.video.regionWidth = width;
+    config.video.regionHeight = height;
+}
+
+} // namespace
+
+WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& args)
+{
+    WpsRecCliRequest request;
+    bool sawCommand = false;
+    bool sawDuration = false;
+    bool sawOutput = false;
+    bool sawResolution = false;
+    bool sawFps = false;
+    bool sawBitrate = false;
+    bool sawAudio = false;
+    bool sawRecoveryPolicy = false;
+    bool sawRecoveryDirectory = false;
+
+    // 需求 §5.7.2 的默认值：CLI 的默认必须可预测，不跟随 GUI 的"开箱有声"。
+    applyResolution(request.config, 1920, 1080);
+    request.config.video.format.frameRate = media::WpsRecRational{30, 1};
+    request.config.video.encoder.quality = 23;
+    request.config.video.encoder.preset = "veryfast";
+    request.config.video.encoder.zeroLatency = true;
+    request.config.audio.enabled = false;
+    request.config.output.directory = std::filesystem::path{"."};
+    request.config.output.nameTemplate = "wpsrec_{date}_{time}";
+    request.config.output.container = "mp4";
+    request.config.output.fastStart = true;
+
+    WpsRecArgCursor cursor{args};
+    if (cursor.hasNext()) {
+        cursor.next(); // 程序名
+    }
+
+    while (cursor.hasNext()) {
+        std::string token = cursor.next();
+
+        // `--opt=value` 拆成选项名与待取值，后面按选项名走同一条路。
+        std::string inlineValue;
+        bool hasInlineValue = false;
+        if (token.rfind("--", 0) == 0) {
+            if (const std::size_t equals = token.find('='); equals != std::string::npos) {
+                inlineValue = token.substr(equals + 1);
+                token = token.substr(0, equals);
+                hasInlineValue = true;
+            }
+        }
+
+        auto takeValue = [&](std::string& value) -> WpsRecStatus {
+            if (hasInlineValue) {
+                value = inlineValue;
+                hasInlineValue = false;
+                return {};
+            }
+            return cursor.valueFor(token, value);
+        };
+        // `--verbose=1` 这类"给开关带值"的写法必须报错：它多半意味着调用方以为
+        // 这个选项能吃参数，静默当成开关用会让它以为设置生效了。
+        auto rejectInlineValue = [&]() -> WpsRecStatus {
+            if (hasInlineValue) {
+                return WpsRecStatus{WpsRecErrorCode::InvalidArgument, token + " 不接受取值"};
+            }
+            return {};
+        };
+
+        if (token == "--version" || token == "--record" || token == "--start" || token == "--stop"
+            || token == "--status" || token == "--recover") {
+            if (sawCommand) {
+                return usageError("只能指定一个子命令（--version / --record / --start / --stop "
+                                  "/ --status / --recover）");
+            }
+            sawCommand = true;
+            if (const WpsRecStatus rejected = rejectInlineValue(); !rejected.ok()) {
+                return rejected;
+            }
+            if (token == "--version") {
+                request.command = WpsRecCliCommand::Version;
+            } else if (token == "--record") {
+                request.command = WpsRecCliCommand::Record;
+            } else if (token == "--start") {
+                request.command = WpsRecCliCommand::Start;
+            } else if (token == "--stop") {
+                request.command = WpsRecCliCommand::Stop;
+            } else if (token == "--status") {
+                request.command = WpsRecCliCommand::Status;
+            } else {
+                request.command = WpsRecCliCommand::Recover;
+            }
+            continue;
+        }
+
+        // 恢复策略：只在 --recover 下有意义，四个之间互斥。
+        if (token == "--keep" || token == "--rename" || token == "--overwrite"
+            || token == "--discard") {
+            if (const WpsRecStatus rejected = rejectInlineValue(); !rejected.ok()) {
+                return rejected;
+            }
+            if (sawRecoveryPolicy) {
+                return usageError("恢复策略只能指定一个（--keep / --rename / --overwrite / "
+                                  "--discard）");
+            }
+            sawRecoveryPolicy = true;
+            if (token == "--keep") {
+                request.recoveryPolicy = WpsRecRecoveryPolicy::Keep;
+            } else if (token == "--rename") {
+                request.recoveryPolicy = WpsRecRecoveryPolicy::Rename;
+            } else if (token == "--overwrite") {
+                request.recoveryPolicy = WpsRecRecoveryPolicy::Overwrite;
+            } else {
+                request.recoveryPolicy = WpsRecRecoveryPolicy::Discard;
+            }
+            continue;
+        }
+
+        if (token == "--dir") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            if (value.empty()) {
+                return usageError("--dir 不能为空");
+            }
+            sawRecoveryDirectory = true;
+            request.recoveryDirectory = std::filesystem::path{value};
+            continue;
+        }
+
+        if (token == "--verbose") {
+            if (const WpsRecStatus rejected = rejectInlineValue(); !rejected.ok()) {
+                return rejected;
+            }
+            request.verbose = true;
+            continue;
+        }
+
+        if (token == "--worker") {
+            if (const WpsRecStatus rejected = rejectInlineValue(); !rejected.ok()) {
+                return rejected;
+            }
+            request.worker = true;
+            continue;
+        }
+
+        if (token == "--pipe") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            if (value.empty()) {
+                return usageError("--pipe 不能为空");
+            }
+            request.pipeName = value;
+            continue;
+        }
+
+        if (token == "--output") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawOutput = true;
+            if (const WpsRecStatus applied = applyOutputPath(std::filesystem::path{value},
+                                                             request.config.output);
+                !applied.ok()) {
+                return applied;
+            }
+            continue;
+        }
+
+        if (token == "--res") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawResolution = true;
+            std::int32_t width = 0;
+            std::int32_t height = 0;
+            if (!parseSize(value, width, height)) {
+                return usageError("--res 取值非法：\"" + value
+                                  + "\"（形如 1280x720，宽高须为偶数且大于 0）");
+            }
+            applyResolution(request.config, width, height);
+            continue;
+        }
+
+        if (token == "--fps") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawFps = true;
+            long long fps = 0;
+            if (!parseUnsigned(value, fps) || fps < 1 || fps > 120) {
+                return usageError("--fps 取值非法：\"" + value + "\"（1–120 的整数）");
+            }
+            request.config.video.format.frameRate = media::WpsRecRational{
+                static_cast<std::int32_t>(fps), 1};
+            continue;
+        }
+
+        if (token == "--bitrate") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawBitrate = true;
+            long long kbps = 0;
+            if (!parseUnsigned(value, kbps) || kbps < 500 || kbps > 50000) {
+                return usageError("--bitrate 取值非法：\"" + value + "\"（500–50000 kbps）");
+            }
+            request.config.video.encoder.bitrateKbps = static_cast<std::uint32_t>(kbps);
+            // 指定码率时 CRF 失效：两个都填会让"到底按哪个走"取决于编码器实现。
+            request.config.video.encoder.quality = 0;
+            continue;
+        }
+
+        if (token == "--audio") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawAudio = true;
+            if (value == "none") {
+                request.config.audio.enabled = false;
+            } else if (value == "mic") {
+                request.config.audio.enabled = true;
+                request.config.audio.loopback = false;
+            } else if (value == "system") {
+                request.config.audio.enabled = true;
+                request.config.audio.loopback = true;
+            } else if (value == "mix") {
+                // 混音需要"两个源 → 一个 sink"的处理器，采集层还没有。静默退化成单路
+                // 会产出"看起来成功但没有麦克风"的文件，所以明确拒绝。
+                return usageError("--audio mix 需要混音链路（FR-B3-3），当前版本未实现");
+            } else {
+                return usageError("--audio 取值非法：\"" + value
+                                  + "\"（none / mic / system / mix）");
+            }
+            continue;
+        }
+
+        if (token == "--duration") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawDuration = true;
+            long long seconds = 0;
+            if (!parseUnsigned(value, seconds) || seconds <= 0 || seconds > 24 * 3600) {
+                return usageError("--duration 取值非法：\"" + value + "\"（正整数秒，上限 24 小时）");
+            }
+            request.duration = std::chrono::seconds{seconds};
+            continue;
+        }
+
+        if (token.rfind("--", 0) == 0) {
+            return usageError("未知参数：" + token);
+        }
+        return usageError("无法识别的参数：" + token);
+    }
+
+    if (!sawCommand) {
+        return usageError("缺少子命令（--version / --record / --start / --stop / --status）");
+    }
+
+    // 录制参数只对 Record / Start 有意义。其余子命令带了就报错，而不是安静忽略：
+    // `--stop --output b.mp4` 这种写法说明调用方以为输出路径能改，实际停的是另一个文件。
+    const bool records = request.command == WpsRecCliCommand::Record
+                         || request.command == WpsRecCliCommand::Start;
+    if (!records) {
+        if (sawOutput || sawResolution || sawFps || sawBitrate || sawAudio || sawDuration) {
+            return usageError(std::string{"--"} + commandName(request.command)
+                              + " 不接受录制参数（--output / --res / --fps / --bitrate / "
+                                "--audio / --duration）");
+        }
+    }
+
+    // `--recover` 的两个专属参数：装到别的子命令上，说明调用方以为它们会生效。
+    // 例如 `--record --rename` 看起来像"录制时顺手改名"，实际什么都不会发生。
+    if (request.command != WpsRecCliCommand::Recover) {
+        if (sawRecoveryPolicy) {
+            return usageError("恢复策略（--keep / --rename / --overwrite / --discard）只能与 "
+                              "--recover 一起使用");
+        }
+        if (sawRecoveryDirectory) {
+            return usageError("--dir 只能与 --recover 一起使用");
+        }
+    }
+
+    if (request.command == WpsRecCliCommand::Record && !sawDuration) {
+        return usageError("--record 需要 --duration <秒>");
+    }
+    if (request.command == WpsRecCliCommand::Start && sawDuration) {
+        return usageError("--start 不接受 --duration：后台录制由 --stop 结束");
+    }
+    if (request.worker) {
+        // worker 只由 --start 生成：子命令必须是 --start，且必须带管道名。
+        // 少了这两条约束，手敲出来的 `--worker` 会变成一个没人能停的录制进程。
+        if (request.command != WpsRecCliCommand::Start) {
+            return usageError("--worker 只能与 --start 一起使用");
+        }
+        if (request.pipeName.empty()) {
+            return usageError("--worker 需要 --pipe <管道名>");
+        }
+    }
+    if (records) {
+        // 用与会话工厂完全相同的校验：两处各写一套的话，"参数能过 CLI、过不了工厂"
+        // 会变成一条只在某些取值下出现的失败路径。
+        std::string reason;
+        if (!config::validate(request.config, &reason)) {
+            return usageError(reason);
+        }
+    }
+    return request;
+}
+
+} // namespace wpsrec::cli

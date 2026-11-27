@@ -1,0 +1,300 @@
+#include "cli/wpsrecliworker.h"
+
+#include "cli/wpsrecliexitcode.h"
+#include "cli/wpsreclijson.h"
+#include "cli/wpsreclipipe.h"
+#include "cli/wpsrecliruntime.h"
+#include "cli/wpsreclisessionfile.h"
+
+#include <windows.h>
+
+#include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+
+namespace wpsrec::cli {
+namespace {
+
+/**
+ * @brief 单实例互斥体的名字。
+ * @return 宽字符名字。
+ * @note 用 `Local\` 而不是 `Global\`：同一用户的 GUI 与 CLI 共享即可，
+ *       跨 session 需要额外特权，而需求没有这个场景。
+ */
+constexpr const wchar_t* kMutexName = L"Local\\wpsrecorder.session";
+
+/**
+ * @brief `last_error.txt` 的路径。
+ * @return 与 session.json 同目录。
+ */
+std::filesystem::path lastErrorPath()
+{
+    std::filesystem::path path = sessionFilePath();
+    if (path.has_parent_path()) {
+        return path.parent_path() / "last_error.txt";
+    }
+    return std::filesystem::path{"wpsrecorder_last_error.txt"};
+}
+
+/**
+ * @brief 当前本地时间的 ISO 8601 文本（秒精度）。
+ * @return 形如 `2026-11-26T03:10:00`。
+ */
+std::string nowIso8601()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char buffer[32]{};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &local);
+    return buffer;
+}
+
+/**
+ * @brief 当前墙钟的 100 ns 计数，用来算 CPU 占比的分母。
+ * @return steady_clock 的计数（单位 100 ns）。
+ */
+std::uint64_t wallNow100ns()
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::duration<std::uint64_t, std::ratio<1, 10'000'000>>>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+/**
+ * @brief 把会话的当前事实写进 session.json。
+ * @param[in] session 会话。
+ * @param[in] pipe    管道名。
+ * @param[in] output  成品路径（可能为空）。
+ * @return 写盘状态；失败只影响降级读取，不终止录制。
+ */
+WpsRecStatus refreshSessionRecord(const port::IWpsRecRecordingSession& session,
+                                  const std::string& pipe, const std::filesystem::path& output,
+                                  const std::string& startedAt)
+{
+    WpsRecSessionRecord record;
+    record.pid = currentProcessId();
+    record.pipeName = pipe;
+    record.output = output;
+    record.startedAt = startedAt;
+    record.state = session.state() == port::WpsRecSessionState::Paused ? "paused" : "recording";
+    return writeSessionRecord(sessionFilePath(), record);
+}
+
+/**
+ * @brief 组 stop 的响应。
+ * @param[in] status 收尾结果。
+ * @param[in] output 成品路径。
+ * @return 一行 JSON。
+ */
+std::string stopResponse(const WpsRecStatus& status, const std::filesystem::path& output)
+{
+    std::string json = "{\"ok\":";
+    json.append(status.ok() ? "true" : "false");
+    json.append(",\"code\":");
+    json.append(std::to_string(exitValue(exitCodeFor(status))));
+    if (status.ok()) {
+        const std::u8string text = output.u8string();
+        json.append(",\"output\":");
+        json.append(jsonQuote(std::string(reinterpret_cast<const char*>(text.data()), text.size())));
+    } else {
+        json.append(",\"message\":");
+        json.append(jsonQuote(status.message()));
+    }
+    json.push_back('}');
+    return json;
+}
+
+} // namespace
+
+WpsRecWorkerCommand classifyWorkerRequest(std::string_view line) noexcept
+{
+    std::string command;
+    if (!jsonFindString(line, "cmd", command)) {
+        return WpsRecWorkerCommand::Unknown;
+    }
+    if (command == "stop") {
+        return WpsRecWorkerCommand::Stop;
+    }
+    if (command == "status") {
+        return WpsRecWorkerCommand::Status;
+    }
+    return WpsRecWorkerCommand::Unknown;
+}
+
+std::optional<int> workerExitCodeForState(port::WpsRecSessionState state) noexcept
+{
+    switch (state) {
+    case port::WpsRecSessionState::Completed: return exitValue(WpsRecExitCode::Ok);
+    case port::WpsRecSessionState::Failed: return exitValue(WpsRecExitCode::OutputFailed);
+    default: return std::nullopt;
+    }
+}
+
+WpsRecStatusSnapshot buildSnapshot(const port::IWpsRecRecordingSession& session,
+                                   const WpsRecProcessSample& baseline,
+                                   std::uint64_t wallElapsed100ns)
+{
+    WpsRecStatusSnapshot snapshot;
+    snapshot.state = session.state();
+
+    const port::WpsRecSessionStats stats = session.stats();
+    snapshot.durationNs = stats.elapsed.count();
+    snapshot.framesWritten = stats.frameCount;
+    snapshot.averageFps = stats.fps;
+    snapshot.droppedFrames = stats.droppedFrames;
+    snapshot.output = session.outputPath();
+
+    // 内存与 CPU 取的是**当前进程**：worker 就是录制进程，--record 也一样。
+    const WpsRecProcessSample now = sampleProcess(0);
+    snapshot.memoryMb = now.workingSetMb();
+    snapshot.cpuPercent = cpuPercentBetween(baseline, now, wallElapsed100ns);
+    return snapshot;
+}
+
+int runWorker(const WpsRecCliRequest& request)
+{
+    const HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    if (mutex == nullptr) {
+        writeLastError("cannot create the single-instance mutex");
+        return exitValue(WpsRecExitCode::Failure);
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        writeLastError("another recording is already running");
+        return exitValue(WpsRecExitCode::StateConflict);
+    }
+
+    auto runtime = createRuntime();
+    if (!runtime.ok()) {
+        writeLastError(std::string{runtime.status().message()});
+        CloseHandle(mutex);
+        return exitValue(exitCodeFor(runtime.status()));
+    }
+
+    auto created = runtime.value()->sessions->create(request.config);
+    if (!created.ok()) {
+        writeLastError(std::string{created.status().message()});
+        CloseHandle(mutex);
+        return exitValue(exitCodeFor(created.status()));
+    }
+    auto session = std::move(created).value();
+
+    const WpsRecStatus started = session->start();
+    if (!started.ok()) {
+        writeLastError(std::string{started.message()});
+        CloseHandle(mutex);
+        return exitValue(exitCodeFor(started));
+    }
+
+    // 到这里录制真的开始了，才写 session.json：写早了会让 --status 指着一个还没起来的
+    // worker，写晚了会让 --start 的等待窗口里读不到输出路径。
+    const std::string startedAt = nowIso8601();
+    const std::string& pipeName = request.pipeName;
+    if (const WpsRecStatus written = refreshSessionRecord(*session, pipeName, session->outputPath(),
+                                                          startedAt);
+        !written.ok()) {
+        // 状态文件写不了就等于 --status / --stop 找不到它，继续录只会留下一个谁也停不掉的进程。
+        session->stop();
+        writeLastError(std::string{written.message()});
+        CloseHandle(mutex);
+        return exitValue(WpsRecExitCode::OutputFailed);
+    }
+
+    auto server = WpsRecPipeServer::create(pipeName);
+    if (!server.ok()) {
+        session->stop();
+        writeLastError(std::string{server.status().message()});
+        removeSessionRecord(sessionFilePath());
+        CloseHandle(mutex);
+        return exitValue(WpsRecExitCode::OutputFailed);
+    }
+
+    const WpsRecProcessSample baseline = sampleProcess(0);
+    const std::uint64_t baselineWall = wallNow100ns();
+
+    int exitCodeValue = exitValue(WpsRecExitCode::Ok);
+    bool finished = false;
+    while (!finished) {
+        auto received = server.value()->receive(200);
+        if (received.ok()) {
+            const std::string line = std::move(received).value();
+            if (classifyWorkerRequest(line) == WpsRecWorkerCommand::Stop) {
+                // stop() 成功时携带产物描述，失败时携带原因；两者都要回给 --stop，
+                // 否则调用方只知道"失败了"，不知道是设备、输出还是状态冲突。
+                const auto stopped = session->stop();
+                exitCodeValue = exitValue(stopped.ok() ? WpsRecExitCode::Ok
+                                                       : exitCodeFor(stopped.status()));
+                const auto result = stopped.ok() ? std::filesystem::path{stopped.value().outputPath}
+                                                 : std::filesystem::path{};
+                server.value()->reply(stopResponse(stopped.ok() ? WpsRecStatus{}
+                                                                : stopped.status(),
+                                                   result));
+                finished = true;
+                break;
+            }
+            // 默认回 status：`--status` 是高频路径，请求里出现未知内容时也回一份合法快照，
+            // 比回 error 更有用（脚本拿到的是可解析的 JSON，而不是又一种失败形状）。
+            const WpsRecStatusSnapshot snapshot =
+                buildSnapshot(*session, baseline, wallNow100ns() - baselineWall);
+            server.value()->reply(buildStatusJson(snapshot));
+            continue;
+        }
+
+        if (received.status().code() != WpsRecErrorCode::Timeout) {
+            // 管道坏了但会话还在：继续录，只是没人能控制它。等会话自己结束再退出。
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        }
+
+        // 每 200 ms 刷一次状态文件（需求 §7.3），顺便看会话是不是已经自己结束了。
+        (void)refreshSessionRecord(*session, pipeName, session->outputPath(), startedAt);
+        if (const std::optional<int> endedCode = workerExitCodeForState(session->state())) {
+            exitCodeValue = *endedCode;
+            finished = true;
+        }
+    }
+
+    removeSessionRecord(sessionFilePath());
+    CloseHandle(mutex);
+    return exitCodeValue;
+}
+
+void writeLastError(const std::string& message)
+{
+    const std::filesystem::path path = lastErrorPath();
+    std::error_code error;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), error);
+    }
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    if (out) {
+        out << message;
+    }
+}
+
+std::string takeLastError()
+{
+    const std::filesystem::path path = lastErrorPath();
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        return {};
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    in.close();
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    return buffer.str();
+}
+
+} // namespace wpsrec::cli

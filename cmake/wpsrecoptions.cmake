@@ -6,6 +6,7 @@ option(WPSREC_BUILD_CAPTURE       "构建 Windows 屏幕采集实现（src/captu
 option(WPSREC_BUILD_MUX           "构建 FFmpeg 封装实现（src/mux，需要 WPSREC_WITH_FFMPEG）" ON)
 option(WPSREC_BUILD_CODEC         "构建 FFmpeg 编码实现（src/codec，需要 WPSREC_WITH_FFMPEG）" ON)
 option(WPSREC_BUILD_TOOLS         "构建验证用的小工具（tools/）"            ON)
+option(WPSREC_BUILD_CLI           "构建命令行入口（src/cli，需要 FFmpeg 与采集层）" ON)
 option(WPSREC_FETCH_GTEST         "本机找不到 GoogleTest 时用 FetchContent 下载" OFF)
 option(WPSREC_WITH_QT             "启用 Qt 采集适配层（需要 Qt6）"          OFF)
 option(WPSREC_WITH_FFMPEG         "启用 libav* 适配层（需要 FFmpeg 开发包）" OFF)
