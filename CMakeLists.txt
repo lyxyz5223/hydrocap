@@ -51,7 +51,9 @@ if ((WPSREC_BUILD_SESSION)
     add_subdirectory(src)
 endif()
 
-if (WPSREC_BUILD_TOOLS AND TARGET wpsrec_capture)
+# tools 里的 `wpsrec_file_lock` 是 CLI 恢复测试用的"外部文件占用者"，测试构建也需要它；
+# 其余工具在子目录里各自判断依赖是否就绪（snapshot 要 capture、record_probe 还要 codec/mux）。
+if (WPSREC_BUILD_TESTS OR (WPSREC_BUILD_TOOLS AND TARGET wpsrec_capture))
     add_subdirectory(tools)
 endif()
 
