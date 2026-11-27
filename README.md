@@ -4,7 +4,9 @@ C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）
 + 音频设备枚举（麦克风与系统回放端点，含友好名、默认标记、原生格式）+ 容器封装（libavformat）
 + 重封装（remux 流拷贝）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop
 出可播文件，音频作主时钟把两路首包对齐，录制写 `<目标名>.part` 并在停止时换封装成目标容器，
-强杀后已写内容仍可播）已落地**。剩下：CLI/GUI 入口（S7）。
+强杀后已写内容仍可播）+ CLI 入口（六个子命令、退出码、单行 JSON、后台录制的 worker + 命名管道 +
+`session.json`、启动时给无冲突的残留 `.part` 收尾、`--recover` 按策略处理冲突）已落地**。
+剩下：GUI 入口。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -43,6 +45,19 @@ wpsrecorder/
 │  │  ├─ wpsreclibavvideoencoder.*  IWpsRecVideoEncoder 实现：后端探测 / sws 转换 / 编码循环
 │  │  ├─ wpsreclibavaudioencoder.*  IWpsRecAudioEncoder 实现：swr 转换 / av_audio_fifo 攒帧 / 按采样数推 pts
 │  │  └─ wpsreclibavencoderfactory.*  工厂：编码名校验（视频 + 音频，无原生 aac 时退到 aac_mf）
+│  ├─ cli/                     命令行入口（S7 已完成）
+│  │  ├─ wpsrecliparser.*           argv → 子命令 + 配置；`--res` 同时落成采集区域
+│  │  ├─ wpsrecliexitcode.h         退出码的唯一来源：错误码 → 0/1/2/3/4/5/130
+│  │  ├─ wpsreclistatusjson.*       `--status` 的一行紧凑 JSON（字段顺序固定，可追加）
+│  │  ├─ wpsreclijson.*             只为上面两个服务的转义与取值
+│  │  ├─ wpsreclisessionfile.*      `%LOCALAPPDATA%\wpsrecorder\session.json` 写读删 + 进程存活判定
+│  │  ├─ wpsreclipipe.*             命名管道一问一答（overlapped，可超时）
+│  │  ├─ wpsrecliprocess.*          进程工作集与 CPU 采样
+│  │  ├─ wpsrecrecoverypolicy.h     恢复策略枚举：keep / rename / overwrite / discard
+│  │  ├─ wpsreclirecovery.*         按策略给残留 `.part` 收尾，含删源失败告警
+│  │  ├─ wpsrecliworker.*           后台录制者：会话 + 状态刷新 + 管道应答
+│  │  ├─ wpsreclicommands.*         六个子命令的实现与前置检查
+│  │  └─ wpsrecmain.cpp             `wmain` → UTF-8 argv → 分派（`src/` 下文件名必须带前缀）
 │  └─ capture/                 屏幕采集
 │     ├─ wpsrecscreengrabber.h      抓屏后端抽象（内部接口，不对外发布）
 │     ├─ wpsrecgdiscreengrabber.*   GDI BitBlt 后端（含光标合成、DPI 感知）
@@ -55,6 +70,9 @@ wpsrecorder/
 │     └─ wpsrecwindowssourcefactory.*    配置 → 采集源
 ├─ tools/
 │  ├─ snapshot/                wpsrec_snapshot：真实抓屏验证（存 BMP / 测帧率）
+│  ├─ file_lock/               wpsrec_file_lock：测试用的文件占用器。独立进程占住一个文件
+│  │                           （不共享 delete，删除与改名都被拒），父进程一关它的 stdin
+│  │                           就放开。恢复测试用它构造"源删不掉"
 │  └─ record_probe/            wpsrec_record_probe：最小录制程序，"开始录然后等着被杀"，
 │                              给强杀恢复用例（AC-22）当被测目标
 ├─ tests/
@@ -72,6 +90,13 @@ wpsrecorder/
 │  ├─ session/                 会话层测试：行为与停止序列（替身）、写盘线程、输出路径、
 │  │                           端到端产物（假源 + 真编码器 + 真封装器）、
 │  │                           强杀后 `.part` 可播（testrecoverpart，真子进程）
+│  ├─ cli/                     CLI 测试：testcliparser（25）、testclistatusjson（9）、
+│  │                           testclirecovery（11，假封装器工厂；"源删不掉"那条用
+│  │                           tools/file_lock 起一个独立进程占住文件）、
+│  │                           testclisessionfile（8，前台记录/损坏文件/pid 溢出/INT64_MIN 边界）、
+│  │                           testclipipe（7，一问一答、超时后仍可用、客户端半路消失后实例复位、
+│  │                           服务端接了不回时按预算返回）、
+│  │                           testcliworker（5，cmd 字段分派、嵌套 cmd 不误判、主循环退出条件）
 │  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders / fakemuxer /
 │                              fakesinks / fakesession / fakeeventlog（三线程共用的事件日志）
@@ -80,6 +105,7 @@ wpsrecorder/
 
 > 文件命名规则：**全小写连写 + `wpsrec` 前缀**（接口文件为 `iwpsrec`）。
 > `tests/` 与 `tools/` 例外——测试文件靠 `test` 前缀被 gtest 发现，工具入口固定是 `main.cpp`。
+> `src/` 下**不设例外**：CLI 的入口文件因此叫 `wpsrecmain.cpp`，exe 名字由 `OUTPUT_NAME` 决定。
 
 ## 0. 文档索引
 
@@ -220,7 +246,52 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
 同一套断言现在跑 `WpsRecFakeVideoEncoder`，将来 libavcodec 软编、NVENC 硬编接进来时，
 **换一个工厂就能复用**，不用重写测试——这也是"调用方不需要读实现"的底气。
 
-## 7. 已知环境坑（本机实测）
+## 7. CLI 用法
+
+`wpsrecorder_cli.exe`（名字由需求固定，不得改）。产物路径写 stdout，日志与错误写 stderr。
+
+```bat
+wpsrecorder_cli.exe --version
+wpsrecorder_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30
+wpsrecorder_cli.exe --start --output bg.mp4     :: 起后台录制后立即返回
+wpsrecorder_cli.exe --status                    :: 一行 JSON
+wpsrecorder_cli.exe --stop                      :: 停下并落盘
+wpsrecorder_cli.exe --recover --dir out         :: 给残留 .part 收尾（冲突时只报告）
+wpsrecorder_cli.exe --recover --dir out --rename   :: 冲突时收尾成 <名>.<时间戳>.mp4
+wpsrecorder_cli.exe --recover --dir out --overwrite :: 冲突时先把旧成品备份成 <名>.<时间戳>.bak.mp4
+wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
+```
+
+`--record` / `--start` 启动时也会扫一遍输出目录，但只收尾**没有同名成品**的 `.part`；
+遇到冲突把两份文件都留着并提示用 `--recover` 处理。默认策略是 `--keep`，程序不替用户决定
+删哪一份。收尾成功后源 `.part` 会被删掉；删不掉（被别的进程占着）时成品照常产出、源原样保留，日志写出原因。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 未归类的失败（内部错误；`--start` 拿到的 worker 退出码不在下表内时也归到这里） |
+| 2 | 参数错误（含 `--res` 非偶数、`--audio mix` 未实现） |
+| 3 | 设备不可用 / 被占用 |
+| 4 | 输出失败（不支持该容器、编码或写盘失败） |
+| 5 | 状态冲突（已有录制在进行、无录制时 `--stop`、或 `--recover` 遇到未处理的冲突） |
+| 130 | 被 Ctrl+C 打断（已落盘） |
+
+`--record` 运行期间 `--status` 报 `"state":"recording"`，但时长/帧数读不到（前台录制没有控制
+管道，那两项是录制进程内部的账），内存与 CPU 仍从进程本身取真值，stderr 会说明是降级读数。
+此时 `--start` 报 5（已有录制），`--stop` 报 5 并提示在 `--record` 的窗口按 Ctrl+C。
+`--start` 等满 15 秒仍拿不到 worker 应答时：进程已退出就透传它的退出码，还活着就终止它再清
+状态文件——不会留下一个谁也停不掉的后台进程。
+
+`--status` 输出示例（必备字段之外追加 `paused` / `dropped_frames` / `output`）：
+
+```json
+{"state":"recording","duration_sec":12,"frames_written":360,"avg_fps":30.0,"mem_mb":512,"cpu_pct":18,"paused":false,"dropped_frames":0,"output":"out.mp4"}
+```
+
+已知限制（1080p 下帧率达不到 30 的原因与实测数据）见 `docs/02` §8.7；
+`--recover` 的六个计数见同文档 §8.4。
+
+## 8. 已知环境坑（本机实测）
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
