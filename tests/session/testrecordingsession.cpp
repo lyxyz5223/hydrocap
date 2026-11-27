@@ -660,6 +660,28 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
     EXPECT_EQ(second.code(), WpsRecErrorCode::AlreadyExists);
 }
 
+TEST(RecordingSessionTest, OutputPathIsStableFromStartToStop)
+{
+    Harness harness;
+    ASSERT_TRUE(harness.create());
+
+    // 契约：start() 之前为空。
+    EXPECT_TRUE(harness.session->outputPath().empty());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    const std::filesystem::path during = harness.session->outputPath();
+    EXPECT_FALSE(during.empty());
+    EXPECT_EQ(during.extension(), ".mp4");
+    EXPECT_EQ(during.string().find(".part"), std::string::npos)
+        << "宿主看到的是成品名，不是录制期的 .part";
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+    // 与 stop() 返回的产物一致：宿主用这个接口显示"正在录到哪个文件"，名字不能两套。
+    EXPECT_EQ(stopped.value().outputPath, during);
+    EXPECT_EQ(harness.session->outputPath(), during);
+}
+
 TEST(RecordingSessionTest, StopFlushesBeforeFinalizeAndClosesEncoder)
 {
     Harness harness;
@@ -736,6 +758,33 @@ TEST(RecordingSessionTest, RejectsFramesAfterFlush)
     EXPECT_EQ(harness.muxers.lastMuxer()->packets().size(), 1U);
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed)
         << "迟到的帧不该把已完成的会话拖回失败";
+}
+
+TEST(RecordingSessionTest, FrameInFlightDuringStopIsEncodedNotFailed)
+{
+    // 真源的采集线程可能在 stop() 生效之前正好把手上那一帧交过来。sink 接口约定要求
+    // 采集源把这个拒绝"原样上报"（见 iwpsrecframesink.h），于是会话若"先关闸门、再停源"，
+    // 它自己关闸门的动作就会被记成采集线程失败：stop() 走 finishWithError()，
+    // 正常收尾变成失败，产物只剩 `.part`。实测 `wpsrecorder_cli --record` 5 次里 1 次。
+    // 修法是把顺序反过来（先停源、再关闸门），这条用例把那段窗口钉死。
+    Harness harness;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    auto* source = harness.sources.lastVideoSource();
+    ASSERT_NE(source, nullptr);
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    // 让替身像真源的 runLoop 那样，把下游拒绝记进 lastError()——要复现的正是这条上报路径。
+    source->setRecordSinkErrors(true);
+    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    source->setStopHook([source, interval] { (void)source->emitFrame(interval); });
+
+    const auto stopped = harness.session->stop();
+    ASSERT_TRUE(stopped.ok()) << stopped.status().message();
+    EXPECT_EQ(stopped.value().frameCount, 2U) << "停之前已经产生的那一帧必须被编码，不能丢";
+    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
 }
 
 TEST(RecordingSessionTest, ConcurrentFramesAreNeverEncodedAfterFlush)
@@ -980,6 +1029,7 @@ TEST(RecordingSessionTest, AudioPacketsDoNotCountAsVideoFrames)
     EXPECT_NEAR(stats.fps, 30.0, 0.5)
         << "fps 按视频帧算：3 帧覆盖 0.1 s（最后一帧 pts 66.7 ms 加上它自己那一格），"
            "得 30；把音频包算进来会变成 90 以上";
+    EXPECT_EQ(stats.frameCount, 3U) << "stats 里的帧数同样只数视频包（CLI --status 的 frames_written）";
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok());
@@ -1595,6 +1645,7 @@ TEST(RecordingSessionTest, AudioOnlySessionWritesOneStream)
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
     EXPECT_EQ(stopped.value().frameCount, 0U) << "纯音频会话没有视频帧";
     EXPECT_EQ(harness.session->stats().fps, 0.0);
+    EXPECT_EQ(harness.session->stats().frameCount, 0U) << "帧数是视频包数，音频包不能计进去";
 
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
         EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Audio);
@@ -1613,6 +1664,7 @@ TEST(RecordingSessionTest, StatsDescribeTheEncodedPackets)
 
     const port::WpsRecSessionStats stats = harness.session->stats();
     EXPECT_EQ(stats.bytesWritten, 4U * 32U) << "每个假包 32 字节";
+    EXPECT_EQ(stats.frameCount, 4U) << "4 帧就报 4，不按时间轴推算";
     EXPECT_GT(stats.fps, 0.0);
     EXPECT_GT(stats.bitrateKbps, 0.0);
     EXPECT_EQ(stats.droppedFrames, 0U);

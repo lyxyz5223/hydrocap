@@ -78,6 +78,11 @@ public:
      */
     WpsRecStatus stop() override
     {
+        // 钩子先跑、sink 后解绑：钩子里塞进来的帧走的就是真源那条路径——
+        // 采集线程在 stop 生效之前把手上那一帧交给 sink。
+        if (m_stopHook) {
+            m_stopHook();
+        }
         m_sink.store(nullptr, std::memory_order_release); // 约定：返回后不再触碰 sink
         return WpsRecStatus{};
     }
@@ -124,7 +129,13 @@ public:
         const media::WpsRecVideoFrame frame(m_format, pts, buffer, planes, 1,
                                             media::frameInterval(m_format.frameRate));
         ++m_emitted;
-        return sink->onVideoFrame(frame);
+        const WpsRecStatus status = sink->onVideoFrame(frame);
+        // 真源的 runLoop 这么做：下游拒绝就记进 lastError() 并停下，等调用方 stop() 收线程。
+        // 默认关着，需要复现"采集线程里的失败"时由用例打开——不打开时返回给调用方即可。
+        if (m_recordSinkErrors.load(std::memory_order_relaxed) && !status.ok()) {
+            m_lastError = status;
+        }
+        return status;
     }
 
     /**
@@ -153,6 +164,25 @@ public:
     void setStartHook(std::function<void()> hook) { m_startHook = std::move(hook); }
 
     /**
+     * @brief 测试钩子：stop() 在解绑 sink 之前调用它。
+     * @param[in] hook 钩子，传空表示取消；生命周期由调用方保证。
+     * @note 用来稳定复现"采集线程交帧与 stop() 撞在一起"这段窗口，见
+     *       testrecordingsession.cpp 的 FrameInFlightDuringStopIsEncodedNotFailed。
+     */
+    void setStopHook(std::function<void()> hook) { m_stopHook = std::move(hook); }
+
+    /**
+     * @brief 让 emitFrame() 像真源的 runLoop 那样，把下游的拒绝记进 lastError()。
+     * @param[in] value true 表示记录，默认 false（只把状态返回给调用方）。
+     * @note 默认关着是为了不改变既有用例的语义：那些用例塞帧只关心返回值。
+     *       一旦打开，下游拒绝就会走"采集源自己失败了"这条路——正是真源的行为。
+     */
+    void setRecordSinkErrors(bool value) noexcept
+    {
+        m_recordSinkErrors.store(value, std::memory_order_relaxed);
+    }
+
+    /**
      * @brief 测试驱动：摆出"采集线程里发生了失败"这个状态。
      * @param[in] status 错误状态；传 Ok 表示清掉。
      * @note 替身没有采集线程，所以由测试直接把结果放到 lastError() 上；这正好对应真实源
@@ -170,6 +200,8 @@ private:
     media::WpsRecVideoFormat m_format;
     std::atomic<port::IWpsRecVideoFrameSink*> m_sink{nullptr};
     std::function<void()> m_startHook; /**< 可为空的 start 钩子。 */
+    std::function<void()> m_stopHook;  /**< 可为空的 stop 钩子。 */
+    std::atomic<bool> m_recordSinkErrors{false}; /**< 是否把下游拒绝记进 lastError。 */
     int m_emitted{0};
     WpsRecStatus m_lastError{}; /**< 由测试摆出的异步失败，start() 清零。 */
 };

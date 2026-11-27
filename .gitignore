@@ -4,6 +4,9 @@ build-*/
 out/
 cmake-build-*/
 
+# configure 期由 tests/CMakeLists.txt 写出的自包含 TU（file(WRITE) 生成，不是手写源码）
+tests/selfcontained/
+
 # IDE
 .vs/
 .idea/

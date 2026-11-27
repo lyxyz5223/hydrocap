@@ -54,6 +54,7 @@ add_subdirectory(session)
 add_subdirectory(capture)
 add_subdirectory(mux)
 add_subdirectory(codec)
+add_subdirectory(cli)
 
 # ─────────────────────────────────────────────────────────────────────
 #  内部头自包含检查：与公共头同样的道理，但 target 得等模块建出来之后才存在，
@@ -72,6 +73,13 @@ if (TARGET wpsrec_capture)
     file(GLOB _capture_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/capture/*.h)
     list(APPEND _internal_headers ${_capture_headers})
+endif()
+if (TARGET wpsrec_cli)
+    # CLI 的头同样不许"靠别人先 include"：它内部 include 的是 "cli/xxx.h"，
+    # 只有一个 TU 单独编过，才能证明这套写法自洽。
+    file(GLOB _cli_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/cli/*.h)
+    list(APPEND _internal_headers ${_cli_headers})
 endif()
 
 if (_internal_headers)
