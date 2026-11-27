@@ -1,12 +1,15 @@
 #include "cli/wpsreclistatusjson.h"
 
-#include "cli/wpsreclijson.h"
+#include "ipc/wpsreclijson.h"
 
 #include <cstdio>
 #include <string_view>
 
 namespace wpsrec::cli {
 namespace {
+
+// JSON 转义与共享层（session.json）用的是同一个实现，不在这里再写一份。
+using ipc::jsonQuote;
 
 /**
  * @brief 路径转 UTF-8。

@@ -1,4 +1,4 @@
-#include "cli/wpsrecliruntime.h"
+#include "runtime/wpsrecruntime.h"
 
 #include "capture/wpsrecsteadyclock.h"
 #include "capture/wpsrecwindowssourcefactory.h"
@@ -8,11 +8,11 @@
 
 #include <utility>
 
-namespace wpsrec::cli {
+namespace wpsrec::runtime {
 
-WpsRecResult<std::unique_ptr<WpsRecCliRuntime>> createRuntime()
+WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime()
 {
-    auto runtime = std::make_unique<WpsRecCliRuntime>();
+    auto runtime = std::make_unique<WpsRecRuntime>();
     runtime->clock = capture::createSteadyClock();
     if (runtime->clock == nullptr) {
         return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create the monotonic clock"};
@@ -30,4 +30,4 @@ WpsRecResult<std::unique_ptr<WpsRecCliRuntime>> createRuntime()
     return runtime;
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::runtime

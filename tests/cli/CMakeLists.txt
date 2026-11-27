@@ -16,6 +16,7 @@ add_executable(wpsrec_cli_tests
 
 target_link_libraries(wpsrec_cli_tests PRIVATE
     wpsrec::cli
+    wpsrec::ipc      # 管道 / 恢复 / session.json 的用例直接 include 这几块的头
     GTest::gtest_main)
 
 target_include_directories(wpsrec_cli_tests PRIVATE

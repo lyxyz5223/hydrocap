@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief 一次进程采样。
@@ -51,4 +51,4 @@ struct WpsRecProcessSample {
                                     const WpsRecProcessSample& after,
                                     std::uint64_t wallElapsed100ns) noexcept;
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

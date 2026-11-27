@@ -1,10 +1,10 @@
-#include "cli/wpsreclijson.h"
+#include "ipc/wpsreclijson.h"
 
 #include <cstdio>
 #include <cstddef>
 #include <limits>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 /**
@@ -300,4 +300,4 @@ bool jsonFindBool(std::string_view document, std::string_view key, bool& value)
     return false;
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

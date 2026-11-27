@@ -1,6 +1,6 @@
-#include "cli/wpsreclisessionfile.h"
+#include "ipc/wpsreclisessionfile.h"
 
-#include "cli/wpsreclijson.h"
+#include "ipc/wpsreclijson.h"
 
 #include <windows.h>
 
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <system_error>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 /**
@@ -187,4 +187,4 @@ std::uint32_t currentProcessId() noexcept
     return static_cast<std::uint32_t>(GetCurrentProcessId());
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

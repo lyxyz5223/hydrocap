@@ -19,7 +19,7 @@
 #include <string>
 #include <string_view>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief 生成一个管道全名。
@@ -92,4 +92,4 @@ private:
     bool m_connected{false};    /**< 当前是否有已连接的客户端。 */
 };
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

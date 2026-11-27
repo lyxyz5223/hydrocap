@@ -1,10 +1,11 @@
 #include "cli/wpsrecliworker.h"
 
 #include "cli/wpsrecliexitcode.h"
-#include "cli/wpsreclijson.h"
-#include "cli/wpsreclipipe.h"
-#include "cli/wpsrecliruntime.h"
-#include "cli/wpsreclisessionfile.h"
+#include "ipc/wpsreclijson.h"
+#include "ipc/wpsreclipipe.h"
+#include "ipc/wpsreclisessionfile.h"
+#include "ipc/wpsreclisessionlock.h"
+#include "runtime/wpsrecruntime.h"
 
 #include <windows.h>
 
@@ -24,13 +25,19 @@
 namespace wpsrec::cli {
 namespace {
 
-/**
- * @brief 单实例互斥体的名字。
- * @return 宽字符名字。
- * @note 用 `Local\` 而不是 `Global\`：同一用户的 GUI 与 CLI 共享即可，
- *       跨 session 需要额外特权，而需求没有这个场景。
- */
-constexpr const wchar_t* kMutexName = L"Local\\wpsrecorder.session";
+// 与 wpsreclicommands.cpp 同一口径：共享库里的名字显式引进来，能看出出处。
+using ipc::cpuPercentBetween;
+using ipc::currentProcessId;
+using ipc::jsonFindString;
+using ipc::jsonQuote;
+using ipc::removeSessionRecord;
+using ipc::sampleProcess;
+using ipc::sessionFilePath;
+using ipc::writeSessionRecord;
+using ipc::WpsRecPipeServer;
+using ipc::WpsRecProcessSample;
+using ipc::WpsRecSessionRecord;
+using runtime::createRuntime;
 
 /**
  * @brief `last_error.txt` 的路径。
@@ -164,28 +171,30 @@ WpsRecStatusSnapshot buildSnapshot(const port::IWpsRecRecordingSession& session,
 
 int runWorker(const WpsRecCliRequest& request)
 {
-    const HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
-    if (mutex == nullptr) {
-        writeLastError("cannot create the single-instance mutex");
-        return exitValue(WpsRecExitCode::Failure);
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(mutex);
+    // 与 `--record`、`--recover`、GUI 抢同一把录制锁。三态分开：Busy 是"别人在录"，
+    // Failed 是"互斥体建不出来"——后者继续录就是没有互斥体保护的第二个录制。
+    ipc::WpsRecSessionLock lock;
+    switch (lock.acquire()) {
+    case ipc::WpsRecSessionLock::Outcome::Acquired:
+        break;
+    case ipc::WpsRecSessionLock::Outcome::Busy:
         writeLastError("another recording is already running");
         return exitValue(WpsRecExitCode::StateConflict);
+    case ipc::WpsRecSessionLock::Outcome::Failed:
+        writeLastError("cannot create the recording mutex (error "
+                       + std::to_string(lock.lastError()) + ")");
+        return exitValue(WpsRecExitCode::Failure);
     }
 
     auto runtime = createRuntime();
     if (!runtime.ok()) {
         writeLastError(std::string{runtime.status().message()});
-        CloseHandle(mutex);
         return exitValue(exitCodeFor(runtime.status()));
     }
 
     auto created = runtime.value()->sessions->create(request.config);
     if (!created.ok()) {
         writeLastError(std::string{created.status().message()});
-        CloseHandle(mutex);
         return exitValue(exitCodeFor(created.status()));
     }
     auto session = std::move(created).value();
@@ -193,7 +202,6 @@ int runWorker(const WpsRecCliRequest& request)
     const WpsRecStatus started = session->start();
     if (!started.ok()) {
         writeLastError(std::string{started.message()});
-        CloseHandle(mutex);
         return exitValue(exitCodeFor(started));
     }
 
@@ -207,7 +215,6 @@ int runWorker(const WpsRecCliRequest& request)
         // 状态文件写不了就等于 --status / --stop 找不到它，继续录只会留下一个谁也停不掉的进程。
         session->stop();
         writeLastError(std::string{written.message()});
-        CloseHandle(mutex);
         return exitValue(WpsRecExitCode::OutputFailed);
     }
 
@@ -216,7 +223,6 @@ int runWorker(const WpsRecCliRequest& request)
         session->stop();
         writeLastError(std::string{server.status().message()});
         removeSessionRecord(sessionFilePath());
-        CloseHandle(mutex);
         return exitValue(WpsRecExitCode::OutputFailed);
     }
 
@@ -265,7 +271,7 @@ int runWorker(const WpsRecCliRequest& request)
     }
 
     removeSessionRecord(sessionFilePath());
-    CloseHandle(mutex);
+    lock.release();
     return exitCodeValue;
 }
 

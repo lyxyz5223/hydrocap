@@ -19,13 +19,13 @@
  *   `<名>.part.done` 这条路径构造不出来，已经删掉。
  */
 
-#include "cli/wpsrecrecoverypolicy.h"
+#include "ipc/wpsrecrecoverypolicy.h"
 #include "wpsrec/port/iwpsrecfactories.h"
 
 #include <filesystem>
 #include <iosfwd>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief 一次扫描的结果。
@@ -63,4 +63,4 @@ struct WpsRecRecoveryReport {
                                                      WpsRecRecoveryPolicy policy,
                                                      std::ostream* log);
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

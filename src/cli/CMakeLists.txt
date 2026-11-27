@@ -1,10 +1,13 @@
 # 命令行入口（S7）。
 #
-# 一个静态库 + 一个薄 exe：库里的东西（解析、状态 JSON、管道、worker、恢复）
+# 一个静态库 + 一个薄 exe：库里的东西（解析、状态 JSON、worker、命令分派）
 # 都能被单元测试直接链接；wpsrecmain.cpp 只做分派，避免"要测的逻辑锁在 exe 里"。
 #
 # 文件名带 wpsrec 前缀是被 tests/unit/testnamingconvention.cpp 强制的：src/ 下不支持
 # 例外（例外只有 tests/ 和 tools/），而 exe 的名字由 OUTPUT_NAME 决定，与源文件名无关。
+#
+# 与 GUI 共用的部分已经搬走：跨进程契约在 `wpsrec_ipc`，组合根在 `wpsrec_runtime`。
+# 这里只剩 argv 语义和 CLI 自己的输出格式，没有一个 GUI 会碰的符号。
 #
 # 只有 FFmpeg 与会话模块都就绪时才构建：CLI 的 --record 与 --start 依赖真实编码/封装，
 # 缺一个就只剩一个能打印 --version 的壳子，那种目标不如不存在。
@@ -15,13 +18,7 @@ endif()
 add_library(wpsrec_cli STATIC
     wpsreclicommands.cpp
     wpsrecliexitcode.h
-    wpsreclijson.cpp
     wpsrecliparser.cpp
-    wpsreclipipe.cpp
-    wpsrecliprocess.cpp
-    wpsreclirecovery.cpp
-    wpsrecliruntime.cpp
-    wpsreclisessionfile.cpp
     wpsreclistatusjson.cpp
     wpsrecliworker.cpp
 )
@@ -29,11 +26,8 @@ add_library(wpsrec::cli ALIAS wpsrec_cli)
 
 target_link_libraries(wpsrec_cli
     PUBLIC wpsrec::api
-    PRIVATE wpsrec::session
-            wpsrec::capture
-            wpsrec::codec
-            wpsrec::mux
-            psapi)
+    PRIVATE wpsrec::ipc
+            wpsrec::runtime)
 target_include_directories(wpsrec_cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 wpsrec_set_warnings(wpsrec_cli)
 

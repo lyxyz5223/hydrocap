@@ -1,12 +1,16 @@
 #pragma once
 
 /**
- * @file wpsrecliruntime.h
- * @brief CLI 的组合根：整个程序里只有这里认识"真实实现是哪几个"。
+ * @file wpsrecruntime.h
+ * @brief 组合根：整个程序里只有这里认识"真实实现是哪几个"。
  *
- * 入口（--record / --start 后面的 worker）只拿到 `IWpsRecSessionFactory&`。测试要换掉
- * 采集或编码时，换的是这一层注入的对象，而不是入口里的分支——这也是为什么本文件里
+ * 两个入口（GUI / CLI）都持有一份 `WpsRecRuntime`，只从它身上取
+ * `IWpsRecSessionFactory&` 之后就不再关心后端。测试要换掉采集或编码时，
+ * 换的是这一层注入的对象，而不是入口里的分支——这也是为什么本文件里
  * 没有一处 `if (测试)`。
+ *
+ * 它原先叫 `wpsrecliruntime`、住在 `src/cli`：GUI 一落地，那个名字就成了假话——
+ * 同一套装配被两个进程用着，谁也不是它的主人。
  */
 
 #include "wpsrec/port/iwpsrecclock.h"
@@ -14,14 +18,14 @@
 
 #include <memory>
 
-namespace wpsrec::cli {
+namespace wpsrec::runtime {
 
 /**
- * @brief 一次 CLI 进程需要的全部后端。
+ * @brief 一次进程运行需要的全部后端。
  * @note 成员声明顺序就是依赖顺序：会话工厂引用前三个，所以它必须最后声明
  *       （逆序析构 → 会话工厂先走）。
  */
-struct WpsRecCliRuntime {
+struct WpsRecRuntime {
     std::unique_ptr<port::IWpsRecClock> clock;             /**< 单调时钟，采集与会话共用。 */
     std::unique_ptr<port::IWpsRecSourceFactory> sources;   /**< 采集源工厂（Win32）。 */
     std::unique_ptr<port::IWpsRecEncoderFactory> encoders; /**< 编码器工厂（libav）。 */
@@ -33,8 +37,8 @@ struct WpsRecCliRuntime {
  * @brief 装配一套真实后端。
  * @return 成功时携带运行时；装配失败（时钟或工厂造不出来）返回对应错误。
  * @note 这里**不**需要 FFmpeg 是否就绪的判断：`wpsrec_mux` / `wpsrec_codec` 不存在时
- *       CLI 目标根本不会被构建（见 src/cli/CMakeLists.txt）。
+ *       依赖它的入口目标根本不会被构建（见 src/cli/CMakeLists.txt、src/gui/CMakeLists.txt）。
  */
-[[nodiscard]] WpsRecResult<std::unique_ptr<WpsRecCliRuntime>> createRuntime();
+[[nodiscard]] WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime();
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::runtime

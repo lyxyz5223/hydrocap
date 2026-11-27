@@ -9,8 +9,8 @@
  */
 
 #include "cli/wpsrecliparser.h"
-#include "cli/wpsrecliprocess.h"
 #include "cli/wpsreclistatusjson.h"
+#include "ipc/wpsrecliprocess.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
 #include <cstdint>
@@ -54,7 +54,7 @@ enum class WpsRecWorkerCommand {
  * @return 可直接交给 buildStatusJson() 的快照。
  */
 [[nodiscard]] WpsRecStatusSnapshot buildSnapshot(const port::IWpsRecRecordingSession& session,
-                                                 const WpsRecProcessSample& baseline,
+                                                 const ipc::WpsRecProcessSample& baseline,
                                                  std::uint64_t wallElapsed100ns);
 
 /**

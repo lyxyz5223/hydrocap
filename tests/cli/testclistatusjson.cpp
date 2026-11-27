@@ -4,8 +4,8 @@
 // "顺序固定、不出现换行与空格、必须字段一个不少"，以及写读两侧对反斜杠的处理——
 // Windows 路径不转义会产出非法 JSON，脚本侧 json.loads 直接抛异常。
 
-#include "cli/wpsreclijson.h"
 #include "cli/wpsreclistatusjson.h"
+#include "ipc/wpsreclijson.h"
 
 #include <gtest/gtest.h>
 
@@ -13,6 +13,12 @@
 
 namespace wpsrec::cli {
 namespace {
+
+// 这一组用例测的是 `--status` 那一行 JSON，取值/取值校验走的是共享层的 JSON 工具。
+using ipc::jsonFindBool;
+using ipc::jsonFindInteger;
+using ipc::jsonFindString;
+using ipc::jsonQuote;
 
 TEST(CliJsonTest, QuotesAndBackslashesAreEscaped)
 {

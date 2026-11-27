@@ -4,7 +4,7 @@
 // 出问题时的表现是"偶发收不到 --stop"，只在压力下复现，所以要把超时后**继续可用**
 // 也写成断言：取消之后没有等 I/O 完成的话，下一次连接会被旧操作的完成信号顶掉。
 
-#include "cli/wpsreclipipe.h"
+#include "ipc/wpsreclipipe.h"
 
 #include <gtest/gtest.h>
 
@@ -14,7 +14,7 @@
 #include <string>
 #include <thread>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 /**

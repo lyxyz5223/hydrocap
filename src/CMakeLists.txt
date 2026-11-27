@@ -18,7 +18,22 @@ if (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND)
     add_subdirectory(codec)
 endif()
 
+# 跨进程契约（session.json / 管道 / 恢复策略 / 进程采样）。GUI 与 CLI 共用。
+if (WIN32 AND WPSREC_BUILD_IPC)
+    add_subdirectory(ipc)
+endif()
+
+# 组合根：把采集 / 编码 / 封装装配成默认会话工厂。两个入口都从这里取。
+if (WPSREC_BUILD_RUNTIME)
+    add_subdirectory(runtime)
+endif()
+
 # 入口（S7）：CLI 只在四个实现模块都就绪时才进来，条件写在它自己的 CMakeLists 里。
 if (WPSREC_BUILD_CLI)
     add_subdirectory(cli)
+endif()
+
+# GUI 的依赖（Qt6 Widgets）在它自己的 CMakeLists 里查；没装 Qt 时不进这个目录。
+if (WPSREC_BUILD_GUI)
+    add_subdirectory(gui)
 endif()

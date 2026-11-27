@@ -1,12 +1,13 @@
 #include "cli/wpsreclicommands.h"
 
 #include "cli/wpsrecliexitcode.h"
-#include "cli/wpsreclijson.h"
-#include "cli/wpsreclipipe.h"
-#include "cli/wpsreclirecovery.h"
-#include "cli/wpsrecliruntime.h"
-#include "cli/wpsreclisessionfile.h"
 #include "cli/wpsrecliworker.h"
+#include "ipc/wpsreclijson.h"
+#include "ipc/wpsreclipipe.h"
+#include "ipc/wpsreclirecovery.h"
+#include "ipc/wpsreclisessionfile.h"
+#include "ipc/wpsreclisessionlock.h"
+#include "runtime/wpsrecruntime.h"
 
 #include <windows.h>
 
@@ -22,6 +23,26 @@
 
 namespace wpsrec::cli {
 namespace {
+
+// 跨进程契约（session.json / 管道 / 恢复）与组合根都住在共享库里，GUI 用的是同一份。
+// 这里显式引入名字，而不是 `using namespace`：多一个名字就能看出它从哪来。
+using ipc::currentProcessId;
+using ipc::isProcessAlive;
+using ipc::jsonFindBool;
+using ipc::jsonFindInteger;
+using ipc::jsonFindString;
+using ipc::makePipeName;
+using ipc::pipeRequest;
+using ipc::readSessionRecord;
+using ipc::recoverStaleParts;
+using ipc::removeSessionRecord;
+using ipc::sampleProcess;
+using ipc::sessionFilePath;
+using ipc::writeSessionRecord;
+using ipc::WpsRecRecoveryPolicy;
+using ipc::WpsRecRecoveryReport;
+using ipc::WpsRecSessionRecord;
+using runtime::createRuntime;
 
 /** @brief 前台录制期间被 Ctrl+C 打断的标志。 */
 std::atomic<bool> g_interrupted{false};
@@ -97,21 +118,6 @@ public:
 private:
     bool m_verbose{false}; /**< 是否打印逐秒统计。 */
 };
-
-/**
- * @brief 打开单实例互斥体。
- * @return 成功时携带句柄（调用方负责 CloseHandle）；已有实例时返回 nullptr 并置 conflict。
- * @note `--record` 与 worker 共用它：两种录制都是"同一时刻只能有一个"。
- */
-HANDLE acquireSingleInstance(bool& conflict)
-{
-    conflict = false;
-    const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\wpsrecorder.session");
-    if (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
-        conflict = true;
-    }
-    return mutex;
-}
 
 /**
  * @brief 等一个进程退出。
@@ -237,24 +243,24 @@ std::wstring buildWorkerCommandLine(const std::string& pipeName)
 
 int runRecord(const WpsRecCliRequest& request)
 {
-    bool conflict = false;
-    const HANDLE mutex = acquireSingleInstance(conflict);
-    if (conflict) {
-        // 冲突时 mutex 句柄已经拿到（ERROR_ALREADY_EXISTS），必须自己关；
-        // worker 那边是同样写法，这里漏掉就是每个冲突分支泄漏一个句柄。
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
+    // 录制独占锁。三态必须分开：Busy 是"别人在录"，Failed 是"互斥体建不出来"
+    // （权限、句柄耗尽）——把后者也当成"没人录"继续跑，就是开了一个没有互斥体
+    // 保护的第二个录制，比直接失败更糟。
+    ipc::WpsRecSessionLock lock;
+    switch (lock.acquire()) {
+    case ipc::WpsRecSessionLock::Outcome::Acquired:
+        break;
+    case ipc::WpsRecSessionLock::Outcome::Busy:
         std::cerr << "已有录制在进行，不能再开始一个\n";
         return exitValue(WpsRecExitCode::StateConflict);
+    case ipc::WpsRecSessionLock::Outcome::Failed:
+        std::cerr << "无法建立录制锁（错误码 " << lock.lastError() << "），录制没有开始\n";
+        return exitValue(WpsRecExitCode::Failure);
     }
 
     auto runtime = createRuntime();
     if (!runtime.ok()) {
         std::cerr << runtime.status().message() << '\n';
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
         return exitValue(exitCodeFor(runtime.status()));
     }
     recoverPartFiles(request.config.output.directory, *runtime.value()->muxers);
@@ -265,9 +271,6 @@ int runRecord(const WpsRecCliRequest& request)
     auto created = runtime.value()->sessions->create(request.config);
     if (!created.ok()) {
         std::cerr << created.status().message() << '\n';
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
         return exitValue(exitCodeFor(created.status()));
     }
     auto session = std::move(created).value();
@@ -282,9 +285,6 @@ int runRecord(const WpsRecCliRequest& request)
     if (!started.ok()) {
         std::cerr << started.message() << '\n';
         SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
         return exitValue(exitCodeFor(started));
     }
 
@@ -312,9 +312,7 @@ int runRecord(const WpsRecCliRequest& request)
     const auto stopped = session->stop();
     SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
     removeSessionRecord(sessionFilePath());
-    if (mutex != nullptr) {
-        CloseHandle(mutex);
-    }
+    lock.release();
 
     if (!stopped.ok()) {
         std::cerr << stopped.status().message() << '\n';
@@ -460,10 +458,10 @@ int runStop()
         return exitValue(WpsRecExitCode::StateConflict);
     }
     if (record.foreground) {
-        // 前台录制没有控制通道，进程在用户自己的控制台里等时长或 Ctrl+C。
+        // 前台录制没有控制通道：可能是 `--record`，也可能是 GUI（两者都写 foreground=true）。
         // 这里不能"顺手杀掉"：那是用户正在录的那一份，杀掉等于替用户决定丢弃。
-        std::cerr << "当前是 --record 前台录制（pid " << record.pid
-                  << "），请在它的窗口按 Ctrl+C 结束\n";
+        std::cerr << "当前是前台录制（--record 或 GUI，pid " << record.pid
+                  << "）：--record 在它的窗口按 Ctrl+C 结束，GUI 点“停止”\n";
         return exitValue(WpsRecExitCode::StateConflict);
     }
 
@@ -526,7 +524,7 @@ int runStatus()
     snapshot.memoryMb = sampleProcess(record.pid).workingSetMb();
     snapshot.output = record.output;
     std::cerr << (record.foreground
-                      ? "[status] 前台录制（--record）没有控制通道，已降级为进程级读数\n"
+                      ? "[status] 前台录制（--record / GUI）没有控制通道，已降级为进程级读数\n"
                       : "[status] 控制通道不可用，已降级为进程级读数\n");
     std::cout << buildStatusJson(snapshot) << '\n';
     return exitValue(WpsRecExitCode::Ok);
@@ -534,33 +532,31 @@ int runStatus()
 
 int runRecover(const WpsRecCliRequest& request)
 {
-    // 与录制共用同一个互斥体：录制在跑时磁盘上的 `.part` 是"正在写的那份"，
-    // 此刻收尾会把它当残骸挪走。拿不到互斥体就直接报冲突，比扫一遍再判断可靠。
-    bool conflict = false;
-    const HANDLE mutex = acquireSingleInstance(conflict);
-    if (conflict) {
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
+    // 与录制共用同一把锁：录制在跑时磁盘上的 `.part` 是"正在写的那份"，
+    // 此刻收尾会把它当残骸挪走。拿不到锁就直接报冲突，比扫一遍再判断可靠。
+    ipc::WpsRecSessionLock lock;
+    switch (lock.acquire()) {
+    case ipc::WpsRecSessionLock::Outcome::Acquired:
+        break;
+    case ipc::WpsRecSessionLock::Outcome::Busy:
         std::cerr << "已有录制在进行，不能给残留文件收尾（先 --stop）\n";
         return exitValue(WpsRecExitCode::StateConflict);
+    case ipc::WpsRecSessionLock::Outcome::Failed:
+        std::cerr << "无法建立录制锁（错误码 " << lock.lastError()
+                  << "），没有给残留文件收尾\n";
+        return exitValue(WpsRecExitCode::Failure);
     }
 
     auto runtime = createRuntime();
     if (!runtime.ok()) {
         std::cerr << runtime.status().message() << '\n';
-        if (mutex != nullptr) {
-            CloseHandle(mutex);
-        }
         return exitValue(exitCodeFor(runtime.status()));
     }
 
     const WpsRecRecoveryReport report =
         recoverStaleParts(request.recoveryDirectory, *runtime.value()->muxers,
                           request.recoveryPolicy, &std::cerr);
-    if (mutex != nullptr) {
-        CloseHandle(mutex);
-    }
+    lock.release();
 
     // stdout 一行 JSON，逐条过程在 stderr：脚本读这一行判断结果，不用去解析中文日志。
     std::printf("{\"recovered\":%d,\"failed\":%d,\"conflicts\":%d,\"leftovers\":%d,"

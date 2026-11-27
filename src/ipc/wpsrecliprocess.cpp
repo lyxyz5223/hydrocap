@@ -1,9 +1,9 @@
-#include "cli/wpsrecliprocess.h"
+#include "ipc/wpsrecliprocess.h"
 
 #include <windows.h>
 #include <psapi.h>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 WpsRecProcessSample sampleProcess(std::uint32_t pid) noexcept
 {
@@ -59,4 +59,4 @@ int cpuPercentBetween(const WpsRecProcessSample& before, const WpsRecProcessSamp
     return percent > 10'000U ? 10'000 : static_cast<int>(percent);
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

@@ -1,4 +1,4 @@
-#include "cli/wpsreclipipe.h"
+#include "ipc/wpsreclipipe.h"
 
 #include <windows.h>
 
@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <system_error>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 /**
@@ -420,4 +420,4 @@ WpsRecStatus WpsRecPipeServer::reply(std::string_view line)
     return {};
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

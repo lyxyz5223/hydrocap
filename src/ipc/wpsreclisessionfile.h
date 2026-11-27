@@ -20,7 +20,7 @@
 #include <filesystem>
 #include <string>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief session.json 的内容。
@@ -93,4 +93,4 @@ void removeSessionRecord(const std::filesystem::path& path) noexcept;
  */
 [[nodiscard]] std::uint32_t currentProcessId() noexcept;
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

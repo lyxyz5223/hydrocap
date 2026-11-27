@@ -1,4 +1,4 @@
-#include "cli/wpsreclirecovery.h"
+#include "ipc/wpsreclirecovery.h"
 
 #include <algorithm>
 #include <ctime>
@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 namespace fs = std::filesystem;
@@ -288,4 +288,4 @@ WpsRecRecoveryReport recoverStaleParts(const fs::path& directory,
     return result_;
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

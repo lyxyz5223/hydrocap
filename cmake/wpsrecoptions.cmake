@@ -7,6 +7,12 @@ option(WPSREC_BUILD_MUX           "构建 FFmpeg 封装实现（src/mux，需要
 option(WPSREC_BUILD_CODEC         "构建 FFmpeg 编码实现（src/codec，需要 WPSREC_WITH_FFMPEG）" ON)
 option(WPSREC_BUILD_TOOLS         "构建验证用的小工具（tools/）"            ON)
 option(WPSREC_BUILD_CLI           "构建命令行入口（src/cli，需要 FFmpeg 与采集层）" ON)
+option(WPSREC_BUILD_IPC           "构建跨进程契约层（src/ipc，session.json / 管道 / 恢复）" ON)
+option(WPSREC_BUILD_RUNTIME       "构建组合根（src/runtime，装配采集/编码/封装）" ON)
+
+# GUI 默认关闭：它比别处多一个 Qt 依赖，一个只想编内核与测试的人不该被它拦住。
+# 构建交付用的 wpsrecorder.exe 时显式 -DWPSREC_BUILD_GUI=ON。
+option(WPSREC_BUILD_GUI           "构建图形入口（src/gui，需要 Qt6 Widgets）"  OFF)
 option(WPSREC_FETCH_GTEST         "本机找不到 GoogleTest 时用 FetchContent 下载" OFF)
 option(WPSREC_WITH_QT             "启用 Qt 采集适配层（需要 Qt6）"          OFF)
 option(WPSREC_WITH_FFMPEG         "启用 libav* 适配层（需要 FFmpeg 开发包）" OFF)
@@ -15,6 +21,10 @@ option(WPSREC_WARNINGS_AS_ERRORS  "把编译警告视为错误"                 
 # FFmpeg 开发包根目录（其下应有 include/ 与 lib/，共享版还有 bin/）。
 # 也可以用环境变量 WPSREC_FFMPEG_ROOT，或把路径加进 CMAKE_PREFIX_PATH。
 set(WPSREC_FFMPEG_ROOT "" CACHE PATH "FFmpeg 开发包根目录（含 include/ 与 lib/）")
+
+# Qt6 安装根（含 lib/cmake/Qt6 的那一层，例如 D:/Qt/6.7.2/msvc2019_64）。
+# 不设则交给 find_package 自己找；设了就先把它塞进 CMAKE_PREFIX_PATH。
+set(WPSREC_QT_ROOT "" CACHE PATH "Qt6 安装根目录（含 lib/cmake/Qt6）")
 
 function(wpsrec_set_warnings target)
     if (MSVC)

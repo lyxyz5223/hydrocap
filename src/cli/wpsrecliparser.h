@@ -12,7 +12,7 @@
  * 会产出"命令成功但结果不是要的"——那比失败难查得多。
  */
 
-#include "cli/wpsrecrecoverypolicy.h"
+#include "ipc/wpsrecrecoverypolicy.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/core/wpsrecresult.h"
 
@@ -22,6 +22,10 @@
 #include <vector>
 
 namespace wpsrec::cli {
+
+// 恢复策略的定义搬到了 src/ipc（GUI 的"发现未完成录制"提示与 CLI 共用同一套取值）。
+// 这里引入名字是为了让配置字段与解析分支保持 `WpsRecRecoveryPolicy::Keep` 这种写法。
+using ipc::WpsRecRecoveryPolicy;
 
 /**
  * @brief 子命令。六个之间互斥，必须恰好指定一个。

@@ -3,7 +3,7 @@
 // 用假封装器工厂：这一层要验的是"改名 / 重封装 / 冲突策略 / 删源"几件事，
 // 与真实容器的字节无关。真容器那条路由 tests/session 的 testrecoverpart.cpp 覆盖。
 
-#include "cli/wpsreclirecovery.h"
+#include "ipc/wpsreclirecovery.h"
 
 #include <gtest/gtest.h>
 
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 namespace fs = std::filesystem;

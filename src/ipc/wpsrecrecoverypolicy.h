@@ -12,7 +12,7 @@
  * 要动手必须由用户显式指定策略。
  */
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief 成品已存在时的处理方式。
@@ -40,4 +40,4 @@ enum class WpsRecRecoveryPolicy : int {
     return "unknown";
 }
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc

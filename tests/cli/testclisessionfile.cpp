@@ -3,8 +3,8 @@
 // 这一层是跨进程唯一的锚点：--start 写、--status / --stop 读、worker 每 200 ms 刷新。
 // 读侧口径错一次，表现是"录制在跑但 --status 报 idle"，脚本会当成没录上。
 
-#include "cli/wpsreclijson.h"
-#include "cli/wpsreclisessionfile.h"
+#include "ipc/wpsreclijson.h"
+#include "ipc/wpsreclisessionfile.h"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +17,7 @@
 #include <string>
 #include <system_error>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 namespace {
 
 namespace fs = std::filesystem;

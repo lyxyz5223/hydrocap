@@ -17,7 +17,7 @@
 #include <string>
 #include <string_view>
 
-namespace wpsrec::cli {
+namespace wpsrec::ipc {
 
 /**
  * @brief 把文本转成 JSON 字符串字面量（含两侧引号）。
@@ -55,4 +55,4 @@ namespace wpsrec::cli {
  */
 [[nodiscard]] bool jsonFindBool(std::string_view document, std::string_view key, bool& value);
 
-} // namespace wpsrec::cli
+} // namespace wpsrec::ipc
