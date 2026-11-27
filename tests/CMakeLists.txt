@@ -56,6 +56,11 @@ add_subdirectory(mux)
 add_subdirectory(codec)
 add_subdirectory(cli)
 
+# GUI 的控制器状态机测试。它自带 QCoreApplication 入口，不属于上面那个 gtest_main。
+if (TARGET wpsrec_gui)
+    add_subdirectory(gui)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────
 #  内部头自包含检查：与公共头同样的道理，但 target 得等模块建出来之后才存在，
 #  所以放在最后。会话头把 observerThrew() 内联在类里、新依赖 <atomic>——
@@ -81,6 +86,19 @@ if (TARGET wpsrec_cli)
          ${CMAKE_SOURCE_DIR}/src/cli/*.h)
     list(APPEND _internal_headers ${_cli_headers})
 endif()
+if (TARGET wpsrec_ipc)
+    # 跨进程契约层的头要能被 GUI（Qt 工程）直接 include，所以更得先证明它不靠别人。
+    file(GLOB _ipc_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/ipc/*.h)
+    list(APPEND _internal_headers ${_ipc_headers})
+endif()
+if (TARGET wpsrec_runtime)
+    file(GLOB _runtime_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/runtime/*.h)
+    list(APPEND _internal_headers ${_runtime_headers})
+endif()
+# src/gui 不进来：它的头 include <QWidget> 之类，脱离 Qt 的 include 路径必然编不过，
+# 那是"需要 Qt"，不是"头不自包含"。GUI 的编译正确性由它自己的目标保证。
 
 if (_internal_headers)
     set(_internal_sources)

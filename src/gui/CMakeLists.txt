@@ -1,0 +1,81 @@
+# ─────────────────────────────────────────────────────────────────────
+#  图形入口（S7）：需求 B4 要求的那一层壳。
+#
+#  它与 CLI 平级，不是 CLI 的前端：两者都从 `wpsrec_runtime` 取同一个会话工厂，
+#  都通过 `wpsrec_ipc` 读写同一条 session.json。GUI 里没有一行录制逻辑。
+#
+#  为什么拆成"静态库 + 薄 exe"：控制器（`WpsRecSessionController`）要能脱离窗口被
+#  单元测试直接链接。留在 exe 里，测试就只能靠 UI 自动化去验证状态机，而"start 失败
+#  后弹两个窗、状态倒序"这种缺陷正是状态机测试该抓的。
+#
+#  为什么要显式开关（WPSREC_BUILD_GUI 默认 OFF）：Qt 是这里唯一多出来的依赖，
+#  一个只想编内核与测试的人不该被它拦住。交付 wpsrecorder.exe 时打开它。
+#
+#  文件名必须带 wpsrec 前缀（tests/unit/testnamingconvention.cpp 对 src/ 不留例外）；
+#  exe 名字由 OUTPUT_NAME 决定，与源文件名无关。
+# ─────────────────────────────────────────────────────────────────────
+if (NOT (TARGET wpsrec_runtime AND TARGET wpsrec_ipc))
+    return()
+endif()
+
+# 允许用 -DWPSREC_QT_ROOT=D:/Qt/6.7.2/msvc2019_64 指定，省得每次配 CMAKE_PREFIX_PATH。
+if (DEFINED WPSREC_QT_ROOT AND NOT "${WPSREC_QT_ROOT}" STREQUAL "")
+    list(PREPEND CMAKE_PREFIX_PATH "${WPSREC_QT_ROOT}")
+endif()
+
+# REQUIRED：开关是用户显式打开的，这时候找不到 Qt 应该当场报错，
+# 而不是安静地不生成那个"必须叫 wpsrecorder.exe"的产物。
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+
+add_library(wpsrec_gui STATIC
+    wpsrecmainwindow.cpp
+    wpsrecmainwindow.h
+    wpsrecsessioncontroller.cpp
+    wpsrecsessioncontroller.h
+)
+add_library(wpsrec::gui ALIAS wpsrec_gui)
+
+set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
+
+target_link_libraries(wpsrec_gui
+    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets)
+
+# 内部头的写法是 "gui/xxx.h"，所以 src/ 要在自己和消费者（测试）的搜索路径上。
+# 用 CURRENT_SOURCE_DIR 而不是 CMAKE_SOURCE_DIR：本项目被 add_subdirectory 引进
+# 别人工程时，CMAKE_SOURCE_DIR 指的是别人的根。
+target_include_directories(wpsrec_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
+wpsrec_set_warnings(wpsrec_gui)
+
+qt_add_executable(wpsrecorder WIN32 wpsrecguimain.cpp)
+
+set_target_properties(wpsrecorder PROPERTIES
+    OUTPUT_NAME wpsrecorder
+    AUTOMOC ON)
+
+target_link_libraries(wpsrecorder PRIVATE wpsrec::gui)
+wpsrec_set_warnings(wpsrecorder)
+
+# 录制要 FFmpeg 的 av*.dll，跟 CLI 一样拷到 exe 旁边。
+wpsrec_copy_ffmpeg_runtime(wpsrecorder)
+
+# Qt 自己的 DLL 与平台插件（qwindows.dll）同理：不部署的话双击只会弹一句
+# "找不到 Qt6Widgets.dll"。Qt6_DIR 指向 <qt>/lib/cmake/Qt6，bin 在 ../../../bin。
+# 先规整成绝对路径：`lib/cmake/Qt6/../../../bin` 这种写法直接打进警告里没法看。
+get_filename_component(WPSREC_WINDEPLOYQT_HINT "${Qt6_DIR}/../../../bin" ABSOLUTE)
+find_program(WPSREC_WINDEPLOYQT windeployqt HINTS "${WPSREC_WINDEPLOYQT_HINT}")
+if (WPSREC_WINDEPLOYQT)
+    add_custom_command(TARGET wpsrecorder POST_BUILD
+        COMMAND "${WPSREC_WINDEPLOYQT}" --no-translations --no-opengl-sw
+                --no-system-d3d-compiler "$<TARGET_FILE:wpsrecorder>"
+        COMMENT "部署 Qt 运行库到 wpsrecorder.exe 所在目录")
+else()
+    # 这里刻意不用 FATAL_ERROR：Qt 的 find_package 已经过了，能编出 exe，
+    # 只是没法自动部署。但"能编出来"和"能双击跑"是两件事，必须吵一声，
+    # 否则构建日志一片绿、交付后双击报缺 Qt6Widgets.dll，回头很难联想到这一步。
+    message(WARNING
+        "找不到 windeployqt，wpsrecorder.exe 将缺 Qt 运行库（双击会报缺 Qt6Widgets.dll）。\n"
+        "  已查找：${WPSREC_WINDEPLOYQT_HINT}\n"
+        "  打开 WPSREC_BUILD_GUI 时请一并指定 -DWPSREC_QT_ROOT=<Qt 安装目录>\n"
+        "  （例如 D:/Qt/6.7.2/msvc2019_64），或把 windeployqt 所在目录加进 PATH。\n"
+        "  临时绕过：手动执行 windeployqt --no-translations --no-opengl-sw <exe>")
+endif()

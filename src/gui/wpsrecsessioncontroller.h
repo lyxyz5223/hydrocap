@@ -1,0 +1,164 @@
+#pragma once
+
+/**
+ * @file wpsrecsessioncontroller.h
+ * @brief GUI 与录制内核之间唯一的接触面：一次录制 = 一个会话 = 一个控制器。
+ *
+ * 它只做四件事，全部围绕 `IWpsRecRecordingSession`：
+ *   ① 取录制锁、造会话、`start()`、`stop()`；
+ *   ② 把内核在**媒体线程**上触发的回调转成 Qt 信号（一律 QueuedConnection）；
+ *   ③ 每 200 ms 把统计与状态刷进 `session.json`，让 `wpsrecorder_cli --status`
+ *      在 GUI 录制期间也能读到同一条事实；
+ *   ④ 把会阻塞的 `stop()` 放到后台线程——正常停止要同步做完 flush + finalize + 换封装，
+ *      在 1080p 长录像上要几百毫秒到数秒；录制期失败后的 `stop()` 走内核的 teardown，
+ *      同样要 join 采集线程、关编码器、abort 封装。两种都放 UI 线程就是界面假死。
+ *
+ * 为什么不是"GUI 去调 CLI 子进程"：管道协议只有 status / stop，做不了暂停、
+ * 拿不到逐秒统计，停止后的产物路径也只能靠 session.json 二次推理。GUI 与 CLI
+ * 本来就是同一套内核的两个壳（docs/02 §7），壳之间再套一层 RPC 只是多一处不一致。
+ *
+ * ## 世代号（generation）
+ *
+ * 内核在 `start()` 内部就会同步发 `Preparing`，失败时再发 `onError` + `Failed`。
+ * 这些回调经 QueuedConnection 排到 UI 线程，而 `start()` 返回失败时它们还躺在队列里；
+ * `attach(nullptr)` 只能挡住"之后"的回调，挡不住"已经排上队"的。若照旧处理，用户会
+ * 先看到界面倒回"正在准备…"，再被第二个弹窗盖住。
+ *
+ * 所以每次录制领一个世代号，回调带着自己的世代号入队；`start()` 失败时把当前世代
+ * 加一，旧世代的事件在 `handleState` / `handleSessionError` 里被直接丢弃。
+ */
+
+#include "ipc/wpsreclisessionlock.h"
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/port/iwpsrecsession.h"
+
+#include <QObject>
+#include <QString>
+#include <QTimer>
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace wpsrec::runtime {
+struct WpsRecRuntime;
+}
+
+namespace wpsrec::gui {
+
+/**
+ * @brief 一次录制的生命周期与状态上报。
+ */
+class WpsRecSessionController final : public QObject {
+    Q_OBJECT
+
+public:
+    /**
+     * @brief 构造。
+     * @param[in] runtime 组合根，生命周期必须长于本对象；这里只借它的会话工厂。
+     * @param[in] parent  Qt 父对象。
+     */
+    explicit WpsRecSessionController(runtime::WpsRecRuntime& runtime, QObject* parent = nullptr);
+
+    /**
+     * @brief 析构：仍在录就同步收尾，避免关窗丢素材。
+     */
+    ~WpsRecSessionController() override;
+
+    /**
+     * @brief 是否处在"占着设备"的阶段。
+     * @return Preparing / Recording / Paused / Finalizing 时为 true。
+     */
+    [[nodiscard]] bool isBusy() const;
+
+    /**
+     * @brief 开始一次录制。
+     * @param[in] config 完整录制配置。
+     * @return 成功返回空字符串；失败返回给用户看的原因。
+     * @note `start()` 在调用线程里同步跑完整条流水线：建目录、解析输出路径、开封装器、
+     *       打开采集设备、协商并打开编码器。耗时由设备和编码器决定，没有可靠上界，
+     *       期间界面不重绘（所以窗口要先自己把"正在准备…"画出来，见
+     *       `WpsRecMainWindow::startRecording`）。
+     * @note 失败时本函数会把本次录制的排队回调作废（世代号加一），调用方只需把界面
+     *       复位到空闲；`failed` 信号不会为"开始失败"再发一次。
+     */
+    [[nodiscard]] QString start(const config::WpsRecRecordingConfig& config);
+
+    /**
+     * @brief 请求停止；真正的收尾在后台线程，完成时发 finished / failed。
+     * @note 已经停止或在停止中调用它不会重复收尾。
+     */
+    void stop();
+
+    /**
+     * @brief 关窗路径上的同步收尾：停计时、等后台线程、把会话停掉。
+     * @note 这里不关心失败原因——关窗时用户要的是"文件尽量完整"，不是错误码。
+     */
+    void shutdown();
+
+signals:
+    /** @brief 会话状态变化（已切到 UI 线程）。 */
+    void stateChanged(port::WpsRecSessionState state);
+
+    /** @brief 已录制毫秒数（不含暂停区间），约 200 ms 一次。 */
+    void elapsedChanged(qint64 milliseconds);
+
+    /** @brief 帧数 / 丢弃帧 / 实际帧率 / 已写字节，约 200 ms 一次。 */
+    void metricsChanged(quint64 frames, quint64 droppedFrames, double fps, quint64 bytes);
+
+    /** @brief 收尾成功，产物在 outputPath。 */
+    void finished(const QString& outputPath);
+
+    /** @brief 录制中失败；message 可直接展示。 */
+    void failed(const QString& message);
+
+private:
+    /**
+     * @brief 内核对外的观察者：所有方法都在媒体线程上被调用，只做转发。
+     *
+     * 每个会话一个新实例，构造时把世代号固定下来——回调因此永远带着"自己属于哪次录制"，
+     * 不需要在跨线程调用时去读控制器上的可变状态。
+     */
+    class Observer;
+
+    void handleState(port::WpsRecSessionState state, std::uint64_t generation);
+    void handleSessionError(const QString& message, std::uint64_t generation);
+    void handleFinished(const QString& outputPath, const QString& error);
+
+    /**
+     * @brief 失败路径的收尾结束：join、放锁、报一次 failed。
+     * @param[in] message 展示给用户的原因；空表示收尾本身也没交出原因，用兜底文案。
+     */
+    void handleFailure(const QString& message);
+
+    void poll();
+
+    /**
+     * @brief 把一条记录写进 `session.json`。
+     * @param[in] state 要写进记录的状态。
+     * @note 状态必须由调用方给：`handleState` 拿到的是**回调发生时**的状态，而
+     *       `m_session->state()` 读的是**此刻**的状态。收尾很快时内核发完 `Finalizing`
+     *       紧接着就 `Completed`，UI 处理 `Finalizing` 那一刻会话早已是 `Completed`——
+     *       这时去读成员，记录就会写成 `completed`，与界面、与回调都对不上。
+     */
+    void publishRecord(port::WpsRecSessionState state);
+
+    /** @brief 放掉会话与观察者；调用前必须保证收尾线程已 join。 */
+    void releaseSession();
+
+    runtime::WpsRecRuntime& m_runtime;                          /**< 后端来源，不拥有。 */
+    std::unique_ptr<port::IWpsRecRecordingSession> m_session;   /**< 当前会话，空表示空闲。 */
+    std::unique_ptr<Observer> m_observer;                       /**< 观察者，必须活过会话。 */
+    std::thread m_stopThread;                                   /**< 后台收尾线程。 */
+    QTimer m_pollTimer;                                         /**< 200 ms 统计与 session.json 刷新。 */
+    ipc::WpsRecSessionLock m_sessionLock;                       /**< 录制独占锁，只在录制期间持有。 */
+    std::uint64_t m_generation{0};                              /**< 当前世代号，只在 UI 线程读写。 */
+    std::filesystem::path m_outputPath;                         /**< 目标路径（start 后可用）。 */
+    std::string m_startedAt;                                    /**< 开始时刻，ISO 8601，写进 session.json。 */
+    QString m_pendingError;                                     /**< onError 带到 Failed 分支的文案。 */
+    bool m_recordWritten{false};                                /**< 本次录制是否成功写过 session.json。 */
+};
+
+} // namespace wpsrec::gui
