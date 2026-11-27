@@ -85,6 +85,7 @@ constexpr std::string_view toString(WpsRecSessionState state) noexcept
 struct WpsRecSessionStats {
     media::WpsRecMediaTime elapsed{0};  /**< 已录制时长，不含暂停区间。 */
     std::uint64_t bytesWritten{0};      /**< 已落盘字节数。 */
+    std::uint64_t frameCount{0};        /**< 已写入容器的视频帧数；纯音频会话恒为 0。 */
     double fps{0.0};                    /**< 实际采集帧率。 */
     std::uint64_t droppedFrames{0};     /**< 因下游阻塞丢弃的帧数。 */
     double bitrateKbps{0.0};            /**< 当前平均码率。 */
@@ -207,6 +208,15 @@ public:
      * @return 统计值，可在任意时刻调用。
      */
     [[nodiscard]] virtual WpsRecSessionStats stats() const noexcept = 0;
+
+    /**
+     * @brief 取本次录制的成品路径。
+     * @return 调用方请求的那个路径（已按重名规则去重后的结果）；start() 之前为空。
+     * @note 为什么需要它：`stop()` 返回的 result 才有产物，但录制期间宿主就要显示
+     *       "正在录到哪个文件"（CLI 的 `--status`、GUI 的状态栏都是）。让入口自己按
+     *       模板再算一遍会得到与实现不同的名字——重名去重是会话层做的。
+     */
+    [[nodiscard]] virtual std::filesystem::path outputPath() const = 0;
 
     /**
      * @brief 观察者回调是否抛出过异常。

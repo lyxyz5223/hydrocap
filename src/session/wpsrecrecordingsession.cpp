@@ -362,7 +362,13 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
     if (!resolved.ok()) {
         return withContext(resolved.status(), "while resolving the output path");
     }
-    m_outputPath = std::move(resolved).value();
+    {
+        // 与 outputPath() 共用 m_stateMutex：那是给"录制期间宿主读路径"用的查询，
+        // 只由生命周期锁串行化的话，读侧和写侧没有 happens-before。
+        // 锁序仍是 lifecycle → state（全文件一致），不会与别的路径交叉。
+        std::lock_guard lock(m_stateMutex);
+        m_outputPath = std::move(resolved).value();
+    }
 
     // 录制期间写 `<目标名>.part`，容器固定 matroska：MKV 是流式容器，任意时刻断电都能播到
     // 最后一个簇；mp4 的 moov 默认在文件末尾，进程被强杀时整段报废（D2）。
@@ -605,13 +611,17 @@ WpsRecStatus WpsRecRecordingSession::pause()
 
     // 暂停**不 flush**：flush 会结束这次编码会话（延迟编码器收到 EOS 后回不去），
     // 那样 resume 就只能新建编码器 + 新建分段。暂停要做的只是"别再来帧"。
+
+    // 与 stop() 同一个顺序上的理由：闸门必须在采集源真正停下来之后才关，
+    // 否则正在路上的那一帧会被拒绝，采集源按接口约定把它上报成失败，
+    // 一次正常的暂停就变成录制失败。
+    const WpsRecStatus stopped = stopSources();
     m_acceptingFrames.store(false, std::memory_order_release);
 
     // 上下文要加在返回给调用方的那个状态上，不只是加在日志里：
     // 否则 recordError 记的是"哪一步"，调用方拿到的却是一句光秃秃的原因。
     // 所以 recordError 与 return 必须是同一个带上下文的值——分两次拼装就会出现
     // "观察者收到的说明比调用方多一句"的错位。
-    const WpsRecStatus stopped = stopSources();
     if (!stopped.ok()) {
         const WpsRecStatus failing = withContext(stopped, "while pausing the capture sources");
         recordError(failing);
@@ -738,10 +748,19 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::stop()
 
     // ① 停采集。两条采集线程都退出之后，不会再有帧进来——
     //    这正是"flush 之后不再喂帧"的第一道保险。
-    m_acceptingFrames.store(false, std::memory_order_release);
+    //
+    //    顺序是"先停源、再关闸门"，不能反过来。真源的采集线程可能在 stop() 生效之前
+    //    正好把手上那一帧交过来：此刻闸门若已经关，acceptFrame() 返回 FailedPrecondition，
+    //    而 sink 接口约定要求采集源"原样上报"这个拒绝并停下（iwpsrecframesink.h），
+    //    于是会话自己关闸门的动作被记成一次采集线程失败，stopSources() 读 lastError()
+    //    把它交回来，这里 recordError() 之后 hasError() 成立 → finishWithError()，
+    //    一次正常收尾变成失败，产物只剩 `.part`。实测 `wpsrecorder_cli --record` 5 次中 1 次。
+    //    先停源的话，那一帧到达时闸门还开着，它被正常编码——那本来就是"停下之前录到的画面"。
+    //    闸门在 join 之后才关，这时采集线程已经退出，它的职责只剩"挡住仍持有 sink 的迟到调用"。
     if (const WpsRecStatus stopped = stopSources(); !stopped.ok()) {
         recordError(stopped);
     }
+    m_acceptingFrames.store(false, std::memory_order_release);
 
     // 采集线程可能刚刚因为写盘失败退出：先看一眼，失败就不再 flush/finalize。
     if (hasError()) {
@@ -891,6 +910,15 @@ port::WpsRecSessionState WpsRecRecordingSession::state() const noexcept
     return m_state;
 }
 
+std::filesystem::path WpsRecRecordingSession::outputPath() const
+{
+    // 写点在 openPipeline()（持 m_lifecycleMutex 时再取 m_stateMutex），这里也必须取
+    // 同一把锁：`std::filesystem::path` 不是原子类型，无同步的读写是数据竞争，不是
+    // "最坏读到空"。调用方（CLI worker、GUI 状态栏）都在别的线程上。
+    std::lock_guard lock(m_stateMutex);
+    return m_outputPath;
+}
+
 port::WpsRecSessionStats WpsRecRecordingSession::stats() const noexcept
 {
     port::WpsRecSessionStats stats;
@@ -907,6 +935,7 @@ port::WpsRecSessionStats WpsRecRecordingSession::stats() const noexcept
 
     stats.elapsed = media::WpsRecMediaTime{elapsedNs};
     stats.bytesWritten = bytes;
+    stats.frameCount = packets;
     stats.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
 
     // 分母用时间轴而不是墙钟：暂停区间本来就不该算进录制时长，
@@ -930,7 +959,8 @@ port::WpsRecSessionStats WpsRecRecordingSession::stats() const noexcept
 WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& frame)
 {
     // 两个判据：
-    //   m_acceptingFrames     —— 挡住 stop()/pause() 已经开始之后仍在路上的帧；
+    //   m_acceptingFrames     —— 挡住采集源已经停下之后仍持有 sink 的迟到调用
+    //                            （stop()/pause() 都是先停源、再关闸门，见那里的注释）；
     //   isOpen() && !isDrained() —— 接口层的"还能不能继续 encode"。
     // 第二个判据在当前收尾顺序下是冗余的（flush 紧接着 close，两者同一把锁，中间没有
     // 可观测窗口），但它不是废代码：判据来自接口，而不是"我记得刚才 close 过了"。
@@ -1328,9 +1358,11 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::finishWithError(
 
 void WpsRecRecordingSession::teardown() noexcept
 {
-    m_acceptingFrames.store(false, std::memory_order_release);
-
+    // 与 stop() 同序：先停源再关闸门。这里返回值本来就丢弃（会话已经在失败路径上），
+    // 但顺序不跟着改的话，采集线程在收尾窗口里交来的那一帧会被拒绝并记进源的
+    // lastError()，给"失败原因"多留一条误导性的记录。
     (void)stopSources();
+    m_acceptingFrames.store(false, std::memory_order_release);
 
     // 两个编码器各自在自己的锁里关闭：与 stop() 里的 flush 同一条规矩。
     for (const auto kind : {media::WpsRecMediaKind::Video, media::WpsRecMediaKind::Audio}) {

@@ -93,6 +93,7 @@ public:
     WpsRecResult<port::WpsRecSessionResult> stop() override;
     [[nodiscard]] port::WpsRecSessionState state() const noexcept override;
     [[nodiscard]] port::WpsRecSessionStats stats() const noexcept override;
+    [[nodiscard]] std::filesystem::path outputPath() const override;
 
     /**
      * @brief 观察者回调是否抛出过异常。
