@@ -93,6 +93,22 @@ public:
     void stop();
 
     /**
+     * @brief 暂停录制。
+     * @return 成功返回空字符串；失败返回给用户看的原因。
+     * @note 内核的 pause() 会停掉采集线程（join），耗时在几十毫秒量级，与 stop() 的
+     *       flush + finalize + 换封装不是一回事，所以留在调用线程上跑。
+     * @note 状态判断交给内核：不在 Recording 时它返回 FailedPrecondition，这里只把
+     *       原因翻译成文案，不在 GUI 侧复刻一份状态机。
+     */
+    [[nodiscard]] QString pause();
+
+    /**
+     * @brief 从暂停继续。
+     * @return 成功返回空字符串；失败返回给用户看的原因。
+     */
+    [[nodiscard]] QString resume();
+
+    /**
      * @brief 关窗路径上的同步收尾：停计时、等后台线程、把会话停掉。
      * @note 这里不关心失败原因——关窗时用户要的是"文件尽量完整"，不是错误码。
      */

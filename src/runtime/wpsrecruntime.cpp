@@ -2,6 +2,7 @@
 
 #include "capture/wpsrecsteadyclock.h"
 #include "capture/wpsrecwindowssourcefactory.h"
+#include "capture/wpsrecwindowsdeviceenumerator.h"
 #include "codec/wpsreclibavencoderfactory.h"
 #include "mux/wpsreclibavmuxerfactory.h"
 #include "session/wpsrecdefaultsessionfactory.h"
@@ -25,6 +26,13 @@ WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime()
 
     runtime->encoders = std::make_unique<codec::WpsRecLibavEncoderFactory>();
     runtime->muxers = std::make_unique<mux::WpsRecLibavMuxerFactory>();
+
+    // 枚举器不依赖采集源工厂，也不打开任何设备：GUI 打开窗口时就要列显示器与麦克风。
+    runtime->devices = capture::createWin32DeviceEnumerator();
+    if (runtime->devices == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create the device enumerator"};
+    }
+
     runtime->sessions = std::make_unique<session::WpsRecDefaultSessionFactory>(
         *runtime->sources, *runtime->encoders, *runtime->muxers);
     return runtime;

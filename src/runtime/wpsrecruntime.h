@@ -14,6 +14,7 @@
  */
 
 #include "wpsrec/port/iwpsrecclock.h"
+#include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecfactories.h"
 
 #include <memory>
@@ -30,6 +31,12 @@ struct WpsRecRuntime {
     std::unique_ptr<port::IWpsRecSourceFactory> sources;   /**< 采集源工厂（Win32）。 */
     std::unique_ptr<port::IWpsRecEncoderFactory> encoders; /**< 编码器工厂（libav）。 */
     std::unique_ptr<port::IWpsRecMuxerFactory> muxers;     /**< 封装/重封装工厂（libav）。 */
+    /**
+     * @brief 设备枚举器（显示器 / 麦克风 / 回环）。
+     * @note GUI 的"录哪块屏、录哪只麦克风"下拉框都从这里取；CLI 暂未暴露。
+     *       它不依赖采集源工厂——枚举只读系统状态，不打开设备。
+     */
+    std::unique_ptr<port::IWpsRecDeviceEnumerator> devices;
     std::unique_ptr<port::IWpsRecSessionFactory> sessions; /**< 会话工厂（组合前三个）。 */
 };
 

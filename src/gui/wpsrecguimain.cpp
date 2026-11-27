@@ -91,7 +91,8 @@ int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("wpsrecorder"));
-    QApplication::setApplicationDisplayName(QStringLiteral("wpsrecorder"));
+    // 不设 applicationDisplayName：Qt 在 Windows 上会把它缀到每个顶层窗口标题后面，
+    // 窗口标题本身已经写着 wpsrecorder，结果就是"wpsrecorder — 屏幕录制 - wpsrecorder"。
     QApplication::setOrganizationName(QStringLiteral("wpsrec"));
 
     // 窗口单实例。它和"录制独占"是两件事：这里只回答"是不是已经开了一个窗口"。

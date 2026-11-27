@@ -25,20 +25,34 @@ endif()
 
 # REQUIRED：开关是用户显式打开的，这时候找不到 Qt 应该当场报错，
 # 而不是安静地不生成那个"必须叫 wpsrecorder.exe"的产物。
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+# Multimedia 只给播放器页用（QMediaPlayer + QVideoWidget）；它跟 Widgets 一样是 Qt 官方
+# 安装器里可勾选的模块，缺了就在这里报错，而不是等到点"播放"才失败。
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
 
 add_library(wpsrec_gui STATIC
+    wpsrecfloatingbar.cpp
+    wpsrecfloatingbar.h
+    wpsrecframegrabber.cpp
+    wpsrecframegrabber.h
     wpsrecmainwindow.cpp
     wpsrecmainwindow.h
+    wpsrecplayerpage.cpp
+    wpsrecplayerpage.h
+    wpsrecregionselector.cpp
+    wpsrecregionselector.h
+    wpsrecscreengeometry.cpp
+    wpsrecscreengeometry.h
     wpsrecsessioncontroller.cpp
     wpsrecsessioncontroller.h
+    wpsrecsettings.cpp
+    wpsrecsettings.h
 )
 add_library(wpsrec::gui ALIAS wpsrec_gui)
 
 set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
 
 target_link_libraries(wpsrec_gui
-    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets)
+    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets)
 
 # 内部头的写法是 "gui/xxx.h"，所以 src/ 要在自己和消费者（测试）的搜索路径上。
 # 用 CURRENT_SOURCE_DIR 而不是 CMAKE_SOURCE_DIR：本项目被 add_subdirectory 引进

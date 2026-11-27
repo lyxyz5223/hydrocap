@@ -226,6 +226,34 @@ void WpsRecSessionController::stop()
     });
 }
 
+QString WpsRecSessionController::pause()
+{
+    // 收尾线程正在同一个对象上跑 stop()：这条请求只能排队，直接在 UI 线程上撞过去
+    // 会与 join 里的采集线程停等交错，结果不确定。
+    if (!m_session || m_stopThread.joinable()) {
+        return tr("当前没有可暂停的录制");
+    }
+
+    const WpsRecStatus paused = m_session->pause();
+    if (!paused.ok()) {
+        return statusText(paused);
+    }
+    return {};
+}
+
+QString WpsRecSessionController::resume()
+{
+    if (!m_session || m_stopThread.joinable()) {
+        return tr("当前没有可继续的录制");
+    }
+
+    const WpsRecStatus resumed = m_session->resume();
+    if (!resumed.ok()) {
+        return statusText(resumed);
+    }
+    return {};
+}
+
 void WpsRecSessionController::shutdown()
 {
     m_pollTimer.stop();
