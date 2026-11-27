@@ -10,6 +10,8 @@ endif()
 add_executable(wpsrec_gui_tests
     testguicontroller.cpp
     testguimainwindow.cpp
+    testguiscreengeometry.cpp
+    testguisettings.cpp
     guieventpump.h
     guifakesession.h)
 

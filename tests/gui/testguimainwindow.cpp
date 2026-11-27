@@ -21,13 +21,17 @@
 #include "gui/wpsrecmainwindow.h"
 #include "runtime/wpsrecruntime.h"
 
+#include <QAction>
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QString>
+#include <QSystemTrayIcon>
 #include <QTimer>
 
 #include <gtest/gtest.h>
@@ -110,6 +114,7 @@ struct WindowHarness {
         // 用例该跟着改——所以在这里统一检查一次，失败时下面的用例会直接 ASSERT 掉。
         start = require<QPushButton>(QStringLiteral("startButton"));
         stop = require<QPushButton>(QStringLiteral("stopButton"));
+        pause = require<QPushButton>(QStringLiteral("pauseButton"));
         browse = require<QPushButton>(QStringLiteral("browseButton"));
         openFolder = require<QPushButton>(QStringLiteral("openFolderButton"));
         directoryEdit = require<QLineEdit>(QStringLiteral("directoryEdit"));
@@ -123,7 +128,8 @@ struct WindowHarness {
     /** @brief 十个控件是否都找到了。 */
     [[nodiscard]] bool ready() const noexcept
     {
-        return start != nullptr && stop != nullptr && browse != nullptr && openFolder != nullptr
+        return start != nullptr && stop != nullptr && pause != nullptr && browse != nullptr
+               && openFolder != nullptr
                && directoryEdit != nullptr && stateDot != nullptr && stateText != nullptr
                && elapsed != nullptr && metrics != nullptr && result != nullptr;
     }
@@ -142,6 +148,7 @@ struct WindowHarness {
 
     QPushButton* start{nullptr};
     QPushButton* stop{nullptr};
+    QPushButton* pause{nullptr};
     QPushButton* browse{nullptr};
     QPushButton* openFolder{nullptr};
     QLineEdit* directoryEdit{nullptr};
@@ -455,6 +462,138 @@ TEST(WpsRecGuiWindow, CloseAfterStopDoesNotAskAgain)
 
     // 注意：close() 里的 shutdown() 已经把会话收掉、让控制器 reset 了它，
     // 这里不能再碰 session 指针。闸门那 1 秒上限正好让 shutdown 自己走过去。
+}
+
+// ── 悬浮条必须跟着"暂停/恢复"两跳一起变 ────────────────────────────
+//
+// 缺陷现场：点"停止"以外，窗口在录制一开始就被 hide()；恢复录制时内核发的是
+// Recording，而同步悬浮条的那几行当时写在 if (isVisible()) 里，于是被跳过——
+// 悬浮条停在"已暂停/继续"，而窗口的 m_paused 已经变回 false。用户再点一次"继续"，
+// togglePause() 读到 false，走的是 pause()：点继续反而又暂停一次。
+TEST(WpsRecGuiWindow, FloatingBarFollowsPauseAndResume)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* barPause = harness.require<QPushButton>(QStringLiteral("floatingPauseButton"));
+    auto* barState = harness.require<QLabel>(QStringLiteral("floatingStateLabel"));
+    ASSERT_NE(barPause, nullptr);
+    ASSERT_NE(barState, nullptr);
+
+    harness.start->click();
+    pumpEvents();
+    EXPECT_EQ(barState->text(), QStringLiteral("正在录制"));
+
+    harness.pause->click();
+    pumpEvents();
+    ASSERT_EQ(barState->text(), QStringLiteral("已暂停"));
+    ASSERT_EQ(barPause->text(), QStringLiteral("继续"));
+
+    // 从悬浮条"继续"。测试里窗口没 show 过，走的正是"窗口不可见"那条路径。
+    barPause->click();
+    pumpEvents();
+
+    EXPECT_EQ(barState->text(), QStringLiteral("正在录制"))
+        << "恢复后悬浮条必须回到录制态；否则下一次点它会被当成 pause()";
+    EXPECT_EQ(barPause->text(), QStringLiteral("暂停"));
+    EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"));
+}
+
+// ── 托盘的"开始录制"不能在录制中把界面复位成"就绪" ─────────────────
+//
+// 托盘 action 与按钮连的是同一个槽，但按钮有 applyState() 在忙时禁用，托盘没有。
+// 没有守卫时，录制中从托盘点"开始"会撞上控制器"上一次还没收尾完成"，界面被复位成
+// "就绪"：按钮全亮、参数可改，而录制、计时、悬浮条都还在跑。
+TEST(WpsRecGuiWindow, TrayStartIsIgnoredWhileRecording)
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
+    }
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    harness.start->click();
+    pumpEvents();
+    ASSERT_EQ(harness.stateText->text(), QStringLiteral("正在录制"));
+
+    auto* tray = harness.window->findChild<QSystemTrayIcon*>();
+    ASSERT_NE(tray, nullptr) << "托盘没建出来";
+    ASSERT_NE(tray->contextMenu(), nullptr);
+
+    QAction* startAction = nullptr;
+    for (QAction* action : tray->contextMenu()->actions()) {
+        if (action->text() == QStringLiteral("开始录制")) {
+            startAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(startAction, nullptr) << "托盘菜单里没有'开始录制'";
+
+    WpsRecMessageBoxCloser closer;
+    startAction->trigger();
+    pumpEvents();
+
+    EXPECT_TRUE(closer.texts().empty())
+        << "不该弹出「上一次录制还没有收尾完成」——那说明请求被送到了控制器";
+    EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"))
+        << "录制中被拒绝后界面不能被复位";
+    EXPECT_FALSE(harness.start->isEnabled()) << "仍在录制，'开始'不该变成可点";
+}
+
+// ── 倒计时期间从托盘点"开始"不能把计数重置 ─────────────────────────
+//
+// 倒计时这一段控制器还没 start()，isBusy() 与 m_teardownPending 都是 false，
+// 只看忙碌状态的守卫挡不住它：10 秒数到 2 秒时误点一次，会退回 10 秒。
+TEST(WpsRecGuiWindow, TrayStartDoesNotRestartCountdown)
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
+    }
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
+    ASSERT_NE(countdown, nullptr);
+    const int fiveSeconds = countdown->findData(5);
+    ASSERT_GE(fiveSeconds, 0) << "倒计时下拉里没有 5 秒档";
+    countdown->setCurrentIndex(fiveSeconds);
+
+    harness.start->click();
+    ASSERT_TRUE(harness.stateText->text().contains(QStringLiteral("秒后开始")))
+        << harness.stateText->text().toStdString();
+    EXPECT_TRUE(harness.stop->isEnabled()) << "倒计时期间必须能用'停止'取消";
+
+    // 等它真走掉一秒（5 → 4）：只有文字真的变了，"有没有被重置"才可区分。
+    ASSERT_TRUE(spinUntil(
+        [&] { return harness.stateText->text().startsWith(QStringLiteral("4")); }, 3000))
+        << "倒计时没有按秒推进，当前：" << harness.stateText->text().toStdString();
+
+    auto* tray = harness.window->findChild<QSystemTrayIcon*>();
+    ASSERT_NE(tray, nullptr) << "托盘没建出来";
+    ASSERT_NE(tray->contextMenu(), nullptr);
+
+    QAction* startAction = nullptr;
+    for (QAction* action : tray->contextMenu()->actions()) {
+        if (action->text() == QStringLiteral("开始录制")) {
+            startAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(startAction, nullptr) << "托盘菜单里没有'开始录制'";
+
+    startAction->trigger();
+    pumpEvents(2);
+
+    EXPECT_TRUE(harness.stateText->text().startsWith(QStringLiteral("4")))
+        << "托盘再点一次把倒计时重置了；当前：" << harness.stateText->text().toStdString();
+
+    // 收尾：用"停止"取消倒计时，别让定时器活到用例结束（那样会打印 no QApplication）。
+    harness.stop->click();
+    pumpEvents();
+    EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
+    EXPECT_TRUE(harness.start->isEnabled());
 }
 
 } // namespace

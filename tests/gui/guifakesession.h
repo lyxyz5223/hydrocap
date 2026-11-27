@@ -74,12 +74,27 @@ public:
 
     WpsRecStatus pause() override
     {
-        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "fake: pause is not scripted"};
+        const auto current = m_state.load(std::memory_order_acquire);
+        if (current != port::WpsRecSessionState::Recording) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                                "fake: pause() requires Recording"};
+        }
+        m_state.store(port::WpsRecSessionState::Paused, std::memory_order_release);
+        notify(port::WpsRecSessionState::Paused);
+        return {};
     }
 
     WpsRecStatus resume() override
     {
-        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "fake: resume is not scripted"};
+        const auto current = m_state.load(std::memory_order_acquire);
+        if (current != port::WpsRecSessionState::Paused) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                                "fake: resume() requires Paused"};
+        }
+        // 与真内核一致：恢复发的是 Recording 这一跳，界面正是靠它把"已暂停"改回来。
+        m_state.store(port::WpsRecSessionState::Recording, std::memory_order_release);
+        notify(port::WpsRecSessionState::Recording);
+        return {};
     }
 
     WpsRecResult<port::WpsRecSessionResult> stop() override

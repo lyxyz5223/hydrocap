@@ -1,0 +1,206 @@
+/**
+ * @file testguisettings.cpp
+ * @brief 参数面板取值 → 录制配置的映射。
+ *
+ * 这一层被单独抽出来就是为了能这样测：映射写错时产出的文件是静音的、录错屏的，
+ * 而界面上一切正常。这里逐条钉住"选了哪个就写哪个"，尤其是音频那三种模式与区域的开关。
+ *
+ * 不需要 QApplication：`WpsRecRecordingSettings` 只用到 QString / QRect 这些值类型。
+ */
+
+#include "gui/wpsrecsettings.h"
+
+#include <QString>
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+namespace {
+
+using wpsrec::gui::WpsRecAudioMode;
+using wpsrec::gui::WpsRecRecordingSettings;
+
+/**
+ * @brief 一份能通过 validate() 的基线配置。
+ * @return 设置对象；各用例只改自己关心的那几项。
+ */
+WpsRecRecordingSettings baselineSettings()
+{
+    WpsRecRecordingSettings settings;
+    settings.videoDeviceId = QStringLiteral("monitor:0");
+    settings.regionEnabled = false;
+    settings.frameRate = 30;
+    settings.quality = 23;
+    settings.drawCursor = true;
+    settings.audioMode = WpsRecAudioMode::None;
+    settings.volume = 1.0;
+    settings.directory = QStringLiteral("D:/Videos/wpsrecorder");
+    settings.nameTemplate = QStringLiteral("wpsrec_{date}_{time}");
+    settings.container = QStringLiteral("mp4");
+    settings.countdownSeconds = 0;
+    return settings;
+}
+
+// ── 音频 ────────────────────────────────────────────────────────────
+
+TEST(WpsRecGuiSettings, AudioNoneTurnsTheWholeTrackOff)
+{
+    const auto config = baselineSettings().toConfig();
+
+    // 关了就是整条轨道关掉：留一个 enabled 的默认轨道会产出无声文件。
+    EXPECT_FALSE(config.audio.enabled);
+    EXPECT_FALSE(config.audio.loopback);
+}
+
+TEST(WpsRecGuiSettings, MicrophoneUsesCaptureNotLoopback)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::Microphone;
+    settings.audioDeviceId = QStringLiteral("{0.0.1.00000000}.{mic}");
+    settings.volume = 1.5;
+
+    const auto config = settings.toConfig();
+
+    EXPECT_TRUE(config.audio.enabled);
+    EXPECT_FALSE(config.audio.loopback) << "麦克风不能走系统回环";
+    EXPECT_EQ(config.audio.deviceId, std::string("{0.0.1.00000000}.{mic}"));
+    EXPECT_DOUBLE_EQ(config.audio.volume, 1.5);
+}
+
+TEST(WpsRecGuiSettings, SystemAudioSetsLoopback)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::System;
+
+    const auto config = settings.toConfig();
+
+    EXPECT_TRUE(config.audio.enabled);
+    EXPECT_TRUE(config.audio.loopback) << "系统声音必须走回环端点";
+}
+
+TEST(WpsRecGuiSettings, VolumeIsClampedToTheSupportedRange)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::Microphone;
+
+    settings.volume = 3.0;
+    EXPECT_DOUBLE_EQ(settings.toConfig().audio.volume, 2.0);
+
+    settings.volume = -1.0;
+    EXPECT_DOUBLE_EQ(settings.toConfig().audio.volume, 0.0);
+}
+
+// ── 区域 ────────────────────────────────────────────────────────────
+
+TEST(WpsRecGuiSettings, RegionIsOnlyWrittenWhenItHasAPositiveSize)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.regionEnabled = true;
+    settings.region = QRect(100, 200, 0, 0); // 勾了但没框
+
+    // 口径：勾了区域却没给出有效矩形 → 按"没有区域"处理（采集层回落整屏），
+    // 而不是拼一个 regionWidth=0 的配置让 validate() 去拒。
+    EXPECT_FALSE(settings.toConfig().video.regionEnabled);
+    EXPECT_EQ(settings.toConfig().video.regionWidth, 0);
+}
+
+TEST(WpsRecGuiSettings, RegionKeepsPhysicalCoordinates)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.videoDeviceId.clear(); // 区域是绝对坐标，不该同时带设备
+    settings.regionEnabled = true;
+    settings.region = QRect(-1920, 40, 1280, 720);
+
+    const auto video = settings.toConfig().video;
+
+    ASSERT_TRUE(video.regionEnabled);
+    EXPECT_EQ(video.regionX, -1920);
+    EXPECT_EQ(video.regionY, 40);
+    EXPECT_EQ(video.regionWidth, 1280);
+    EXPECT_EQ(video.regionHeight, 720);
+}
+
+// ── 码率与画质 ──────────────────────────────────────────────────────
+
+TEST(WpsRecGuiSettings, QualityModeIgnoresTheBitrateField)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.quality = 18;
+    settings.bitrateKbps = 12000;
+
+    const auto encoder = settings.toConfig().video.encoder;
+
+    EXPECT_EQ(encoder.quality, 18);
+    EXPECT_EQ(encoder.bitrateKbps, 0u) << "质量模式下码率字段必须清零，否则实现可能两者都读";
+}
+
+TEST(WpsRecGuiSettings, ZeroQualityFallsBackToBitrateMode)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.quality = 0;
+    settings.bitrateKbps = 6000;
+
+    const auto encoder = settings.toConfig().video.encoder;
+
+    EXPECT_EQ(encoder.quality, 0);
+    EXPECT_EQ(encoder.bitrateKbps, 6000u);
+}
+
+// ── 输出 ────────────────────────────────────────────────────────────
+
+TEST(WpsRecGuiSettings, EmptyTemplateFallsBackToTheDefault)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.nameTemplate = QStringLiteral("   ");
+
+    EXPECT_EQ(settings.toConfig().output.nameTemplate,
+              wpsrec::gui::defaultNameTemplate().toStdString());
+}
+
+TEST(WpsRecGuiSettings, UnknownContainerFallsBackToMp4)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.container = QStringLiteral("avi");
+
+    EXPECT_EQ(settings.toConfig().output.container, std::string("mp4"));
+}
+
+TEST(WpsRecGuiSettings, ContainerMkvIsPreserved)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.container = QStringLiteral("mkv");
+
+    EXPECT_EQ(settings.toConfig().output.container, std::string("mkv"));
+}
+
+// ── 整体 ────────────────────────────────────────────────────────────
+
+TEST(WpsRecGuiSettings, BaselineConfigPassesValidation)
+{
+    std::string reason;
+    EXPECT_TRUE(wpsrec::config::validate(baselineSettings().toConfig(), &reason)) << reason;
+}
+
+TEST(WpsRecGuiSettings, RegionConfigPassesValidation)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.regionEnabled = true;
+    settings.region = QRect(0, 0, 1280, 720);
+
+    std::string reason;
+    EXPECT_TRUE(wpsrec::config::validate(settings.toConfig(), &reason)) << reason;
+}
+
+TEST(WpsRecGuiSettings, FrameRateSurvivesAsARational)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.frameRate = 60;
+
+    const auto rate = settings.toConfig().video.format.frameRate;
+
+    EXPECT_EQ(rate.num, 60);
+    EXPECT_EQ(rate.den, 1);
+}
+
+} // namespace
