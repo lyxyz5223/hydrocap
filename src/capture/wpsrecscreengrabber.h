@@ -13,6 +13,7 @@
  * 线程契约：prepare()/grab()/release() 只在采集线程上串行调用，实现无需自带锁。
  */
 
+#include "capture/wpsrecclickhighlight.h"
 #include "wpsrec/core/wpsrecstatus.h"
 #include "wpsrec/media/wpsrecframebuffer.h"
 
@@ -33,6 +34,21 @@ struct WpsRecGrabRegion {
     std::int32_t width{0};      /**< 宽（像素），必须大于 0。 */
     std::int32_t height{0};     /**< 高（像素），必须大于 0。 */
     bool drawCursor{true};      /**< 是否把鼠标指针合成进画面。 */
+
+    /**
+     * @brief 点击高亮样式。
+     * @note 挂在区域上而不是单开一个参数：端口的 `grab()` 只有区域与输出两个参数，
+     *       再多一个就要改接口签名与全部实现；而"画在哪儿、画成什么样"本来就是一帧的属性。
+     *       `valid()` 不看它——高亮开着与区域能不能用是两件事。
+     */
+    WpsRecClickHighlightStyle clickHighlight{};
+
+    /**
+     * @brief 点击热点表，可为空。
+     * @note 只有后端支持时才用得上（见 `WpsRecScreenGrabber::drawsClickHighlight()`）。
+     *       生命周期由调用方保证覆盖 `grab()`。
+     */
+    const WpsRecClickHotspot* clickHotspot{nullptr};
 
     /**
      * @brief 判断区域是否可用。
@@ -72,6 +88,13 @@ public:
      * @return true 表示 DDA / WGC 之类；GDI 为 false。
      */
     [[nodiscard]] virtual bool accelerated() const noexcept { return false; }
+
+    /**
+     * @brief 后端是否会把点击高亮画进帧里。
+     * @return 默认 false；需要后端的 `grab()` 自己描圈时才覆盖成 true。
+     * @note 采集源据此决定要不要给区域挂热点表，以及有没有点击钩子可用。
+     */
+    [[nodiscard]] virtual bool drawsClickHighlight() const noexcept { return false; }
 
     /**
      * @brief 准备抓屏资源（设备、位图、GPU 上下文）。

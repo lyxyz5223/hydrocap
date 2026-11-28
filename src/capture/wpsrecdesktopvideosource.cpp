@@ -17,17 +17,37 @@ constexpr media::WpsRecMediaTime g_waitSlice{std::chrono::milliseconds(5)};
 WpsRecDesktopVideoSource::WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenGrabber> grabber,
                                                    port::IWpsRecClock& clock,
                                                    WpsRecDesktopSourceOptions options,
-                                                   WpsRecWaitFn wait)
+                                                   WpsRecWaitFn wait,
+                                                   WpsRecStartFn onStart,
+                                                   WpsRecStopFn onStop,
+                                                   WpsRecSourceClickWiring wiring)
     : m_grabber(std::move(grabber))
     , m_clock(clock)
+    // 顺序要紧：`m_options` 先把入参 move 走，`m_grabRegion` 与 `m_interval` 都在后面，
+    // 只能从**已经就位的 m_options** 取。反过来写成从入参取，拿到的是被移走的那份。
     , m_options(std::move(options))
     , m_wait(std::move(wait))
+    , m_onStart(std::move(onStart))
+    , m_onStop(std::move(onStop))
     , m_interval(media::frameInterval(m_options.frameRate))
+    // 交给后端的那份区域：与 m_options.region 逐字段相同，只有热点表指针是额外挂上的。
+    // 这份是后端真正用的（prepare/grab 都拿它），漏挂或没拷到，画面就整个不对。
+    , m_grabRegion(m_options.region)
 {
+    // 外部给了表就用外部的：两张表并存时，钩子写一张、渲染读另一张，光圈永远画不出来。
+    m_externalHotspot = wiring.hotspot;
+
     m_format.width = m_options.region.width;
     m_format.height = m_options.region.height;
     m_format.pixelFormat = media::WpsRecPixelFormat::Bgra;
     m_format.frameRate = m_options.frameRate;
+
+    // 只有后端能把圈画进像素时才挂热点表：挂上一个后端不认的表，等于让用户以为
+    // "高亮开着"，而画面里什么都没有。
+    if (m_grabber != nullptr && m_grabber->drawsClickHighlight()
+        && m_grabRegion.clickHighlight.enabled) {
+        m_grabRegion.clickHotspot = &clickHotspot();
+    }
 }
 
 WpsRecDesktopVideoSource::~WpsRecDesktopVideoSource()
@@ -58,8 +78,21 @@ WpsRecStatus WpsRecDesktopVideoSource::start(port::IWpsRecVideoFrameSink& sink)
         m_thread.join();
     }
 
-    const auto status = m_grabber->prepare(m_options.region);
+    // 采集起点钩子：热点的来源（鼠标钩子）必须在真正开抓之前挂上，否则前几百毫秒
+    // 的点击会丢。失败就整体不算开始成功——高亮开着却收不到点击，比报错更难查。
+    if (m_onStart) {
+        const WpsRecStatus hooked = m_onStart(clickHotspot());
+        if (failed(hooked)) {
+            return hooked;
+        }
+    }
+
+    const auto status = m_grabber->prepare(m_grabRegion);
     if (failed(status)) {
+        // 已经挂上的东西要摘掉：否则这次 start 失败之后，钩子会一直留在系统里。
+        if (m_onStop) {
+            m_onStop();
+        }
         return status;
     }
 
@@ -89,6 +122,11 @@ WpsRecStatus WpsRecDesktopVideoSource::stop()
 
     if (m_grabber != nullptr) {
         m_grabber->release();
+    }
+    // 采集终点钩子放在线程 join 之后：热点表可能在采集线程上被读（快照），
+    // 先卸钩子等于让最后几帧还读着已经被卸掉的来源。`stop()` 幂等，所以这里调用也必须幂等。
+    if (m_onStop) {
+        m_onStop();
     }
     return {};
 }
@@ -186,7 +224,7 @@ void WpsRecDesktopVideoSource::runLoop()
 WpsRecStatus WpsRecDesktopVideoSource::emitOneFrame(media::WpsRecMediaTime pts)
 {
     WpsRecGrabResult result;
-    const auto status = m_grabber->grab(m_options.region, result);
+    const auto status = m_grabber->grab(m_grabRegion, result);
     if (failed(status)) {
         return status;
     }

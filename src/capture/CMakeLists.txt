@@ -4,11 +4,14 @@
 #   * 不需要 QApplication，CLI 在无 GUI 会话里也能录；
 #   * 拿到的就是显示器原生像素，跨 DPI 缩放时不会被 Qt 偷偷缩放一次。
 add_library(wpsrec_capture STATIC
+    wpsrecclickhighlight.cpp
     wpsrecdesktopvideosource.cpp
     wpsrecframepacer.cpp
     wpsrecgdiscreengrabber.cpp
+    wpsrecmousehook.cpp
     wpsrecsteadyclock.cpp
     wpsrecwasapiaudiosource.cpp
+    wpsrecwindowgrabber.cpp
     wpsrecwindowsdeviceenumerator.cpp
     wpsrecwindowssourcefactory.cpp
 )

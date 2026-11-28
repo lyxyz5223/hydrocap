@@ -33,6 +33,21 @@ struct WpsRecVideoTrackConfig {
     media::WpsRecVideoFormat format{};   /**< 期望格式；采集端可协商替换。 */
     port::WpsRecEncoderConfig encoder{}; /**< 视频编码参数。 */
     bool drawCursor{true};               /**< 画面里是否包含鼠标指针。 */
+    /**
+     * @brief 只录这个窗口（`HWND` 的十进制字符串，如 `"196717"`）；空表示不按窗口录。
+     * @note 解析接受十进制与 `0x` 前缀的十六进制两种写法；**不要写前导 0**——那一位会被
+     *       当八进制，`"0755"` 解出来是 493，指向另一个窗口。GUI 写出去的固定是十进制
+     *       （`std::to_string`），手改配置时照着写十进制就不会错。
+     * @note 非空时以它为准，`deviceId` 与区域都不再生效。窗口被关掉时 `start()` 报
+     *       `DeviceUnavailable`，不静默退化成整屏——录到的东西不对比明确失败更糟。
+     */
+    std::string windowId;
+    bool clickHighlight{false};                 /**< 是否把点击画成光圈录进画面。 */
+    std::uint32_t clickHighlightRadius{36};     /**< 光圈外圈半径（像素）。 */
+    std::uint32_t clickHighlightDurationMs{500}; /**< 光圈从出现到消失的时长。 */
+    std::uint8_t clickHighlightRed{255};        /**< 光圈颜色。 */
+    std::uint8_t clickHighlightGreen{255};      /**< 光圈颜色。 */
+    std::uint8_t clickHighlightBlue{255};       /**< 光圈颜色。 */
 };
 
 /**
@@ -113,6 +128,15 @@ struct WpsRecRecordingConfig {
         }
         if (!config.video.format.frameRate.valid()) {
             return fail("帧率不合法");
+        }
+        // 高亮参数只在真的打开时校验：关着的时候填了 0 也不该拦住录制。
+        if (config.video.clickHighlight) {
+            if (config.video.clickHighlightRadius == 0) {
+                return fail("点击高亮半径必须为正");
+            }
+            if (config.video.clickHighlightDurationMs == 0) {
+                return fail("点击高亮时长必须为正");
+            }
         }
     }
     if (config.audio.enabled && !config.audio.format.valid()) {

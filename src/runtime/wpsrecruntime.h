@@ -13,6 +13,7 @@
  * 同一套装配被两个进程用着，谁也不是它的主人。
  */
 
+#include "capture/wpsrecwindowssourcefactory.h"
 #include "wpsrec/port/iwpsrecclock.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecfactories.h"
@@ -42,10 +43,12 @@ struct WpsRecRuntime {
 
 /**
  * @brief 装配一套真实后端。
+ * @param[in] clickHooks 点击高亮的接线，可为空。
  * @return 成功时携带运行时；装配失败（时钟或工厂造不出来）返回对应错误。
  * @note 这里**不**需要 FFmpeg 是否就绪的判断：`wpsrec_mux` / `wpsrec_codec` 不存在时
  *       依赖它的入口目标根本不会被构建（见 src/cli/CMakeLists.txt、src/gui/CMakeLists.txt）。
  */
-[[nodiscard]] WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime();
+[[nodiscard]] WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime(
+    capture::WpsRecClickHighlightHooks clickHooks = {});
 
 } // namespace wpsrec::runtime

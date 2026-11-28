@@ -10,6 +10,7 @@
  * 因此它可以在没有屏幕的机器上被完整测试：注入假后端 + 假时钟 + 假等待即可。
  */
 
+#include "capture/wpsrecclickhighlight.h"
 #include "capture/wpsrecframepacer.h"
 #include "capture/wpsrecscreengrabber.h"
 #include "wpsrec/media/wpsrecvideoformat.h"
@@ -43,6 +44,38 @@ struct WpsRecDesktopSourceOptions {
 using WpsRecWaitFn = std::function<void(media::WpsRecMediaTime)>;
 
 /**
+ * @brief 采集起点钩子：`start()` 在开抓之前调用一次。
+ * @param[in] hotspot 采集源**自己的**热点表（渲染就靠它）。钩子实现可以往里写，
+ *                    也可以把一个外部表的指针转交给采集源——见 `WpsRecSourceClickWiring`。
+ * @return 失败即中止本次采集：`start()` 原样返回该状态。
+ * @note 为什么在这里而不是构造时挂钩子：钩子必须挂在**有消息循环的线程**上，
+ *       而采集线程天然没有消息循环。`start()` 在采集线程之外调用（GUI 主线程），
+ *       正好是有消息循环的那条线程。
+ */
+using WpsRecStartFn = std::function<WpsRecStatus(WpsRecClickHotspot& hotspot)>;
+
+/**
+ * @brief 采集终点钩子：在 `stop()` 收完线程之后调用一次。
+ * @note 与 `WpsRecStartFn` 配对，用来卸钩子。必须幂等——`stop()` 本身是幂等的。
+ */
+using WpsRecStopFn = std::function<void()>;
+
+/**
+ * @brief 把"谁填热点表"接进采集源。
+ *
+ * 采集源内部有一张热点表（`clickHotspot()`），但它**只能被采集源自己看到**——鼠标钩子却
+ * 要挂在 UI 线程上，而 UI 线程手里拿到的必须是同一条表。早先的写法是让 `onStart` 收到
+ * 采集源那张表、由入口去写它，结果入口写的是**入口自己那张**，两张表谁也不懂谁，
+ * 点击光圈永远画不出来（"钩子装成功了、圈一个没有"）。
+ *
+ * 所以改成显式移交：`hotspot` 不为空时，采集源**不再用内部那张**，改用它指的那张。
+ * 表的生命周期由调用方保证（覆盖整段录制）。
+ */
+struct WpsRecSourceClickWiring {
+    WpsRecClickHotspot* hotspot{nullptr}; /**< 外部热点表；空表示用采集源内部那张。 */
+};
+
+/**
  * @brief 桌面采集源。
  */
 class WpsRecDesktopVideoSource final : public port::IWpsRecVideoSource {
@@ -54,11 +87,17 @@ public:
      * @param[in] options  区域、帧率、标识。
      * @param[in] wait     等待钩子；为空表示使用真实睡眠。注入的钩子必须真的推进
      *                     注入时钟，否则采集线程会忙等。
+     * @param[in] onStart  采集起点钩子，可为空；用来挂点击来源（见 `WpsRecStartFn`）。
+     * @param[in] onStop   采集终点钩子，可为空；用来卸掉 `onStart` 挂的东西。
+     * @param[in] wiring   点击表的移交方式；`hotspot` 非空就改用它，见 `WpsRecSourceClickWiring`。
      */
     WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenGrabber> grabber,
                              port::IWpsRecClock& clock,
                              WpsRecDesktopSourceOptions options,
-                             WpsRecWaitFn wait = {});
+                             WpsRecWaitFn wait = {},
+                             WpsRecStartFn onStart = {},
+                             WpsRecStopFn onStop = {},
+                             WpsRecSourceClickWiring wiring = {});
 
     ~WpsRecDesktopVideoSource() override;
 
@@ -91,9 +130,20 @@ public:
 
     /**
      * @brief 取能力声明。
-     * @return 支持区域裁剪与光标开关；是否硬件加速取决于后端。
+     * @return 支持区域裁剪与光标开关；是否硬件加速取决于后端；点击高亮看后端能不能画。
      */
     [[nodiscard]] port::WpsRecVideoSourceCaps capabilities() const noexcept override;
+
+    /**
+     * @brief 当前生效的点击热点表。
+     * @return 外部表（`WpsRecSourceClickWiring::hotspot` 非空时）或采集源内部那张。
+     * @note 渲染读的就是它。上层要往里写点击，必须先拿到**同一个**引用，
+     *       而不是自己另建一张——两张表会让光圈永远画不出来。
+     */
+    [[nodiscard]] WpsRecClickHotspot& clickHotspot() noexcept
+    {
+        return m_externalHotspot != nullptr ? *m_externalHotspot : m_hotspot;
+    }
 
     /**
      * @brief 取后端稳定标识。
@@ -153,8 +203,18 @@ private:
     port::IWpsRecClock& m_clock;                    /**< 单调时钟。 */
     WpsRecDesktopSourceOptions m_options;           /**< 采集参数。 */
     WpsRecWaitFn m_wait;                            /**< 等待钩子，为空则真睡。 */
+    WpsRecStartFn m_onStart;                        /**< 采集起点钩子，可为空。 */
+    WpsRecStopFn m_onStop;                          /**< 采集终点钩子，可为空。 */
+    WpsRecClickHotspot m_hotspot;                   /**< 内部热点表（没有外部表时用它）。 */
+    WpsRecClickHotspot* m_externalHotspot{nullptr}; /**< 外部热点表，空表示用内部的。 */
     media::WpsRecVideoFormat m_format{};            /**< 对外的帧格式。 */
     media::WpsRecMediaTime m_interval{0};           /**< 帧间隔。 */
+    /**
+     * @brief 交给后端的区域。
+     * @note 与 `m_options.region` 分开：后端能在帧里画圈时，这份多挂一张热点表指针，
+     *       否则与 `m_options.region` 逐字段相同。
+     */
+    WpsRecGrabRegion m_grabRegion{};
 
     port::IWpsRecVideoFrameSink* m_sink{nullptr};   /**< 下游出口，仅在运行期间有效。 */
     std::thread m_thread;                           /**< 采集线程。 */

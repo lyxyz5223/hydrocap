@@ -1,5 +1,6 @@
 #include "runtime/wpsrecruntime.h"
 
+#include "capture/wpsrecclickhighlight.h"
 #include "capture/wpsrecsteadyclock.h"
 #include "capture/wpsrecwindowssourcefactory.h"
 #include "capture/wpsrecwindowsdeviceenumerator.h"
@@ -11,7 +12,8 @@
 
 namespace wpsrec::runtime {
 
-WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime()
+WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime(
+    capture::WpsRecClickHighlightHooks clickHooks)
 {
     auto runtime = std::make_unique<WpsRecRuntime>();
     runtime->clock = capture::createSteadyClock();
@@ -19,7 +21,7 @@ WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime()
         return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create the monotonic clock"};
     }
 
-    runtime->sources = capture::createWin32SourceFactory(*runtime->clock);
+    runtime->sources = capture::createWin32SourceFactory(*runtime->clock, std::move(clickHooks));
     if (runtime->sources == nullptr) {
         return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create the capture factory"};
     }

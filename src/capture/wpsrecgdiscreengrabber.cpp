@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <utility>
@@ -54,6 +55,8 @@ public:
     [[nodiscard]] std::string_view backendId() const noexcept override { return "gdi"; }
 
     [[nodiscard]] bool accelerated() const noexcept override { return false; }
+
+    [[nodiscard]] bool drawsClickHighlight() const noexcept override { return true; }
 
     WpsRecStatus prepare(const WpsRecGrabRegion& region) override
     {
@@ -143,6 +146,20 @@ public:
             return {WpsRecErrorCode::Internal, "帧缓冲分配失败"};
         }
         std::memcpy(buffer->data(), m_res.bits, totalBytes);
+
+        // 点击高亮画在拷贝之后：圆圈属于"录出来的画面"，不该被下一次 BitBlt 覆盖，
+        // 也不该进 m_res.bits（那是屏幕内容的镜像，留下圈会让下一帧的源像素已经是脏的）。
+        // 时刻取 steady_clock，与采集源推 pts 用的是同一条单调时间轴。
+        if (region.clickHighlight.enabled && region.clickHotspot != nullptr) {
+            const std::int64_t nowMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            (void)WpsRecClickHighlightRenderer::draw(
+                region.clickHighlight, region.clickHotspot->snapshot(), nowMs, region,
+                buffer->data(), static_cast<std::ptrdiff_t>(rowBytes), region.width,
+                region.height);
+        }
 
         result.buffer = std::move(buffer);
         result.stride = static_cast<std::ptrdiff_t>(rowBytes);
