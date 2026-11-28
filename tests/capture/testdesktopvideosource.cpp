@@ -338,5 +338,95 @@ TEST_F(DesktopVideoSourceTest, ReleasesBackendOnStop)
     EXPECT_EQ(raw->prepareCalls(), 1) << "同一区域不应重复准备";
 }
 
+TEST_F(DesktopVideoSourceTest, StartAndStopHooksBracketTheRun)
+{
+    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto* raw = fake.get();
+    // 后端要声明"我自己画点击高亮"，采集源才会把热点表挂到区域上。
+    auto counts = std::make_shared<std::pair<int, int>>(0, 0);
+    WpsRecClickHotspot hotspotSeen;
+
+    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+        std::move(fake), m_clock, m_options,
+        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
+        [&counts](WpsRecClickHotspot&) -> WpsRecStatus {
+            ++counts->first;
+            return {};
+        },
+        [&counts] { ++counts->second; });
+    (void)raw;
+    (void)hotspotSeen;
+
+    WpsRecCollectingSink sink(2);
+    ASSERT_TRUE(source->start(sink).ok());
+    EXPECT_EQ(counts->first, 1) << "起点钩子要在开抓之前跑，否则前面几百毫秒的点击会丢";
+    ASSERT_TRUE(waitFor([&] { return !source->running(); }));
+    ASSERT_TRUE(source->stop().ok());
+    EXPECT_EQ(counts->second, 1) << "终点钩子要在线程退出之后才跑";
+}
+
+TEST_F(DesktopVideoSourceTest, FailedStartStillRunsTheStopHook)
+{
+    // 起点挂上的东西（鼠标钩子）必须在 start 失败时被摘掉，否则它一直留在系统里。
+    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    fake->failPrepare(true);
+
+    int started = 0;
+    int stopped = 0;
+    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+        std::move(fake), m_clock, m_options,
+        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
+        [&started](WpsRecClickHotspot&) -> WpsRecStatus {
+            ++started;
+            return {};
+        },
+        [&stopped] { ++stopped; });
+
+    WpsRecCollectingSink sink(1);
+    EXPECT_FALSE(source->start(sink).ok());
+    EXPECT_EQ(started, 1);
+    EXPECT_EQ(stopped, 1) << "准备失败之后没人会调 stop()，这里必须自己收拾";
+}
+
+TEST_F(DesktopVideoSourceTest, FailingStartHookAbortsTheStart)
+{
+    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+        std::make_unique<test::WpsRecFakeScreenGrabber>(), m_clock, m_options,
+        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
+        [](WpsRecClickHotspot&) -> WpsRecStatus {
+            return {WpsRecErrorCode::PermissionDenied, "假钩子安装失败"};
+        },
+        [] {});
+
+    WpsRecCollectingSink sink(1);
+    const auto status = source->start(sink);
+    EXPECT_EQ(status.code(), WpsRecErrorCode::PermissionDenied) << "起点钩子的失败要原样上报";
+    EXPECT_FALSE(source->running());
+    EXPECT_EQ(sink.count(), 0U);
+}
+
+TEST_F(DesktopVideoSourceTest, ExternalHotspotReplacesTheInternalOne)
+{
+    // 两张表并存是最隐蔽的一种坏：钩子往 A 表里写得没问题，渲染读的是 B 表，
+    // 表现就是"钩子装成功了、画面里一个圈都没有"。这里钉住"只有一张表"。
+    wpsrec::capture::WpsRecClickHotspot external;
+
+    m_options.region.clickHighlight.enabled = true;
+    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+        std::make_unique<test::WpsRecFakeScreenGrabber>(), m_clock, m_options,
+        [this](WpsRecMediaTime delta) { m_clock.advance(delta); }, WpsRecStartFn{},
+        WpsRecStopFn{}, WpsRecSourceClickWiring{&external});
+
+    EXPECT_EQ(&source->clickHotspot(), &external) << "外部给了表就必须用外部的";
+}
+
+TEST_F(DesktopVideoSourceTest, InternalHotspotIsUsedWhenNoExternalOneIsGiven)
+{
+    auto source = makeSource();
+    // 没给外部表时仍然是可用的表（而不是空指针），渲染照常跑。
+    EXPECT_NO_THROW((void)source->clickHotspot());
+    EXPECT_EQ(source->clickHotspot().size(), 0U);
+}
+
 } // namespace
 } // namespace wpsrec::capture

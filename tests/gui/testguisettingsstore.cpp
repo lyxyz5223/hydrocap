@@ -344,4 +344,42 @@ TEST(WpsRecSettingsStoreTest, SanitizeDoesNotKeepRegionWhileItIsOff)
     EXPECT_TRUE(normalized.region.isEmpty());
 }
 
+TEST(WpsRecSettingsStoreTest, SanitizeDropsRegionWhenAWindowIsSet)
+{
+    // 配置文件可能被手改过，也可能来自旧版本。窗口与区域同时开着是自相矛盾的：
+    // 采集按窗口走、文件却写着两个目标，下次启动先恢复窗口、区域被丢掉。
+    WpsRecRecordingSettings settings;
+    settings.windowId = QStringLiteral("196717");
+    settings.regionEnabled = true;
+    settings.region = QRect(10, 10, 640, 480);
+
+    const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
+    EXPECT_EQ(normalized.windowId, QStringLiteral("196717")) << "窗口本身要留着";
+    EXPECT_FALSE(normalized.regionEnabled) << "有窗口就不该再留着区域";
+    EXPECT_TRUE(normalized.region.isEmpty());
+}
+
+TEST(WpsRecSettingsStoreTest, SanitizeTrimsWindowId)
+{
+    // 配置文件里带空格的 id 解析不出来，但错在"前后空格"这件事应当在这里就被吸收掉，
+    // 而不是让用户看到"窗口已经关了"。
+    WpsRecRecordingSettings settings;
+    settings.windowId = QStringLiteral("  196717  ");
+
+    EXPECT_EQ(sanitizeSettings(settings).windowId, QStringLiteral("196717"));
+}
+
+TEST(WpsRecSettingsStoreTest, SanitizeKeepsRegionWhenThereIsNoWindow)
+{
+    // 反向：没有窗口时区域必须原样留着——别把上面那条清理写成"永远清区域"。
+    WpsRecRecordingSettings settings;
+    settings.windowId.clear();
+    settings.regionEnabled = true;
+    settings.region = QRect(10, 10, 640, 480);
+
+    const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
+    EXPECT_TRUE(normalized.regionEnabled);
+    EXPECT_EQ(normalized.region, QRect(10, 10, 640, 480));
+}
+
 } // namespace

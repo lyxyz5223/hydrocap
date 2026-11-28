@@ -24,6 +24,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -109,6 +110,13 @@ private:
  * 成员声明顺序即析构的逆序：`window` 必须比 `runtime` 先析构，所以 `runtime` 写在前面。
  */
 struct WindowHarness {
+    /**
+     * @brief 点击热点表。
+     * @note 声明在 `window` 之前：窗口借用它，必须比窗口活得久。里面不会被填任何东西——
+     *       钩子是要真鼠标事件才写它的，而且窗口自己就负责 attach/detach，不去碰它。
+     */
+    wpsrec::capture::WpsRecClickHotspot clickHotspot;
+
     explicit WindowHarness(WpsRecFakeGuiSession::Mode mode, const QString& settingsPath = QString())
         : factory(new WpsRecFakeGuiSessionFactory(mode))
     {
@@ -125,7 +133,7 @@ struct WindowHarness {
         wpsrec::gui::WpsRecLoadedSettings loaded;
         loaded.settings = store.load();
         loaded.error = store.lastError();
-        window = std::make_unique<WpsRecMainWindow>(runtime, store, loaded);
+        window = std::make_unique<WpsRecMainWindow>(runtime, store, loaded, clickHotspot);
 
         // 控件都是窗口的私有成员，只能靠 objectName 找。找不到说明界面结构变了、
         // 用例该跟着改——所以在这里统一检查一次，失败时下面的用例会直接 ASSERT 掉。
@@ -773,6 +781,89 @@ TEST(WpsRecGuiWindow, RegionTargetSurvivesRestart)
     EXPECT_TRUE(harness.resolution->text().contains(QStringLiteral("600")))
         << harness.resolution->text().toStdString();
 }
+
+TEST(WpsRecGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
+{
+    // 从"窗口"切到某台具体显示器，再让它落盘：配置里不能再有 windowId。
+    // 早先只在切到"区域"时清，于是"我明明选了 2 号屏，怎么在录那个窗口"——
+    // 下次启动 restoreDeviceSelection() 会按窗口分支恢复。
+    //
+    // 这条走"存盘 → 读回"而不是读窗口内存：`collectSettings()` 是私有的，为一条用例
+    // 放开它不划算；而存盘用的正是同一份 collectSettings() 结果，验文件等价于验它。
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+
+    auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
+    ASSERT_NE(target, nullptr);
+
+    // 下拉项顺序：显示器若干 + "窗口…" + "自定义区域"。切到第 0 项 = 第一台显示器。
+    ASSERT_GT(target->count(), 0);
+    target->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+
+    // 关窗触发一次保存（与用户点"确定/关窗"同一条路径）。
+    harness.window->close();
+    QCoreApplication::processEvents();
+
+    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    const wpsrec::gui::WpsRecRecordingSettings saved = store.load();
+    EXPECT_TRUE(saved.windowId.isEmpty())
+        << "切到显示器之后配置里还留着 windowId：" << saved.windowId.toStdString();
+    EXPECT_FALSE(saved.regionEnabled);
+}
+
+TEST(WpsRecGuiWindow, CountdownCancelReleasesTheClickHook)
+{
+    // 钩子在倒计时**之前**就挂上（否则倒计时那 10 秒的点击全丢），所以取消那条路
+    // 必须把它摘掉——否则视频根本没开始，钩子却一直往热点表里写。
+    // 这里只能验"取消之后能正常再开始"，钩子本身的状态在窗口外面看不到。
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* highlight = harness.require<QCheckBox>(QStringLiteral("clickHighlightCheck"));
+    auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
+    ASSERT_NE(highlight, nullptr);
+    ASSERT_NE(countdown, nullptr);
+
+    highlight->setChecked(true);
+    const int fiveSeconds = countdown->findData(5);
+    if (fiveSeconds < 0) {
+        GTEST_SKIP() << "倒计时下拉里没有 5 秒这一项";
+    }
+    countdown->setCurrentIndex(fiveSeconds);
+
+    harness.start->click();
+    pumpEvents();
+    ASSERT_TRUE(harness.stop->isEnabled()) << "倒计时期间「停止」必须是可用的取消入口";
+
+    harness.stop->click(); // 取消
+    pumpEvents();
+
+    // 取消之后界面回到就绪，可以再点开始——若钩子残留，第二次 attach 会失败并被拒。
+    EXPECT_TRUE(harness.start->isEnabled()) << "取消之后应当能重新开始";
+    EXPECT_EQ(harness.factory->created(), 0) << "取消的那一次不该真的建出会话";
+}
+
+TEST(WpsRecGuiWindow, ClickHighlightOffDoesNotInstallTheHook)
+{
+    // 没勾高亮就不该去碰鼠标钩子：装不上也不该拦住录制。
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* highlight = harness.require<QCheckBox>(QStringLiteral("clickHighlightCheck"));
+    ASSERT_NE(highlight, nullptr);
+    highlight->setChecked(false);
+
+    harness.start->click();
+    pumpEvents();
+
+    EXPECT_GE(harness.factory->created(), 1) << "高亮关着的时候录制照常开始";
+}
+
 
 TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
 {

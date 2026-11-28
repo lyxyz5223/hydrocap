@@ -4,10 +4,13 @@ if (NOT TARGET wpsrec_capture)
 endif()
 
 set(WPSREC_CAPTURE_TEST_SOURCES
+    testclickhighlight.cpp
     testdesktopvideosource.cpp
     testdeviceenumerator.cpp
     testframepacer.cpp
+    testmousehook.cpp
     testwasapiaudiosource.cpp
+    testwindowcapture.cpp
 )
 
 add_executable(wpsrec_capture_tests ${WPSREC_CAPTURE_TEST_SOURCES})

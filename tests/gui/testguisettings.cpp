@@ -235,4 +235,88 @@ TEST(WpsRecGuiSettings, QualityLevelsComeFromOneTable)
     EXPECT_EQ(wpsrec::gui::qualityLevelForCrf(-1), wpsrec::gui::g_customQualityLevel);
 }
 
+TEST(WpsRecGuiSettings, WindowTargetWinsOverRegionAndScreen)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.videoDeviceId = QStringLiteral("monitor:1");
+    settings.regionEnabled = true;
+    settings.region = QRect(10, 10, 320, 240);
+    settings.windowId = QStringLiteral("1234567");
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.windowId, "1234567") << "窗口必须原样进入配置";
+    // 与采集工厂同一口径：windowId 非空时以它为准，区域与显示器都不再生效。
+    // 这里不要求 toConfig() 去清空 regionEnabled——两个目标同时写着不会出错，
+    // 但"以谁为准"只能有一处规定，就是这里和采集工厂的这两行。
+    EXPECT_TRUE(wpsrec::config::validate(config, nullptr)) << "窗口目标也要能过校验";
+}
+
+TEST(WpsRecGuiSettings, ClickHighlightIsBoundedByThePanelRange)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.clickHighlight = true;
+    settings.clickHighlightRadius = 100000;
+    settings.clickHighlightDurationMs = 0;
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.clickHighlightRadius, 400u) << "超出的半径要裁到上限";
+    EXPECT_EQ(config.video.clickHighlightDurationMs, 50u) << "0 之类会让光圈画不出来，裁到下限";
+}
+
+TEST(WpsRecGuiSettings, ClickHighlightOffIsNotValidatedAway)
+{
+    // 关着的时候半径时长填 0 也不该拦住录制：validate() 只在真的打开时看这两个数。
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.clickHighlight = false;
+    settings.clickHighlightRadius = 0;
+    settings.clickHighlightDurationMs = 0;
+
+    const auto config = settings.toConfig();
+    EXPECT_TRUE(wpsrec::config::validate(config, nullptr));
+}
+
+TEST(WpsRecGuiSettings, WindowTargetSuppressesRegionAndScreen)
+{
+    // 三个目标只能剩一个进配置。早先这里只清了 videoDeviceId，于是"先框区域、再选窗口"
+    // 会让 windowId 与 regionEnabled=true 同时写进配置：工厂按窗口录、文件却自相矛盾，
+    // 下次启动先恢复窗口、区域被丢掉。
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.regionEnabled = true;
+    settings.region = QRect(0, 0, 640, 480);
+    settings.windowId = QStringLiteral("196717");
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.windowId, "196717");
+    EXPECT_FALSE(config.video.regionEnabled) << "窗口模式下不该带着区域";
+    EXPECT_EQ(config.video.regionWidth, 0);
+    EXPECT_EQ(config.video.regionHeight, 0);
+    EXPECT_TRUE(config.video.deviceId.empty()) << "窗口模式下不该带着显示器";
+}
+
+TEST(WpsRecGuiSettings, RegionTargetSuppressesScreenButKeepsRegion)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.windowId.clear();
+    settings.regionEnabled = true;
+    settings.region = QRect(10, 20, 640, 480);
+
+    const auto config = settings.toConfig();
+    EXPECT_TRUE(config.video.windowId.empty());
+    EXPECT_TRUE(config.video.regionEnabled);
+    EXPECT_EQ(config.video.regionWidth, 640);
+    EXPECT_TRUE(config.video.deviceId.empty()) << "区域模式下不该带着显示器";
+}
+
+TEST(WpsRecGuiSettings, ScreenTargetHasNeitherWindowNorRegion)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.windowId.clear();
+    settings.regionEnabled = false;
+
+    const auto config = settings.toConfig();
+    EXPECT_TRUE(config.video.windowId.empty());
+    EXPECT_FALSE(config.video.regionEnabled);
+    EXPECT_EQ(config.video.deviceId, "monitor:0");
+}
+
 } // namespace
