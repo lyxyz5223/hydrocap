@@ -18,7 +18,62 @@
 #include <QRect>
 #include <QString>
 
+#include <algorithm>
+#include <array>
+
 namespace wpsrec::gui {
+
+/**
+ * @brief 画质档位表：**下拉框序号就是这个数组的下标**，值是编码器的 CRF；`0` 表示"自定义码率"。
+ *
+ * 这张表是唯一来源：窗口用它建下拉项、正查（序号 → CRF）与反查（CRF → 序号），
+ * store 用它判断配置里读回来的 CRF 认不认识。加一档只改这里——
+ * 以前这三处各写一份，漏改一处不报错，只会静默变成"界面写标准、实际写 CRF 28"。
+ */
+inline constexpr std::array<int, 4> g_qualityLevels{18, 23, 28, 0};
+
+/** @brief "标准"档在表里的下标：读入不认识的 CRF 时落回它，也是面板初值。 */
+inline constexpr int g_defaultQualityLevel = 1;
+
+/** @brief "自定义码率"档在表里的下标：选中它时码率输入框才可用。 */
+inline constexpr int g_customQualityLevel = 3;
+
+static_assert(g_customQualityLevel == static_cast<int>(g_qualityLevels.size()) - 1,
+              "自定义码率必须是档位表的最后一项");
+static_assert(g_defaultQualityLevel >= 0 && g_defaultQualityLevel < g_customQualityLevel,
+              "默认档必须是表里的固定 CRF 档，不能是自定义码率");
+
+/**
+ * @brief 帧率下拉框的候选值；窗口按这个顺序建项，store 用它判断配置里读回来的帧率认不认识。
+ * @note 默认帧率记的是**值**（`g_defaultFrameRate`），不是"第几项"：插一个 120 fps 进去，
+ *       所有序号都往后挪，写死的序号不会报错，只会把 30 悄悄换成别的帧率。
+ */
+inline constexpr std::array<int, 5> g_frameRates{15, 24, 25, 30, 60};
+
+/** @brief 默认帧率（fps）：面板初值、配置缺项、非法值回退、`toConfig()` 兜底都用它。 */
+inline constexpr int g_defaultFrameRate = 30;
+
+static_assert(std::find(g_frameRates.begin(), g_frameRates.end(), g_defaultFrameRate)
+                  != g_frameRates.end(),
+              "默认帧率必须在帧率表里，否则下拉框会停在 -1 上，那一栏是空白");
+
+/** @brief 码率输入框的初值（kbps）；首次启动与"配置文件不存在"都用它。 */
+inline constexpr int g_defaultBitrateKbps = 6000;
+
+/**
+ * @brief CRF → 下拉框序号。
+ * @param[in] quality 配置里存的 CRF。
+ * @return 表里没有的 CRF 返回 `g_customQualityLevel`。正常情况下走不到：`sanitizeSettings()`
+ *         已经把不认识的 CRF 改成标准档了。
+ */
+[[nodiscard]] int qualityLevelForCrf(int quality);
+
+/**
+ * @brief CRF 是否是表里的某一档。
+ * @param[in] quality 待查的 CRF。
+ * @return true 表示认识这个值。
+ */
+[[nodiscard]] bool isKnownQualityCrf(int quality);
 
 /**
  * @brief 音源模式。
@@ -49,10 +104,10 @@ struct WpsRecRecordingSettings {
     QRect region;
 
     /** 目标帧率。采集端按这个节奏抓，达不到就按实际值报 fps。 */
-    int frameRate{30};
+    int frameRate{g_defaultFrameRate};
 
     /** 质量模式（CRF/CQ），大于 0 生效；等于 0 表示改用 bitrateKbps。 */
-    int quality{23};
+    int quality{g_qualityLevels[g_defaultQualityLevel]};
 
     /** 目标码率（kbps），quality 为 0 时才有意义；0 表示让编码器自选。 */
     int bitrateKbps{0};

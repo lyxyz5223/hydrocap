@@ -12,6 +12,7 @@
  */
 
 #include "gui/wpsrecmainwindow.h"
+#include "gui/wpsrecsettingsstore.h"
 #include "ipc/wpsreclirecovery.h"
 #include "ipc/wpsreclisessionlock.h"
 #include "runtime/wpsrecruntime.h"
@@ -123,19 +124,27 @@ int main(int argc, char* argv[])
     }
     auto runtime = std::move(created).value();
 
-    const QString directory = wpsrec::gui::defaultOutputDirectory();
+    // 启动时的残留扫描必须扫"参数面板里那个目录"，不是默认目录：用户上次可能已经改到
+    // 另一块盘。两者不一致时，默认目录扫出 0 个、真正留残骸的目录一次都没被看过。
+    // 只读一次：这里要用 `directory` 扫残留，窗口要用同一份值回填面板。读两遍不只是多一次
+    // IO，万一两遍之间别人改过文件，扫描的目录和面板上显示的目录就会不是同一个。
+    wpsrec::gui::WpsRecSettingsStore settingsStore;
+    wpsrec::gui::WpsRecLoadedSettings loaded;
+    loaded.settings = settingsStore.load();
+    loaded.error = settingsStore.lastError();
+    const QString directory = loaded.settings.directory;
     const bool directoryReady = QDir().mkpath(directory) || QDir(directory).exists();
     if (!directoryReady) {
         // 不装作没事：扫描一个不存在的目录恒为 0，用户要等到点"开始"才知道写不进去。
         QMessageBox::warning(nullptr, QObject::tr("wpsrecorder"),
-                             QObject::tr("默认保存目录建不出来：%1\n"
+                             QObject::tr("保存目录建不出来：%1\n"
                                          "可以在窗口里换一个可写的目录。")
                                  .arg(QDir::toNativeSeparators(directory)));
     } else {
         recoverIfIdle(directory, *runtime->muxers);
     }
 
-    wpsrec::gui::WpsRecMainWindow window(*runtime);
+    wpsrec::gui::WpsRecMainWindow window(*runtime, settingsStore, loaded);
     window.show();
 
     return QApplication::exec();

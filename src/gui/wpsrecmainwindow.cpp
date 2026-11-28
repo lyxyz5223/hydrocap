@@ -34,14 +34,17 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
-#include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QUrl>
+#include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
+#include <iterator>
+#include <utility>
 
 namespace wpsrec::gui {
 namespace {
@@ -113,31 +116,7 @@ QIcon makeRecordingIcon(const QColor& color)
     return QIcon(pixmap);
 }
 
-/**
- * @brief 画质档 → 编码器 quality（CRF/CQ）。
- * @param[in] index 下拉框序号。
- * @return CRF 值；0 表示"自定义码率"，走 bitrateKbps。
- */
-int qualityForIndex(int index)
-{
-    switch (index) {
-    case 0: return 18; // 高质量
-    case 1: return 23; // 标准
-    case 2: return 28; // 小体积
-    default: return 0; // 自定义码率
-    }
-}
-
 } // namespace
-
-QString defaultOutputDirectory()
-{
-    QString base = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
-    if (base.isEmpty()) {
-        base = QDir::homePath();
-    }
-    return QDir(base).filePath(QStringLiteral("wpsrecorder"));
-}
 
 QString recoveryCommandHint(const QString& directory)
 {
@@ -146,9 +125,11 @@ QString recoveryCommandHint(const QString& directory)
         .arg(QDir::toNativeSeparators(directory));
 }
 
-WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, QWidget* parent)
+WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettingsStore settingsStore,
+                                   WpsRecLoadedSettings loaded, QWidget* parent)
     : QMainWindow(parent)
     , m_runtime(runtime)
+    , m_settingsStore(std::move(settingsStore))
 {
     m_controller = new WpsRecSessionController(runtime, this);
     buildUi();
@@ -156,11 +137,17 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, QWidget* par
     buildTray();
     connectSignals();
 
-    m_directoryEdit->setText(QDir::toNativeSeparators(defaultOutputDirectory()));
+    // 先填那些不依赖设备枚举的控件，再枚举设备，最后按 id 恢复目标与音频设备——
+    // 顺序反过来的话，`refreshDevices()` 会把刚选好的目标换回默认项。
+    applySettings(loaded.settings);
     ensureFloatingBar();
     refreshDevices();
+    restoreDeviceSelection(loaded.settings);
     applyState(port::WpsRecSessionState::Idle);
-    setHint(QString());
+
+    // 配置文件读失败（不是"还没存过"）时要让人看见，否则用户改完参数重启发现没生效，
+    // 只会怀疑是不是没点到保存。
+    setHint(loaded.error);
 }
 
 WpsRecMainWindow::~WpsRecMainWindow() = default;
@@ -227,24 +214,34 @@ void WpsRecMainWindow::buildUi()
 
     m_fpsCombo = new QComboBox(paramsBox);
     m_fpsCombo->setObjectName(QStringLiteral("fpsCombo"));
-    for (const int fps : {15, 24, 25, 30, 60}) {
+    // 候选值与默认项都从 `g_frameRates` / `g_defaultFrameRate` 取，不写死序号：
+    // 插一个帧率进表，序号会整体挪位，而写死的 3 不报错，只会把默认换成别的帧率。
+    for (const int fps : g_frameRates) {
         m_fpsCombo->addItem(tr("%1 fps").arg(fps), fps);
     }
-    m_fpsCombo->setCurrentIndex(3); // 30 fps，与 docs/02 的默认口径一致
+    m_fpsCombo->setCurrentIndex(m_fpsCombo->findData(g_defaultFrameRate));
 
     m_qualityCombo = new QComboBox(paramsBox);
     m_qualityCombo->setObjectName(QStringLiteral("qualityCombo"));
-    m_qualityCombo->addItem(tr("高质量"));
-    m_qualityCombo->addItem(tr("标准"));
-    m_qualityCombo->addItem(tr("小体积"));
-    m_qualityCombo->addItem(tr("自定义码率"));
-    m_qualityCombo->setCurrentIndex(1);
+    // 档位顺序与每档的 CRF 都来自 `g_qualityLevels`：项数据就是 CRF，取值时不必再查表。
+    // 文案留在窗口里，因为 `tr()` 要落在窗口这个翻译上下文上。
+    // 这里必须用 C 数组推长度：`std::array<QString, N>` 的元素个数写在类型里，
+    // 少写一个标签会被值初始化成空 QString，编译和"size() 相等"的断言都过得去，
+    // 界面上就多一个空白项。C 数组的长度由初始化器决定，`std::size` 才查得出来。
+    const QString qualityLabels[]{
+        tr("高质量"), tr("标准"), tr("小体积"), tr("自定义码率")};
+    static_assert(std::size(qualityLabels) == g_qualityLevels.size(),
+                  "档位文案与 CRF 表条数必须一致");
+    for (std::size_t i = 0; i < g_qualityLevels.size(); ++i) {
+        m_qualityCombo->addItem(qualityLabels[i], g_qualityLevels[i]);
+    }
+    m_qualityCombo->setCurrentIndex(g_defaultQualityLevel);
 
     m_bitrateSpin = new QSpinBox(paramsBox);
     m_bitrateSpin->setObjectName(QStringLiteral("bitrateSpin"));
     m_bitrateSpin->setRange(500, 100000);
     m_bitrateSpin->setSingleStep(500);
-    m_bitrateSpin->setValue(6000);
+    m_bitrateSpin->setValue(g_defaultBitrateKbps);
     m_bitrateSpin->setSuffix(tr(" kbps"));
     m_bitrateSpin->setEnabled(false); // 只有"自定义码率"才启用
 
@@ -459,7 +456,7 @@ void WpsRecMainWindow::connectSignals()
     connect(m_targetCombo, &QComboBox::currentIndexChanged, this,
             [this](int) { onTargetChanged(); });
     connect(m_qualityCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
-        m_bitrateSpin->setEnabled(index == 3);
+        m_bitrateSpin->setEnabled(index == g_customQualityLevel);
     });
     connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int value) {
         m_volumeLabel->setText(QStringLiteral("%1%").arg(value));
@@ -580,6 +577,67 @@ void WpsRecMainWindow::refreshAudioDeviceList(const QString& preferredId)
         }
     }
     m_audioDeviceCombo->blockSignals(false);
+}
+
+void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
+{
+    // 每个下拉框都按"认得就用、不认得退回默认项"处理：currentIndex 留在 -1 的话，
+    // 界面上那一栏是空白，`currentData()` 给出无效值，点开始才会报一个和界面无关的错。
+    const auto selectByData = [](QComboBox* combo, const QVariant& item, int fallback) {
+        const int index = combo->findData(item);
+        combo->setCurrentIndex(index >= 0 ? index : fallback);
+    };
+
+    // 回退项也按数据查：写死的 3 在别人往帧率表里插一项之后就不再是 30 fps 了。
+    selectByData(m_fpsCombo, settings.frameRate,
+                 std::max(m_fpsCombo->findData(g_defaultFrameRate), 0));
+
+    // 配置里存的是 CRF（0 表示自定义码率），下拉框按序号，得反查 `g_qualityLevels`。
+    const int qualityLevel = qualityLevelForCrf(settings.quality);
+    m_qualityCombo->setCurrentIndex(qualityLevel);
+    m_bitrateSpin->setEnabled(qualityLevel == g_customQualityLevel);
+    m_bitrateSpin->setValue(settings.bitrateKbps);
+
+    selectByData(m_audioModeCombo, static_cast<int>(settings.audioMode), 0);
+    m_volumeSlider->setValue(qRound(settings.volume * 100.0));
+    m_volumeLabel->setText(QStringLiteral("%1%").arg(m_volumeSlider->value()));
+    m_cursorCheck->setChecked(settings.drawCursor);
+    selectByData(m_countdownCombo, settings.countdownSeconds, 0);
+    selectByData(m_containerCombo, settings.container, 0);
+    m_templateEdit->setText(settings.nameTemplate);
+    m_directoryEdit->setText(QDir::toNativeSeparators(settings.directory));
+}
+
+void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& settings)
+{
+    if (settings.regionEnabled && !settings.region.isEmpty()) {
+        m_region = settings.region;
+        const int index = m_targetCombo->findData(QStringLiteral("region"));
+        if (index >= 0) {
+            m_targetCombo->setCurrentIndex(index);
+        }
+        m_regionMode = true;
+    } else {
+        const int index = m_targetCombo->findData(settings.videoDeviceId);
+        if (index >= 0) {
+            m_targetCombo->setCurrentIndex(index);
+        }
+        m_regionMode = false;
+    }
+
+    // 音频设备列表只在有声音时才枚举；按 id 选不中就保留"系统默认"那一项。
+    if (settings.audioMode != WpsRecAudioMode::None) {
+        refreshAudioDeviceList(settings.audioDeviceId);
+    }
+
+    updateResolutionHint();
+}
+
+bool WpsRecMainWindow::persistSettings()
+{
+    // 存不下不影响录制，所以这里不弹窗、也不写提示行：写在这里的提示会被调用点后面的
+    // `setHint()` 或者窗口析构抹掉，等于写了一条永远看不到的消息。怎么让人看见交给调用方。
+    return m_settingsStore.save(collectSettings());
 }
 
 void WpsRecMainWindow::onTargetChanged()
@@ -722,6 +780,13 @@ void WpsRecMainWindow::startRecording()
     m_openFolderButton->hide();
     m_playButton->hide();
     setHint(QString());
+
+    // 点击开始这一刻的取值就是"用户认下的参数"，先落盘：即使随后录制崩了、进程被强杀，
+    // 下次启动也还是这一套，不必重填。
+    // 必须放在清提示之后：保存失败的那句话写在前面，会被上面这一行 `setHint(QString())` 抹掉。
+    if (!persistSettings()) {
+        setHint(tr("参数未能保存：%1").arg(m_settingsStore.lastError()));
+    }
     if (m_floatingBar != nullptr) {
         m_floatingBar->setPaused(false);
     }
@@ -1038,7 +1103,7 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
           static_cast<QWidget*>(m_previewButton)}) {
         widget->setEnabled(editable);
     }
-    m_bitrateSpin->setEnabled(editable && m_qualityCombo->currentIndex() == 3);
+    m_bitrateSpin->setEnabled(editable && m_qualityCombo->currentIndex() == g_customQualityLevel);
     m_volumeSlider->setEnabled(editable);
     m_audioDeviceCombo->setEnabled(
         editable && static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt())
@@ -1104,7 +1169,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.region = m_region;
 
     settings.frameRate = m_fpsCombo->currentData().toInt();
-    settings.quality = qualityForIndex(m_qualityCombo->currentIndex());
+    settings.quality = m_qualityCombo->currentData().toInt(); // 项数据就是 CRF，见 buildUi()
     settings.bitrateKbps = m_bitrateSpin->value();
     settings.drawCursor = m_cursorCheck->isChecked();
 
@@ -1151,6 +1216,15 @@ void WpsRecMainWindow::closeEvent(QCloseEvent* event)
             event->ignore();
             return;
         }
+    }
+
+    // 关窗是最后一次能写配置的时机：用户可能只改了参数、一次也没录。
+    // 提示行随窗口一起消失，所以这里只能弹框：存不下就意味着这次的参数下次不会在。
+    if (!persistSettings()) {
+        QMessageBox::warning(this, tr("参数未能保存"),
+                             tr("这次的参数没能写进配置文件：%1\n"
+                                "下次启动会回到上一次保存的那一套。")
+                                 .arg(m_settingsStore.lastError()));
     }
 
     // 同步收尾：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。

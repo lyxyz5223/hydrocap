@@ -46,6 +46,8 @@ add_library(wpsrec_gui STATIC
     wpsrecsessioncontroller.h
     wpsrecsettings.cpp
     wpsrecsettings.h
+    wpsrecsettingsstore.cpp
+    wpsrecsettingsstore.h
 )
 add_library(wpsrec::gui ALIAS wpsrec_gui)
 

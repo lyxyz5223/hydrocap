@@ -6,6 +6,20 @@
 
 namespace wpsrec::gui {
 
+int qualityLevelForCrf(int quality)
+{
+    const auto found = std::find(g_qualityLevels.begin(), g_qualityLevels.end(), quality);
+    if (found == g_qualityLevels.end()) {
+        return g_customQualityLevel;
+    }
+    return static_cast<int>(found - g_qualityLevels.begin());
+}
+
+bool isKnownQualityCrf(int quality)
+{
+    return std::find(g_qualityLevels.begin(), g_qualityLevels.end(), quality) != g_qualityLevels.end();
+}
+
 QString defaultNameTemplate()
 {
     // 与会话层的替换规则一致：{date} / {time} 两个占位符。窗口把它填进输入框，
@@ -38,7 +52,7 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
 
     // 帧率下限保护：0 或负数会让 WpsRecRational 无效，validate() 会拦，但界面在
     // 下拉里本来就只给合法值，这里再兜一次免得手改配置时踩空。
-    const int fps = frameRate > 0 ? frameRate : 30;
+    const int fps = frameRate > 0 ? frameRate : g_defaultFrameRate;
     config.video.format.frameRate = media::WpsRecRational{fps, 1};
 
     config.video.encoder.quality = quality > 0 ? quality : 0;

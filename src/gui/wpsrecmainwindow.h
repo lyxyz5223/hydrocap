@@ -15,6 +15,7 @@
  *   * 区域框选返回的是物理像素矩形，直接写进配置。
  */
 
+#include "gui/wpsrecsettingsstore.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecsession.h"
@@ -47,14 +48,6 @@ class WpsRecSessionController;
 struct WpsRecRecordingSettings;
 
 /**
- * @brief 默认输出目录：`<视频库>/wpsrecorder`。
- * @return 目录路径；取不到视频库时退回用户主目录。
- * @note 启动时的 `.part` 扫描也用它，所以放在头里而不是窗口的匿名空间里——
- *       同一份"默认放哪儿"只能有一个定义。
- */
-[[nodiscard]] QString defaultOutputDirectory();
-
-/**
  * @brief 冲突项处理提示里给出的那条命令行。
  * @param[in] directory 实际扫描的目录（窗口启动时扫的就是它）。
  * @return 形如 `wpsrecorder_cli --recover --rename --dir "D:\Videos\wpsrecorder"`。
@@ -75,10 +68,14 @@ class WpsRecMainWindow final : public QMainWindow {
 public:
     /**
      * @brief 构造并建好界面。
-     * @param[in] runtime 组合根，必须活过窗口。
-     * @param[in] parent  Qt 父对象。
+     * @param[in] runtime       组合根，必须活过窗口。
+     * @param[in] settingsStore 参数持久化入口；按值持有，路径可注入（测试用临时目录）。
+     * @param[in] loaded        入口已经读好的参数与读失败原因；窗口不再自己读盘。
+     * @param[in] parent        Qt 父对象。
+     * @note 读失败只写提示行，不弹窗——第一次启动本来就没有文件。
      */
-    explicit WpsRecMainWindow(runtime::WpsRecRuntime& runtime, QWidget* parent = nullptr);
+    explicit WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettingsStore settingsStore,
+                              WpsRecLoadedSettings loaded, QWidget* parent = nullptr);
 
     ~WpsRecMainWindow() override;
 
@@ -97,6 +94,29 @@ private:
 
     /** @brief 重新枚举显示器与音频设备，尽量保留当前选择。 */
     void refreshDevices();
+
+    /**
+     * @brief 把一份取值填到控件上。
+     * @param[in] settings 取值（已由 `WpsRecSettingsStore::load()` 规整过）。
+     * @note 不含目标与音频设备：那两项要等设备列表枚举完，见 `restoreDeviceSelection()`。
+     */
+    void applySettings(const WpsRecRecordingSettings& settings);
+
+    /**
+     * @brief 按取值恢复录制目标与音频设备。
+     * @param[in] settings 取值。
+     * @note 设备 id 找不到（换过机器、拔掉了）就保持 `refreshDevices()` 选好的默认项，
+     *       不报错——配置里存的是"上次用的那块屏"，不是"必须存在的设备"。
+     */
+    void restoreDeviceSelection(const WpsRecRecordingSettings& settings);
+
+    /**
+     * @brief 把当前面板取值写回配置文件。
+     * @return true 表示已落盘。
+     * @note 本函数不动提示行：写失败时由调用方决定怎么让人看见（录制开始前写提示行、
+     *       关窗时弹一次框），否则提示行会被调用点后面的 `setHint()` 或窗口析构抹掉。
+     */
+    [[nodiscard]] bool persistSettings();
 
     /**
      * @brief 按当前音源模式重填设备下拉框。
@@ -178,6 +198,7 @@ private:
     WpsRecPlayerPage* m_playerPage{nullptr};        /**< 播放器窗口，第一次用时才建。 */
     QSystemTrayIcon* m_tray{nullptr};               /**< 托盘图标，系统没有托盘时为空。 */
     runtime::WpsRecRuntime& m_runtime;              /**< 组合根，不拥有；预览/截图与设备枚举都从它取。 */
+    WpsRecSettingsStore m_settingsStore;            /**< 参数持久化；路径由入口给，测试用临时目录。 */
 
     QComboBox* m_targetCombo{nullptr};      /**< 录制目标：各显示器 + "自定义区域"。 */
     QComboBox* m_fpsCombo{nullptr};          /**< 帧率。 */
@@ -215,7 +236,6 @@ private:
 
     QTimer m_countdownTimer;                 /**< 倒计时节拍。 */
     int m_countdownLeft{0};                  /**< 还剩几秒。 */
-    QTimer m_countdownUiTimer;               /**< 倒计时期间 1 秒刷一次文案。 */
 
     QVector<port::WpsRecDeviceInfo> m_videoDevices; /**< 显示器列表。 */
     QVector<port::WpsRecDeviceInfo> m_audioDevices; /**< 麦克风与回环设备。 */
