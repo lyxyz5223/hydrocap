@@ -33,16 +33,33 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
 
     // ── 视频 ──────────────────────────────────────────────────────────
     config.video.enabled = true;
-    config.video.deviceId = videoDeviceId.toStdString();
     config.video.drawCursor = drawCursor;
 
-    // 区域只在"勾了且尺寸有效"时才写。勾了却没选、或者拖出一个 0 宽高的框时，这里按
-    // "没有区域"处理，采集层会回落到 deviceId 所指显示器的整屏。
-    // 这是有意的：值对象在任何输入下都要自洽（不能拼出一个必然被 validate() 拒掉的配置），
-    // 而 GUI 的流程也走不到这种组合——选"自定义区域"后取消框选会退回整屏并清掉区域模式。
-    // 代价是：真有调用方把"勾了区域 + 空矩形"传进来，它会静默录整屏。要防的是这一层，
-    // 不是在 toConfig() 里报错。
-    config.video.regionEnabled = regionEnabled && region.width() > 0 && region.height() > 0;
+    // 三个目标（窗口 / 区域 / 显示器）在这里就收敛成一个，不指望窗口层保证组合正确。
+    // 优先级与采集工厂一致：窗口 > 区域 > 显示器。
+    //
+    // 早先这里只清 videoDeviceId、把"不要同时填两个"的约定写在注释里交给窗口层，
+    // 结果窗口层漏了一条：先框区域再选窗口，两者一起进了配置。工厂按窗口录、画面是对的，
+    // 但配置文件自相矛盾，下次启动按窗口恢复时把区域丢掉，用户看到的和上次不是一回事。
+    // 值对象的职责正是"任何输入下都自洽"，所以这条规则放在这里，窗口层只负责填原始值。
+    const bool windowMode = !windowId.isEmpty();
+    const bool regionMode = !windowMode && regionEnabled && region.width() > 0
+                            && region.height() > 0;
+
+    config.video.windowId = windowMode ? windowId.toStdString() : std::string{};
+    // 被更高优先级的目标压住时，低优先级的那份不留痕迹：留着一个 width/height 只会让
+    // 读配置的人以为"这里也生效"。
+    config.video.deviceId = (windowMode || regionMode) ? std::string{} : videoDeviceId.toStdString();
+    config.video.clickHighlight = clickHighlight;
+    config.video.clickHighlightRadius =
+        static_cast<std::uint32_t>(std::clamp(clickHighlightRadius, 2, 400));
+    config.video.clickHighlightDurationMs =
+        static_cast<std::uint32_t>(std::clamp(clickHighlightDurationMs, 50, 5000));
+
+    // 区域：只有没被窗口压住、且尺寸有效时才写。勾了区域却拖出一个 0 宽高的框时按
+    // "没有区域"处理，采集层回落到 deviceId 所指显示器的整屏——值对象在任何输入下都要
+    // 自洽，不能拼出一个必然被 validate() 拒掉的配置。
+    config.video.regionEnabled = regionMode;
     if (config.video.regionEnabled) {
         config.video.regionX = region.x();
         config.video.regionY = region.y();

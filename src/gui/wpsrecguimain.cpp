@@ -114,7 +114,17 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    auto created = wpsrec::runtime::createRuntime();
+    // 点击高亮：一张表，两个使用者。
+    //   * 窗口的鼠标钩子往里写（钩子必须装在 UI 线程上，那条线程有消息循环）；
+    //   * 采集源从里读（渲染光圈）。
+    // 所以表的生命周期要在两者之外——入口里建、入口里活到事件循环结束，中间只借引用。
+    // 建立顺序：先有表 → 再造 runtime 时把指针交给采集工厂 → 最后把引用交给窗口。
+    // 漏掉中间那一步的话，钩子写得再对，采集源读的还是它自己那张空表，光圈一个都画不出来。
+    wpsrec::capture::WpsRecClickHotspot clickHotspot;
+    wpsrec::capture::WpsRecClickHighlightHooks clickHooks;
+    clickHooks.hotspot = &clickHotspot;
+
+    auto created = wpsrec::runtime::createRuntime(std::move(clickHooks));
     if (!created.ok()) {
         QMessageBox::critical(nullptr, QObject::tr("wpsrecorder"),
                               QObject::tr("初始化录制后端失败：%1")
@@ -144,7 +154,7 @@ int main(int argc, char* argv[])
         recoverIfIdle(directory, *runtime->muxers);
     }
 
-    wpsrec::gui::WpsRecMainWindow window(*runtime, settingsStore, loaded);
+    wpsrec::gui::WpsRecMainWindow window(*runtime, settingsStore, loaded, clickHotspot);
     window.show();
 
     return QApplication::exec();

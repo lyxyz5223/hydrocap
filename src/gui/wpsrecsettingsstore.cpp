@@ -81,6 +81,11 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     settings.bitrateKbps = std::clamp(settings.bitrateKbps, 500, 100000);
     settings.volume = std::clamp(settings.volume, 0.0, 2.0);
 
+    // 点击高亮：半径与时长按面板/配置允许的范围裁。0 会让光圈画不出来（渲染器直接跳过），
+    // 从配置文件里冒出一个 0 就是"勾着高亮却什么都看不到"，所以裁到下限而不是当成关闭。
+    settings.clickHighlightRadius = std::clamp(settings.clickHighlightRadius, 2, 400);
+    settings.clickHighlightDurationMs = std::clamp(settings.clickHighlightDurationMs, 50, 5000);
+
     const int audioMode = static_cast<int>(settings.audioMode);
     if (audioMode < static_cast<int>(WpsRecAudioMode::None)
         || audioMode > static_cast<int>(WpsRecAudioMode::System)) {
@@ -95,6 +100,15 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     settings.directory = settings.directory.trimmed();
     if (settings.directory.isEmpty()) {
         settings.directory = defaultOutputDirectory();
+    }
+
+    // 目标互斥：窗口、区域、显示器只能剩一个。窗口优先级最高（与采集工厂同序），
+    // 所以 windowId 非空时把区域关掉——否则配置文件里会同时写着两个目标，下次启动
+    // 先按窗口恢复、区域被丢掉，用户看到的和上次存的不是一回事。
+    settings.windowId = settings.windowId.trimmed();
+    if (!settings.windowId.isEmpty()) {
+        settings.regionEnabled = false;
+        settings.region = QRect();
     }
 
     // 区域：宽高必须是正偶数（H.264 的 yuv420p 要求偶数尺寸，采集层不替调用方补边）。
@@ -149,6 +163,7 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
 
     WpsRecRecordingSettings settings = defaults;
     settings.videoDeviceId = file.value(QStringLiteral("videoDeviceId"), settings.videoDeviceId).toString();
+    settings.windowId = file.value(QStringLiteral("windowId"), settings.windowId).toString();
     settings.regionEnabled = file.value(QStringLiteral("regionEnabled"), settings.regionEnabled).toBool();
     settings.region = QRect(file.value(QStringLiteral("regionX"), 0).toInt(),
                             file.value(QStringLiteral("regionY"), 0).toInt(),
@@ -158,6 +173,13 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
     settings.quality = file.value(QStringLiteral("quality"), settings.quality).toInt();
     settings.bitrateKbps = file.value(QStringLiteral("bitrateKbps"), settings.bitrateKbps).toInt();
     settings.drawCursor = file.value(QStringLiteral("drawCursor"), settings.drawCursor).toBool();
+    settings.clickHighlight =
+        file.value(QStringLiteral("clickHighlight"), settings.clickHighlight).toBool();
+    settings.clickHighlightRadius =
+        file.value(QStringLiteral("clickHighlightRadius"), settings.clickHighlightRadius).toInt();
+    settings.clickHighlightDurationMs =
+        file.value(QStringLiteral("clickHighlightDurationMs"), settings.clickHighlightDurationMs)
+            .toInt();
     settings.audioMode = static_cast<WpsRecAudioMode>(
         file.value(QStringLiteral("audioMode"), static_cast<int>(settings.audioMode)).toInt());
     settings.audioDeviceId = file.value(QStringLiteral("audioDeviceId"), settings.audioDeviceId).toString();
@@ -198,6 +220,7 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     QSettings file(m_path, QSettings::IniFormat);
     file.beginGroup(QLatin1String(kGroup));
     file.setValue(QStringLiteral("videoDeviceId"), normalized.videoDeviceId);
+    file.setValue(QStringLiteral("windowId"), normalized.windowId);
     file.setValue(QStringLiteral("regionEnabled"), normalized.regionEnabled);
     file.setValue(QStringLiteral("regionX"), normalized.region.x());
     file.setValue(QStringLiteral("regionY"), normalized.region.y());
@@ -207,6 +230,9 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     file.setValue(QStringLiteral("quality"), normalized.quality);
     file.setValue(QStringLiteral("bitrateKbps"), normalized.bitrateKbps);
     file.setValue(QStringLiteral("drawCursor"), normalized.drawCursor);
+    file.setValue(QStringLiteral("clickHighlight"), normalized.clickHighlight);
+    file.setValue(QStringLiteral("clickHighlightRadius"), normalized.clickHighlightRadius);
+    file.setValue(QStringLiteral("clickHighlightDurationMs"), normalized.clickHighlightDurationMs);
     file.setValue(QStringLiteral("audioMode"), static_cast<int>(normalized.audioMode));
     file.setValue(QStringLiteral("audioDeviceId"), normalized.audioDeviceId);
     file.setValue(QStringLiteral("volume"), normalized.volume);

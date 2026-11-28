@@ -16,6 +16,7 @@
  */
 
 #include "gui/wpsrecsettingsstore.h"
+#include "capture/wpsrecclickhighlight.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecsession.h"
@@ -26,6 +27,8 @@
 #include <QTimer>
 #include <QVector>
 
+#include <memory>
+
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
@@ -35,6 +38,10 @@ class QPushButton;
 class QSlider;
 class QSpinBox;
 class QSystemTrayIcon;
+
+namespace wpsrec::capture {
+class WpsRecMouseHook;
+}
 
 namespace wpsrec::runtime {
 struct WpsRecRuntime;
@@ -71,11 +78,17 @@ public:
      * @param[in] runtime       组合根，必须活过窗口。
      * @param[in] settingsStore 参数持久化入口；按值持有，路径可注入（测试用临时目录）。
      * @param[in] loaded        入口已经读好的参数与读失败原因；窗口不再自己读盘。
+     * @param[in] clickHotspot  点击热点表；入口先建它、再借给组合根接进采集源，最后交到这里
+     *                          由窗口的鼠标钩子往里写。
      * @param[in] parent        Qt 父对象。
      * @note 读失败只写提示行，不弹窗——第一次启动本来就没有文件。
+     * @note `clickHotspot` 必须活得比窗口长（入口里是栈上的局部对象，窗口析构之后才轮到它），
+     *       而且它同时被采集线程读、被 UI 线程的钩子写——线程安全由表自己保证。
      */
     explicit WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettingsStore settingsStore,
-                              WpsRecLoadedSettings loaded, QWidget* parent = nullptr);
+                              WpsRecLoadedSettings loaded,
+                              capture::WpsRecClickHotspot& clickHotspot,
+                              QWidget* parent = nullptr);
 
     ~WpsRecMainWindow() override;
 
@@ -129,6 +142,13 @@ private:
 
     /** @brief 区域模式变化（选了"自定义区域"或点了"选择区域"）。 */
     void chooseRegion();
+
+    /**
+     * @brief 选一个窗口来录（点"选窗口…"）。
+     * @note 取当前前台窗口：这是一次显式操作，"点按钮时正对着谁"就是用户的意思。
+     *       拿到之后把下拉框切到"窗口…"那一项并清掉区域，三选一互斥由这里保证。
+     */
+    void chooseWindow();
 
     /** @brief 用当前目标抓一帧，显示在预览区。 */
     void refreshPreview();
@@ -209,6 +229,9 @@ private:
     QSlider* m_volumeSlider{nullptr};        /**< 增益 0~200%。 */
     QLabel* m_volumeLabel{nullptr};          /**< 增益读数。 */
     QCheckBox* m_cursorCheck{nullptr};       /**< 画面里是否画光标。 */
+    QCheckBox* m_clickHighlightCheck{nullptr}; /**< 是否把点击画成光圈。 */
+    QSpinBox* m_clickRadiusSpin{nullptr};    /**< 光圈直径（像素）。 */
+    QSpinBox* m_clickDurationSpin{nullptr};  /**< 光圈持续时长（毫秒）。 */
     QComboBox* m_countdownCombo{nullptr};    /**< 倒计时秒数。 */
     QComboBox* m_containerCombo{nullptr};    /**< 容器 mp4 / mkv。 */
     QLineEdit* m_templateEdit{nullptr};      /**< 文件名模板。 */
@@ -216,6 +239,7 @@ private:
 
     QPushButton* m_browseButton{nullptr};    /**< 选择目录。 */
     QPushButton* m_regionButton{nullptr};    /**< 重新框选区域。 */
+    QPushButton* m_windowButton{nullptr};    /**< 选窗口。 */
     QPushButton* m_refreshTargetsButton{nullptr}; /**< 重新枚举设备。 */
     QPushButton* m_previewButton{nullptr};   /**< 刷新预览。 */
     QPushButton* m_startButton{nullptr};     /**< 开始录制。 */
@@ -242,6 +266,14 @@ private:
 
     QRect m_region;                          /**< 自定义区域（物理像素）。 */
     bool m_regionMode{false};                /**< 目标是否是"自定义区域"。 */
+
+    /**
+     * @brief 要录的窗口句柄（十进制字符串，空表示不按窗口录）。
+     * @note 与 `m_regionMode` 互斥；两者同时为假时按 `m_targetCombo` 选的那块屏录。
+     *       存字符串而不是 HWND：它会进配置文件，而句柄跨进程重启就失效——所以恢复时
+     *       只当线索，真正用之前由采集层 `IsWindow()` 复核，失效就明确报错而不是录错东西。
+     */
+    QString m_windowId;
     /**
      * @brief 正在批量重填目标下拉框。
      * @note 此时 `currentIndexChanged` 是"程序在写"，不是"用户在选"——不能因为重建列表
@@ -263,6 +295,14 @@ private:
 
     /** @brief 录制期间是否暂停，用于按钮文案与悬浮条。 */
     bool m_paused{false};
+
+    /**
+     * @brief 点击热点表（不拥有）与鼠标钩子。
+     * @note 表由入口持有：采集源在 `createRuntime()` 时就要拿到它，那时窗口还不存在。
+     *       钩子在这里挂/卸——回调必须有消息循环，UI 线程是唯一合适的地方。
+     */
+    capture::WpsRecClickHotspot& m_clickHotspot;
+    std::unique_ptr<capture::WpsRecMouseHook> m_clickHook;
 };
 
 } // namespace wpsrec::gui

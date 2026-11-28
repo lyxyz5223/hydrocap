@@ -94,6 +94,12 @@ struct WpsRecRecordingSettings {
     /** 视频设备 id（`monitor:0` 这样）。空表示"主显示器"。 */
     QString videoDeviceId;
 
+    /**
+     * @brief 只录这个窗口（十六进制 `HWND` 字符串）；空表示不按窗口录。
+     * @note 与 `regionEnabled` / `videoDeviceId` 互斥：非空时以它为准。
+     */
+    QString windowId;
+
     /** 是否只录一块矩形。 */
     bool regionEnabled{false};
 
@@ -114,6 +120,15 @@ struct WpsRecRecordingSettings {
 
     /** 画面里是否画鼠标指针。 */
     bool drawCursor{true};
+
+    /** 是否把点击画成光圈录进画面（FR-B6-5）。 */
+    bool clickHighlight{false};
+
+    /** 光圈外圈半径（像素）。 */
+    int clickHighlightRadius{36};
+
+    /** 光圈从出现到消失的时长（毫秒）。 */
+    int clickHighlightDurationMs{500};
 
     WpsRecAudioMode audioMode{WpsRecAudioMode::None};
 

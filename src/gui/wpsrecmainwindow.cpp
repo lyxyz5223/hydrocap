@@ -8,6 +8,11 @@
 #include "gui/wpsrecregionselector.h"
 #include "runtime/wpsrecruntime.h"
 
+#include "capture/wpsrecmousehook.h"
+#include "capture/wpsrecwindowgrabber.h"
+
+#include <windows.h>
+
 #include <QAction>
 #include <QCheckBox>
 #include <QColor>
@@ -48,6 +53,84 @@
 
 namespace wpsrec::gui {
 namespace {
+
+/**
+ * @brief 取当前前台窗口。
+ * @return 句柄；**没有前台窗口**（会话切换中、锁屏、刚启动还没窗口）时返回空。
+ * @note 桌面获得焦点时返回的**不是空**，而是 Progman（"Program Manager"）的句柄。
+ *       所以要挡的不是"空句柄"，而是"Progman"——见 `chooseWindow()` 里那段判断。
+ *       反过来也别指望这里返回空来兜底：把空句柄当"用户点了桌面"，会让提示语张冠李戴。
+ */
+const void* foregroundWindowHandle()
+{
+    return static_cast<const void*>(GetForegroundWindow());
+}
+
+/**
+ * @brief 判断句柄是不是"系统外壳的那几块"（桌面、任务栏）。
+ * @param[in] handle 窗口句柄。
+ * @return true 表示这个"窗口"其实是桌面或任务栏。
+ * @note 录它没有意义（壁纸、一条任务栏），但它是个合法窗口，`PrintWindow` 也不会失败，
+ *       所以只能在选的时候挡掉。
+ *
+ *       几个类名的来历：
+ *       - `Progman`：桌面窗口本身；`WorkerW` 是开启"显示桌面图标"时它的兄弟/父层，
+ *         桌面获得焦点时这两者都可能出现在 `GetForegroundWindow()` 里（**不是**返回空）。
+ *       - `Shell_TrayWnd`：任务栏；点任务栏空白处时它就是前台窗口。
+ *       - `Shell_SecondaryTrayWnd`：副屏上的任务栏。
+ */
+bool isShellChrome(const void* handle)
+{
+    if (handle == nullptr) {
+        return false;
+    }
+    const HWND window = static_cast<HWND>(const_cast<void*>(handle));
+    wchar_t className[64]{};
+    if (GetClassNameW(window, className, static_cast<int>(std::size(className))) == 0) {
+        return false;
+    }
+    return wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0
+           || wcscmp(className, L"Shell_TrayWnd") == 0
+           || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+/**
+ * @brief 句柄转十进制字符串，与 `WpsRecVideoTrackConfig::windowId` 同一口径。
+ * @param[in] handle 窗口句柄。
+ * @return 十进制文本（十进制而不是十六进制：配置里两种都认，十进制写出去更不容易被
+ *         手改坏，也省掉 `0x` 前缀的歧义）。
+ */
+std::string windowHandleToString(const void* handle)
+{
+    return std::to_string(reinterpret_cast<std::uintptr_t>(handle));
+}
+
+/**
+ * @brief 取窗口标题（UTF-8），取不到时给一句占位。
+ * @param[in] handle 窗口句柄。
+ * @return 标题文本。
+ */
+std::string windowTitleOf(const void* handle)
+{
+    const HWND window = static_cast<HWND>(const_cast<void*>(handle));
+    const int length = GetWindowTextLengthW(window);
+    if (length <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<std::size_t>(length) + 1U, L'\0');
+    const int copied = GetWindowTextW(window, wide.data(), length + 1);
+    if (copied <= 0) {
+        return {};
+    }
+    wide.resize(static_cast<std::size_t>(copied));
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), copied, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) {
+        return {};
+    }
+    std::string utf8(static_cast<std::size_t>(bytes), '\0');
+    (void)WideCharToMultiByte(CP_UTF8, 0, wide.data(), copied, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+}
 
 /**
  * @brief 状态灯的颜色。
@@ -126,10 +209,12 @@ QString recoveryCommandHint(const QString& directory)
 }
 
 WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettingsStore settingsStore,
-                                   WpsRecLoadedSettings loaded, QWidget* parent)
+                                   WpsRecLoadedSettings loaded,
+                                   capture::WpsRecClickHotspot& clickHotspot, QWidget* parent)
     : QMainWindow(parent)
     , m_runtime(runtime)
     , m_settingsStore(std::move(settingsStore))
+    , m_clickHotspot(clickHotspot)
 {
     m_controller = new WpsRecSessionController(runtime, this);
     buildUi();
@@ -173,6 +258,10 @@ void WpsRecMainWindow::buildUi()
     m_targetCombo->setMinimumWidth(240);
     m_regionButton = new QPushButton(tr("重新框选…"), central);
     m_regionButton->setObjectName(QStringLiteral("regionButton"));
+    m_windowButton = new QPushButton(tr("选窗口…"), central);
+    m_windowButton->setObjectName(QStringLiteral("windowButton"));
+    m_windowButton->setToolTip(
+        tr("录点下去那一刻正对着的窗口；被别的窗口挡住也能录。窗口最小化时画面会冻住。"));
     m_refreshTargetsButton = new QPushButton(tr("刷新"), central);
     m_refreshTargetsButton->setObjectName(QStringLiteral("refreshTargetsButton"));
     m_resolutionLabel = new QLabel(central);
@@ -183,6 +272,7 @@ void WpsRecMainWindow::buildUi()
     targetRow->addWidget(targetLabel);
     targetRow->addWidget(m_targetCombo);
     targetRow->addWidget(m_regionButton);
+    targetRow->addWidget(m_windowButton);
     targetRow->addWidget(m_refreshTargetsButton);
     targetRow->addSpacing(8);
     targetRow->addWidget(m_resolutionLabel, 1);
@@ -269,6 +359,30 @@ void WpsRecMainWindow::buildUi()
     m_cursorCheck->setObjectName(QStringLiteral("cursorCheck"));
     m_cursorCheck->setChecked(true);
 
+    // 点击高亮：勾选才出现光圈，半径与时长只有勾上才可调（关着调了也不生效，摆着只会误导）。
+    m_clickHighlightCheck = new QCheckBox(tr("点击时显示光圈"), paramsBox);
+    m_clickHighlightCheck->setObjectName(QStringLiteral("clickHighlightCheck"));
+    m_clickHighlightCheck->setToolTip(tr("光圈的尺寸与持续时间可以调，它会一起录进视频"));
+    m_clickRadiusSpin = new QSpinBox(paramsBox);
+    m_clickRadiusSpin->setObjectName(QStringLiteral("clickRadiusSpin"));
+    m_clickRadiusSpin->setRange(2, 400);
+    m_clickRadiusSpin->setValue(72);
+    m_clickRadiusSpin->setSuffix(tr(" px"));
+    m_clickRadiusSpin->setToolTip(tr("光圈的直径"));
+    m_clickRadiusSpin->setEnabled(false);
+    m_clickDurationSpin = new QSpinBox(paramsBox);
+    m_clickDurationSpin->setObjectName(QStringLiteral("clickDurationSpin"));
+    m_clickDurationSpin->setRange(50, 5000);
+    m_clickDurationSpin->setSingleStep(50);
+    m_clickDurationSpin->setValue(500);
+    m_clickDurationSpin->setSuffix(tr(" ms"));
+    m_clickDurationSpin->setToolTip(tr("光圈从出现到完全消失的时间"));
+    m_clickDurationSpin->setEnabled(false);
+    auto* clickRow = new QHBoxLayout();
+    clickRow->addWidget(m_clickRadiusSpin);
+    clickRow->addWidget(m_clickDurationSpin);
+    clickRow->addStretch(1);
+
     m_countdownCombo = new QComboBox(paramsBox);
     m_countdownCombo->setObjectName(QStringLiteral("countdownCombo"));
     for (const int seconds : {0, 3, 5, 10}) {
@@ -301,6 +415,8 @@ void WpsRecMainWindow::buildUi()
     form->addRow(tr("设备"), m_audioDeviceCombo);
     form->addRow(tr("增益"), volumeRow);
     form->addRow(QString(), m_cursorCheck);
+    form->addRow(QString(), m_clickHighlightCheck);
+    form->addRow(tr("光圈"), clickRow);
     form->addRow(tr("倒计时"), m_countdownCombo);
     form->addRow(tr("容器"), m_containerCombo);
     form->addRow(tr("文件名"), m_templateEdit);
@@ -450,6 +566,12 @@ void WpsRecMainWindow::connectSignals()
     connect(m_openFolderButton, &QPushButton::clicked, this, &WpsRecMainWindow::openOutputFolder);
     connect(m_playButton, &QPushButton::clicked, this, &WpsRecMainWindow::showPlayer);
     connect(m_regionButton, &QPushButton::clicked, this, &WpsRecMainWindow::chooseRegion);
+    connect(m_windowButton, &QPushButton::clicked, this, &WpsRecMainWindow::chooseWindow);
+    connect(m_clickHighlightCheck, &QCheckBox::toggled, this, [this](bool on) {
+        // 关着的时候半径与时长不可调：它们只对光圈有意义，能改却不起作用最容易让人误会。
+        m_clickRadiusSpin->setEnabled(on);
+        m_clickDurationSpin->setEnabled(on);
+    });
     connect(m_previewButton, &QPushButton::clicked, this, &WpsRecMainWindow::refreshPreview);
     connect(m_refreshTargetsButton, &QPushButton::clicked, this, &WpsRecMainWindow::refreshDevices);
 
@@ -503,6 +625,8 @@ void WpsRecMainWindow::refreshDevices()
         m_targetCombo->addItem(name, QString::fromStdString(device.id));
     }
     m_targetCombo->addItem(tr("自定义区域…"), QStringLiteral("region"));
+    // "窗口…"不预先枚举窗口：下拉里列一堆没标题的句柄对用户没意义，改成点按钮时现取。
+    m_targetCombo->addItem(tr("窗口…（点\"选窗口…\"指定）"), QStringLiteral("window"));
 
     int restored = -1;
     for (int index = 0; index < m_targetCombo->count(); ++index) {
@@ -602,6 +726,12 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_volumeSlider->setValue(qRound(settings.volume * 100.0));
     m_volumeLabel->setText(QStringLiteral("%1%").arg(m_volumeSlider->value()));
     m_cursorCheck->setChecked(settings.drawCursor);
+    m_clickHighlightCheck->setChecked(settings.clickHighlight);
+    m_clickRadiusSpin->setValue(settings.clickHighlightRadius);
+    m_clickDurationSpin->setValue(settings.clickHighlightDurationMs);
+    // `setChecked()` 没改变状态时不会发 `toggled`，那两个数字框的可用性得在这里对一次。
+    m_clickRadiusSpin->setEnabled(settings.clickHighlight);
+    m_clickDurationSpin->setEnabled(settings.clickHighlight);
     selectByData(m_countdownCombo, settings.countdownSeconds, 0);
     selectByData(m_containerCombo, settings.container, 0);
     m_templateEdit->setText(settings.nameTemplate);
@@ -610,8 +740,23 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
 
 void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& settings)
 {
-    if (settings.regionEnabled && !settings.region.isEmpty()) {
+    if (!settings.windowId.isEmpty()) {
+        // 窗口优先。句柄跨进程重启就失效，所以这里只"试着恢复"：能拿到标题就说明还活着，
+        // 拿不到就把下拉框留在默认项上，并把提示写清楚——别让人以为还在录那个窗口。
+        m_windowId = settings.windowId;
+        m_regionMode = false;
+        const int index = m_targetCombo->findData(QStringLiteral("window"));
+        if (index >= 0) {
+            m_targetCombo->setCurrentIndex(index);
+        }
+        const HWND window =
+            reinterpret_cast<HWND>(static_cast<std::uintptr_t>(settings.windowId.toULongLong()));
+        if (window == nullptr || IsWindow(window) == FALSE) {
+            setHint(tr("上次录的窗口已经关了，请重新点\"选窗口…\""));
+        }
+    } else if (settings.regionEnabled && !settings.region.isEmpty()) {
         m_region = settings.region;
+        m_windowId.clear();
         const int index = m_targetCombo->findData(QStringLiteral("region"));
         if (index >= 0) {
             m_targetCombo->setCurrentIndex(index);
@@ -623,6 +768,7 @@ void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& set
             m_targetCombo->setCurrentIndex(index);
         }
         m_regionMode = false;
+        m_windowId.clear();
     }
 
     // 音频设备列表只在有声音时才枚举；按 id 选不中就保留"系统默认"那一项。
@@ -642,7 +788,8 @@ bool WpsRecMainWindow::persistSettings()
 
 void WpsRecMainWindow::onTargetChanged()
 {
-    const bool region = m_targetCombo->currentData().toString() == QStringLiteral("region");
+    const QString target = m_targetCombo->currentData().toString();
+    const bool region = target == QStringLiteral("region");
     if (region && m_region.isEmpty() && !m_loadingTargets) {
         // 选了"自定义区域"但还没框过：立刻让用户去框。取消就退回到第一块屏，
         // 不能停在一个"没有区域却声称是区域模式"的状态上。
@@ -661,7 +808,68 @@ void WpsRecMainWindow::onTargetChanged()
     }
 
     m_regionMode = region;
+    // 只要当前选中的不是"窗口"，就把上一次选的窗口清掉。早先只清 region 那一种，于是
+    // "从窗口切到 2 号屏"之后 m_windowId 还留着、配置里继续写它，录的仍是那个窗口——
+    // 用户看到的下拉框在 2 号屏上，录出来却是别的窗口。
+    // 判据看下拉框自己的选中项，而不是 `region` 这个局部量：那只是"是不是区域模式"。
+    if (target != QStringLiteral("window")) {
+        m_windowId.clear();
+    }
     updateResolutionHint();
+}
+
+void WpsRecMainWindow::chooseWindow()
+{
+    // 先把窗口藏起来再取前台窗口：不藏的话点完按钮，前台窗口还是本程序自己。
+    const bool wasVisible = isVisible();
+    if (wasVisible) {
+        hide();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+
+    const void* foreground = foregroundWindowHandle();
+
+    if (wasVisible) {
+        show();
+        raise();
+        activateWindow();
+    }
+
+    if (foreground == nullptr) {
+        setHint(tr("没取到前台窗口，请先把要录的窗口切到最前面再点一次"));
+        return;
+    }
+
+    // 桌面 / 任务栏获得焦点时前台窗口是 Progman、WorkerW 或 Shell_TrayWnd（不是空句柄）。
+    // 录它们只会得到壁纸或一条任务栏，而且 `PrintWindow` 也不会失败，所以必须在这里挡掉。
+    if (isShellChrome(foreground)) {
+        setHint(tr("桌面和任务栏不是可录的窗口，请先把要录的窗口切到最前面再点一次"));
+        return;
+    }
+
+    if (foreground == reinterpret_cast<const void*>(winId())) {
+        setHint(tr("不能录本程序自己的窗口（录制期间它会自动隐藏）"));
+        return;
+    }
+
+    m_windowId = QString::fromStdString(windowHandleToString(foreground));
+    m_regionMode = false;
+    m_region = QRect();
+
+    // 下拉框切到"窗口…"而不触发它的槽：目标已经定了，不必再走"请框选/请选窗口"那一段。
+    const int windowIndex = m_targetCombo->findData(QStringLiteral("window"));
+    if (windowIndex >= 0) {
+        m_targetCombo->blockSignals(true);
+        m_targetCombo->setCurrentIndex(windowIndex);
+        m_targetCombo->blockSignals(false);
+    }
+
+    updateResolutionHint();
+    QString title = QString::fromStdString(windowTitleOf(foreground));
+    if (title.isEmpty()) {
+        title = tr("（无标题）");
+    }
+    setHint(tr("已选窗口「%1」。录制时窗口被遮挡也照样能录；最小化时画面会冻住。").arg(title));
 }
 
 void WpsRecMainWindow::chooseRegion()
@@ -791,6 +999,34 @@ void WpsRecMainWindow::startRecording()
         m_floatingBar->setPaused(false);
     }
 
+    // 钩子挂在这里而不是 beginRecording() 里：倒计时可能长达 10 秒，用户在这段时间里
+    // 往往就开始操作了。挂到倒计时结束，那 10 秒的点击一个都记不到——而"开抓前挂好"
+    // 这件事本身也只能在这里做到，因为 start() 一返回采集线程就已经在出帧了。
+    //
+    // 挂不上就**不开始**：配置里 clickHighlight 是开着的，照常录下去而画面里一个光圈
+    // 都没有，比明确报错更糟。先 detach（attach 失败可能已经挂了一半），再复位。
+    if (m_clickHighlightCheck->isChecked()) {
+        if (m_clickHook == nullptr) {
+            m_clickHook = std::make_unique<capture::WpsRecMouseHook>();
+        }
+        // attach() 幂等：上一次因为 start() 失败而被摘掉之后，这里照常重挂；
+        // 万一它还挂着（同一张表），也直接返回成功。
+        const WpsRecStatus hooked = m_clickHook->attach(m_clickHotspot);
+        if (failed(hooked)) {
+            m_clickHook->detach();
+            setHint(tr("点击高亮启不来（装不上鼠标钩子），没有开始录制。"
+                       "可以取消勾选「点击高亮」再试。"));
+            QMessageBox::warning(this, tr("无法开始录制"),
+                                 tr("装不上鼠标钩子，点击高亮开不了。\n"
+                                    "请取消勾选「点击高亮」后再试。"));
+            return;
+        }
+    } else if (m_clickHook != nullptr) {
+        // 这一轮没勾高亮：上一次可能还挂着（例如倒计时取消那条路走过的补挂）。
+        // 不摘的话它还会往热点表里写，而这次没有采集源在读它。
+        m_clickHook->detach();
+    }
+
     const int countdown = m_countdownCombo->currentData().toInt();
     if (countdown <= 0) {
         beginRecording();
@@ -829,19 +1065,35 @@ void WpsRecMainWindow::beginRecording()
     applyState(port::WpsRecSessionState::Preparing);
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
+    // 钩子已经在 startRecording() 里挂好了（倒计时之前，见那里的说明）。这里只负责
+    // 在 start() 失败时把它摘掉：这次没开始，留着它只会一路往热点表里写。
+    const bool wantHighlight = m_clickHighlightCheck->isChecked();
+
     const QString error = m_controller->start(makeConfig());
     if (!error.isEmpty()) {
         // 控制器已经把这次 start 的排队回调作废，状态只能由这里复位。
+        if (wantHighlight && m_clickHook != nullptr) {
+            m_clickHook->detach();
+        }
         applyState(port::WpsRecSessionState::Idle);
         QMessageBox::warning(this, tr("无法开始录制"), error);
+        return;
+    }
+    if (wantHighlight) {
+        setHint(QString());
     }
 }
 
 void WpsRecMainWindow::stopRecording()
 {
     // 倒计时阶段按"停止"= 取消这一次开始。
+    // 钩子已经在 beginRecording() 之前挂上了（为了不丢开抓前的点击），这里必须摘掉：
+    // 视频根本没开始，留着它只会一路往热点表里写，下次开录时表里躺着这轮的点击。
     if (m_countdownTimer.isActive()) {
         m_countdownTimer.stop();
+        if (m_clickHook != nullptr) {
+            m_clickHook->detach();
+        }
         applyState(port::WpsRecSessionState::Idle);
         setHint(tr("已取消"));
         return;
@@ -851,6 +1103,13 @@ void WpsRecMainWindow::stopRecording()
     // 线程 join 完、录制锁放掉才接得住 start()。收尾快时 Completed 那条状态事件会先到，
     // 它只说明内核收完尾了，不代表控制器已经空闲——见 applyState() 里的说明。
     m_teardownPending = true;
+
+    // 立刻摘钩子，不等 finished：从这一刻到收尾完成（含 remux）可能有好几百毫秒，
+    // 这期间的点击还会往热点表里写。表容量是 8，塞满了会把下一轮开头的点击挤掉。
+    // `detach()` 幂等，onFinished / onFailed 里再调一次没有副作用。
+    if (m_clickHook != nullptr) {
+        m_clickHook->detach();
+    }
 
     // 收尾在后台线程跑，界面立刻回到"正在收尾…"；按钮由状态回调重新启用。
     m_stopButton->setEnabled(false);
@@ -1016,6 +1275,11 @@ void WpsRecMainWindow::onFinished(const QString& outputPath)
     // 走到这里说明控制器已经 join 了收尾线程、放掉了录制锁，下一次录制真的能开始了。
     m_teardownPending = false;
     m_paused = false;
+    // 钩子跟录制同生共死：不收的话，停止之后每次点击还会往热点表里写，
+    // 下一次开录前那几帧就会带上"上次的点击"。detach 幂等，重复调没有副作用。
+    if (m_clickHook != nullptr) {
+        m_clickHook->detach();
+    }
 
     if (m_floatingBar != nullptr) {
         m_floatingBar->hide();
@@ -1044,6 +1308,9 @@ void WpsRecMainWindow::onFailed(const QString& message)
     // 失败之后控制器也已收尾完毕（可能没有收尾线程），按钮同样要放开。
     m_teardownPending = false;
     m_paused = false;
+    if (m_clickHook != nullptr) {
+        m_clickHook->detach();
+    }
 
     if (m_floatingBar != nullptr) {
         m_floatingBar->hide();
@@ -1145,6 +1412,12 @@ QString WpsRecMainWindow::outputDirectory() const
 
 void WpsRecMainWindow::updateResolutionHint()
 {
+    if (!m_windowId.isEmpty()) {
+        m_resolutionLabel->setText(tr("窗口 %1").arg(QString::fromStdString(
+            windowTitleOf(reinterpret_cast<void*>(static_cast<std::uintptr_t>(
+                m_windowId.toULongLong()))))));
+        return;
+    }
     if (m_regionMode) {
         m_resolutionLabel->setText(tr("区域 %1 × %2").arg(m_region.width()).arg(m_region.height()));
         return;
@@ -1164,14 +1437,27 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
 {
     WpsRecRecordingSettings settings;
 
-    settings.videoDeviceId = m_regionMode ? QString() : m_targetCombo->currentData().toString();
-    settings.regionEnabled = m_regionMode && !m_region.isEmpty();
-    settings.region = m_region;
+    // 三个目标互斥，只剩一个进配置。窗口优先于区域、区域优先于显示器——顺序与采集工厂
+    // 一致，这样"面板上显示的目标"和"实际录的东西"永远是同一个。
+    //
+    // 早先这里只清了 videoDeviceId，于是"先框一块区域、再点选窗口"会把 windowId 与
+    // regionEnabled=true 同时写进配置：工厂按窗口处理、录出来是对的，但配置文件自相矛盾，
+    // 下次启动 restoreDeviceSelection() 先恢复窗口、再把区域丢掉，用户看到的和上次不是一回事。
+    const bool windowMode = !m_windowId.isEmpty();
+    settings.windowId = m_windowId;
+    settings.regionEnabled = !windowMode && m_regionMode && !m_region.isEmpty();
+    settings.region = settings.regionEnabled ? m_region : QRect();
+    settings.videoDeviceId = (windowMode || settings.regionEnabled)
+                                 ? QString()
+                                 : m_targetCombo->currentData().toString();
 
     settings.frameRate = m_fpsCombo->currentData().toInt();
     settings.quality = m_qualityCombo->currentData().toInt(); // 项数据就是 CRF，见 buildUi()
     settings.bitrateKbps = m_bitrateSpin->value();
     settings.drawCursor = m_cursorCheck->isChecked();
+    settings.clickHighlight = m_clickHighlightCheck->isChecked();
+    settings.clickHighlightRadius = m_clickRadiusSpin->value();
+    settings.clickHighlightDurationMs = m_clickDurationSpin->value();
 
     settings.audioMode = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
     settings.audioDeviceId = m_audioDeviceCombo->currentData().toString();
