@@ -29,5 +29,8 @@ CMakeUserPresets.json
 Thumbs.db
 desktop.ini
 
+# 与本项目无关的 crashpad 日志：别的进程把工作目录当成自己的，落到这里
+debug.log
+
 # 本地工作数据（不含源码）
 .workbuddy/
