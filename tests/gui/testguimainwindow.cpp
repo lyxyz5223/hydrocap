@@ -19,19 +19,24 @@
 #include "guifakesession.h"
 
 #include "gui/wpsrecmainwindow.h"
+#include "gui/wpsrecsettingsstore.h"
 #include "runtime/wpsrecruntime.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
+#include <QFile>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QRect>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QString>
 #include <QSystemTrayIcon>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #include <gtest/gtest.h>
@@ -104,11 +109,23 @@ private:
  * 成员声明顺序即析构的逆序：`window` 必须比 `runtime` 先析构，所以 `runtime` 写在前面。
  */
 struct WindowHarness {
-    explicit WindowHarness(WpsRecFakeGuiSession::Mode mode)
+    explicit WindowHarness(WpsRecFakeGuiSession::Mode mode, const QString& settingsPath = QString())
         : factory(new WpsRecFakeGuiSessionFactory(mode))
     {
         runtime.sessions.reset(factory);
-        window = std::make_unique<WpsRecMainWindow>(runtime);
+
+        // 参数文件默认落在本对象的临时目录里：用例不该读写本机真正的 settings.ini，
+        // 否则"上一个用例改过的参数"会变成下一个用例的初始状态。
+        // 传同一个路径给两个 harness，就能模拟"关掉程序再打开"。
+        settingsFilePath = settingsPath.isEmpty()
+                               ? tempDir.filePath(QStringLiteral("settings.ini"))
+                               : settingsPath;
+        // 与入口一样：先读一次盘，再把结果交给窗口（窗口自己不再读）。
+        wpsrec::gui::WpsRecSettingsStore store(settingsFilePath);
+        wpsrec::gui::WpsRecLoadedSettings loaded;
+        loaded.settings = store.load();
+        loaded.error = store.lastError();
+        window = std::make_unique<WpsRecMainWindow>(runtime, store, loaded);
 
         // 控件都是窗口的私有成员，只能靠 objectName 找。找不到说明界面结构变了、
         // 用例该跟着改——所以在这里统一检查一次，失败时下面的用例会直接 ASSERT 掉。
@@ -123,6 +140,7 @@ struct WindowHarness {
         elapsed = require<QLabel>(QStringLiteral("elapsedLabel"));
         metrics = require<QLabel>(QStringLiteral("metricsLabel"));
         result = require<QLabel>(QStringLiteral("resultLabel"));
+        resolution = require<QLabel>(QStringLiteral("resolutionLabel"));
     }
 
     /** @brief 十个控件是否都找到了。 */
@@ -144,6 +162,8 @@ struct WindowHarness {
 
     wpsrec::runtime::WpsRecRuntime runtime;
     WpsRecFakeGuiSessionFactory* factory{nullptr}; /**< runtime 拥有，测试借用。 */
+    QTemporaryDir tempDir;                         /**< 参数文件的家；传了外部路径时它空着。 */
+    QString settingsFilePath;                      /**< 实际传给窗口的配置文件路径。 */
     std::unique_ptr<WpsRecMainWindow> window;
 
     QPushButton* start{nullptr};
@@ -157,6 +177,7 @@ struct WindowHarness {
     QLabel* elapsed{nullptr};
     QLabel* metrics{nullptr};
     QLabel* result{nullptr};
+    QLabel* resolution{nullptr};
 };
 
 /**
@@ -594,6 +615,206 @@ TEST(WpsRecGuiWindow, TrayStartDoesNotRestartCountdown)
     pumpEvents();
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
     EXPECT_TRUE(harness.start->isEnabled());
+}
+
+// ── 参数持久化（AC-21）─────────────────────────────────────────────
+//
+// 需求口径是"改完参数、关掉、再打开还是那一套"。这里走完整条路：控件改动 → 关窗时
+// collectSettings() → 写盘；第二个窗口构造时 load() → 回填控件。只测 store 的往返
+// 覆盖不到"窗口有没有把控件值收进配置、有没有把配置填回控件"。
+
+TEST(WpsRecGuiWindow, SettingsSurviveRestart)
+{
+    QTemporaryDir outputRoot;
+    ASSERT_TRUE(outputRoot.isValid());
+    // 配置文件必须放在两个 harness 都活不到的地方：`WindowHarness` 自己的临时目录
+    // 会随对象析构删掉，把路径传过去等于让第二个窗口读一个已被删掉的文件。
+    const QString settingsPath = QDir(outputRoot.path()).filePath(QStringLiteral("settings.ini"));
+    const QString outputDirectory = QDir::toNativeSeparators(
+        QDir(outputRoot.path()).filePath(QStringLiteral("recordings")));
+
+    {
+        WindowHarness first(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+        ASSERT_TRUE(first.ready());
+
+        auto* fps = first.require<QComboBox>(QStringLiteral("fpsCombo"));
+        auto* quality = first.require<QComboBox>(QStringLiteral("qualityCombo"));
+        auto* bitrate = first.require<QSpinBox>(QStringLiteral("bitrateSpin"));
+        auto* audioMode = first.require<QComboBox>(QStringLiteral("audioModeCombo"));
+        auto* countdown = first.require<QComboBox>(QStringLiteral("countdownCombo"));
+        auto* container = first.require<QComboBox>(QStringLiteral("containerCombo"));
+        auto* nameTemplate = first.require<QLineEdit>(QStringLiteral("templateEdit"));
+        ASSERT_NE(fps, nullptr);
+        ASSERT_NE(quality, nullptr);
+        ASSERT_NE(bitrate, nullptr);
+        ASSERT_NE(audioMode, nullptr);
+        ASSERT_NE(countdown, nullptr);
+        ASSERT_NE(container, nullptr);
+        ASSERT_NE(nameTemplate, nullptr);
+
+        const int fps60 = fps->findData(60);
+        // 画质下拉的项数据就是 CRF：自定义码率那一项的数据是 0。
+        const int customBitrate = quality->findData(0);
+        const int systemAudio =
+            audioMode->findData(static_cast<int>(wpsrec::gui::WpsRecAudioMode::System));
+        const int fiveSeconds = countdown->findData(5);
+        const int mkv = container->findData(QStringLiteral("mkv"));
+        ASSERT_GE(fps60, 0);
+        ASSERT_GE(customBitrate, 0) << "画质下拉里找不到'自定义码率'那一项";
+        ASSERT_GE(systemAudio, 0);
+        ASSERT_GE(fiveSeconds, 0);
+        ASSERT_GE(mkv, 0);
+
+        fps->setCurrentIndex(fps60);
+        quality->setCurrentIndex(customBitrate);
+        bitrate->setValue(9000);
+        audioMode->setCurrentIndex(systemAudio);
+        countdown->setCurrentIndex(fiveSeconds);
+        container->setCurrentIndex(mkv);
+        nameTemplate->setText(QStringLiteral("keep_{date}"));
+        first.directoryEdit->setText(outputDirectory);
+        pumpEvents(2);
+
+        // 关窗是最后写配置的时机；用户可能一次都没录。
+        EXPECT_TRUE(first.window->close());
+        pumpEvents(2);
+    }
+
+    WindowHarness second(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(second.ready());
+
+    auto* fps = second.require<QComboBox>(QStringLiteral("fpsCombo"));
+    auto* quality = second.require<QComboBox>(QStringLiteral("qualityCombo"));
+    auto* bitrate = second.require<QSpinBox>(QStringLiteral("bitrateSpin"));
+    auto* audioMode = second.require<QComboBox>(QStringLiteral("audioModeCombo"));
+    auto* countdown = second.require<QComboBox>(QStringLiteral("countdownCombo"));
+    auto* container = second.require<QComboBox>(QStringLiteral("containerCombo"));
+    auto* nameTemplate = second.require<QLineEdit>(QStringLiteral("templateEdit"));
+    ASSERT_NE(fps, nullptr);
+    ASSERT_NE(quality, nullptr);
+    ASSERT_NE(bitrate, nullptr);
+    ASSERT_NE(audioMode, nullptr);
+    ASSERT_NE(countdown, nullptr);
+    ASSERT_NE(container, nullptr);
+    ASSERT_NE(nameTemplate, nullptr);
+
+    EXPECT_EQ(fps->currentData().toInt(), 60);
+    EXPECT_EQ(quality->currentData().toInt(), 0) << "上次选的是'自定义码率'";
+    EXPECT_EQ(bitrate->value(), 9000);
+    EXPECT_EQ(audioMode->currentData().toInt(),
+              static_cast<int>(wpsrec::gui::WpsRecAudioMode::System));
+    EXPECT_EQ(countdown->currentData().toInt(), 5);
+    EXPECT_EQ(container->currentData().toString(), QStringLiteral("mkv"));
+    EXPECT_EQ(nameTemplate->text(), QStringLiteral("keep_{date}"));
+    EXPECT_EQ(second.directoryEdit->text(), outputDirectory);
+}
+
+// 保存失败必须被看见。这条提示曾经写在 persistSettings() 里，紧接着被 startRecording()
+// 的 `setHint(QString())` 抹掉，关窗那次更是随窗口一起消失——等于写了一句永远读不到的话。
+TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintLine)
+{
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+
+    // 拿一个普通文件当"配置目录"：建目录必然失败，走的正是 %LOCALAPPDATA% 写不进去那条分支。
+    const QString blockerPath = QDir(root.path()).filePath(QStringLiteral("blocked"));
+    {
+        QFile blocker(blockerPath);
+        ASSERT_TRUE(blocker.open(QIODevice::WriteOnly));
+        ASSERT_EQ(blocker.write("x", 1), 1);
+    }
+    const QString settingsPath = QDir(blockerPath).filePath(QStringLiteral("settings.ini"));
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+
+    auto* hint = harness.require<QLabel>(QStringLiteral("hintLabel"));
+    ASSERT_NE(hint, nullptr);
+    EXPECT_TRUE(hint->text().isEmpty()) << "第一次启动没有配置文件，不是错误";
+
+    harness.directoryEdit->setText(QDir::toNativeSeparators(
+        QDir(root.path()).filePath(QStringLiteral("recordings"))));
+
+    harness.start->click();
+    pumpEvents(2);
+
+    EXPECT_FALSE(hint->isHidden()) << "保存失败后提示行必须出现";
+    EXPECT_TRUE(hint->text().contains(QStringLiteral("参数未能保存")))
+        << "提示行内容：" << hint->text().toStdString();
+    EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"))
+        << "存不下配置不影响录制本身";
+
+    harness.stop->click();
+    pumpEvents();
+}
+
+TEST(WpsRecGuiWindow, RegionTargetSurvivesRestart)
+{
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
+
+    wpsrec::gui::WpsRecRecordingSettings saved;
+    saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
+    saved.regionEnabled = true;
+    saved.region = QRect(-800, 100, 800, 600);
+    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+
+    auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
+    ASSERT_NE(target, nullptr);
+    EXPECT_EQ(target->currentData().toString(), QStringLiteral("region"))
+        << "上次录的是区域，重启后目标应停在'自定义区域'";
+    EXPECT_TRUE(harness.resolution->text().contains(QStringLiteral("800")))
+        << harness.resolution->text().toStdString();
+    EXPECT_TRUE(harness.resolution->text().contains(QStringLiteral("600")))
+        << harness.resolution->text().toStdString();
+}
+
+TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
+{
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
+
+    // 手改坏的配置。窗口拿到 currentIndex == -1 不会报错，只会让那一栏空白，
+    // 然后 currentData() 给出无效 QVariant——这条用例就是钉住"不出现这种界面"。
+    QFile raw(settingsPath);
+    ASSERT_TRUE(raw.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray text = QByteArrayLiteral(
+        "[recording]\n"
+        "frameRate=7\n"
+        "quality=99\n"
+        "countdownSeconds=7\n"
+        "container=avi\n"
+        "audioMode=42\n");
+    ASSERT_EQ(raw.write(text), text.size());
+    raw.close();
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+
+    auto* fps = harness.require<QComboBox>(QStringLiteral("fpsCombo"));
+    auto* quality = harness.require<QComboBox>(QStringLiteral("qualityCombo"));
+    auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
+    auto* container = harness.require<QComboBox>(QStringLiteral("containerCombo"));
+    auto* audioMode = harness.require<QComboBox>(QStringLiteral("audioModeCombo"));
+    ASSERT_NE(fps, nullptr);
+    ASSERT_NE(quality, nullptr);
+    ASSERT_NE(countdown, nullptr);
+    ASSERT_NE(container, nullptr);
+    ASSERT_NE(audioMode, nullptr);
+
+    EXPECT_EQ(fps->currentData().toInt(), 30);
+    EXPECT_EQ(quality->currentIndex(), wpsrec::gui::g_defaultQualityLevel)
+        << "quality=99 应退回'标准'(23)";
+    EXPECT_EQ(countdown->currentData().toInt(), 0);
+    EXPECT_EQ(container->currentData().toString(), QStringLiteral("mp4"));
+    EXPECT_EQ(audioMode->currentData().toInt(),
+              static_cast<int>(wpsrec::gui::WpsRecAudioMode::None));
 }
 
 } // namespace

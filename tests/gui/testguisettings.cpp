@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <string>
 
 namespace {
@@ -201,6 +202,37 @@ TEST(WpsRecGuiSettings, FrameRateSurvivesAsARational)
 
     EXPECT_EQ(rate.num, 60);
     EXPECT_EQ(rate.den, 1);
+}
+
+// ── 画质档位表 ────────────────────────────────────────────────────────
+//
+// 窗口建下拉项、配置回填时反查、store 校验读入值，三处都从 `g_qualityLevels` 取。
+// 这些断言就是钉住这张表本身：序号与 CRF 的对应关系一旦走样，界面上写着"标准"、
+// 文件里写的是另一档的 CRF，而且不会报任何错。
+
+TEST(WpsRecGuiSettings, QualityLevelsComeFromOneTable)
+{
+    constexpr std::size_t levelCount = wpsrec::gui::g_qualityLevels.size();
+    for (std::size_t level = 0; level < levelCount; ++level) {
+        const int crf = wpsrec::gui::g_qualityLevels[level];
+        EXPECT_EQ(wpsrec::gui::qualityLevelForCrf(crf), static_cast<int>(level))
+            << "CRF " << crf << " 反查不到自己的档位";
+        EXPECT_TRUE(wpsrec::gui::isKnownQualityCrf(crf));
+    }
+
+    // 档位的取值是产品口径（高质量 / 标准 / 小体积 / 自定义），改动会改变产出文件的体积。
+    EXPECT_EQ(wpsrec::gui::g_qualityLevels[0], 18);
+    EXPECT_EQ(wpsrec::gui::g_qualityLevels[1], 23);
+    EXPECT_EQ(wpsrec::gui::g_qualityLevels[2], 28);
+    EXPECT_EQ(wpsrec::gui::g_qualityLevels[3], 0) << "0 表示'自定义码率'";
+
+    // 默认档落在"标准"上，与面板初值、配置文件缺项时的口径一致。
+    EXPECT_EQ(wpsrec::gui::g_qualityLevels[wpsrec::gui::g_defaultQualityLevel], 23);
+
+    // 表里没有的 CRF：store 据此落回默认档，反查退回"自定义码率"。
+    EXPECT_FALSE(wpsrec::gui::isKnownQualityCrf(20));
+    EXPECT_EQ(wpsrec::gui::qualityLevelForCrf(20), wpsrec::gui::g_customQualityLevel);
+    EXPECT_EQ(wpsrec::gui::qualityLevelForCrf(-1), wpsrec::gui::g_customQualityLevel);
 }
 
 } // namespace
