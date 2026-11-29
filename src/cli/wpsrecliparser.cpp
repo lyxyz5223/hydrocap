@@ -173,28 +173,32 @@ private:
 };
 
 /**
- * @brief 把"期望分辨率"同时落到采集区域上。
+ * @brief 把 `--res` 落成"输出分辨率"。
  * @param[in,out] config 录制配置。
- * @param[in]     width  宽（偶数、> 0，调用方已校验）。
- * @param[in]     height 高。
- * @note 只写 `video.format` 是没用的，两处事实：
- *       ① Win32 采集源按 `regionEnabled` 决定抓哪块，区域没开就是整屏
- *          （capture/wpsrecwindowssourcefactory.cpp 的 resolveRegion）；
- *       ② 编码器只认帧自己的格式（session/wpsrecrecordingsession.cpp 的 acceptFrame
- *          用 `frame.format()`），配置里那份"期望格式"不参与。
- *       所以 `--res 1280x720` 必须落成"抓左上角 1280x720 这块"，否则输出仍是整屏，
- *       与 docs/01 的 AC-02（ffprobe 显示 1280x720）对不上。
+ * @param[in]     width  目标宽（偶数）。
+ * @param[in]     height 目标高（偶数）。
+ *
+ * 语义只做**缩放**，不碰区域。早先这里同时写了 `regionEnabled` + 区域尺寸，
+ * 结果是两种完全不同的行为混在一个参数上：
+ *   * 目标比屏幕小 → 只抓左上角那一块（裁切，画面内容被切掉）；
+ *   * 目标比屏幕大 → 抓不满，会话层转而按 format 缩放（因为源尺寸与目标不同）。
+ * 同一个 `--res` 在不同屏幕上含义不同，用户没法预测。
+ *
+ * 现在统一成"整屏采集 + 缩放到目标尺寸"：会话层看到 `format` 与源真实尺寸不同就会
+ * 插一个缩放处理器（见 openPipeline）。这样 AC-02（ffprobe 显示 1280x720）在任意
+ * 屏幕上都能满足，且画面内容始终是完整屏幕。
  */
 void applyResolution(config::WpsRecRecordingConfig& config, std::int32_t width,
                      std::int32_t height)
 {
     config.video.format.width = width;
     config.video.format.height = height;
-    config.video.regionEnabled = true;
+    // 区域保持关闭：让采集层抓整屏，交给缩放处理器改尺寸。
+    config.video.regionEnabled = false;
     config.video.regionX = 0;
     config.video.regionY = 0;
-    config.video.regionWidth = width;
-    config.video.regionHeight = height;
+    config.video.regionWidth = 0;
+    config.video.regionHeight = 0;
 }
 
 } // namespace
@@ -426,9 +430,19 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
                 request.config.audio.enabled = true;
                 request.config.audio.loopback = true;
             } else if (value == "mix") {
-                // 混音需要"两个源 → 一个 sink"的处理器，采集层还没有。静默退化成单路
-                // 会产出"看起来成功但没有麦克风"的文件，所以明确拒绝。
-                return usageError("--audio mix 需要混音链路（FR-B3-3），当前版本未实现");
+                // 混音（FR-B3-3）：主路是麦克风（输入设备），第二路是系统回环。
+                //
+                // 方向固定成"麦克风 + 系统声"而不是让用户再选一次：需求原文就是这两个，
+                // 而两路同向（都是麦克风或都是回环）既没意义也会抢同一台设备，
+                // config::validate() 也会拒。
+                request.config.audio.enabled = true;
+                request.config.audio.loopback = false;
+                config::WpsRecAudioTrackConfig systemTrack{};
+                systemTrack.enabled = true;
+                systemTrack.loopback = true;
+                // 编码参数与增益留到最后统一同步（见函数末尾）：命令行里
+                // `--audio mix` 可能写在 `--bitrate` 前面，此刻复制会拿到默认值。
+                request.config.audioMixWith = systemTrack;
             } else {
                 return usageError("--audio 取值非法：\"" + value
                                   + "\"（none / mic / system / mix）");
@@ -500,6 +514,21 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             return usageError("--worker 需要 --pipe <管道名>");
         }
     }
+    // 混音的第二路复用第一路的编码参数与音量。
+    //
+    // 这不是"漏了第二个音量参数"：需求 §5.7.2 的 `--audio` 只接受一个取值
+    // （none/mic/system/mix），**没有**为混音的两路各开一个音量开关。所以 CLI 层面
+    // 一份音量、两路共用是符合契约的。
+    // 真正需要分别调音量的场景（麦克风比系统声小很多）由配置对象承担：
+    // `WpsRecRecordingConfig::audioMixWith->volume` 是独立字段，GUI 或手写配置可以填不同值，
+    // 这里只在不被显式指定时沿用第一路的默认值。
+    //
+    // 必须放在解析结束之后做——`--audio mix` 与 `--bitrate` 的先后顺序不该影响结果。
+    if (request.config.isMixedAudio()) {
+        request.config.audioMixWith->encoder = request.config.audio.encoder;
+        request.config.audioMixWith->volume = request.config.audio.volume;
+    }
+
     if (records) {
         // 用与会话工厂完全相同的校验：两处各写一套的话，"参数能过 CLI、过不了工厂"
         // 会变成一条只在某些取值下出现的失败路径。

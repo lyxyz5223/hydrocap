@@ -7,6 +7,8 @@ add_library(wpsrec_codec STATIC
     wpsreclibavvideoencoder.cpp
     wpsreclibavaudioencoder.cpp
     wpsreclibavencoderfactory.cpp
+    wpsreclibavscaler.cpp
+    wpsreclibavaudiomixer.cpp
 )
 add_library(wpsrec::codec ALIAS wpsrec_codec)
 

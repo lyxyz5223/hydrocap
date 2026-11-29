@@ -158,10 +158,10 @@ public:
     [[nodiscard]] bool running() const noexcept override;
 
     /**
-     * @brief 已产出的帧数（供统计上报，不属于采集接口）。
+     * @brief 已产出的帧数。每次 start 从 0 重新计数。
      * @return 成功抓到并交付给 sink 的帧数；被下游拒绝的那一帧也计入（它确实产出了）。
      */
-    [[nodiscard]] std::int64_t emittedFrames() const noexcept;
+    [[nodiscard]] std::int64_t emittedFrames() const noexcept override;
 
     /**
      * @brief 因为卡顿被跳过的帧数。

@@ -126,8 +126,9 @@ public:
     /**
      * @brief 已交付给 sink 的采样帧数（每声道）。
      * @return 累计帧数；不是"块数"。每次 start 从 0 重新计数，与 pts 同一起点。
+     * @note 会话层靠它判断"这一路到底有没有在供数"（见 IWpsRecMediaSource::emittedFrames）。
      */
-    [[nodiscard]] std::int64_t emittedFrames() const noexcept;
+    [[nodiscard]] std::int64_t emittedFrames() const noexcept override;
 
     /**
      * @brief 采集线程遇到的最后一个错误。

@@ -25,6 +25,7 @@
 #include "wpsrec/media/wpsrectimebase.h"
 #include "wpsrec/port/iwpsrecfactories.h"
 #include "wpsrec/port/iwpsrecframesink.h"
+#include "wpsrec/port/iwpsrecmediaprocessor.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
 #include "wpsrec/media/wpsrecmediakind.h"
@@ -112,6 +113,10 @@ private:
     class FrameSink;
     /** @brief 音频采集线程 → 会话的入口。 */
     class AudioFrameSink;
+    /** @brief 缩放处理器的下游：把缩好的帧送回 encodeVideoFrame。 */
+    class ScaledFrameSink;
+    /** @brief 混音器的下游：把混好的帧送回 encodeAudioFrame。 */
+    class MixedAudioSink;
     /** @brief 编码器 → 会话的入口：改写流索引并交给写盘线程。 */
     class PacketSink;
 
@@ -134,13 +139,31 @@ private:
     WpsRecStatus acceptFrame(const media::WpsRecVideoFrame& frame);
 
     /**
+     * @brief 视频帧真正交给编码器的那一步（经过处理器之后）。
+     * @param[in] frame 处理器交出来的帧，或者没有处理器时的原始帧。
+     * @return 编码器的状态。
+     * @note 拆成两层是为了让 `FrameSink` 能同时充当"处理器的下游"：
+     *       `acceptFrame` 先判闸门、再喂处理器，处理器回调回来落到 `encodeVideoFrame`。
+     */
+    WpsRecStatus encodeVideoFrame(const media::WpsRecVideoFrame& frame);
+
+    /**
      * @brief 接收一段音频并编码。
      * @param[in] frame 音频采集线程给的帧。
      * @return 编码器的状态；会话已停止或编码器已 flush 时返回 FailedPrecondition。
      * @note 与 acceptFrame 的关系是"各走各的锁"：两路各有自己的编码器与流水线锁，
      *       所以视频编码慢不会把音频采集线程堵住（音频断块就是爆音）。
      */
-    WpsRecStatus acceptAudioFrame(const media::WpsRecAudioFrame& frame);
+    WpsRecStatus acceptAudioFrame(const media::WpsRecAudioFrame& frame, std::size_t input = 0);
+
+    /**
+     * @brief 一段音频真正交给编码器的那一步（经过混音器之后）。
+     * @param[in] frame 混音器交出来的帧，或者没有混音时的原始帧。
+     * @return 编码器的状态。
+     * @note 与视频的 acceptFrame/encodeVideoFrame 同构：`acceptAudioFrame` 判闸门、
+     *       喂混音器，混音器回调回来落到这里。
+     */
+    WpsRecStatus encodeAudioFrame(const media::WpsRecAudioFrame& frame);
 
     /**
      * @brief 把一个编码包写进封装器。
@@ -231,7 +254,14 @@ private:
      * @brief 停两路采集源，幂等；返回后两条采集线程都已退出。
      * @return 成功返回 Ok；任一路报错时返回它，并附上"停的是哪一路"。
      */
-    WpsRecStatus stopSources();
+    /**
+     * @brief 停两路采集源，并在**真正收尾时**检查混音是否从未收到某一路的数据。
+     * @param[in] finalizing true 表示这是最后一次停源（stop / teardown），
+     *                       false 表示只是暂停（pause 之后还会 resume）。
+     * @note 零帧检查只该在 finalizing 时做：pause 之后两路会重新启动、继续交帧，
+     *       "暂停那一刻某一路还没交过帧"不代表它有问题。
+     */
+    WpsRecStatus stopSources(bool finalizing = true);
 
     /**
      * @brief 把录制期间写的 `<目标>.part` 变成用户要的成品。
@@ -262,10 +292,23 @@ private:
     [[nodiscard]] bool isKindEnabled(media::WpsRecMediaKind kind) const noexcept;
 
     /**
+     * @brief 放预热信号，表示"音频首块已经处理到可交付的位置"。
+     * @note 两处调用，对应两条音频路径：
+     *       * 直接编码路径：`encodeAudioFrame` 里编码+写盘**之后**放（语义最严）；
+     *       * 混音路径：`acceptAudioFrame` 里混音器 `process()` 成功之后放。
+     *         混音器在 `setInputStartTimes()` 之前不输出，所以这条路走不到
+     *         `encodeAudioFrame`——不在 `acceptAudioFrame` 里放，信号就永远等不到。
+     */
+    void notifyFirstAudioFrame() noexcept;
+
+    /**
      * @brief 等音频首块**处理完**（已交给编码器与封装器），最多等 kAudioPreheatTimeout。
      * @return true 表示首块在超时前处理完；false 表示等满超时，一块都没来。
-     * @note 信号是在编码之后放的（见 acceptAudioFrame），写盘又是同步交接，所以返回 true
-     *       时首块已经落在封装器里了——调用方可以在 start() 之后立刻读包表，不必等到 stop()。
+     * @note 单路音频时信号是在编码之后放的（见 encodeAudioFrame），写盘又是同步交接，
+     *       所以返回 true 时首块已经落在封装器里了——调用方可以在 start() 之后立刻读包表。
+     *       混音时信号改在混音器的 process() 之后放：那条路径在预热阶段还没有任何输出
+     *       （见 acceptAudioFrame 里的说明），"已落盘"在这个时刻不可能成立。
+     *       两处都保证"音频确实出过数据"，这正是 startSources 判断要不要平移视频所需的。
      *       编码器拒绝首块时同样放信号：那种情况等下去也没有结果，只是白等满 300 ms。
      *       超时**不算失败**，但结果要分两种情况处理：回环空闲时设备可能一块都不出
      *       （见 `docs/04` §7 的实测），这时"音频起点"背后没有任何数据，视频就不该
@@ -360,7 +403,33 @@ private:
 
     std::unique_ptr<port::IWpsRecVideoSource> m_source;      /**< 视频源，start 时创建。 */
     std::unique_ptr<port::IWpsRecAudioSource> m_audioSource; /**< 音频源，start 时创建。 */
+    /**
+     * @brief 混音的第二路音频源，可为空。
+     * @note 只有 `config.audio.mixWith` 非空时才有。它和 `m_audioSource` 一起进混音器，
+     *       之后**只有一条**音轨与一个音频编码器。
+     */
+    std::unique_ptr<port::IWpsRecAudioSource> m_audioSource2;
+    /**
+     * @brief 混音器，可为空。
+     * @note 非空时两路音频都先过它，再进 `encodeAudioFrame`。对齐算术全在它内部，
+     *       会话层不参与——那份逻辑只允许有一处实现。
+     */
+    std::unique_ptr<port::IWpsRecAudioProcessor> m_audioProcessor;
+    /** @brief 混音器的输出口，可为空（与 m_audioProcessor 同生共死）。 */
+    std::unique_ptr<port::IWpsRecAudioFrameSink> m_mixedSink;
     std::unique_ptr<port::IWpsRecVideoEncoder> m_encoder;    /**< 视频编码器。 */
+    /**
+     * @brief 视频处理器（缩放），可为空。
+     * @note 只有"配置要求的目标尺寸与采集到的真实尺寸不同"时才创建，否则整条路原样直通。
+     *       它的输出直接调 `encodeVideoFrame`：处理器的下游就是编码入口，中间不再有对象。
+     */
+    std::unique_ptr<port::IWpsRecVideoProcessor> m_videoProcessor;
+    /**
+     * @brief 处理器的出口对象。
+     * @note 存基类指针：`ScaledFrameSink` 只在 .cpp 里定义，头文件里是不完整类型，
+     *       unique_ptr 的异常清理路径要完整类型才能实例化。
+     */
+    std::unique_ptr<port::IWpsRecVideoFrameSink> m_scaledSink;
     std::unique_ptr<port::IWpsRecAudioEncoder> m_audioEncoder; /**< 音频编码器。 */
     std::unique_ptr<port::IWpsRecMuxer> m_muxer;             /**< 封装器。 */
     std::unique_ptr<WpsRecPacketWriter> m_writer; /**< 唯一触碰封装器的写盘线程。 */
@@ -368,6 +437,8 @@ private:
     // unique_ptr 的异常清理路径需要完整类型才能实例化。
     std::unique_ptr<port::IWpsRecVideoFrameSink> m_frameSink;   /**< 视频源的出口。 */
     std::unique_ptr<port::IWpsRecAudioFrameSink> m_audioFrameSink; /**< 音频源的出口。 */
+    /** @brief 第二路音频源的出口，可为空。 */
+    std::unique_ptr<port::IWpsRecAudioFrameSink> m_audioFrameSink2;
     std::unique_ptr<port::IWpsRecPacketSink> m_packetSink;      /**< 两个编码器共用的包出口。 */
 
     /** @brief 一条流在封装器里的位置。索引即 media::WpsRecMediaKind 的取值。 */
@@ -383,6 +454,26 @@ private:
 
     std::atomic<bool> m_acceptingFrames{false};  /**< false 表示 stop/pause 已开始，别再喂帧。 */
     std::atomic<std::int64_t> m_intervalNs{0};   /**< 视频一帧的时长（ns），用于接续与 stats。 */
+
+    /**
+     * @brief 混音时**每一路**到目前为止有没有交过帧（下标是路号）。
+     * @note 与采集源的 `emittedFrames()` 不同：那个每次 `start()` 都归零，
+     *       只代表"本轮"；这个**跨暂停恢复累计**，且只在 `start()` 时清零。
+     *
+     *       为什么需要两者：`stopSources()` 要判"某一路设备整场没供数"（该报错），
+     *       又不能在"暂停恢复后刚起、首包还没到"时报错（那是正常的）。
+     *       只看本轮的计数分不开这两件事——真实 WASAPI 的 `start()` 只打开设备就返回，
+     *       首包要等一个缓冲周期；恢复后立刻 stop 时本轮计数必然是 0。
+     *       跨段累计就不一样：只要这一路在**任何一段**交过帧，就说明设备是好的。
+     */
+    std::array<std::atomic<bool>, 2> m_audioEverDelivered{};
+
+    /**
+     * @brief 标记某一路在本轮里交过帧。
+     * @param[in] input 路号；越界时忽略。
+     * @note 在 `acceptAudioFrame` 混音分支里调，与 `m_audioEverDelivered` 一起更新。
+     */
+    void noteAudioDelivered(std::size_t input) noexcept;
 
     /**
      * @brief 一路的时间轴接续状态。
@@ -407,8 +498,17 @@ private:
     // 音频预热：等首块。判据用标志位 + 条件变量，不用"计数 > 0"——首块 pts 可以是 0，
     // 拿 0 当哨兵会让每一次都重设。
     std::mutex m_preheatMutex;              /**< 保护 m_audioFirstFrameArrived。 */
-    std::condition_variable m_preheatCv;    /**< 首块处理完。 */
-    bool m_audioFirstFrameArrived{false};   /**< 首块是否已处理完（编码 + 写盘之后才置位）。 */
+    std::condition_variable m_preheatCv;    /**< 首块已被处理到可交付的位置。 */
+    /**
+     * @brief 音频首块是否已经处理到可交付的位置。
+     * @note 两条路径的"可交付"不一样，这里取的是**较弱**的那个：
+     *       * 单路音频：编码 + 写盘之后置位（`encodeAudioFrame` 里）；
+     *       * 混音：被混音器接收就置位（`acceptAudioFrame` 里）——混音器在
+     *         `setInputStartTimes()` 之前不输出，那条路径走不到 `encodeAudioFrame`。
+     *       调用方（startSources）只拿它判断"音频到底有没有出过数据"，
+     *       别把它当"音频包已经落盘"来用。
+     */
+    bool m_audioFirstFrameArrived{false};
 
     // 只数**视频**包。frameCount 与 fps 在接口里的定义都是"视频帧"：
     // 音频包（48 kHz / 1024 采样 ≈ 47 包/秒）混进来会让两个值同时偏大两三倍。

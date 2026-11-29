@@ -12,6 +12,7 @@
 #include "wpsrec/core/wpsrecresult.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecencoder.h"
+#include "wpsrec/port/iwpsrecmediaprocessor.h"
 #include "wpsrec/port/iwpsrecmediasource.h"
 #include "wpsrec/port/iwpsrecmuxer.h"
 #include "wpsrec/port/iwpsrecremuxer.h"
@@ -78,6 +79,27 @@ public:
      */
     virtual WpsRecResult<std::unique_ptr<IWpsRecAudioEncoder>> createAudioEncoder(
         std::string_view codecId) = 0;
+
+    /**
+     * @brief 创建视频处理器：把采集到的帧改成 `target` 描述的尺寸。
+     * @param[in] target 目标格式，只用 width/height；像素格式与帧率不影响缩放本身。
+     * @return 成功时携带处理器；该尺寸不可处理返回 NotSupported。
+     * @note 为什么挂在编码器工厂上：缩放服务的是"把帧喂进编码器"这件事，与编码器共享
+     *       同一套像素格式约定（都是 8 bit 4:2:0 家族），挂在别处反而要多引一个依赖。
+     *       会话层只在"目标尺寸 ≠ 采集到的真实尺寸"时才调它。
+     */
+    virtual WpsRecResult<std::unique_ptr<IWpsRecVideoProcessor>> createVideoProcessor(
+        const media::WpsRecVideoFormat& target) = 0;
+
+    /**
+     * @brief 创建音频混音器：把两路音频对齐、相加、限幅成一条。
+     * @param[in] inputs 每路的增益与标签，长度必须是 2。
+     * @return 成功时携带混音器；路数不对返回 InvalidArgument。
+     * @note 为什么挂在编码器工厂上：混音之后只有一条音轨，输出格式由混音器定，
+     *       编码器直接按它打开。对齐算术只在混音器里有一份实现，会话层不参与。
+     */
+    virtual WpsRecResult<std::unique_ptr<IWpsRecAudioProcessor>> createAudioMixer(
+        std::vector<WpsRecMixerInput> inputs) = 0;
 
 protected:
     IWpsRecEncoderFactory() = default;

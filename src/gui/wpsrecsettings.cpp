@@ -72,6 +72,12 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     const int fps = frameRate > 0 ? frameRate : g_defaultFrameRate;
     config.video.format.frameRate = media::WpsRecRational{fps, 1};
 
+    // 分辨率：面板上没有这个下拉（目标由窗口/区域/显示器决定），这里写 0/0 表示
+    // "用采集到的原生尺寸"。写死成别的数会让会话层插一个缩放处理器，把用户框的区域
+    // 再缩一遍——那正是别人看代码时最容易误判的一处。
+    config.video.format.width = 0;
+    config.video.format.height = 0;
+
     config.video.encoder.quality = quality > 0 ? quality : 0;
     config.video.encoder.bitrateKbps =
         config.video.encoder.quality > 0 ? 0u : static_cast<std::uint32_t>(std::max(bitrateKbps, 0));
