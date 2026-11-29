@@ -418,6 +418,16 @@ TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
     // 本工程自己的标识符一律不出现"全小写 + 下划线"；m_ / s_ / g_ 是唯一允许的下划线前缀。
     // std:: 限定的名字（std::int32_t、std::bad_variant_access …）不归本工程管，先整体抹掉。
     const std::regex stdQualified(R"(\bstd::[A-Za-z0-9_:]*)");
+    // 成员访问与限定名后面的标识符不归本工程命名规则管：`it->has_value()`、
+    // `std::optional::has_value`、`foo.bar_baz` 里的 `has_value` / `bar_baz` 都是
+    // 别人的接口。早先只看"行首是不是 std::"，于是 `std::optional` 被抹掉之后
+    // 剩下的 `has_value` 被当成裸标识符，逼得业务代码把 `x.has_value()` 写成
+    // `x ? true : false` 来躲检查——那是检查器的 bug，不该让业务代码迁就。
+    const std::regex memberAccess(R"((?:->|\.|::)\s*[A-Za-z_][A-Za-z0-9_]*)");
+    // 但 `::` 会连**本工程自己的**类外定义一起抹掉：`void WpsRecFoo::do_thing()` 里
+    // 整个 `::do_thing` 被抹，`do_thing` 就不再受检查。所以额外把类外定义的
+    // "类名::函数名" 抓出来单独验一遍——只验后半个名字是不是 snake_case。
+    const std::regex qualifiedDefinition(R"(\b([A-Za-z_][A-Za-z0-9_]*)::~?([A-Za-z_][A-Za-z0-9_]*)\s*\()");
     const std::regex snake(R"(\b([a-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\b)");
     const std::vector<std::string> allowedPrefix{"m_", "s_", "g_"};
     const std::vector<std::string> languageKeywords{
@@ -426,6 +436,40 @@ TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
     std::size_t scanned = 0;
     for (const auto& header : loadHeaders()) {
         std::string code = stripCommentsAndLiterals(header.text);
+
+        // 先把"类外定义"的函数名挑出来单独查：`void WpsRecFoo::do_thing() {` 里的
+        // `do_thing` 会被下面的 memberAccess 连 `::` 一起抹掉，不在这里查就漏了。
+        {
+            std::istringstream rawStream(code);
+            std::string rawLine;
+            int rawLineNumber = 0;
+            while (std::getline(rawStream, rawLine)) {
+                ++rawLineNumber;
+                for (auto it = std::sregex_iterator(rawLine.begin(), rawLine.end(),
+                                                    qualifiedDefinition);
+                     it != std::sregex_iterator(); ++it) {
+                    const std::string functionName = (*it)[2].str();
+                    // 构造/析构函数名与类同名，必然是驼峰（类名本来就是驼峰）。
+                    if (functionName == (*it)[1].str()) {
+                        continue;
+                    }
+                    ++scanned;
+                    if (std::any_of(allowedPrefix.begin(), allowedPrefix.end(),
+                                    [&functionName](const std::string& p) {
+                                        return functionName.rfind(p, 0) == 0;
+                                    })) {
+                        continue;
+                    }
+                    if (std::regex_match(functionName, snake)) {
+                        ADD_FAILURE() << header.path.string() << ":" << rawLineNumber
+                                      << " 类外定义的 " << (*it)[1].str() << "::" << functionName
+                                      << " 使用了全小写+下划线；成员函数请用 camelCase";
+                    }
+                }
+            }
+        }
+
+        code = std::regex_replace(code, memberAccess, " ");
         code = std::regex_replace(code, stdQualified, " ");
 
         std::istringstream stream(code);
