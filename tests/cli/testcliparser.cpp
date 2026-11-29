@@ -97,31 +97,35 @@ TEST(CliParserTest, RecordDefaultsMatchTheRequirement)
     EXPECT_EQ(parsed.value().duration, std::chrono::seconds{3});
 }
 
-TEST(CliParserTest, ResolutionAlsoSetsTheCaptureRegion)
+TEST(CliParserTest, ResolutionIsAScaleTargetNotACaptureRegion)
 {
-    // 只写 video.format 是不够的：Win32 采集源按 regionEnabled 决定抓哪块，
-    // 编码器又只认帧自己的格式，输出会停在整屏。
+    // `--res` 的语义是"输出分辨率"，靠会话层的缩放处理器实现，**不是**裁切。
+    //
+    // 早先这里同时写了 regionEnabled + 区域尺寸，行为随屏幕大小而变：
+    // 目标比屏幕小就变成"只抓左上角那一块"，目标比屏幕大又变成"缩放"。
+    // 同一个参数在两种屏幕上含义不同，用户没法预测。现在只写 format，
+    // 采集层抓整屏、会话层按 format 缩放。
     const auto parsed = parse({"--record", "--duration", "3", "--res", "1280x720"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
     const auto& config = parsed.value().config;
 
     EXPECT_EQ(config.video.format.width, 1280);
     EXPECT_EQ(config.video.format.height, 720);
-    EXPECT_TRUE(config.video.regionEnabled);
-    EXPECT_EQ(config.video.regionX, 0);
-    EXPECT_EQ(config.video.regionY, 0);
-    EXPECT_EQ(config.video.regionWidth, 1280);
-    EXPECT_EQ(config.video.regionHeight, 720);
+    EXPECT_FALSE(config.video.regionEnabled) << "分辨率不该顺带打开区域裁切";
+    EXPECT_EQ(config.video.regionWidth, 0);
+    EXPECT_EQ(config.video.regionHeight, 0);
 }
 
-TEST(CliParserTest, DefaultResolutionSetsTheRegionToo)
+TEST(CliParserTest, DefaultResolutionUsesTheSamePath)
 {
-    // 默认值走同一条路径：否则"不带 --res"和"带 --res 1920x1080"会录出两种分辨率。
+    // 默认值走同一条路径：否则"不带 --res"和"带 --res 1920x1080"会录出两种行为。
     const auto parsed = parse({"--record", "--duration", "3"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    EXPECT_TRUE(parsed.value().config.video.regionEnabled);
-    EXPECT_EQ(parsed.value().config.video.regionWidth, 1920);
-    EXPECT_EQ(parsed.value().config.video.regionHeight, 1080);
+    const auto& config = parsed.value().config;
+    EXPECT_EQ(config.video.format.width, 1920);
+    EXPECT_EQ(config.video.format.height, 1080);
+    // 默认也是"整屏缩放"，不是"抓左上角 1920x1080"——否则小屏上会录到黑边。
+    EXPECT_FALSE(config.video.regionEnabled);
 }
 
 TEST(CliParserTest, OddOrZeroResolutionIsRejected)
@@ -178,11 +182,43 @@ TEST(CliParserTest, AudioSourcesMapToFlags)
                    WpsRecErrorCode::InvalidArgument);
 }
 
-TEST(CliParserTest, MixIsRejectedInsteadOfSilentlyDegraded)
+TEST(CliParserTest, MixMapsToMicrophonePlusSystemLoopback)
 {
-    // 混音链路还没实现。退化成单路会产出"看起来成功但没有麦克风"的文件。
-    expectRejected(parse({"--record", "--duration", "3", "--audio", "mix"}),
-                   WpsRecErrorCode::InvalidArgument);
+    // 混音（FR-B3-3）：主路麦克风，第二路系统回环。两路方向固定，
+    // 不让用户再选一次——两路同向既没意义也会抢同一台设备。
+    const auto mixed = parse({"--record", "--duration", "3", "--audio", "mix"});
+    ASSERT_TRUE(mixed.ok()) << mixed.status().message();
+    const auto& config = mixed.value().config;
+
+    EXPECT_TRUE(config.audio.enabled);
+    EXPECT_FALSE(config.audio.loopback) << "主路应当是麦克风";
+    ASSERT_TRUE(config.isMixedAudio());
+    EXPECT_TRUE(config.audioMixWith->enabled);
+    EXPECT_TRUE(config.audioMixWith->loopback) << "第二路应当是系统回环";
+
+    // 产物仍然只有一条音轨：混音之后由编码器写一个流，配置层面没有第二条轨道。
+    std::string reason;
+    EXPECT_TRUE(config::validate(config, &reason)) << reason;
+}
+
+TEST(CliParserTest, MixSharesOneSetOfAudioEncoderSettings)
+{
+    // 第二路不该自己有一套编码参数：命令行里只有一份音频配置，两路理所当然共用。
+    //
+    // 注意 `--bitrate` 设的是**视频**码率，不是音频的（需求 §5.7.2 只有这一个码率参数）。
+    // 早先这条用例拿 --bitrate 去断言音频码率，前提就是错的。
+    const auto mixed = parse({"--record", "--duration", "3", "--audio", "mix"});
+    ASSERT_TRUE(mixed.ok()) << mixed.status().message();
+    const auto& config = mixed.value().config;
+    ASSERT_TRUE(config.isMixedAudio());
+
+    // 两路编码参数逐字段一致；音量也一致（用户只填了一个音量档）。
+    EXPECT_EQ(config.audioMixWith->encoder.bitrateKbps, config.audio.encoder.bitrateKbps);
+    EXPECT_EQ(config.audioMixWith->encoder.quality, config.audio.encoder.quality);
+    EXPECT_DOUBLE_EQ(config.audioMixWith->volume, config.audio.volume);
+
+    // 第二路的采样格式不该被 CLI 改掉：混音器自己重采样到 48k，不依赖这里填什么。
+    EXPECT_EQ(config.audioMixWith->deviceId, std::string{}) << "第二路用默认回放设备";
 }
 
 TEST(CliParserTest, OutputExtensionDecidesContainer)

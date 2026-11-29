@@ -13,12 +13,15 @@
 
 #include "fake/fakeeventlog.h"
 #include "wpsrec/port/iwpsrecencoder.h"
+#include "wpsrec/port/iwpsrecmediaprocessor.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -314,6 +317,301 @@ private:
     media::WpsRecVideoFormat m_format{};
     port::WpsRecEncoderConfig m_config{};
     media::WpsRecCodecParameters m_parameters{};
+};
+
+/**
+ * @brief 视频处理器替身：只把宽高改成目标值，像素内容原样引用。
+ * @note 它不真的缩放（那要 sws_scale，见 `tests/codec/testlibavscaler.cpp`）。这里要验的
+ *       是**会话层的接线**：插不插处理器、插了之后编码器收到的是不是目标尺寸。
+ *       内容原样引用还有个好处：下游能断言"帧确实被透传过一次"而不必比像素。
+ * @warning 输出帧的平面视图仍指向**输入帧的内存**，所以它只在"输入还活着"的同步链路上
+ *          成立。这与真实处理器"新分配一块内存"不同；会话层的路径是同步的，够用。
+ */
+class WpsRecFakeVideoProcessor final : public port::IWpsRecVideoProcessor {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] width  目标宽。
+     * @param[in] height 目标高。
+     */
+    WpsRecFakeVideoProcessor(std::int32_t width, std::int32_t height)
+        : m_targetWidth(width)
+        , m_targetHeight(height)
+    {
+    }
+
+    /**
+     * @brief 处理器名。
+     * @return "fake-scale"。
+     */
+    [[nodiscard]] std::string_view name() const noexcept override { return "fake-scale"; }
+
+    /**
+     * @brief 换宽高后交给下游。
+     * @param[in]  in  输入帧。
+     * @param[out] out 输出出口。
+     * @return 成功返回 ok；输入帧非法返回 invalidArgument。
+     */
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (!in.valid()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid frame"};
+        }
+        ++m_processed;
+
+        media::WpsRecVideoFormat format = in.format();
+        format.width = m_targetWidth;
+        format.height = m_targetHeight;
+
+        std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+        const std::span<const media::WpsRecPlaneView> source = in.planes();
+        const std::size_t count = std::min(source.size(), planes.size());
+        std::copy_n(source.begin(), count, planes.begin());
+
+        const media::WpsRecVideoFrame scaled(format, in.pts(), in.buffer(), planes, count,
+                                             in.duration());
+        return out.onVideoFrame(scaled);
+    }
+
+    /**
+     * @brief 预判输出格式。
+     * @param[in] in 输入格式。
+     * @return 宽高换成目标值的格式。
+     */
+    [[nodiscard]] media::WpsRecVideoFormat outputFormat(
+        const media::WpsRecVideoFormat& in) const override
+    {
+        media::WpsRecVideoFormat out = in;
+        out.width = m_targetWidth;
+        out.height = m_targetHeight;
+        return out;
+    }
+
+    /**
+     * @brief 处理过几帧。
+     * @return 计数。
+     */
+    [[nodiscard]] int processed() const noexcept { return m_processed; }
+
+private:
+    std::int32_t m_targetWidth{0};  /**< 目标宽。 */
+    std::int32_t m_targetHeight{0}; /**< 目标高。 */
+    int m_processed{0};             /**< 处理过的帧数。 */
+};
+
+/**
+ * @brief 音频混音替身：逐样本相加（s16）再乘各自增益，输出固定 48k/立体声。
+ * @note 它**不做时间轴对齐**——那部分是混音器的核心逻辑，在
+ *       `codec/wpsreclibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp` 用真
+ *       数据验。替身的存在只为让会话层能跑通"两路 → 一个编码器"这条接线，
+ *       所以它假定输入已经是 48k/立体声/s16，不做重采样。
+ */
+class WpsRecFakeAudioMixer final : public port::IWpsRecAudioProcessor {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] inputs 每路的增益与标签，长度必须是 2。
+     */
+    explicit WpsRecFakeAudioMixer(std::vector<port::WpsRecMixerInput> inputs)
+        : m_inputs(std::move(inputs))
+    {
+    }
+
+    /**
+     * @brief 处理器名。
+     * @return "fake-mix"。
+     */
+    [[nodiscard]] std::string_view name() const noexcept override { return "fake-mix"; }
+
+    /**
+     * @brief 指定当前调用属于哪一路。
+     * @param[in] index 路号。
+     */
+    void setCurrentInput(std::size_t index) noexcept override
+    {
+        m_current = index < m_inputs.size() ? index : m_inputs.size() - 1;
+    }
+
+    /**
+     * @brief 把这一路累加进混音缓冲，并输出"凑齐的最小长度"。
+     * @param[in]  in  该路的一段音频。
+     * @param[out] out 输出出口。
+     * @return 成功返回 ok；输入非法返回 invalidArgument。
+     */
+    WpsRecStatus process(const media::WpsRecAudioFrame& in,
+                         port::IWpsRecAudioFrameSink& out) override
+    {
+        if (!in.valid()) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid audio frame"};
+        }
+        m_lastFormat = in.format();
+        const std::size_t frames = static_cast<std::size_t>(in.frameCount());
+        const std::size_t channels = in.format().channels;
+        if (m_mixed.size() < frames * channels) {
+            m_mixed.resize(frames * channels, 0);
+        }
+
+        const float gain = static_cast<float>(m_inputs[m_current].gain);
+        const auto* samples = reinterpret_cast<const std::int16_t*>(in.data());
+        for (std::size_t f = 0; f < frames; ++f) {
+            for (std::size_t c = 0; c < channels; ++c) {
+                const std::size_t index = f * channels + c;
+                m_mixed[index] = std::clamp(
+                    m_mixed[index] + static_cast<float>(samples[index]) / 32768.0F * gain, -1.0F,
+                    1.0F);
+            }
+        }
+        ++m_blocks;
+        // "凑齐"的判据是**每一路都来过了**，不是"块数是路数的整数倍"。
+        //
+        // 早先写 `m_blocks % 2 != 0` 就返回：一路连着来两块时会把它当成"凑齐"，
+        // 于是拿同一路的数据混两遍、另一路一次没参与——跟注释描述完全不是一回事。
+        // 用按路标记的位图，来一路置一位，全置满才算凑齐。
+        m_seen[m_current] = true;
+        const bool allSeen =
+            std::all_of(m_seen.begin(), m_seen.begin() + m_inputs.size(),
+                        [](bool seen) { return seen; });
+        if (!allSeen) {
+            return WpsRecStatus{};
+        }
+        std::fill(m_seen.begin(), m_seen.end(), false);
+
+        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(frames * channels * 2);
+        auto* target = reinterpret_cast<std::int16_t*>(buffer->data());
+        for (std::size_t i = 0; i < frames * channels; ++i) {
+            target[i] = static_cast<std::int16_t>(std::lround(m_mixed[i] * 32767.0F));
+        }
+        const media::WpsRecAudioFormat format = in.format();
+        const media::WpsRecAudioFrame mixed(format, in.pts(), buffer,
+                                            static_cast<std::int64_t>(frames));
+        std::fill(m_mixed.begin(), m_mixed.end(), 0.0F);
+        return out.onAudioFrame(mixed);
+    }
+
+    /**
+     * @brief 预判输出格式。
+     * @param[in] in 输入格式。
+     * @return 原样返回（替身不重采样）。
+     */
+    [[nodiscard]] media::WpsRecAudioFormat outputFormat(
+        const media::WpsRecAudioFormat& in) const override
+    {
+        return in;
+    }
+
+    /**
+     * @brief 记录每路的启动时刻，供"对齐是否被调用"的断言使用。
+     * @param[in] startTimesNs 每路时刻。
+     */
+    void setInputStartTimes(const std::vector<std::int64_t>& startTimesNs) override
+    {
+        m_startTimes = startTimesNs;
+    }
+
+    /**
+     * @brief 取会话层报上来的启动时刻。
+     * @return 每路时刻；没设置过为空。
+     */
+    [[nodiscard]] const std::vector<std::int64_t>& startTimes() const noexcept
+    {
+        return m_startTimes;
+    }
+
+    /**
+     * @brief 输出过几块。
+     * @return 计数。
+     */
+    [[nodiscard]] int mixedBlocks() const noexcept { return m_blocks / static_cast<int>(m_inputs.size()); }
+
+    /**
+     * @brief 暂停恢复后重整状态：清掉"哪一路已经来过"的标记与启动时刻。
+     * @note 替身不复刻混音器的定位算术，但"恢复后必须重置"这一点要能被断言——
+     *       所以这里计数，让用例能验会话层确实调过。
+     */
+    void resetForResume() override
+    {
+        ++m_resetCount;
+        m_startTimes.clear();
+        std::fill(m_seen.begin(), m_seen.end(), false);
+        std::fill(m_mixed.begin(), m_mixed.end(), 0.0F);
+    }
+
+    /**
+     * @brief 收尾：把攒着的块交出去。
+     * @param[out] out 输出出口。
+     * @note 替身只在"两路都来过"时输出，与真混音器一致；收尾时如果还有没凑齐的块，
+     *       就把已累加的部分交出去，这样会话层的 flush 调用能被验证到。
+     */
+    WpsRecStatus flush(port::IWpsRecAudioFrameSink& out) override
+    {
+        ++m_flushCount;
+        const bool anySeen =
+            std::any_of(m_seen.begin(), m_seen.begin() + m_inputs.size(),
+                        [](bool seen) { return seen; });
+        if (!anySeen) {
+            return WpsRecStatus{};
+        }
+        std::fill(m_seen.begin(), m_seen.end(), false);
+
+        // **必须真的调 sink**。早先这里只清标记就返回，于是"flush 在持着非递归
+        // 流水线锁时回调进 encodeAudioFrame"这条死锁路径被完全瞒过了：
+        // 用例全绿，真实现（wpsreclibavaudiomixer.cpp 的 `out.onAudioFrame(mixed)`）
+        // 一跑就挂。替身是观测工具，不能比真实现"少走一步"还声称在测会话层。
+        // **声道数必须跟着格式走**，否则缓冲与帧声明不一致、`valid()` 直接判非法：
+        // 早先这里写的是 `m_inputs.empty() ? 1U : 1U`（两个分支一样，明显是笔误），
+        // 缓冲按单声道分配 480*1*2 = 960 字节，而帧声明成 m_lastFormat（测试里是
+        // 48 kHz 立体声、每帧 4 字节 = 1920 字节）→ 半分缓冲。
+        // 这帧经 MixedAudioSink 进 encodeAudioFrame，替身编码器第一道就是 frame.valid()，
+        // 直接回 InvalidArgument → recordError → 整段录制判失败、产物只剩 .part。
+        // 用例当时没炸，是因为会话测试里两路总是成对交块、收尾时 anySeen 恰好为 false。
+        //
+        // 格式无效（一次 process 都没来过）时退成单声道：此时帧本身就不合法，
+        // 尺寸对得上只是为了让下游的报错落在"格式无效"上，而不是"缓冲不够"。
+        const media::WpsRecAudioFormat format = m_lastFormat;
+        const std::size_t channels =
+            format.valid() ? static_cast<std::size_t>(format.channels) : 1U;
+        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(
+            static_cast<std::size_t>(g_flushFrames) * channels * 2);
+        auto* target = reinterpret_cast<std::int16_t*>(buffer->data());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(g_flushFrames) * channels; ++i) {
+            // m_mixed 的长度是"最近一次输入块"决定的，不一定有 g_flushFrames 那么长；
+            // 超出的部分按 0（静音）取，不让替身自己踩越界。
+            const float value = i < m_mixed.size() ? std::min(m_mixed[i], 1.0F) : 0.0F;
+            target[i] = static_cast<std::int16_t>(std::lround(value * 32767.0F));
+        }
+        const media::WpsRecAudioFrame mixed(format, media::WpsRecMediaTime{0}, buffer,
+                                            g_flushFrames);
+        // 与真实现一致：交出去之后把累加区清掉，否则下一次会叠加上一块的残留再钳位。
+        std::fill(m_mixed.begin(), m_mixed.end(), 0.0F);
+        return out.onAudioFrame(mixed);
+    }
+
+    /**
+     * @brief flush() 被调用过几次。
+     * @return 计数。
+     */
+    [[nodiscard]] int flushCount() const noexcept { return m_flushCount; }
+
+    /**
+     * @brief resetForResume() 被调用过几次。
+     * @return 计数。
+     */
+    [[nodiscard]] int resetCount() const noexcept { return m_resetCount; }
+
+private:
+    /** @brief flush 交尾巴时用的块长度（采样数）。替身不追踪真实剩余量，给个固定值即可。 */
+    static constexpr std::int64_t g_flushFrames = 480;
+
+    std::vector<port::WpsRecMixerInput> m_inputs; /**< 每路的增益。 */
+    media::WpsRecAudioFormat m_lastFormat;        /**< 最近一次输入格式，flush 复用。 */
+    std::vector<float> m_mixed;                   /**< 累加区。 */
+    std::size_t m_current{0};                     /**< 当前路号。 */
+    int m_blocks{0};                              /**< 收到的块数。 */
+    int m_resetCount{0};                          /**< resetForResume 被调用次数。 */
+    int m_flushCount{0};                          /**< flush 被调用次数。 */
+    std::vector<std::int64_t> m_startTimes;       /**< 会话层报上来的启动时刻。 */
+    std::array<bool, 2> m_seen{};                 /**< 每路是否已经来过了。 */
 };
 
 /**

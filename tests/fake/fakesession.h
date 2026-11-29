@@ -17,6 +17,7 @@
 
 #include "wpsrec/port/iwpsrecfactories.h"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <set>
@@ -65,7 +66,13 @@ public:
         auto source = std::make_unique<WpsRecFakeAudioSource>(trackConfig.format);
         source->setEmitOnStart(m_audioEmitOnStart);
         source->setStartDelay(m_audioStartDelay);
+        // 单独让"某一路"不预热：用来构造"两路里有一路始终不交帧"的场景。
+        // 会话层造的第二路音频源走这里，登记顺序就是路号顺序。
+        if (static_cast<std::size_t>(m_audioSources.size()) == m_audioSilentIndex) {
+            source->setEmitOnStart(false);
+        }
         m_lastAudio = source.get();
+        m_audioSources.push_back(source.get());
         return std::unique_ptr<port::IWpsRecAudioSource>{std::move(source)};
     }
 
@@ -86,6 +93,12 @@ public:
      * @param[in] value false 表示要测试自己驱动首块（会话的预热会等满超时）。
      */
     void setAudioEmitOnStart(bool value) noexcept { m_audioEmitOnStart = value; }
+
+    /**
+     * @brief 指定第几路音频源始终不交帧。
+     * @param[in] index 路号（0 开始）。
+     */
+    void setAudioSilentIndex(std::size_t index) noexcept { m_audioSilentIndex = index; }
 
     /**
      * @brief 造出来的音频源在 start() 里先等多久再交首块。
@@ -110,6 +123,23 @@ public:
     [[nodiscard]] WpsRecFakeAudioSource* lastAudioSource() const noexcept { return m_lastAudio; }
 
     /**
+     * @brief 按创建顺序取第几路音频源。
+     * @param[in] index 路号，0 起。
+     * @return 该路源的裸指针；没有这一路时返回 nullptr。
+     * @note 混音要两路，只保留"最后一个"就不够了。
+     */
+    [[nodiscard]] WpsRecFakeAudioSource* audioSourceAt(std::size_t index) const noexcept
+    {
+        return index < m_audioSources.size() ? m_audioSources[index] : nullptr;
+    }
+
+    /**
+     * @brief 造过几路音频源。
+     * @return 数量。
+     */
+    [[nodiscard]] std::size_t audioSourceCount() const noexcept { return m_audioSources.size(); }
+
+    /**
      * @brief 已创建的视频源数量。
      * @return 计数器。
      */
@@ -125,9 +155,16 @@ private:
     WpsRecStatus m_failure;                    /**< 视频失败注入。 */
     WpsRecStatus m_audioFailure;               /**< 音频失败注入。 */
     bool m_audioEmitOnStart{true};             /**< 音频源 start 时是否自动出一块。 */
+    /**
+     * @brief 第几路音频源不预热（始终不交帧）。
+     * @note 默认等于 audioSourceCount() 的哨兵值，即"都预热"。
+     *       设成 1 就能构造"第二路设备起来了却一个包都不给"的场景。
+     */
+    std::size_t m_audioSilentIndex{static_cast<std::size_t>(-1)};
     std::chrono::milliseconds m_audioStartDelay{0}; /**< 音频源 start 里先等多久。 */
     WpsRecFakeVideoSource* m_last{nullptr};    /**< 最近造出的视频源。 */
     WpsRecFakeAudioSource* m_lastAudio{nullptr}; /**< 最近造出的音频源。 */
+    std::vector<WpsRecFakeAudioSource*> m_audioSources; /**< 造过的全部音频源（按创建顺序）。 */
     int m_created{0};                          /**< 已创建的视频源数量。 */
     int m_createdAudio{0};                     /**< 已创建的音频源数量。 */
 };
@@ -167,10 +204,86 @@ public:
     }
 
     /**
+     * @brief 造一个假视频处理器：只改宽高并透传，用来验证会话层的接线。
+     * @param[in] target 目标格式。
+     * @return 恒成功。
+     * @note 真实缩放（sws_scale）在 `tests/codec/testlibavscaler.cpp` 里用真像素验；
+     *       这里只需要一个"能被插进管线、且输出尺寸确实变了"的替身。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecVideoProcessor>> createVideoProcessor(
+        const media::WpsRecVideoFormat& target) override
+    {
+        m_processorCreated.fetch_add(1, std::memory_order_relaxed);
+        m_lastProcessorTarget = target;
+        return std::unique_ptr<port::IWpsRecVideoProcessor>{
+            std::make_unique<WpsRecFakeVideoProcessor>(target.width, target.height)};
+    }
+
+    /**
+     * @brief 造一个两路混音替身。
+     * @param[in] inputs 每路的增益与标签，长度必须是 2。
+     * @return 成功时携带混音器；路数不对返回 InvalidArgument。
+     * @note 替身只做"逐样本相加再乘增益"，不做对齐——对齐逻辑在
+     *       `codec/wpsreclibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp`
+     *       用真数据验。这里需要它，是为了让会话层能跑通"两路 → 一个编码器"这条接线。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecAudioProcessor>> createAudioMixer(
+        std::vector<port::WpsRecMixerInput> inputs) override
+    {
+        if (inputs.size() != 2) {
+            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                "the mixer needs exactly two inputs"};
+        }
+        m_mixerCreated.fetch_add(1, std::memory_order_relaxed);
+        auto mixer = std::make_unique<WpsRecFakeAudioMixer>(std::move(inputs));
+        m_lastMixer = mixer.get();
+        return std::unique_ptr<port::IWpsRecAudioProcessor>{std::move(mixer)};
+    }
+
+    /**
+     * @brief 造过几个混音器。
+     * @return 计数。
+     * @note 会话层"没配混音就不造混音器"这条只能靠它验。
+     */
+    [[nodiscard]] int mixerCreated() const noexcept
+    {
+        return m_mixerCreated.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 最后一次造出的混音器（不持有所有权）。
+     * @return 混音器指针；没造过返回 nullptr。
+     * @note 存在的理由：`setInputStartTimes()` 是会话层报给混音器的跨路对齐输入，
+     *       它有没有被调用、调得对不对，只有拿到混音器实例才验得了。
+     *       之前这个替身写好了 `startTimes()` 却没有任何用例读它，
+     *       于是会话层把那行调用删掉，全部用例照样绿。
+     */
+    [[nodiscard]] const WpsRecFakeAudioMixer* lastMixer() const noexcept { return m_lastMixer; }
+
+    /**
      * @brief 设置事件日志。
      * @param[in] log 与封装器共用的日志，可为空。
      */
     void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+
+    /**
+     * @brief 造过几个处理器。
+     * @return 计数。
+     * @note 会话层"尺寸相同就不插处理器"这条只能靠它验：恒为 0 才是对的。
+     */
+    [[nodiscard]] int processorCreated() const noexcept
+    {
+        return m_processorCreated.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 最近一次要求的处理器目标格式。
+     * @return 目标格式。
+     */
+    [[nodiscard]] const media::WpsRecVideoFormat& lastProcessorTarget() const noexcept
+    {
+        return m_lastProcessorTarget;
+    }
 
     /**
      * @brief 让之后造出的音频编码器每次编码都先等一段时间。
@@ -197,6 +310,10 @@ public:
 private:
     WpsRecEventLog* m_log{nullptr};                  /**< 事件日志，线程安全由日志自己保证。 */
     std::chrono::milliseconds m_audioEncodeDelay{0}; /**< 造音频编码器时套用的编码延迟。 */
+    std::atomic<int> m_processorCreated{0};          /**< 造过的处理器数量。 */
+    std::atomic<int> m_mixerCreated{0};              /**< 造过的混音器数量。 */
+    const WpsRecFakeAudioMixer* m_lastMixer{nullptr}; /**< 最后一次造出的混音器（不持有）。 */
+    media::WpsRecVideoFormat m_lastProcessorTarget{}; /**< 最近一次的目标格式。 */
     WpsRecFakeVideoEncoder* m_last{nullptr};         /**< 最近造出的视频编码器。 */
     WpsRecFakeAudioEncoder* m_lastAudio{nullptr};    /**< 最近造出的音频编码器。 */};
 

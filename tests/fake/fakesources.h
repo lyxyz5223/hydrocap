@@ -69,6 +69,7 @@ public:
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
         }
         m_lastError = WpsRecStatus{}; // 与真实源一致：每一轮从"没有错误"开始
+        m_emittedSamples = 0;         // 计数也跟着从 0 开始，否则 resumed 之后会累加两段
         return WpsRecStatus{};
     }
 
@@ -129,6 +130,7 @@ public:
         const media::WpsRecVideoFrame frame(m_format, pts, buffer, planes, 1,
                                             media::frameInterval(m_format.frameRate));
         ++m_emitted;
+        ++m_emittedSamples;
         const WpsRecStatus status = sink->onVideoFrame(frame);
         // 真源的 runLoop 这么做：下游拒绝就记进 lastError() 并停下，等调用方 stop() 收线程。
         // 默认关着，需要复现"采集线程里的失败"时由用例打开——不打开时返回给调用方即可。
@@ -143,6 +145,15 @@ public:
      * @return 计数器。
      */
     [[nodiscard]] int emitted() const noexcept { return m_emitted; }
+
+    /**
+     * @brief 累计交付的采样帧数。
+     * @return 会话层用它判断"这一路到底有没有在供数"。
+     */
+    [[nodiscard]] std::int64_t emittedFrames() const noexcept override
+    {
+        return m_emittedSamples;
+    }
 
     /**
      * @brief 取当前绑定的下游出口。
@@ -203,6 +214,7 @@ private:
     std::function<void()> m_stopHook;  /**< 可为空的 stop 钩子。 */
     std::atomic<bool> m_recordSinkErrors{false}; /**< 是否把下游拒绝记进 lastError。 */
     int m_emitted{0};
+    std::int64_t m_emittedSamples{0}; /**< 视频源按帧计数，与 m_emitted 同步。 */
     WpsRecStatus m_lastError{}; /**< 由测试摆出的异步失败，start() 清零。 */
 };
 
@@ -256,6 +268,7 @@ public:
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
         }
+        m_emittedSamples = 0; // 与真源一致：每次 start 重新计数
         if (!m_emitOnStart) {
             return WpsRecStatus{};
         }
@@ -328,6 +341,7 @@ public:
 
         const media::WpsRecAudioFrame frame(m_format, pts, buffer, frameCount);
         ++m_emitted;
+        m_emittedSamples += frameCount;
         return sink->onAudioFrame(frame);
     }
 
@@ -336,6 +350,15 @@ public:
      * @return 计数器。
      */
     [[nodiscard]] int emitted() const noexcept { return m_emitted; }
+
+    /**
+     * @brief 累计交付的采样帧数。
+     * @return 会话层用它判断"这一路到底有没有在供数"。
+     */
+    [[nodiscard]] std::int64_t emittedFrames() const noexcept override
+    {
+        return m_emittedSamples;
+    }
 
     /**
      * @brief 取当前绑定的下游出口。
@@ -366,6 +389,7 @@ private:
     std::chrono::milliseconds m_startDelay{0}; /**< start 里过多久才出首块（0 表示同步出）。 */
     std::thread m_thread;     /**< 延迟出首块用的线程，仅 startDelay > 0 时创建。 */
     int m_emitted{0};         /**< 已推送块数。 */
+    std::int64_t m_emittedSamples{0}; /**< 累计交付的采样帧数，每次 start 归零。 */
 };
 
 } // namespace wpsrec::test

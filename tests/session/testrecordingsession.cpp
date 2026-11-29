@@ -633,7 +633,7 @@ TEST(RecordingSessionTest, StartsIdleAndRejectsStopBeforeStart)
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Idle);
 
     const auto stopped = harness.session->stop();
-    EXPECT_FALSE(stopped.ok());
+    ASSERT_FALSE(stopped.ok());
     EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::FailedPrecondition);
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Idle);
 }
@@ -658,6 +658,394 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
 
     const auto second = harness.session->start();
     EXPECT_EQ(second.code(), WpsRecErrorCode::AlreadyExists);
+}
+
+TEST(RecordingSessionTest, MixCreatesTwoAudioSourcesAndOneMixer)
+{
+    // FR-B3-3：混音要两路音频源、一个混音器，最终仍只有**一条**音轨。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false; // 主路麦克风
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;                // 第二路系统回环
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    // start() 不能白等满预热超时（kAudioPreheatTimeout = 300 ms）。
+    //
+    // 混音器在 setInputStartTimes() 之前不输出，所以它不会回调 m_mixedSink；
+    // 预热信号若只在 encodeAudioFrame 里放，混音路径就永远等不到，start() 必然满 300 ms
+    // 超时——用户点"开始"后有 0.3 秒没反应，而且返回值 false 会让视频偏移补偿整段跳过。
+    const auto startBegan = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto startCost = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startBegan);
+    EXPECT_LT(startCost.count(), 250)
+        << "混音模式的 start() 等满了预热超时（" << startCost.count()
+        << " ms）：预热信号在混音路径上没人放";
+
+    EXPECT_EQ(harness.sources.audioSourceCount(), 2U) << "混音必须造两路音频源";
+    EXPECT_EQ(harness.encoders.mixerCreated(), 1) << "只造一个混音器";
+    // 会话层必须把两路的启动时刻报给混音器：混音器只拿得到"本路 pts 过了多久"，
+    // 拿不到"从哪个物理时刻开始"，没有这份时刻就只能按 pts 对齐，启动差整段落空。
+    // 之前这条没有任何断言，把会话层那行调用删掉，全部用例照样绿。
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr) << "拿不到混音器实例";
+    EXPECT_EQ(mixer->startTimes().size(), 2U)
+        << "混音器没收到两路的启动时刻；会话层的 setInputStartTimes 调用丢了？";
+    // 混音之后仍然只有一条音轨：一条视频 + 一条音频。
+    EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U);
+}
+
+TEST(RecordingSessionTest, MixModeReportsFirstAudioFrameSoTheVideoOffsetIsNotSkipped)
+{
+    // P0「混音模式下预热信号永远等不到」的第二个后果。
+    //
+    // startSources() 用 waitForFirstAudioFrame() 的返回值决定要不要把视频整体后移。
+    // 混音路径若等满 300 ms 超时，返回值恒为 false → 整段补偿被跳过 → 视频首帧落在 0，
+    // 而音频内容从 0 起已经录了 300 ms → 每一份混音录像的音画都恒定错开约 300 ms。
+    //
+    // 断言的落点：第一路音频把帧喂给混音器之后，预热信号必须已经置位，
+    // 也就是 waitForFirstAudioFrame() 立刻返回 true 而不是等满超时。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    // start() 的正常耗时就是这条断言：超时会多出 300 ms。
+    const auto startBegan = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto startCost = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startBegan);
+    EXPECT_LT(startCost.count(), 250)
+        << "混音模式的 start() 等满了预热超时，说明首块喂进混音器之后没人放预热信号";
+
+    // 再确认流程还能继续正常走：emit 一帧视频后产物里应当有包。
+    // 第一包是哪一路不重要——混音器可能已经先混出了音频（预热信号置位后两路到齐）。
+    ASSERT_TRUE(harness.emit(0).ok());
+    const auto& packets = harness.muxers.lastMuxer()->packets();
+    EXPECT_FALSE(packets.empty()) << "start() 之后没有任何包写进封装器";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, MixWithOneSilentSourceReportsFailureInsteadOfSilentVideo)
+{
+    // P1「只有一路持续交付时，混音器既不输出也不报错」的回归。
+    //
+    // 场景：两路音频设备都 start() 成功，但第二路一个帧都不交（驱动给了设备却不出数据，
+    // 或回环端点静默到连空包都不给）。混音器要求两路都定位才输出，于是整条音轨 0 个样本；
+    // 旧行为是 start()/stop() 都返回成功，用户只看到"视频没声音"，毫无线索。
+    //
+    // 现在 stop() 必须报出来。这是**用户可见的行为契约**，不能只靠内部计数。
+    //
+    // 注意判据是"**某一路整场一帧都没交**"，不是"混音输出为零"。后者会把短录制误伤——
+    // 配对用例 MixShortRecordingWithBothInputsDeliveringIsNotAnError 守的就是那条边界：
+    // 两路都健康、只录很短一段，同样 0 个混音样本，但必须**成功**。两条用例合起来才说明
+    // 判据选对了，单独一条只断言"stop 失败"证明不了异常来自第二路静默。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    // 第一路（索引 0）正常交帧，只有第二路被掐掉。
+    harness.sources.setAudioSilentIndex(1);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok()) << "start 本身应当成功：设备起来了";
+
+    const auto stopped = harness.session->stop();
+    // **必须**是 ASSERT_FALSE：下一条要读 status()，而 `WpsRecResult::status()` 的
+    // 前置条件是 `Ok() == false`（它直接 `std::get<1>(m_storage)`）。
+    // 用 EXPECT_FALSE 的话，一旦"本该失败却成功了"，下一条会抛 bad_variant_access，
+    // 把真正的原因（"第二路零帧检查没生效"）整条盖掉——反向验证时踩过。
+    ASSERT_FALSE(stopped.ok())
+        << "第二路整场一帧没交，音轨会是空的，stop() 必须报错而不是返回成功";
+    // 错误信息必须点名**是第几路**没交帧。只说"混音没出样本"的话，读日志的人分不清
+    // 是设备问题还是录制太短——这正是上一版判据的毛病。
+    EXPECT_NE(std::string(stopped.status().message()).find("audio input 1"),
+              std::string::npos)
+        << "错误信息要点名是哪一路没交帧，实际是：" << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, MixShortRecordingWithBothInputsDeliveringIsNotAnError)
+{
+    // 与上一条配对：这条守"不许误伤短录制"。
+    //
+    // 判据是会话自己的**跨段累计标记** `m_audioEverDelivered`（这一路在任何一段里
+    // 交过帧就算供过数），不看"混音输出为零"，也不靠墙钟时长。
+    // 原因见 stopSources 里的注释：
+    //   * 混音输出为零在短录制里是正常的（凑不齐一块）；
+    //   * 墙钟时长会被 start() 自身耗时污染（真源在打开设备后就返回、首包要等一个
+    //     缓冲周期），所以"刚起就停"永远落在任何门槛内，那样写测不出什么。
+    //   * 采集源自己的 `emittedFrames()` 也不行：它每次 start() 归零，
+    //     暂停恢复之后就只剩"这一段"的量。
+    //
+    // 这里造"很短的一段时间"就停：两路都正常交过帧，要求 stop() 成功。
+    // 注意替身在 start() 里同步交块，所以这条在替身上**必然**也会出混音块——
+    // "凑不齐一块"这个精确场景在替身上造不出来（那是真源才有的时序）。
+    // 因此这里守的是判据本身：只要两路都（跨段）交过帧，就不许报错。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+
+    // 判据的依据：两路都交过帧。
+    ASSERT_GT(harness.sources.audioSourceAt(0)->emittedFrames(), 0)
+        << "用例前提不成立：第一路没交帧";
+    ASSERT_GT(harness.sources.audioSourceAt(1)->emittedFrames(), 0)
+        << "用例前提不成立：第二路没交帧";
+
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok())
+        << "两路都交过帧，不该判成设备不供数。实际错误："
+        << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, PausingRightAfterStartIsNotTreatedAsASilentSource)
+{
+    // stopSources() 是 stop() 与 pause() 共用的。零帧检查若不分场合地跑，
+    // "开始后立刻暂停、那一瞬间第二路还没来得及交帧"就会被判成"设备不供数"，
+    // 而那次暂停本身完全正常——resume 之后两路会继续交。
+    //
+    // 所以检查只在真正收尾（stop / teardown）时做，pause 时跳过。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    // 第二路真的一个帧都不交 —— 只有在"一路零帧"这个前提下，pause 不检查才有意义。
+    // 否则两路都交过预热块，无论 finalizing 传什么都通过，这条用例就是个空断言
+    //（踩过：第一版就是这么写的，把 finalizing 改回 true 照样绿）。
+    harness.sources.setAudioSilentIndex(1);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+
+    const WpsRecStatus paused = harness.session->pause();
+    // 这一条就是 finalizing 参数存在的全部理由：第二路此刻一帧没交，
+    // 但 pause 只是暂停（之后 resume 会重新启动采集、继续交帧），
+    // 不是"设备不供数"的结论。若 pause 也跑零帧检查，这里会误报
+    // "audio input 1 delivered no frames during the whole recording"。
+    EXPECT_TRUE(paused.ok())
+        << "暂停不该跑零帧检查。实际错误：" << std::string(paused.message());
+}
+
+TEST(RecordingSessionTest, ResumeRestartsBothAudioSourcesAndResetsTheMixer)
+{
+    // P0「暂停恢复后第二路音频源不再启动」的回归。
+    //
+    // pause() 走 stopSources(false)，三路全停（含第二路）。resume() 早先只重启了
+    // 主音频和视频——第二路再也没被 start() 过，于是：
+    //   * 混音器 ready = min(两路 available) 里那一路冻在暂停点，ready <= emitted
+    //     恒成立 → 恢复之后一个样本都不再输出；
+    //   * 表现是"声音在暂停点结束、视频继续往下录"，且不报任何错。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr);
+    EXPECT_EQ(mixer->resetCount(), 0) << "start() 不该调 resetForResume";
+
+    ASSERT_TRUE(harness.session->pause().ok());
+
+    const auto resumed = harness.session->resume();
+    ASSERT_TRUE(resumed.ok()) << std::string(resumed.message());
+
+    // 混音器必须被重置：采集源重新 start() 后 pts 从 0 重来，
+    // 而混音器游标停在暂停点，不重置就对不上、再也不输出。
+    EXPECT_EQ(mixer->resetCount(), 1) << "resume() 没有重置混音器的时间轴状态";
+
+    // 两路都要重新报启动时刻：resetForResume 已把"已声明"置回未声明，
+    // 不补的话混音器一直攒数据、不定位、不输出。
+    EXPECT_EQ(mixer->startTimes().size(), 2U)
+        << "resume() 之后混音器没收到新的两路启动时刻";
+
+    // 第二路必须真的被重启过。靠帧计数间接验：resume 之后两路都继续交帧，
+    // 收尾时的零帧检查才能通过（早期版本这里会因为第二路没起而报错）。
+    ASSERT_TRUE(harness.emit(0).ok());
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok())
+        << "resume() 之后第二路没重启，收尾的零帧检查会失败。实际错误："
+        << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, StopFlushesTheMixerTailBeforeClosingTheEncoder)
+{
+    // 收尾时混音器的尾巴必须交出去，而且要在编码器 flush 之前。
+    //
+    // 混音器要两路到齐才拼一块，pending 里总会剩不足一块的数据。不交就是丢掉——
+    // 混音模式下音频比视频短最多一个块周期（约 10 ms），重采样时还要多一点 swr 延迟。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr);
+    EXPECT_EQ(mixer->flushCount(), 0) << "start() 阶段不该 flush";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+    EXPECT_EQ(mixer->flushCount(), 1)
+        << "stop() 没有让混音器交尾巴，音频会比视频短一块";
+}
+
+TEST(RecordingSessionTest, MixerTailFromAnOddBlockActuallyReachesTheEncoder)
+{
+    // 收尾时混音器交出的尾巴必须是一帧**合法**音频，能过编码器的第一道校验。
+    //
+    // 背景：替身混音器的 flush 早先把声道数写死成 1（`m_inputs.empty() ? 1U : 1U`，
+    // 两个分支一样），缓冲按单声道分配，而帧声明成 m_lastFormat（立体声）→ 尺寸不够、
+    // frame.valid() 为假 → 编码器回 InvalidArgument → recordError → **整段录制判失败、
+    // 产物只剩 .part**。真机上两路交块数几乎总是奇数，所以这是常态路径。
+    //
+    // 旧用例没抓到，是因为会话测试里两路成对交块：混音器凑齐一次就把 m_seen 清零，
+    // 收尾时 anySeen 恰好为 false、flush 直接早退——尾巴根本没走到编码器。
+    // 这里特意造出"凑齐过一次 + 之后只有一路再来一块"，让 flush 必须真的输出。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    test::WpsRecFakeAudioSource* first = harness.sources.audioSourceAt(0);
+    test::WpsRecFakeAudioSource* second = harness.sources.audioSourceAt(1);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    // 两路各来一块 → 混音器凑齐、输出一次、清标记。
+    ASSERT_TRUE(first->emitFrames(480, media::WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(second->emitFrames(480, media::WpsRecMediaTime{0}).ok());
+    ASSERT_GE(harness.encoders.lastMixer()->mixedBlocks(), 1) << "用例前提不成立：第一段没凑齐";
+
+    // 之后**只有第一路**再来一块 → 收尾时 m_seen 不为空，flush 会真的输出尾巴。
+    ASSERT_TRUE(first->emitFrames(480, media::WpsRecMediaTime{10000000}).ok());
+
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok())
+        << "混音尾巴是奇数块，flush 交出的帧必须合法。实际错误："
+        << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, PauseAlsoFlushesTheMixerTail)
+{
+    // 暂停时混音器里不足一块的尾巴也要交出去。
+    //
+    // resume() 会调 resetForResume()，那里 pending.clear()。暂停时若不像 stop() 那样
+    // flush 一次，那约 10 ms 的音频就被直接丢掉、不在产物里——每次暂停都少一段。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr);
+    EXPECT_EQ(mixer->flushCount(), 0) << "start() 阶段不该 flush";
+
+    ASSERT_TRUE(harness.session->pause().ok());
+    EXPECT_EQ(mixer->flushCount(), 1) << "pause() 没让混音器交尾巴，暂停点会丢一块音频";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+    EXPECT_EQ(mixer->flushCount(), 2) << "stop() 也要交一次";
+}
+
+TEST(RecordingSessionTest, StoppingRightAfterResumeIsNotTreatedAsASilentDevice)
+{
+    // 零帧判据必须按**跨段累计**算，不能按"本轮 start"算。
+    //
+    // 场景：录一段有声的 → 暂停 → 恢复 → 在设备出首包之前就停止。
+    // 真实 WASAPI 的 `start()` 只打开设备就返回、首包要等一个缓冲周期，
+    // 所以恢复这一段的计数必然是 0。若拿"这一段 == 0"当判据，一份明明有声音的
+    // 录像会被判失败。会话层为此保留了一份**跨段累计**标记 `m_audioEverDelivered`：
+    // 只要这一路在任何一段里交过帧，就说明设备是好的，不该在这里判死。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+
+    // 第一段：两路都交过帧（start 的预热块）。
+    ASSERT_GT(harness.sources.audioSourceAt(0)->emittedFrames(), 0);
+    ASSERT_GT(harness.sources.audioSourceAt(1)->emittedFrames(), 0);
+
+    ASSERT_TRUE(harness.session->pause().ok());
+
+    // 恢复后两路都不再自动交帧 —— 模拟"首包还没到"。
+    // 必须设在**源**上而不是工厂上：工厂的 setAudioEmitOnStart 只在建源时生效，
+    // 源早就建好了，改用它等于什么都没做（踩过：第一版就是这么写的，
+    // 反向验证把判据改回"本轮 == 0"照样绿）。
+    harness.sources.audioSourceAt(0)->setEmitOnStart(false);
+    harness.sources.audioSourceAt(1)->setEmitOnStart(false);
+    ASSERT_TRUE(harness.session->resume().ok());
+
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok())
+        << "第一段两路都供过数，只是恢复后这一段还没轮到，不该判成设备不供数。实际错误："
+        << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, SingleAudioSourceMeansNoMixer)
+{
+    // 没配混音就不该造混音器：多造一个会白白多一次重采样与一次内存往返。
+    Harness harness;
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    EXPECT_EQ(harness.sources.audioSourceCount(), 1U);
+    EXPECT_EQ(harness.encoders.mixerCreated(), 0);
 }
 
 TEST(RecordingSessionTest, OutputPathIsStableFromStartToStop)
@@ -1314,7 +1702,7 @@ TEST(RecordingSessionTest, MuxFailureFailsTheSessionAndDropsThePartialFile)
 
     // 失败后 stop 只清理并交回首个错误，不"复活"会话。
     const auto stopped = harness.session->stop();
-    EXPECT_FALSE(stopped.ok());
+    ASSERT_FALSE(stopped.ok());
     EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted());
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized());
@@ -1332,7 +1720,7 @@ TEST(RecordingSessionTest, FinalizeFailureFailsTheSessionAndDiscardsTheFile)
     harness.muxers.lastMuxer()->failOnFinalize(true);
 
     const auto stopped = harness.session->stop();
-    EXPECT_FALSE(stopped.ok());
+    ASSERT_FALSE(stopped.ok());
     EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
     EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
     EXPECT_EQ(harness.countOf("mux:finalize"), 0U) << "失败的 finalize 不该记成收尾成功";

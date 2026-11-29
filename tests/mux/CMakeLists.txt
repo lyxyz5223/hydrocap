@@ -8,10 +8,13 @@ endif()
 add_executable(wpsrec_mux_tests
     testlibavmuxer.cpp
     testlibavremuxer.cpp
+    testlibavtranscoder.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/muxercontract.cpp)
 
+# 剪辑用例要用真编码器造素材，所以还要链 codec。
 target_link_libraries(wpsrec_mux_tests PRIVATE
     wpsrec::mux
+    wpsrec::codec
     wpsrec::ffmpeg
     GTest::gtest_main)
 

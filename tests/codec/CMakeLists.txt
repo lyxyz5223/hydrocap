@@ -7,6 +7,8 @@ endif()
 add_executable(wpsrec_codec_tests
     testlibavvideoencoder.cpp
     testlibavaudioencoder.cpp
+    testlibavscaler.cpp
+    testlibavaudiomixer.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/videoencodercontract.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/audioencodercontract.cpp)
 
