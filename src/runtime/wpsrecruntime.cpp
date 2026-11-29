@@ -37,6 +37,9 @@ WpsRecResult<std::unique_ptr<WpsRecRuntime>> createRuntime(
 
     runtime->sessions = std::make_unique<session::WpsRecDefaultSessionFactory>(
         *runtime->sources, *runtime->encoders, *runtime->muxers);
+
+    // 后期处理与录制互不依赖：它只读已有文件、写新文件，不占任何录制锁。
+    runtime->postProcess = std::make_unique<mux::WpsRecLibavPostProcessFactory>();
     return runtime;
 }
 

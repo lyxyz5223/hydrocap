@@ -10,6 +10,8 @@
 
 #include "wpsrec/port/iwpsrecfactories.h"
 
+#include <memory>
+
 namespace wpsrec::mux {
 
 /**
@@ -32,6 +34,26 @@ public:
      * @note 与 createMuxer 不同，这里没有可校验的参数——源、目标与容器都在 remux() 时给出。
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> createRemuxer() override;
+};
+
+/**
+ * @brief libav 后期处理工厂：造转码器与分段拼接器。
+ * @note 单独一个工厂而不是挂在封装器工厂上：剪辑与"换容器"是两类能力，
+ *       接口里本来就是两个工厂（见 IWpsRecPostProcessFactory 的注释）。
+ */
+class WpsRecLibavPostProcessFactory final : public port::IWpsRecPostProcessFactory {
+public:
+    /**
+     * @brief 造一个转码器。
+     * @return 成功时携带转码器；本实现恒成功。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecTranscoder>> createTranscoder() override;
+
+    /**
+     * @brief 造一个分段拼接器。
+     * @return 成功时携带拼接器；本实现恒成功。
+     */
+    WpsRecResult<std::unique_ptr<port::IWpsRecSegmentJoiner>> createJoiner() override;
 };
 
 } // namespace wpsrec::mux

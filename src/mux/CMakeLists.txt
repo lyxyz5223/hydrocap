@@ -7,6 +7,7 @@ add_library(wpsrec_mux STATIC
     wpsreclibavmuxer.cpp
     wpsreclibavmuxerfactory.cpp
     wpsreclibavremuxer.cpp
+    wpsreclibavtranscoder.cpp
 )
 add_library(wpsrec::mux ALIAS wpsrec_mux)
 

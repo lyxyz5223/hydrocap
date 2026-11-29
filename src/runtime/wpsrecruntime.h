@@ -39,6 +39,12 @@ struct WpsRecRuntime {
      */
     std::unique_ptr<port::IWpsRecDeviceEnumerator> devices;
     std::unique_ptr<port::IWpsRecSessionFactory> sessions; /**< 会话工厂（组合前三个）。 */
+
+    /**
+     * @brief 后期处理工厂（剪辑：裁剪 / 拆分 / 合并）。
+     * @note 与录制链路完全独立：录制不进它，它也不碰录制锁——录制中也能剪已有文件。
+     */
+    std::unique_ptr<port::IWpsRecPostProcessFactory> postProcess;
 };
 
 /**
