@@ -27,6 +27,7 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -44,6 +45,12 @@ using detail::makeError;
 using detail::openErrorCode;
 using detail::toUtf8Path;
 using detail::writeErrorCode;
+
+// 每 500 ms 把 AVIO 缓冲落盘一次。不是每包 flush：磁盘满不是硬实时，用户只需要
+// "录制过程中就知道"，而不是拖到 av_write_trailer；500 ms 的代价是每秒两次 flush，
+// 60 fps 下也不会成为热点。AVIO 默认缓冲 32 KiB，短录制可能整段都填不满，
+// 那才是之前"点停止才报空间不足"的来源。
+constexpr std::chrono::milliseconds kAvioFlushInterval{500};
 
 /**
  * @brief 像素格式映射。
@@ -137,6 +144,12 @@ WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
     // 100 ms 足够把交错的先后关系排对，同时让"强杀最多丢 100 ms"成为可承诺的数字。
     context->max_interleave_delta = 100'000;
 
+    // 默认写盘失败的报错可能被 AVIO 的 32 KiB 缓冲推迟：录制时长不够填满缓冲时，
+    // av_interleaved_write_frame 一直返回成功，直到 finalize() 的 av_write_trailer
+    // 才把 ENOSPC 吐出来——用户看到的是"停止时才报空间不足"，其实录制早就写不进去了。
+    // 不用 AVFMT_FLAG_FLUSH_PACKETS（那会每包都 flush），改为 writePacket() 里每
+    // kAvioFlushInterval 主动 avio_flush 一次：500 ms 内一定把错误暴露给会话层。
+
     // matroska 默认把包攒到一个簇（约 5 秒）才写出。进程在攒的过程中被杀，那几秒的数据
     // 全部留在用户态内存里——"MKV 任意时刻可播"只对**已经写出的簇**成立，这件事
     // 决定 D2 的"永不报废"到底覆盖到哪一秒。压到 1 秒：最坏丢 1 秒，代价是每秒多一个
@@ -176,6 +189,7 @@ WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
     }
 
     m_context = context;
+    m_lastAvioFlush = std::chrono::steady_clock::now();
     m_path = config.path;
     m_trailerWritten = false; // 复用同一个对象开新文件时，上一次的收尾结论必须清掉
     m_keepOnAbort = config.keepOnAbort;
@@ -341,6 +355,20 @@ WpsRecStatus WpsRecLibavMuxer::writePacket(const media::WpsRecEncodedPacket& pac
     if (ret < 0) {
         return makeError(writeErrorCode(ret), "av_interleaved_write_frame failed", ret);
     }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_lastAvioFlush >= kAvioFlushInterval) {
+        m_lastAvioFlush = now;
+        if (m_context->pb != nullptr) {
+            avio_flush(m_context->pb);
+            // avio_flush 没有返回值，错误落在 AVIOContext::error 上。这一步是
+            // "录制过程中报磁盘满"的关键：没有它，错误会留到 av_write_trailer。
+            if (m_context->pb->error < 0) {
+                const int flushError = m_context->pb->error;
+                return makeError(writeErrorCode(flushError), "avio_flush failed", flushError);
+            }
+        }
+    }
     return WpsRecStatus{};
 }
 
@@ -406,6 +434,13 @@ void WpsRecLibavMuxer::abort() noexcept
     // 保留文件的那条路也要清，否则第二次调用会再次去查一个已经不该管的文件。
     m_path.clear();
 }
+
+#ifdef WPSREC_TEST_HOOKS
+std::chrono::milliseconds WpsRecLibavMuxer::periodicFlushIntervalForTest() const noexcept
+{
+    return kAvioFlushInterval;
+}
+#endif
 
 void WpsRecLibavMuxer::closeNative() noexcept
 {

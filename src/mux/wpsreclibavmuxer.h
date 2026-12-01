@@ -23,6 +23,7 @@
 
 #include "wpsrec/port/iwpsrecmuxer.h"
 
+#include <chrono>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -129,6 +130,14 @@ public:
      *       见 docs/05 §2。
      */
     void failTrailerForTest() noexcept { m_failTrailerForTest = true; }
+
+    /**
+     * @brief 查询周期落盘间隔。
+     * @return 录制期间两次 AVIO flush 的最大间隔。
+     * @note 不是每包 flush：磁盘满只要在 500 ms 内报出来就够，用户不需要硬实时。
+     *       默认 AVIO 缓冲会把 ENOSPC 拖到 finalize，这才是要避免的。
+     */
+    [[nodiscard]] std::chrono::milliseconds periodicFlushIntervalForTest() const noexcept;
 #endif
 
 private:
@@ -159,6 +168,7 @@ private:
     // 类布局就会不一致——而这个类正持着 AVFormatContext，布局错位是静默的内存踩踏，
     // 不是链接错误。一个 bool 本来就在 padding 里，代价为零。
     bool m_failTrailerForTest{false};     /**< 测试注入：下一次 finalize 直接失败。 */
+    std::chrono::steady_clock::time_point m_lastAvioFlush{}; /**< 上次主动 flush 的时刻。 */
 };
 
 } // namespace wpsrec::mux

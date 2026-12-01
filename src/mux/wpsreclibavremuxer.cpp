@@ -9,6 +9,7 @@
 #endif
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -18,6 +19,7 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
+#include <cstring>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -53,6 +55,91 @@ void closeInput(AVFormatContext*& context) noexcept
     if (context != nullptr) {
         avformat_close_input(&context);
     }
+}
+
+/**
+ * @brief 把 AVCC 形态的 H.264 extradata 改写成 annexb。
+ * @param[in,out] parameters 目标流的编码参数，成功后 extradata 被替换。
+ * @return 成功返回空状态。
+ *
+ * @note 为什么必须单独做：`h264_mp4toannexb` 只处理**包负载**，不动 extradata。
+ *       而 AVI 的解码端要靠 extradata 拿 SPS/PPS，它若还是 AVCC 结构
+ *       （`[1][profile][compat][level][0xFF][0xE1][len][SPS]...[1][len][PPS]`），
+ *       解码器会把它当 annexb 起始码解析，于是报 `Invalid NAL unit size` /
+ *       `missing picture`。实测：只加 filter 不转 extradata，文件写得出来、
+ *       ffprobe 也能读，但解不出画面。
+ *
+ * @note 必须在 `avformat_write_header` **之前**做：头部写的就是这一份。
+ * @note 转成 annexb 就是给每个 NAL 前面加 `00 00 00 01`，AVCC 的长度前缀丢掉。
+ */
+WpsRecStatus convertAvccExtradataToAnnexb(AVCodecParameters& parameters)
+{
+    const std::uint8_t* data = parameters.extradata;
+    const int size = parameters.extradata_size;
+    // 不是 AVCC 形态（空、或本就是起始码开头）就不用动。
+    if (data == nullptr || size < 7 || data[0] != 1) {
+        return {};
+    }
+
+    std::vector<std::uint8_t> out;
+    out.reserve(static_cast<std::size_t>(size) + 32);
+
+    const auto appendStartCode = [&out]() {
+        out.push_back(0);
+        out.push_back(0);
+        out.push_back(0);
+        out.push_back(1);
+    };
+
+    // SPS 个数在 data[5] 的低 5 位。
+    const int spsCount = data[5] & 0x1F;
+    std::size_t offset = 6;
+    const auto appendNal = [&](std::size_t& cursor) -> bool {
+        if (cursor + 2 > static_cast<std::size_t>(size)) {
+            return false;
+        }
+        const int nalSize = (data[cursor] << 8) | data[cursor + 1];
+        cursor += 2;
+        if (nalSize <= 0
+            || cursor + static_cast<std::size_t>(nalSize) > static_cast<std::size_t>(size)) {
+            return false;
+        }
+        appendStartCode();
+        out.insert(out.end(), data + cursor, data + cursor + nalSize);
+        cursor += static_cast<std::size_t>(nalSize);
+        return true;
+    };
+    for (int i = 0; i < spsCount; ++i) {
+        if (!appendNal(offset)) {
+            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "truncated AVCC extradata (SPS)"};
+        }
+    }
+    if (offset >= static_cast<std::size_t>(size)) {
+        return WpsRecStatus{WpsRecErrorCode::MuxFailed, "truncated AVCC extradata (PPS count)"};
+    }
+    const int ppsCount = data[offset++];
+    for (int i = 0; i < ppsCount; ++i) {
+        if (!appendNal(offset)) {
+            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "truncated AVCC extradata (PPS)"};
+        }
+    }
+    if (out.empty()) {
+        return WpsRecStatus{WpsRecErrorCode::MuxFailed, "AVCC extradata contained no SPS/PPS"};
+    }
+
+    // avcodec_parameters_copy 给的 extradata 是 av_malloc 出来的，替换时也要用 av_malloc。
+    auto* replacement =
+        static_cast<std::uint8_t*>(av_malloc(out.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (replacement == nullptr) {
+        return WpsRecStatus{WpsRecErrorCode::Internal, "cannot allocate annexb extradata"};
+    }
+    std::memcpy(replacement, out.data(), out.size());
+    std::memset(replacement + out.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+    av_freep(&parameters.extradata);
+    parameters.extradata = replacement;
+    parameters.extradata_size = static_cast<int>(out.size());
+    return {};
 }
 
 /**
@@ -115,9 +202,14 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
     AVFormatContext* input = nullptr;
     AVFormatContext* output = nullptr;
     AVPacket* packet = nullptr;
+    /** @brief bsf 输出的包，全流程复用一个对象（见写包循环里的说明）。 */
+    AVPacket* filtered = nullptr;
     // 只删"我们自己创建过的"目标文件：万一 exists 检查之后有别人抢先建了一个同名文件，
     // 无差别 remove 会把它删掉。
     bool targetCreated = false;
+    // AVI 的 annexb 转换器：每路相关视频流各一个（bsf 有状态，不能跨流共用）。
+    // 声明放在 fail 之前：中途失败时也要逐个释放，否则 bsf 内部缓冲随异常路径泄漏。
+    std::vector<AVBSFContext*> annexbFilters;
 
     // 所有失败走同一条出口：释放上下文、删掉自己创建的目标、源一律不动。
     // 源是崩溃恢复的唯一依据，任何情况下都不许在这里动它。
@@ -125,6 +217,15 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
         if (packet != nullptr) {
             av_packet_free(&packet);
         }
+        if (filtered != nullptr) {
+            av_packet_free(&filtered);
+        }
+        for (AVBSFContext*& filter : annexbFilters) {
+            if (filter != nullptr) {
+                av_bsf_free(&filter);
+            }
+        }
+        annexbFilters.clear();
         closeOutput(output);
         closeInput(input);
         if (targetCreated) {
@@ -202,6 +303,47 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
         }
     }
 
+    // ── AVI 里的 H.264 必须转成 annexb ───────────────────────────────────────
+    //
+    // **只有 AVI 需要，FLV 不需要**，这是实测出来的（FFmpeg 8.0）：
+    //   * mp4 → avi 纯流拷贝：不加 bsf 也成功，包是 4 字节长度前缀、能正常解码。
+    //     因为 mp4 的流里带着 `codec_tag = 'avc1'`，avi muxer 认得 AVCC。
+    //   * mkv → avi 纯流拷贝：**必须**加 bsf，否则 avi muxer 报
+    //     `h264 bitstream malformed, no startcode found` 并拒绝写包（产物只有 5KB）。
+    //     mkv 里没有那个 codec_tag，avi muxer 就按 annexb 去解析长度前缀的包。
+    //   本工程的产物路径正是"录制期写 mkv 分段 → 收尾 remux 成目标容器"，
+    //   所以 avi 这一路真的会硬失败，bsf 是必需的，不是可选的兼容措施。
+    //
+    // FLV 不需要：libavformat/flvenc.c 以 `extradata[0] != 1` 为条件，会把 annexb 包
+    // 逐帧转回 AVCC。我们先转成 annexb、它再转回去，等于每帧白付两次解析。
+    // 实测 mp4→flv 与 mkv→flv 不加 bsf 都成功且能解码。
+    //
+    // extradata 也要一起转，且必须在 write_header 之前——见下面 convertAvccExtradataToAnnexb。
+    // 但 bsf 的 par_in 要用**转换前**的 AVCC：filter 在 init 时看 extradata 判断要不要
+    // 转包负载，看到已是 annexb 就透传，包里的长度前缀永远转不掉。所以先存一份原始值。
+    std::vector<std::vector<std::uint8_t>> avccExtradata(output->nb_streams);
+    {
+        const std::string_view targetFormat{formatName};
+        if (targetFormat == "avi") {
+            annexbFilters.assign(output->nb_streams, nullptr);
+            for (unsigned i = 0; i < output->nb_streams; ++i) {
+                AVCodecParameters* parameters = output->streams[i]->codecpar;
+                if (parameters->codec_type != AVMEDIA_TYPE_VIDEO
+                    || parameters->codec_id != AV_CODEC_ID_H264) {
+                    continue;
+                }
+                if (parameters->extradata != nullptr && parameters->extradata_size > 0) {
+                    avccExtradata[i].assign(parameters->extradata,
+                                            parameters->extradata + parameters->extradata_size);
+                }
+                const WpsRecStatus converted = convertAvccExtradataToAnnexb(*parameters);
+                if (!converted.ok()) {
+                    return fail(converted.code(), std::string{converted.message()});
+                }
+            }
+        }
+    }
+
     ret = avio_open(&output->pb, targetPath.c_str(), AVIO_FLAG_WRITE);
     if (ret < 0) {
         return fail(openErrorCode(ret), "cannot open the remux target " + config.target.string()
@@ -217,6 +359,48 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
     packet = av_packet_alloc();
     if (packet == nullptr) {
         return fail(WpsRecErrorCode::Internal, "cannot allocate a packet for remuxing");
+    }
+
+    // AVI 的 annexb 转换器：每路相关视频流各一个（bsf 有状态，不能跨流共用）。
+    for (unsigned i = 0; i < annexbFilters.size(); ++i) {
+        if (output->streams[i]->codecpar->codec_id != AV_CODEC_ID_H264) {
+            continue;
+        }
+        const AVBitStreamFilter* bitstreamFilter = av_bsf_get_by_name("h264_mp4toannexb");
+        if (bitstreamFilter == nullptr) {
+            return fail(WpsRecErrorCode::NotSupported,
+                        "this FFmpeg build lacks the h264_mp4toannexb filter, "
+                        "which is required to write H.264 into avi");
+        }
+        AVBSFContext* context = nullptr;
+        if (av_bsf_alloc(bitstreamFilter, &context) < 0) {
+            return fail(WpsRecErrorCode::Internal, "cannot allocate the h264_mp4toannexb filter");
+        }
+        if (avcodec_parameters_copy(context->par_in, output->streams[i]->codecpar) < 0) {
+            av_bsf_free(&context);
+            return fail(WpsRecErrorCode::Internal, "cannot copy codec parameters for the filter");
+        }
+        // par_in 换回转换前的 AVCC extradata，让 filter 明白要转包负载。
+        if (!avccExtradata[i].empty()) {
+            const std::vector<std::uint8_t>& original = avccExtradata[i];
+            auto* restored = static_cast<std::uint8_t*>(
+                av_malloc(original.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (restored == nullptr) {
+                av_bsf_free(&context);
+                return fail(WpsRecErrorCode::Internal, "cannot allocate the original extradata");
+            }
+            std::memcpy(restored, original.data(), original.size());
+            std::memset(restored + original.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+            av_freep(&context->par_in->extradata);
+            context->par_in->extradata = restored;
+            context->par_in->extradata_size = static_cast<int>(original.size());
+        }
+        if (av_bsf_init(context) < 0) {
+            av_bsf_free(&context);
+            return fail(WpsRecErrorCode::Internal,
+                        "cannot initialise the h264_mp4toannexb filter");
+        }
+        annexbFilters[i] = context;
     }
 
     while (true) {
@@ -247,10 +431,80 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
         // 源文件里的字节偏移对目标容器没有意义；留着会让某些封装器写出错误的索引。
         packet->pos = -1;
 
+        // AVI 的 H.264 要先过 annexb 转换。放在 rescale 之后：filter 不改时间戳与
+        // 时间基，先后顺序不影响时间轴；放在前面的话，输出的包带着源流时间基，
+        // 上一行的换算就成了错的。
+        AVBSFContext* bsf = static_cast<std::size_t>(outputIndex) < annexbFilters.size()
+            ? annexbFilters[static_cast<std::size_t>(outputIndex)]
+            : nullptr;
+        if (bsf != nullptr) {
+            if (filtered == nullptr) {
+                filtered = av_packet_alloc();
+                if (filtered == nullptr) {
+                    return fail(WpsRecErrorCode::Internal, "cannot allocate a filtered packet");
+                }
+            }
+            if (av_bsf_send_packet(bsf, packet) < 0) {
+                return fail(WpsRecErrorCode::MuxFailed,
+                            "cannot feed a packet into the h264_mp4toannexb filter");
+            }
+            // 一个输入包通常产出一个输出包；用循环是为了兼容会缓冲的 filter。
+            // filtered 复用同一个对象（unref 后接着用），不每帧 alloc/free。
+            for (;;) {
+                const int receive = av_bsf_receive_packet(bsf, filtered);
+                if (receive == AVERROR(EAGAIN) || receive == AVERROR_EOF) {
+                    break;
+                }
+                if (receive < 0) {
+                    return fail(WpsRecErrorCode::MuxFailed,
+                                "cannot read a packet from the h264_mp4toannexb filter");
+                }
+                filtered->stream_index = outputIndex;
+                const int written = av_interleaved_write_frame(output, filtered);
+                av_packet_unref(filtered);
+                if (written < 0) {
+                    return fail(writeErrorCode(written),
+                                "cannot write a remuxed packet: " + avErrorText(written));
+                }
+            }
+            continue;
+        }
+
         // 成功时它会接管并清空 packet，所以下一轮继续用同一个对象即可。
         ret = av_interleaved_write_frame(output, packet);
         if (ret < 0) {
             return fail(writeErrorCode(ret), "cannot write a remuxed packet: " + avErrorText(ret));
+        }
+    }
+
+    // bsf 收尾：送空包（EOF）把 filter 内部可能压着的包取出来写完。
+    // h264_mp4toannexb 是一进一出、不缓冲的，实测不 flush 也不丢包；但上面的循环
+    // 声称兼容缓冲型 filter，那就必须真的走到 EOF，否则换 filter 会静默丢尾包。
+    for (AVBSFContext*& filter : annexbFilters) {
+        if (filter == nullptr) {
+            continue;
+        }
+        if (filtered == nullptr) {
+            filtered = av_packet_alloc();
+        }
+        if (filtered == nullptr) {
+            return fail(WpsRecErrorCode::Internal, "cannot allocate a filtered packet");
+        }
+        (void)av_bsf_send_packet(filter, nullptr);
+        for (;;) {
+            const int receive = av_bsf_receive_packet(filter, filtered);
+            if (receive == AVERROR(EAGAIN) || receive == AVERROR_EOF) {
+                break;
+            }
+            if (receive < 0) {
+                return fail(WpsRecErrorCode::MuxFailed, "cannot drain the annexb filter");
+            }
+            const int written = av_interleaved_write_frame(output, filtered);
+            av_packet_unref(filtered);
+            if (written < 0) {
+                return fail(writeErrorCode(written),
+                            "cannot write a flushed packet: " + avErrorText(written));
+            }
         }
     }
 
@@ -261,6 +515,14 @@ WpsRecStatus WpsRecLibavRemuxer::remux(const port::WpsRecRemuxConfig& config)
     }
 
     av_packet_free(&packet);
+    if (filtered != nullptr) {
+        av_packet_free(&filtered);
+    }
+    for (AVBSFContext*& filter : annexbFilters) {
+        if (filter != nullptr) {
+            av_bsf_free(&filter);
+        }
+    }
     closeOutput(output);
     closeInput(input);
     return WpsRecStatus{};

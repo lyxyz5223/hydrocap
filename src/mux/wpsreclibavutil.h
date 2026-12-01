@@ -114,10 +114,21 @@ inline WpsRecErrorCode writeErrorCode(int avCode) noexcept
 inline const char* containerFormatName(std::string_view container) noexcept
 {
     if (container.empty() || container == "mp4" || container == "mov") {
+        // .mov 用 mp4 复用器：两者同属 ISO BMFF，这里统一走 "mp4" 让 faststart
+        // 这类选项行为一致。
         return "mp4";
     }
     if (container == "mkv" || container == "matroska") {
         return "matroska";
+    }
+    if (container == "avi") {
+        return "avi";
+    }
+    if (container == "flv") {
+        return "flv";
+    }
+    if (container == "wav") {
+        return "wav";
     }
     return nullptr;
 }
