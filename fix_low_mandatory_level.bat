@@ -1,0 +1,1 @@
+icacls . /setintegritylevel "(OI)(CI)M" /T /C

@@ -1,6 +1,80 @@
 cmake_minimum_required(VERSION 3.20)
 project(wpsrec VERSION 0.1.0 LANGUAGES CXX)
 
+# Ninja + MSVC 的头文件依赖靠 cl.exe 的 /showIncludes 输出，CMake 需要知道
+# 该输出的本地化前缀。这里不写死任何语言：配置时用当前编译器编译一个只包含
+# <stdio.h> 的小文件，从真实输出里取前缀。否则中文版 MSVC 的前缀对不上，
+# 改了头文件、.obj 却因为“没变化”不重编，最后链接出布局不一致的可执行文件
+# （典型症状是 Run-Time Check Failure #2 - Stack around the variable ... corrupted）。
+# 探测失败时用 VSLANG=1033 再试一次（强制英文），并把实际编译也切到英文，
+# 否则英文前缀和本地化输出仍然对不上；只有确认得到英文前缀才算兜底成功，
+# 两次都失败才警告。
+if(MSVC AND NOT CMAKE_CL_SHOWINCLUDES_PREFIX)
+    set(_wpsrec_showincludes_probe "${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.cpp")
+    file(WRITE "${_wpsrec_showincludes_probe}" "#include <stdio.h>\nint main() { return 0; }\n")
+
+    # 返回前缀到指定变量；空字符串表示这次没有识别出来。
+    function(_wpsrec_try_showincludes_prefix out_var)
+        execute_process(
+            COMMAND ${ARGN}
+                    "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /c
+                    "${_wpsrec_showincludes_probe}"
+                    "/Fo${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.obj"
+            RESULT_VARIABLE _wpsrec_result
+            OUTPUT_VARIABLE _wpsrec_output
+            ERROR_VARIABLE _wpsrec_error)
+        set(_wpsrec_prefix "")
+        if(_wpsrec_result EQUAL 0)
+            string(REPLACE "\r" "" _wpsrec_text "${_wpsrec_output}\n${_wpsrec_error}")
+            # 连同冒号后的空白一起取。cl 实际输出是 `注意: 包含文件:  E:\...`（两个
+            # 空格），只补一个空格会让 Ninja 的 msvc_deps_prefix 对不上，依赖表整片
+            # 变空——改头文件不重编，最终就是栈对象 ABI 不一致。
+            string(REGEX MATCH "(^|\n)([^\n]*:)([ \t]+)[A-Za-z]:[\\/][^\n]*stdio\\.h"
+                   _wpsrec_match "${_wpsrec_text}")
+            if(CMAKE_MATCH_2)
+                set(_wpsrec_prefix "${CMAKE_MATCH_2}${CMAKE_MATCH_3}")
+            endif()
+        endif()
+        set(${out_var} "${_wpsrec_prefix}" PARENT_SCOPE)
+    endfunction()
+
+    _wpsrec_try_showincludes_prefix(_wpsrec_prefix)
+    set(_wpsrec_used_english_fallback FALSE)
+    if(NOT _wpsrec_prefix)
+        _wpsrec_try_showincludes_prefix(_wpsrec_prefix
+            "${CMAKE_COMMAND}" -E env "VSLANG=1033")
+        # 只认英文前缀。VSLANG 可能被忽略（没有装英文语言资源时输出仍是本地化
+        # 文本），这时不能把本地化前缀当兜底结果，否则实际编译输出和 Ninja 的
+        # 期望永远对不上，还会掩盖问题。
+        if(_wpsrec_prefix MATCHES "^Note: including file:")
+            set(_wpsrec_used_english_fallback TRUE)
+        else()
+            set(_wpsrec_prefix "")
+        endif()
+    endif()
+
+    if(_wpsrec_prefix)
+        set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_wpsrec_prefix}" CACHE STRING
+            "Prefix of cl.exe /showIncludes output (detected from the compiler)" FORCE)
+        if(_wpsrec_used_english_fallback)
+            # 前缀是从英文探测输出里取的，实际编译也必须输出英文，否则 Ninja
+            # 仍然对不上；用 launcher 给每个 cl.exe 进程带上 VSLANG=1033。
+            if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+                set(CMAKE_CXX_COMPILER_LAUNCHER
+                    "${CMAKE_COMMAND};-E;env;VSLANG=1033" CACHE STRING
+                    "Force English cl.exe diagnostics for /showIncludes" FORCE)
+            else()
+                message(WARNING "已用 VSLANG=1033 探测到英文前缀，但已有 CXX 编译器启动器；"
+                                "如果它没有强制英文，头文件依赖仍可能失效。")
+            endif()
+        endif()
+    else()
+        message(WARNING "MSVC /showIncludes 前缀探测失败，VSLANG=1033 英文兜底也失败"
+                        "（没有得到英文 /showIncludes 输出）；头文件依赖可能不会触发重编。"
+                        "请从 vcvars 环境配置，或设置 -DCMAKE_CL_SHOWINCLUDES_PREFIX=...")
+    endif()
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(wpsrecoptions)

@@ -22,8 +22,9 @@ option(WPSREC_WARNINGS_AS_ERRORS  "把编译警告视为错误"                 
 # 也可以用环境变量 WPSREC_FFMPEG_ROOT，或把路径加进 CMAKE_PREFIX_PATH。
 set(WPSREC_FFMPEG_ROOT "" CACHE PATH "FFmpeg 开发包根目录（含 include/ 与 lib/）")
 
-# Qt6 安装根（含 lib/cmake/Qt6 的那一层，例如 D:/Qt/6.7.2/msvc2019_64）。
-# 不设则交给 find_package 自己找；设了就先把它塞进 CMAKE_PREFIX_PATH。
+# Qt6 安装根（含 lib/cmake/Qt6 的那一层）。默认空：不设则交给 find_package 自己找，
+# 设了就先把它塞进 CMAKE_PREFIX_PATH。脚本从 --qt 参数或 WPSREC_QT_ROOT 取，
+# 项目内则认 third_party/Qt6，任何机器上的绝对路径都不写死在这里。
 set(WPSREC_QT_ROOT "" CACHE PATH "Qt6 安装根目录（含 lib/cmake/Qt6）")
 
 function(wpsrec_set_warnings target)

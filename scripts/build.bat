@@ -1,42 +1,150 @@
 @echo off
 rem ==========================================================================
-rem  Build + run tests (MSVC / NMake)
+rem  Build + run tests. MSVC + Ninja, full feature set by default.
 rem
 rem  Usage:
-rem    scripts\build.bat            Debug build, then run all tests
-rem    scripts\build.bat Release    Release build, then run all tests
+rem    scripts\build.bat                    Debug, full build, run all tests
+rem    scripts\build.bat Release            Release, full build, run all tests
+rem    scripts\build.bat Debug --no-gui     cores and tests only, no Qt GUI
+rem    scripts\build.bat --ffmpeg <dir> --qt <dir>    explicit dependency roots
 rem
-rem  Why NMake instead of the "Visual Studio 17 2022" generator:
-rem    the VS generator needs registry access to locate the toolchain. Under a
-rem    restricted environment it fails with "No CMAKE_CXX_COMPILER could be
-rem    found". NMake only needs cl.exe on PATH.
+rem  "Full" means FFmpeg codec/mux layers + the CLI + the Qt GUI + every test.
+rem  A missing dependency is an error here, not a silent downgrade: a build
+rem  without FFmpeg produces a recorder that cannot encode anything.
+rem
+rem  Dependency roots are never hard-coded. Each one is resolved in this order:
+rem    1. command line   --ffmpeg <dir> / --qt <dir>
+rem    2. environment    WPSREC_FFMPEG_ROOT / WPSREC_QT_ROOT
+rem    3. project-local  <repo>\third_party\ffmpeg, <repo>\third_party\Qt6
+rem  Anything installed elsewhere has to come through 1 or 2, so a clone builds
+rem  on another machine by setting two variables -- no path from the author's
+rem  disk is baked in.
+rem
+rem  Keep this file ASCII-only. cmd parses a .bat with the active code page
+rem  (936 here); UTF-8 Chinese decoded as GBK leaves stray bytes that act as
+rem  & | > and split lines into bogus commands ("'nja' is not recognized").
+rem
+rem  Why Ninja and not NMake or the VS generator:
+rem    NMake ignores `cmake --build --parallel` (it only prints "NMake does not
+rem    support parallel builds"): measured 435 s full build vs 88 s with Ninja,
+rem    13 s incremental. The VS generator needs registry access and fails with
+rem    "No CMAKE_CXX_COMPILER could be found" in restricted shells.
 rem ==========================================================================
-setlocal
-set "CONFIG=%~1"
+setlocal EnableExtensions
+
+rem Resolve the repo root BEFORE parsing arguments: `shift` also shifts %0, so
+rem %~dp0 stops pointing at this script once a --ffmpeg/--qt pair is consumed.
+rem Doing it here keeps the script location independent of the command line.
+set "ROOT=%~dp0.."
+for %%i in ("%ROOT%") do set "ROOT=%%~fi"
+set "BUILD=%ROOT%\build"
+
+set "CONFIG="
+set "WITH_GUI=ON"
+set "FFMPEG_ARG="
+set "QT_ARG="
+
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="Debug"    set "CONFIG=Debug"
+if /i "%~1"=="Release"  set "CONFIG=Release"
+if /i "%~1"=="--no-gui" set "WITH_GUI=OFF"
+if /i "%~1"=="--ffmpeg" (
+    set "FFMPEG_ARG=%~2"
+    shift
+)
+if /i "%~1"=="--qt" (
+    set "QT_ARG=%~2"
+    shift
+)
+shift
+goto :parse_args
+:args_done
 if "%CONFIG%"=="" set "CONFIG=Debug"
 
-set "ROOT=%~dp0.."
-set "BUILD=%ROOT%\build"
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 
-if defined VCINSTALLDIR goto :configure
+if defined VCINSTALLDIR goto :deps
 call :setup_msvc
 if errorlevel 1 exit /b 1
 
-:configure
-rem FFmpeg 是可选的：设了环境变量 WPSREC_FFMPEG_ROOT（指向含 include/ 与 lib/ 的开发包）
-rem 就顺带编译封装模块；不设则整块跳过，接口层与其余测试照常。
-set "FFMPEG_OPT="
-if defined WPSREC_FFMPEG_ROOT set "FFMPEG_OPT=-DWPSREC_WITH_FFMPEG=ON"
+rem -- FFmpeg dev package: argument > env > project-local third_party\ffmpeg --
+:deps
+if defined FFMPEG_ARG set "WPSREC_FFMPEG_ROOT=%FFMPEG_ARG%"
+if defined WPSREC_FFMPEG_ROOT goto :ffmpeg_check
+if exist "%ROOT%\third_party\ffmpeg\include\libavformat\avformat.h" (
+    set "WPSREC_FFMPEG_ROOT=%ROOT%\third_party\ffmpeg"
+    goto :ffmpeg_check
+)
+echo [x] FFmpeg dev package not located. Pick one:
+echo       scripts\build.bat --ffmpeg ^<dir^>
+echo       set WPSREC_FFMPEG_ROOT=^<dir^>
+echo       place it at third_party\ffmpeg ^(with include\ and lib\ inside^)
+echo     The directory must contain libavformat\avformat.h under include\.
+exit /b 1
+
+:ffmpeg_check
+if not exist "%WPSREC_FFMPEG_ROOT%\include\libavformat\avformat.h" (
+    echo [x] FFmpeg dev package not found: "%WPSREC_FFMPEG_ROOT%"
+    echo     The directory must hold include\ and lib\.
+    exit /b 1
+)
+if not exist "%WPSREC_FFMPEG_ROOT%\lib" (
+    echo [x] "%WPSREC_FFMPEG_ROOT%\lib" is missing; the dev package needs both include\ and lib\.
+    exit /b 1
+)
+set "DEPS_OPT=-DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT="%WPSREC_FFMPEG_ROOT%""
+
+rem Prefer a local googletest checkout: FetchContent needs github.com, which some
+rem networks block. third_party/ is git-ignored, so the copy never enters the repo.
+set "GTEST_OPT="
+if exist "%ROOT%\third_party\googletest-1.15.2\CMakeLists.txt" set "GTEST_OPT=-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="%ROOT%/third_party/googletest-1.15.2""
+
+if /i not "%WITH_GUI%"=="ON" goto :skip_gui
+
+rem -- Qt6: argument > env > project-local third_party\Qt6 --
+if defined QT_ARG set "WPSREC_QT_ROOT=%QT_ARG%"
+if defined WPSREC_QT_ROOT goto :qt_check
+if exist "%ROOT%\third_party\Qt6\lib\cmake\Qt6" (
+    set "WPSREC_QT_ROOT=%ROOT%\third_party\Qt6"
+    goto :qt_check
+)
+echo [x] Qt6 not located. Pick one:
+echo       scripts\build.bat --qt ^<dir^>
+echo       set WPSREC_QT_ROOT=^<dir^>
+echo       place it at third_party\Qt6 ^(the folder holding lib\cmake\Qt6^)
+echo     Or pass --no-gui to build cores and tests only.
+exit /b 1
+
+:qt_check
+if not exist "%WPSREC_QT_ROOT%\lib\cmake\Qt6" (
+    echo [x] Qt6 not found: "%WPSREC_QT_ROOT%"
+    echo     Point it at the folder that holds lib\cmake\Qt6.
+    exit /b 1
+)
+set "DEPS_OPT=%DEPS_OPT% -DWPSREC_BUILD_GUI=ON -DWPSREC_QT_ROOT="%WPSREC_QT_ROOT%""
+:skip_gui
+
+set "NINJA_EXE="
+where ninja >nul 2>nul && set "NINJA_EXE=ninja"
+if not defined NINJA_EXE if exist "%VCINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" set "NINJA_EXE=%VCINSTALLDIR%Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+if not defined NINJA_EXE (
+    echo [x] ninja.exe not found. Put ninja on PATH, or set VCINSTALLDIR to a Visual Studio install.
+    exit /b 1
+)
 
 echo.
-echo [1/3] configure  (%CONFIG%)
-cmake -S "%ROOT%" -B "%BUILD%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=%CONFIG% -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON %FFMPEG_OPT%
+echo [1/3] configure  (%CONFIG%, GUI=%WITH_GUI%)
+echo       ffmpeg: %WPSREC_FFMPEG_ROOT%
+if /i "%WITH_GUI%"=="ON" echo       qt:     %WPSREC_QT_ROOT%
+if defined GTEST_OPT echo       gtest:  %ROOT%\third_party\googletest-1.15.2 (local)
+if not defined GTEST_OPT echo       gtest:  FetchContent (github)
+cmake -S "%ROOT%" -B "%BUILD%" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%" -DCMAKE_BUILD_TYPE=%CONFIG% -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON %DEPS_OPT% %GTEST_OPT%
 if errorlevel 1 exit /b 1
 
 echo.
 echo [2/3] build
-cmake --build "%BUILD%"
+cmake --build "%BUILD%" --parallel
 if errorlevel 1 exit /b 1
 
 echo.
