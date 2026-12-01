@@ -1,5 +1,7 @@
 #include "session/wpsrecoutputpath.h"
 
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+
 #include <array>
 #include <cstddef>
 #include <ctime>
@@ -80,11 +82,17 @@ std::string sanitizeFileName(std::string name)
 /**
  * @brief 取容器对应的扩展名。
  * @param[in] container 容器名。
- * @return 带点的扩展名。
+ * @return 带点的扩展名；容器不认识时退到 `.mp4`。
+ * @note 扩展名从容器能力表取，不在这里另写对照表——之前这里是
+ *       `container == "mkv" ? ".mkv" : ".mp4"`，加了 avi/flv/mov 之后它们全被
+ *       写成 `.mp4`（文件名与内容对不上、双击会被播错）。
  */
 std::string extensionFor(const std::string& container)
 {
-    return container == "mkv" ? ".mkv" : ".mp4";
+    if (const config::WpsRecContainerProfile* profile = config::findContainer(container)) {
+        return std::string{profile->extension};
+    }
+    return ".mp4";
 }
 
 /**

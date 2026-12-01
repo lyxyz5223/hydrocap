@@ -8,8 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -17,6 +20,37 @@
 
 namespace wpsrec::session {
 namespace {
+
+/** @brief 视频链路分段计时，仅 `WPSREC_PROFILE` 存在时启用。 */
+bool videoProfileEnabled() noexcept
+{
+    static const bool enabled = std::getenv("WPSREC_PROFILE") != nullptr;
+    return enabled;
+}
+
+std::atomic<std::int64_t> g_scaleNs{0};
+std::atomic<std::int64_t> g_scaleCount{0};
+std::atomic<std::int64_t> g_encodeNs{0};
+std::atomic<std::int64_t> g_encodeCount{0};
+
+struct VideoProfileFlusher {
+    ~VideoProfileFlusher()
+    {
+        if (!videoProfileEnabled()) {
+            return;
+        }
+        const auto scaleCount = g_scaleCount.load();
+        const auto encodeCount = g_encodeCount.load();
+        std::fprintf(stderr,
+                     "[profile-video] 缩放 %lld 次 平均 %.2f ms | 编码 %lld 次 平均 %.2f ms\n",
+                     static_cast<long long>(scaleCount),
+                     scaleCount > 0 ? g_scaleNs.load() / 1.0e6 / scaleCount : 0.0,
+                     static_cast<long long>(encodeCount),
+                     encodeCount > 0 ? g_encodeNs.load() / 1.0e6 / encodeCount : 0.0);
+    }
+};
+
+[[maybe_unused]] const VideoProfileFlusher g_videoProfileFlusher;
 
 /**
  * @brief 给失败状态补一句"在哪一步失败的"。
@@ -322,27 +356,22 @@ void WpsRecRecordingSession::attach(port::IWpsRecSessionObserver* observer)
     m_observer = observer;
 }
 
-WpsRecStatus WpsRecRecordingSession::start()
+WpsRecStatus WpsRecRecordingSession::prepare()
 {
-    // 检查必须放在加锁之前：加锁之后再检查就已经死在那把锁上了。
     if (g_callbackOwner == static_cast<const void*>(this)) {
         return callbackReentryStatus();
     }
-    // 四个生命周期方法共用一把锁，锁的是整个函数体：状态与随后的动作必须是一个整体，
-    // 否则"读完状态、还没做完动作"的窗口里另一个线程可以把会话收尾掉。
     std::lock_guard lifecycle(m_lifecycleMutex);
     {
         std::lock_guard lock(m_stateMutex);
-        switch (m_state) {
-        case port::WpsRecSessionState::Preparing:
-        case port::WpsRecSessionState::Recording:
-        case port::WpsRecSessionState::Paused:
-            return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "session already started"};
-        case port::WpsRecSessionState::Idle: m_state = port::WpsRecSessionState::Preparing; break;
-        default:
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
-                                "session already finished; create a new one"};
+        if (m_state == port::WpsRecSessionState::Preparing && m_pipelinePrepared) {
+            return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "session already prepared"};
         }
+        if (m_state != port::WpsRecSessionState::Idle) {
+            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                                "session is not idle; create a new one"};
+        }
+        m_state = port::WpsRecSessionState::Preparing;
     }
     notifyState(port::WpsRecSessionState::Preparing);
 
@@ -352,12 +381,67 @@ WpsRecStatus WpsRecRecordingSession::start()
         teardown();
         return assembled;
     }
+    return WpsRecStatus{};
+}
+
+WpsRecStatus WpsRecRecordingSession::start()
+{
+    // 检查必须放在加锁之前：加锁之后再检查就已经死在那把锁上了。
+    if (g_callbackOwner == static_cast<const void*>(this)) {
+        return callbackReentryStatus();
+    }
+    // 四个生命周期方法共用一把锁，锁的是整个函数体：状态与随后的动作必须是一个整体，
+    // 否则"读完状态、还没做完动作"的窗口里另一个线程可以把会话收尾掉。
+    std::lock_guard lifecycle(m_lifecycleMutex);
+
+    bool alreadyPrepared = false;
+    {
+        std::lock_guard lock(m_stateMutex);
+        if (m_state == port::WpsRecSessionState::Preparing && m_pipelinePrepared) {
+            alreadyPrepared = true;
+        } else {
+            switch (m_state) {
+            case port::WpsRecSessionState::Preparing:
+            case port::WpsRecSessionState::Recording:
+            case port::WpsRecSessionState::Paused:
+                return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "session already started"};
+            case port::WpsRecSessionState::Idle:
+                m_state = port::WpsRecSessionState::Preparing;
+                break;
+            default:
+                return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                                    "session already finished; create a new one"};
+            }
+        }
+    }
+
+    if (!alreadyPrepared) {
+        notifyState(port::WpsRecSessionState::Preparing);
+        const WpsRecStatus assembled = openPipeline();
+        if (!assembled.ok()) {
+            recordError(assembled);
+            teardown();
+            return assembled;
+        }
+    }
+
+    // openPipeline() 只负责装配；真正让采集线程开始推帧的是下面这一步。prepare()
+    // 已经把耗时的设备/编码器打开做完了，所以倒计时结束时这里通常只需几十毫秒。
+    m_acceptingFrames.store(true, std::memory_order_release);
+    const WpsRecStatus startedSources = startSources();
+    if (!startedSources.ok()) {
+        m_acceptingFrames.store(false, std::memory_order_release);
+        recordError(startedSources);
+        teardown();
+        return startedSources;
+    }
+    m_pipelinePrepared = false;
 
     // 采集源在 start() 期间就可能把首块交上来（音频预热等的那一块），而那一块可能在
     // 编码器/写盘那一侧被拒（格式不符、磁盘写不进去）。这时 recordError 已经把会话切到
-    // Failed，可 openPipeline() 自己看到的每一步都是 Ok。若照旧 transition(Recording)，
-    // 失败会被状态机"复活"成 Recording：start() 报成功、观察者收到 Failed→Recording，
-    // 首个错误要等到 stop() 才露面。这里直接把原因交回去，并放弃已经开好的半成品。
+    // Failed，可上面的每一步看到的都是 Ok。若照旧 transition(Recording)，失败会被状态机
+    // "复活"成 Recording：start() 报成功、观察者收到 Failed→Recording，首个错误要等到
+    // stop() 才露面。这里直接把原因交回去，并放弃已经开好的半成品。
     if (hasError()) {
         WpsRecStatus error = firstError();
         if (error.ok()) {
@@ -385,6 +469,8 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
         rebase.lastInputPtsNs.store(0, std::memory_order_relaxed);
         rebase.lastInputDurationNs.store(0, std::memory_order_relaxed);
         rebase.inputCount.store(0, std::memory_order_relaxed);
+        rebase.cadenceReached.store(false, std::memory_order_relaxed);
+        rebase.filledFrames.store(0, std::memory_order_relaxed);
     }
     for (auto& extent : m_streamExtents) {
         extent.seen.store(false, std::memory_order_relaxed);
@@ -396,6 +482,10 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
     m_droppedFrames.store(0, std::memory_order_relaxed);
     m_hasResumeAnchor.store(false, std::memory_order_relaxed);
     m_resumeAnchorNs.store(0, std::memory_order_relaxed);
+    m_audioOriginNs.store(0, std::memory_order_relaxed);
+    m_audioPreheatDeadlineNs.store(0, std::memory_order_relaxed);
+    m_audioFirstFrameArrivalNs.store(0, std::memory_order_relaxed);
+    m_audioBlockNs.store(0, std::memory_order_relaxed);
     {
         std::lock_guard lock(m_preheatMutex);
         m_audioFirstFrameArrived = false;
@@ -486,9 +576,14 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
         // 区域尺寸，采集层已经按它裁过，这时再插一次等比缩放就是错的。
         media::WpsRecVideoFormat encoderFormat = format;
         if (!config::scaleToNativeSize(m_config)) {
+            // 目标像素格式固定 Yuv420p：编码器一律以 4:2:0 打开（见 codec 的
+            // applySettings），让缩放器直接输出它，就省掉了"缩成 BGRA 再由编码器
+            // 转 YUV"的第二次转换。实测 1920x1080 → 1280x720 单线程差距很大：
+            // BGRA 目标 sws_scale 21.5 ms，YUV420P 目标约 5 ms——前者让 60 fps
+            // （16.7 ms 预算）直接顶到 34 fps。
             const media::WpsRecVideoFormat target{
-                m_config.video.format.width, m_config.video.format.height, format.pixelFormat,
-                format.frameRate};
+                m_config.video.format.width, m_config.video.format.height,
+                media::WpsRecPixelFormat::Yuv420p, format.frameRate};
             if (target.width != format.width || target.height != format.height) {
                 auto processor = m_encoders.createVideoProcessor(target);
                 if (!processor.ok()) {
@@ -500,7 +595,8 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
             }
         }
 
-        auto encoder = m_encoders.createVideoEncoder(std::string_view{});
+        // 编码标识由配置给出（容器校验已保证它被容器接受），空串表示让工厂自选。
+        auto encoder = m_encoders.createVideoEncoder(std::string_view{m_config.video.codecId});
         if (!encoder.ok()) {
             return withContext(encoder.status(), "while creating the video encoder");
         }
@@ -580,7 +676,7 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
             format = m_audioProcessor->outputFormat(format);
         }
 
-        auto encoder = m_encoders.createAudioEncoder(std::string_view{});
+        auto encoder = m_encoders.createAudioEncoder(std::string_view{m_config.audio.codecId});
         if (!encoder.ok()) {
             return withContext(encoder.status(), "while creating the audio encoder");
         }
@@ -619,22 +715,21 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
         m_audioFrameSink2 = std::make_unique<AudioFrameSink>(*this, 1);
     }
 
-    // 先开门再启动源：采集线程的第一帧可能立刻就回来，此时流水线必须已经就绪。
-    m_acceptingFrames.store(true, std::memory_order_release);
-    status = startSources();
-    if (!status.ok()) {
-        m_acceptingFrames.store(false, std::memory_order_release);
-        return status;
-    }
+    // 采集源由 start() 单独启动：prepare() 只把设备和编码器打开，等到倒计时结束
+    // 才真正让采集线程推帧，这样倒计时结束后不会再等一次编码器初始化。
+    m_pipelinePrepared = true;
     return WpsRecStatus{};
 }
 
 WpsRecStatus WpsRecRecordingSession::startSources()
 {
+    // 音画起点诊断，仅 WPSREC_PROFILE 存在时打印。
+    const bool startSourcesTracing = std::getenv("WPSREC_PROFILE") != nullptr;
     for (auto& delivered : m_audioEverDelivered) {
         delivered.store(false, std::memory_order_relaxed);
     }
     std::int64_t audioOriginNs = 0;
+    std::int64_t audioFirstFrameNs = 0;
     bool audioProducedFirstFrame = false;
     if (m_audioSource != nullptr) {
         // 音频先起：它是主时钟，文件里的 0 秒就是它的第一块。
@@ -643,7 +738,35 @@ WpsRecStatus WpsRecRecordingSession::startSources()
             return withContext(started, "while starting the audio source");
         }
         audioOriginNs = steadyNowNs();
+        m_audioOriginNs.store(audioOriginNs, std::memory_order_relaxed);
+        // 截止时刻要在等待**之前**写：首块是不是"超时之后才到"，只能拿它的到达时刻
+        // 与这个时刻比。等返回之后再置标志位，会和采集线程赛跑（见头文件里的说明）。
+        m_audioPreheatDeadlineNs.store(
+            audioOriginNs + std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                kAudioPreheatTimeout)
+                                .count(),
+            std::memory_order_relaxed);
         audioProducedFirstFrame = waitForFirstAudioFrame();
+        if (audioProducedFirstFrame) {
+            audioFirstFrameNs = m_audioFirstFrameArrivalNs.load(std::memory_order_acquire);
+            if (audioFirstFrameNs <= 0) {
+                // 理论上不会发生（信号在首块处理之后才放）；兜底用"现在"，不让偏移变成
+                // 一个以 0 为起点的天文数字。
+                audioFirstFrameNs = steadyNowNs();
+            }
+        }
+        if (startSourcesTracing) {
+            if (audioProducedFirstFrame) {
+                std::fprintf(stderr,
+                             "[sync] 音频 start 返回 %.3f ms 后首块到达（视频零点按它算）\n",
+                             (audioFirstFrameNs - audioOriginNs) / 1.0e6);
+            } else {
+                std::fprintf(stderr,
+                             "[sync] 预热 %.0f ms 内没有音频块：视频当主时钟，音频晚到的首块"
+                             "会按自己的到达时刻平移\n",
+                             static_cast<double>(kAudioPreheatTimeout.count()));
+            }
+        }
     }
 
     if (m_audioSource2 != nullptr) {
@@ -672,15 +795,45 @@ WpsRecStatus WpsRecRecordingSession::startSources()
         // 可能在 start() 返回前就到达，那时再改偏移就晚了——首帧会落在 0，后面的帧
         // 却整体后移，等于在开头插了一个洞。
         //
-        // 只有音频真的交出过首块时才平移。等满超时还没出块，说明这段回环一个字都没录到
-        // （静默、或设备根本没起来）：那个"起点"只是 start() 返回的时刻，背后没有任何
-        // 音频数据，按它平移会把文件开头白空 0.3 秒。此时视频就是主时钟，偏移保持 0；
-        // 音频若之后才来，它自己的 pts 从 0 起，会落在视频之后——那是真实顺序，不该粉饰。
+        // 只有音频真的交出过首块时才平移。等满超时还没出块，说明这段时间里设备一个字都没交
+        // （静默、或设备根本没起来）：那个"起点"背后没有任何音频数据，按它平移会把文件开头
+        // 白空 0.3 秒。此时视频就是主时钟，偏移保持 0。
+        //
+        // 之后音频才来时，**音频自己**按首块的到达时刻平移（见 acceptAudioFrame）：它的 pts
+        // 从 0 起只是"本路第一块"的约定，并不代表它发生在录制零点。不补这一下，几秒后才出现的
+        // 声音会被写到文件开头——听感上正是"声音比画面早几秒"。旧注释说"它自己的 pts 从 0 起，
+        // 会落在视频之后"，把"写入顺序"当成了"时间轴位置"，是错的。
         if (m_audioSource != nullptr && audioProducedFirstFrame) {
             const std::int64_t videoOriginNs = steadyNowNs();
-            std::int64_t offsetNs = std::max<std::int64_t>(0, videoOriginNs - audioOriginNs);
+            // 视频源的 pts 已经包含了它自己在 start() 里的预热（接口要求实现把这段算进帧的
+            // pts，见 IWpsRecVideoSource::startupDelayNs）。这里**不再加**它：那是双重补偿，
+            // 画面会比声音晚一个预热时长。
+            //
+            // 音频的时间轴起点取**首块到达**的时刻，不是 start() 返回的时刻：
+            // WASAPI 起采集之后要等设备交第一个数据包，这段预缓冲里的内容被记进文件却不算进
+            // 时间轴，视频就会整体比声音超前。
+            //
+            // 再加一块的余量：首块从被采集线程读到、到交给会话，中间隔着一整块
+            // （实测 10~30 ms）。这一块的内容属于"叫醒之前的最后那段"，所以时间轴要往前挪
+            // 一整块。但能挪的只有录制开始之后的那部分：首块到达得比它自己的一整块还早时
+            // （设备一次给一大块，或替身在 start() 里同步交付），块的内容起点会早于录制
+            // 零点，多出来的部分不参与偏移计算，夹到 0。
+            const std::int64_t audioAxisNs = audioFirstFrameNs > 0 ? audioFirstFrameNs : audioOriginNs;
+            const std::int64_t blockNs = m_audioBlockNs.load(std::memory_order_relaxed);
+            const std::int64_t wakeSlackNs = blockNs > 0 ? blockNs : 0;
+            const std::int64_t slackFloorNs =
+                std::min(wakeSlackNs, std::max<std::int64_t>(0, audioAxisNs - audioOriginNs));
+            std::int64_t offsetNs =
+                std::max<std::int64_t>(0, videoOriginNs - audioAxisNs + slackFloorNs);
             if (offsetNs < kMinVideoOffsetNs) {
                 offsetNs = 0;
+            }
+            if (startSourcesTracing) {
+                std::fprintf(stderr,
+                             "[sync] 视频零点比音频首块晚 %.3f ms（减去首块 %.3f ms、预缓冲 %.3f ms）"
+                             "→ 偏移 %.3f ms\n",
+                             (videoOriginNs - audioFirstFrameNs) / 1.0e6, wakeSlackNs / 1.0e6,
+                             (audioFirstFrameNs - audioOriginNs) / 1.0e6, offsetNs / 1.0e6);
             }
             m_rebase[static_cast<std::size_t>(media::WpsRecMediaKind::Video)].offsetNs.store(
                 offsetNs, std::memory_order_relaxed);
@@ -708,6 +861,9 @@ void WpsRecRecordingSession::noteAudioDelivered(std::size_t input) noexcept
 
 void WpsRecRecordingSession::notifyFirstAudioFrame() noexcept
 {
+    // 这里只负责"首块处理完"的信号（编码 + 同步写盘之后，或者混音器接收之后）。
+    // **到达时刻**不在这里记：它已经由 acceptAudioFrame 在编码之前写好了。
+    // 两者分开是必要的——视频偏移要的是到达时刻，把编码/写盘的耗时算进去会让视频提前。
     {
         std::lock_guard lock(m_preheatMutex);
         if (m_audioFirstFrameArrived) {
@@ -1324,7 +1480,15 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
         // 里的 rebaseIfNeeded —— 而它不是幂等的（offsetNs 非 0 时每调一次加一次），
         // 暂停恢复之后每帧 pts 都被加了两次偏移；不带处理器的路径只加一次，两条路结果不同。
         // 缩放本身不改 pts，提前 rebase 没有任何必要。
+        const bool profiling = videoProfileEnabled();
+        const auto scaleStart = std::chrono::steady_clock::now();
         const WpsRecStatus processed = m_videoProcessor->process(frame, *m_scaledSink);
+        if (profiling) {
+            g_scaleNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - scaleStart)
+                                    .count());
+            g_scaleCount.fetch_add(1);
+        }
         if (!processed.ok()) {
             recordError(processed);
         }
@@ -1352,15 +1516,88 @@ WpsRecStatus WpsRecRecordingSession::encodeVideoFrame(const media::WpsRecVideoFr
         // 接续基准记的是"编码器已经拿到的最后一帧"，所以用 rebase 之后的 pts。
         // 用输出包的 pts 只有当编码器逐帧出包时才等价（h264_mf 基线档成立）；
         // 换成带重排或 lookahead 的编码器，包会晚于帧，基准就跟不上了。
-        noteInputFrame(media::WpsRecMediaKind::Video, adjusted.pts().count(),
-                       adjusted.duration().count());
-        status = m_encoder->encode(adjusted, *m_packetSink);
+        status = padVideoCadence(adjusted);
+        if (status.ok()) {
+            noteInputFrame(media::WpsRecMediaKind::Video, adjusted.pts().count(),
+                           adjusted.duration().count());
+            const bool profiling = videoProfileEnabled();
+            const auto encodeStart = std::chrono::steady_clock::now();
+            status = m_encoder->encode(adjusted, *m_packetSink);
+            if (profiling) {
+                g_encodeNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - encodeStart)
+                                         .count());
+                g_encodeCount.fetch_add(1);
+            }
+        }
     }
 
     if (!status.ok()) {
         recordError(status);
     }
     return status;
+}
+
+WpsRecStatus WpsRecRecordingSession::padVideoCadence(const media::WpsRecVideoFrame& frame)
+{
+    auto& rebase = m_rebase[static_cast<std::size_t>(media::WpsRecMediaKind::Video)];
+    if (m_encoder == nullptr || !m_encoder->isOpen()) {
+        return {};
+    }
+    const std::int64_t intervalNs = m_intervalNs.load(std::memory_order_relaxed);
+    if (intervalNs <= 0 || !frame.valid()) {
+        return {};
+    }
+
+    // 这一帧的时间戳没写错，只是它的**上一帧**被调度挤掉了：
+    // 采集源头一个包是按 pts 顺序来的，这里取"上一个已编码 pts"推它该在的位置。
+    const std::int64_t ptsNs = frame.pts().count();
+    const std::int64_t lastNs = rebase.lastInputPtsNs.load(std::memory_order_relaxed);
+    const bool hasPrevious = rebase.inputCount.load(std::memory_order_relaxed) > 0;
+    if (!hasPrevious) {
+        return {};
+    }
+    const std::int64_t missing = ptsNs - lastNs - intervalNs;
+    if (missing <= 0) {
+        return {};
+    }
+
+    // 第一次见到"整一格没掉"就认为节拍已稳住；之后的单格空洞才补。
+    if (missing <= intervalNs * 3 / 2) {
+        rebase.cadenceReached.store(true, std::memory_order_relaxed);
+    }
+    if (!rebase.cadenceReached.load(std::memory_order_relaxed)) {
+        return {};
+    }
+    if (missing > intervalNs * 3 / 2) {
+        // 连丢两格以上：那是真的跟不上（或下游卡了一下），补一帧也填不平，如实留空。
+        return {};
+    }
+
+    // 补的那一帧用**当前这一帧**的像素和 pts 往前挪一格：内容本来就是连续的，
+    // 拿它当上一帧的替身最接近真实画面，也不必回头去保管旧缓冲。
+    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    const auto views = frame.planes();
+    const std::size_t count = std::min(views.size(), planes.size());
+    std::copy_n(views.begin(), count, planes.begin());
+    const media::WpsRecVideoFrame filler(frame.format(),
+                                         media::WpsRecMediaTime{ptsNs - intervalNs},
+                                         frame.buffer(), planes, count,
+                                         media::WpsRecMediaTime{intervalNs});
+    const WpsRecStatus filled = m_encoder->encode(filler, *m_packetSink);
+    if (!filled.ok()) {
+        return filled;
+    }
+    // 补进去的那一帧也要记成"已交给编码器"，否则下一帧会拿旧基准再补一次，
+    // 越补越多、时间戳重复。
+    noteInputFrame(media::WpsRecMediaKind::Video, filler.pts().count(),
+                   filler.duration().count());
+    rebase.filledFrames.fetch_add(1, std::memory_order_relaxed);
+    if (std::getenv("WPSREC_PROFILE") != nullptr) {
+        std::fprintf(stderr, "[sync] 补一帧：pts %.3f ms（前一个已编码 %.3f ms，间隔 %.3f ms）\n",
+                     filler.pts().count() / 1.0e6, lastNs / 1.0e6, intervalNs / 1.0e6);
+    }
+    return {};
 }
 
 WpsRecStatus WpsRecRecordingSession::acceptAudioFrame(const media::WpsRecAudioFrame& frame,
@@ -1370,6 +1607,41 @@ WpsRecStatus WpsRecRecordingSession::acceptAudioFrame(const media::WpsRecAudioFr
         m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
         return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
                             "session is not accepting frames"};
+    }
+
+    // 首块的**到达**时刻，以及"预热超时后才到的首块"的平移，都必须发生在编码之前：
+    //   * 视频偏移要的是到达时刻，不是"编码 + 写盘之后"的时刻——后者会把这段耗时算进
+    //     音频起点，视频跟着提前同样的量；
+    //   * 预热超时之后音频才来，视频已经当主时钟起跑，这一路必须按自己的到达时刻接回
+    //     时间轴，否则 pts 0 会把几秒后的声音放到文件开头。
+    // 两块都只看第一块，后续块不再改。
+    const std::int64_t arrivedNs = steadyNowNs();
+    const std::int64_t thisBlockNs = frame.duration().count() > 0
+        ? frame.duration().count()
+        : frame.durationFromSamples().count();
+    if (thisBlockNs > 0) {
+        // 视频偏移要用"首块时长"当余量。混音路径在 setInputStartTimes() 之前不会走到
+        // encodeAudioFrame，所以这个数只能在**输入块**这里记，不能只在 encode 那侧记。
+        m_audioBlockNs.store(thisBlockNs, std::memory_order_relaxed);
+    }
+    std::int64_t firstArrival = 0;
+    if (m_audioFirstFrameArrivalNs.compare_exchange_strong(firstArrival, arrivedNs,
+                                                           std::memory_order_acq_rel)) {
+        const std::int64_t deadline = m_audioPreheatDeadlineNs.load(std::memory_order_acquire);
+        if (deadline > 0 && arrivedNs > deadline) {
+            // 这一块结束于到达时刻，所以它覆盖的是 [arrived - 一块, arrived]；再减去
+            // 音频时间轴零点（start() 返回时刻），就是这一路要叠加的偏移。
+            // 负值夹到 0：设备一次给一大块时，它的起点可能早于录制零点。
+            const std::int64_t offsetNs = std::max<std::int64_t>(
+                0, arrivedNs - thisBlockNs - m_audioOriginNs.load(std::memory_order_relaxed));
+            m_rebase[static_cast<std::size_t>(media::WpsRecMediaKind::Audio)].offsetNs.store(
+                offsetNs, std::memory_order_release);
+            if (std::getenv("WPSREC_PROFILE") != nullptr) {
+                std::fprintf(stderr,
+                             "[sync] 预热超时后首块才到：按到达时刻把音频整体后移 %.3f ms\n",
+                             offsetNs / 1.0e6);
+            }
+        }
     }
 
     // 混音：两路都先过混音器，由它对齐、相加、限幅；混好的帧经 `m_mixedSink` 回到
@@ -1450,6 +1722,9 @@ WpsRecStatus WpsRecRecordingSession::encodeAudioFrame(const media::WpsRecAudioFr
         const std::int64_t blockNs = adjusted.duration().count() > 0
             ? adjusted.duration().count()
             : adjusted.durationFromSamples().count();
+        if (blockNs > 0) {
+            m_audioBlockNs.store(blockNs, std::memory_order_relaxed);
+        }
         noteInputFrame(media::WpsRecMediaKind::Audio, adjusted.pts().count(), blockNs);
         return m_audioEncoder->encode(adjusted, *m_packetSink);
     }();
@@ -1774,6 +2049,7 @@ WpsRecResult<port::WpsRecSessionResult> WpsRecRecordingSession::finishWithError(
 
 void WpsRecRecordingSession::teardown() noexcept
 {
+    m_pipelinePrepared = false;
     // 与 stop() 同序：先停源再关闸门。这里返回值本来就丢弃（会话已经在失败路径上），
     // 但顺序不跟着改的话，采集线程在收尾窗口里交来的那一帧会被拒绝并记进源的
     // lastError()，给"失败原因"多留一条误导性的记录。

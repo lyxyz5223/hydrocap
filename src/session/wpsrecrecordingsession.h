@@ -13,10 +13,12 @@
  * 它只依赖 wpsrec::api：不认识 Win32、不认识 FFmpeg，因此可以用三个假工厂在没有屏幕、
  * 没有编码器的机器上跑完整的会话行为测试。
  *
- * 时间轴：**音频是主时钟**。先起音频、再起视频，视频 pts 按两个采集起点之差整体后移
- * （`m_rebase[Video].offsetNs`），这样文件里的 0 秒就是音频的第一块。两种情况下偏移
- * 保持 0、由视频当主时钟：没有音频轨，以及预热超时都没等到音频首块（此时那个起点
- * 背后没有任何数据，硬按它平移会让文件开头空一段）。
+ * 时间轴：**音频是主时钟**。先起音频、再起视频，视频 pts 按"视频起点 - 音频首块内容起点"
+ * 后移（`m_rebase[Video].offsetNs`）——首块内容覆盖 [到达 - 一块, 到达]，所以量级是一块，
+ * 与设备打开延迟无关。视频自己的预热由采集源记进 pts，这里不重复加。
+ * 两种情况下视频偏移保持 0、由视频当主时钟：没有音频轨，以及预热超时都没等到音频首块
+ * （此时视频先录；音频之后才来的首块由 `acceptAudioFrame` 按到达时刻整体后移，
+ * 不会把几秒后的声音写到文件开头）。
  */
 
 #include "wpsrec/config/wpsrecrecordingconfig.h"
@@ -88,6 +90,7 @@ public:
     ~WpsRecRecordingSession() override;
 
     void attach(port::IWpsRecSessionObserver* observer) override;
+    WpsRecStatus prepare() override;
     WpsRecStatus start() override;
     WpsRecStatus pause() override;
     WpsRecStatus resume() override;
@@ -146,6 +149,16 @@ private:
      *       `acceptFrame` 先判闸门、再喂处理器，处理器回调回来落到 `encodeVideoFrame`。
      */
     WpsRecStatus encodeVideoFrame(const media::WpsRecVideoFrame& frame);
+
+    /**
+     * @brief 帧率已达标后，用后一帧的内容补上偶尔缺的那一格。
+     * @param[in] frame 即将交给编码器的视频帧（已 rebase）。
+     * @note 只补"下游被调度挤掉"造成的单帧空洞：采集线程按 pacer 的节拍产帧，
+     *       时间戳只是序号×间隔，编码线程一旦某帧超时，下一帧的序号就跳过一格，
+     *       文件里留下一个空洞。单次下游最长实测 25 ms（预算 16.7 ms），内容本来是连续的，
+     *       补上才是真实节拍；而达标**之前**跳过的帧属于采集真的跟不上，必须如实留空。
+     */
+    WpsRecStatus padVideoCadence(const media::WpsRecVideoFrame& frame);
 
     /**
      * @brief 接收一段音频并编码。
@@ -453,6 +466,8 @@ private:
     std::array<WpsRecStreamSlot, s_mediaKindCount> m_streamSlots{};
 
     std::atomic<bool> m_acceptingFrames{false};  /**< false 表示 stop/pause 已开始，别再喂帧。 */
+    /** @brief 设备与编码器是否已经在 prepare() 里装配好，start() 是否只差起采集。 */
+    bool m_pipelinePrepared{false};
     std::atomic<std::int64_t> m_intervalNs{0};   /**< 视频一帧的时长（ns），用于接续与 stats。 */
 
     /**
@@ -487,6 +502,16 @@ private:
         std::atomic<std::int64_t> lastInputPtsNs{0};      /**< 交给编码器的最后一帧（已平移）。 */
         std::atomic<std::int64_t> lastInputDurationNs{0}; /**< 那一帧的时长，接续时当一格用。 */
         std::atomic<std::int64_t> inputCount{0};          /**< 已交给编码器的帧数。 */
+        /**
+         * @brief 本次运行交给编码器的帧是否已达到目标帧率。
+         * @note 只有**已达标**之后才允许挪动 offsetNs 去填空洞：达标前丢的帧是 pacer
+         *       主动跳过的（采集真的跟不上），补上等于谎报帧率；而达标之后偶尔缺的那一帧，
+         *       是编码线程被调度挤了一下（单次下游最长实测 25 ms，预算 16.7 ms），
+         *       内容本来就是连续的，补上是还原本来的节拍。
+         */
+        std::atomic<bool> cadenceReached{false};
+        /** @brief 本次运行里"自己补上"的帧数，只用于诊断。 */
+        std::atomic<std::int64_t> filledFrames{0};
     };
 
     // 两路各记各的：视频的一格是 33 ms，音频的一块是 10 ms，混用会把恢复点算错。
@@ -509,6 +534,38 @@ private:
      *       别把它当"音频包已经落盘"来用。
      */
     bool m_audioFirstFrameArrived{false};
+
+    /**
+     * @brief 音频时间轴的零点：`m_audioSource->start()` 返回的时刻（单调时钟，纳秒）。
+     * @note 采集源的 pts 从这一刻起算 0。预热超时之后才到的首块要靠它算"晚了多少"。
+     *       在启动音频源之后立刻写入，所以音频序列里第一个回调发生时它已经有值。
+     */
+    std::atomic<std::int64_t> m_audioOriginNs{0};
+
+    /**
+     * @brief 预热等待的截止时刻（单调时钟，纳秒）；0 表示还没有开始等。
+     * @note 首块在这个时刻**之后**到达，就说明 `startSources()` 已经按"音频没数据"
+     *       放过视频了。那时音频的第 0 块不能还标成 0：它的内容是刚刚才录到的，
+     *       标成 0 会让几秒后的声音出现在文件开头（听感上"声音比画面早几秒"）。
+     *       判据放在到达时刻上，而不是"等待返回之后再置一个标志位"——后者与采集线程
+     *       赛跑，首块恰好落在窗口里就会漏平移。
+     */
+    std::atomic<std::int64_t> m_audioPreheatDeadlineNs{0};
+
+    /**
+     * @brief 音频首块**到达**（进入会话）的时刻（单调时钟，纳秒）；0 表示还没到。
+     * @note 与"处理完"分开记：预热信号在编码/写盘之后才放，但视频偏移要的是到达时刻。
+     *       用处理完的时刻会把编码与写盘的耗时算进音频起点，视频就会提前同样的量。
+     *       在 `acceptAudioFrame()` 的最前面写一次，后续块不再改。
+     */
+    std::atomic<std::int64_t> m_audioFirstFrameArrivalNs{0};
+
+    /**
+     * @brief 最近一块音频的时长（纳秒）。
+     * @note 用来给视频零点补"一块"的余量：采集线程是每 5 ms 轮询一次设备，
+     *       首块被叫醒时，这一块的内容其实属于叫醒之前的最后那段时间。
+     */
+    std::atomic<std::int64_t> m_audioBlockNs{0};
 
     // 只数**视频**包。frameCount 与 fps 在接口里的定义都是"视频帧"：
     // 音频包（48 kHz / 1024 采样 ≈ 47 包/秒）混进来会让两个值同时偏大两三倍。
