@@ -34,6 +34,7 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     // ── 视频 ──────────────────────────────────────────────────────────
     config.video.enabled = true;
     config.video.drawCursor = drawCursor;
+    config.video.captureBackend = captureBackend;
 
     // 三个目标（窗口 / 区域 / 显示器）在这里就收敛成一个，不指望窗口层保证组合正确。
     // 优先级与采集工厂一致：窗口 > 区域 > 显示器。
@@ -78,11 +79,19 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     config.video.format.width = 0;
     config.video.format.height = 0;
 
+    // 分辨率：0/0 = 采集原始尺寸。两者都必须为正且为偶数（4:2:0 要求），否则按原始处理——
+    // 值对象在任何输入下都要自洽，不能拼出一个 validate() 会拒的配置。
+    const bool scaled = resolutionWidth > 0 && resolutionHeight > 0
+        && resolutionWidth % 2 == 0 && resolutionHeight % 2 == 0;
+    config.video.format.width = scaled ? resolutionWidth : 0;
+    config.video.format.height = scaled ? resolutionHeight : 0;
+
     config.video.encoder.quality = quality > 0 ? quality : 0;
     config.video.encoder.bitrateKbps =
         config.video.encoder.quality > 0 ? 0u : static_cast<std::uint32_t>(std::max(bitrateKbps, 0));
     config.video.encoder.preset = "veryfast";
     config.video.encoder.zeroLatency = true;
+    config.video.encoder.preference = encoderPreference;
 
     // ── 音频 ──────────────────────────────────────────────────────────
     // 关掉就是整条轨道关掉：会话对 audio.enabled 的口径是"不静默退化"，留一个
@@ -97,11 +106,38 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     config.output.nameTemplate =
         nameTemplate.trimmed().isEmpty() ? defaultNameTemplate().toStdString()
                                          : nameTemplate.trimmed().toStdString();
-    config.output.container = container == QStringLiteral("mkv") ? "mkv" : "mp4";
+    // 容器直接采用界面上的取值，只做一次合法性兜底（读配置时可能带进野值）。
+    config.output.container = config::findContainer(container.toStdString()) != nullptr
+                                  ? container.toStdString()
+                                  : std::string{"mp4"};
     config.output.fastStart = true;
 
     // countdown 只放在这里供入口自己用；会话层的同名字段不生效（见配置文件注释）。
     config.countdown = std::chrono::seconds{std::max(countdownSeconds, 0)};
+
+    // ── 按容器落定编码与轨道 ──────────────────────────────────────────────
+    // 必须在这里做，不能留给封装层：程序化调用者（GUI、以后的插件）选 avi + 音频时，
+    // 若等到写文件才发现"avi 装不了 aac"，用户已经录完一大段了。放在 toConfig() 里，
+    // 任何入口拿到的配置都是自洽的。
+    const config::WpsRecContainerProfile* profile = config::findContainer(config.output.container);
+    if (profile != nullptr) {
+        if (!profile->acceptsVideo) {
+            // 纯音频容器（wav）：关视频，否则 validate() 会拒。
+            config.video.enabled = false;
+        } else if (config.video.codecId.empty() && profile->videoCodecs != nullptr
+                   && profile->videoCodecs[0] != nullptr) {
+            config.video.codecId = profile->videoCodecs[0];
+        }
+        if (config.audio.enabled) {
+            std::string rejected;
+            const std::string resolved =
+                config::resolveAudioCodecForContainer(*profile, config.audio.codecId, rejected);
+            config.audio.codecId = resolved;
+            if (config.audioMixWith) {
+                config.audioMixWith->codecId = resolved;
+            }
+        }
+    }
 
     return config;
 }

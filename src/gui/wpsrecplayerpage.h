@@ -22,11 +22,15 @@
  */
 
 #include <QDialog>
+#include <QMargins>
 #include <QUrl>
 
 class QComboBox;
+class QHBoxLayout;
 class QKeyEvent;
 class QLabel;
+class QListWidget;
+class QListWidgetItem;
 class QMediaPlayer;
 class QAudioOutput;
 class QPushButton;
@@ -55,6 +59,21 @@ public:
     void openFile(const QString& filePath);
 
     /**
+     * @brief 设置左侧录制历史要扫描的目录。
+     * @param[in] directory 输出目录；空表示不扫描。
+     */
+    void setRecordingsDirectory(const QString& directory);
+
+    /**
+     * @brief 只打开播放器并显示左侧列表，不自动播放。
+     * @note 主界面的「录制历史」按钮走这里；列表和播放器在同一个窗口里，播放不会关列表。
+     */
+    void showRecordingList();
+
+    /** @brief 当前正在播放/最后打开的文件；没有时为空。 */
+    [[nodiscard]] QString currentFilePath() const;
+
+    /**
      * @brief 关掉对话框时收尾：停播放并放掉媒体。
      * @param[in] result `QDialog::Accepted` 或 `QDialog::Rejected`。
      *
@@ -69,6 +88,8 @@ protected:
 
 private:
     void releasePlayback();
+    void reloadPlaylist();
+    void selectCurrentInPlaylist();
     void togglePlay();
     void toggleFullscreen();
     void toggleMute();
@@ -80,6 +101,7 @@ private:
 
     QMediaPlayer* m_player{nullptr};   /**< 播放器。 */
     QAudioOutput* m_audio{nullptr};    /**< 音频出口（Qt6 必须显式挂一个）。 */
+    QWidget* m_videoArea{nullptr};     /**< 纯黑画面容器；全屏时铺满，不露窗口白底。 */
     QVideoWidget* m_video{nullptr};    /**< 视频画面。 */
     QSlider* m_positionSlider{nullptr}; /**< 进度条。 */
     QLabel* m_timeLabel{nullptr};      /**< `当前 / 总时长`。 */
@@ -90,6 +112,15 @@ private:
     QPushButton* m_fullscreenButton{nullptr}; /**< 全屏。 */
     QLabel* m_pathLabel{nullptr};      /**< 当前文件。 */
     QWidget* m_controlsBar{nullptr};   /**< 底部控件条；全屏时整条隐藏。 */
+    QHBoxLayout* m_contentLayout{nullptr}; /**< 左列表 + 右播放区；全屏时去掉间距。 */
+    QMargins m_normalMargins;          /**< 全屏前的页面边距，退出全屏时恢复。 */
+    int m_normalContentSpacing{0};     /**< 全屏前的左右栏间距。 */
+
+    QWidget* m_playlistPanel{nullptr}; /**< 左侧录制历史面板；全屏时隐藏。 */
+    QListWidget* m_playlist{nullptr};  /**< 目录里的录制文件。 */
+    QPushButton* m_refreshPlaylistButton{nullptr}; /**< 重扫目录。 */
+    QString m_recordingsDirectory;     /**< 列表扫描的目录。 */
+    QString m_currentFile;             /**< 当前文件，用于在列表里选中。 */
 
     bool m_userSeeking{false};         /**< 用户正在拖进度条，别让回调把滑块拽回去。 */
     int m_volumeBeforeMute{100};       /**< 静音前的音量百分比，取消静音时恢复它。 */

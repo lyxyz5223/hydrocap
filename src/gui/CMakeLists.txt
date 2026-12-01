@@ -18,7 +18,7 @@ if (NOT (TARGET wpsrec_runtime AND TARGET wpsrec_ipc))
     return()
 endif()
 
-# 允许用 -DWPSREC_QT_ROOT=D:/Qt/6.7.2/msvc2019_64 指定，省得每次配 CMAKE_PREFIX_PATH。
+# 允许用 -DWPSREC_QT_ROOT=<Qt6 根目录> 指定，省得每次配 CMAKE_PREFIX_PATH。
 if (DEFINED WPSREC_QT_ROOT AND NOT "${WPSREC_QT_ROOT}" STREQUAL "")
     list(PREPEND CMAKE_PREFIX_PATH "${WPSREC_QT_ROOT}")
 endif()
@@ -27,34 +27,76 @@ endif()
 # 而不是安静地不生成那个"必须叫 wpsrecorder.exe"的产物。
 # Multimedia 只给播放器页用（QMediaPlayer + QVideoWidget）；它跟 Widgets 一样是 Qt 官方
 # 安装器里可勾选的模块，缺了就在这里报错，而不是等到点"播放"才失败。
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Svg)
 
 add_library(wpsrec_gui STATIC
+    wpsreccountdownoverlay.cpp
+    wpsreccountdownoverlay.h
     wpsrecfloatingbar.cpp
     wpsrecfloatingbar.h
     wpsrecframegrabber.cpp
     wpsrecframegrabber.h
+    wpsrecicons.cpp
+    wpsrecicons.h
     wpsrecmainwindow.cpp
     wpsrecmainwindow.h
     wpsrecplayerpage.cpp
     wpsrecplayerpage.h
     wpsrecregionselector.cpp
     wpsrecregionselector.h
+    wpsrecresolutionrow.cpp
+    wpsrecresolutionrow.h
     wpsrecscreengeometry.cpp
     wpsrecscreengeometry.h
     wpsrecsessioncontroller.cpp
     wpsrecsessioncontroller.h
     wpsrecsettings.cpp
     wpsrecsettings.h
+    wpsrecsettingsdialog.cpp
+    wpsrecsettingsdialog.h
     wpsrecsettingsstore.cpp
     wpsrecsettingsstore.h
+    wpsrecwindowcandidates.cpp
+    wpsrecwindowcandidates.h
+    wpsrecwindowpickerdialog.cpp
+    wpsrecwindowpickerdialog.h
+    wpsrecwindowpickeroverlay.cpp
+    wpsrecwindowpickeroverlay.h
+)
+
+# 图标是 iconoir 风格的自绘 SVG，运行时按颜色渲染。资源编进静态库后必须显式
+# Q_INIT_RESOURCE（见 wpsrecicons.cpp），否则某些链接组合会把 qrc 对象丢掉。
+qt_add_resources(wpsrec_gui "wpsrecicons"
+    PREFIX "/"
+    FILES
+        icons/camera.svg
+        icons/close.svg
+        icons/crop.svg
+        icons/expand.svg
+        icons/eye.svg
+        icons/folder.svg
+        icons/list.svg
+        icons/minimize.svg
+        icons/pause.svg
+        icons/play.svg
+        icons/record.svg
+        icons/refresh.svg
+        icons/resolution.svg
+        icons/settings.svg
+        icons/stop.svg
+        icons/timer.svg
+        icons/trash.svg
+        icons/video.svg
+        icons/volume.svg
+        icons/volume_mute.svg
 )
 add_library(wpsrec::gui ALIAS wpsrec_gui)
 
 set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
 
 target_link_libraries(wpsrec_gui
-    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets)
+    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets
+           Qt6::Svg)
 
 # 内部头的写法是 "gui/xxx.h"，所以 src/ 要在自己和消费者（测试）的搜索路径上。
 # 用 CURRENT_SOURCE_DIR 而不是 CMAKE_SOURCE_DIR：本项目被 add_subdirectory 引进
@@ -62,7 +104,15 @@ target_link_libraries(wpsrec_gui
 target_include_directories(wpsrec_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 wpsrec_set_warnings(wpsrec_gui)
 
-qt_add_executable(wpsrecorder WIN32 wpsrecguimain.cpp)
+# if (DEBUG)
+#     qt_add_executable(wpsrecorder wpsrecguimain.cpp)
+# else()
+#     qt_add_executable(wpsrecorder WIN32 wpsrecguimain.cpp)
+
+qt_add_executable(wpsrecorder wpsrecguimain.cpp)
+
+set_target_properties(wpsrecorder PROPERTIES
+WIN32_EXECUTABLE $<IF:$<CONFIG:Debug>,FALSE,TRUE>)
 
 set_target_properties(wpsrecorder PROPERTIES
     OUTPUT_NAME wpsrecorder
@@ -92,6 +142,6 @@ else()
         "找不到 windeployqt，wpsrecorder.exe 将缺 Qt 运行库（双击会报缺 Qt6Widgets.dll）。\n"
         "  已查找：${WPSREC_WINDEPLOYQT_HINT}\n"
         "  打开 WPSREC_BUILD_GUI 时请一并指定 -DWPSREC_QT_ROOT=<Qt 安装目录>\n"
-        "  （例如 D:/Qt/6.7.2/msvc2019_64），或把 windeployqt 所在目录加进 PATH。\n"
+        "  （即含 lib/cmake/Qt6 的那一层），或把 windeployqt 所在目录加进 PATH。\n"
         "  临时绕过：手动执行 windeployqt --no-translations --no-opengl-sw <exe>")
 endif()

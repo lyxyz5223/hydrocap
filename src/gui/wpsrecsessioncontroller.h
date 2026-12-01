@@ -87,6 +87,22 @@ public:
     [[nodiscard]] QString start(const config::WpsRecRecordingConfig& config);
 
     /**
+     * @brief 在倒计时开始前把设备、编码器和封装器准备好。
+     * @param[in] config 完整录制配置。
+     * @return 成功返回空字符串；失败返回给用户看的原因。
+     * @note 这是同步调用，和 `start()` 一样会占住调用线程。成功后 `start()` 只启动
+     *       采集源，通常几十毫秒就能进入 Recording。倒计时被取消时调用
+     *       `discardPrepared()` 释放设备和编码器。
+     */
+    [[nodiscard]] QString prepare(const config::WpsRecRecordingConfig& config);
+
+    /**
+     * @brief 丢弃 `prepare()` 建好但还没 `start()` 的会话。
+     * @note 只处理"已准备、未开始"的会话；没有可丢弃的会话时什么都不做。
+     */
+    void discardPrepared();
+
+    /**
      * @brief 请求停止；真正的收尾在后台线程，完成时发 finished / failed。
      * @note 已经停止或在停止中调用它不会重复收尾。
      */
@@ -166,6 +182,7 @@ private:
 
     runtime::WpsRecRuntime& m_runtime;                          /**< 后端来源，不拥有。 */
     std::unique_ptr<port::IWpsRecRecordingSession> m_session;   /**< 当前会话，空表示空闲。 */
+    bool m_prepared{false};                                     /**< 已 prepare、还没 start。 */
     std::unique_ptr<Observer> m_observer;                       /**< 观察者，必须活过会话。 */
     std::thread m_stopThread;                                   /**< 后台收尾线程。 */
     QTimer m_pollTimer;                                         /**< 200 ms 统计与 session.json 刷新。 */

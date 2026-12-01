@@ -21,6 +21,7 @@
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
+#include <QImage>
 #include <QMainWindow>
 #include <QRect>
 #include <QString>
@@ -32,12 +33,20 @@
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
+class QEvent;
+class QFormLayout;
+class QGroupBox;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QScrollArea;
 class QSlider;
 class QSpinBox;
+class QSplitter;
+class QShowEvent;
 class QSystemTrayIcon;
+class QToolButton;
 
 namespace wpsrec::capture {
 class WpsRecMouseHook;
@@ -52,6 +61,8 @@ namespace wpsrec::gui {
 class WpsRecFloatingBar;
 class WpsRecPlayerPage;
 class WpsRecSessionController;
+class WpsRecResolutionRow;
+class WpsRecCountdownOverlay;
 struct WpsRecRecordingSettings;
 
 /**
@@ -99,7 +110,20 @@ protected:
      */
     void closeEvent(QCloseEvent* event) override;
 
+    /** @brief 窗口显示后补一次预览（构造时还没有可见尺寸，抓不了）。 */
+    void showEvent(QShowEvent* event) override;
+
+    /** @brief 预览标签尺寸变化时重新缩放缓存图（窗口拉大/缩小预览不糊不空）。 */
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
+    /** @brief 录制模式：整屏（某台显示器）/ 区域 / 窗口。 */
+    enum class CaptureMode {
+        Monitor, /**< 整屏：当前下拉选中的那台显示器。 */
+        Region,  /**< 自定义区域；必须先点"选择"框一次。 */
+        Window,  /**< 指定窗口；必须先点"选择"选一个。 */
+    };
+
     void buildUi();
     void buildMenu();
     void buildTray();
@@ -126,10 +150,18 @@ private:
     /**
      * @brief 把当前面板取值写回配置文件。
      * @return true 表示已落盘。
-     * @note 本函数不动提示行：写失败时由调用方决定怎么让人看见（录制开始前写提示行、
-     *       关窗时弹一次框），否则提示行会被调用点后面的 `setHint()` 或窗口析构抹掉。
+     * @note 本函数不动提示行：写失败时由调用方决定怎么让人看见（见
+     *       `showSaveFailure()`），否则提示行会被调用点后面的 `setHint()` 或窗口析构抹掉。
      */
     [[nodiscard]] bool persistSettings();
+
+    /**
+     * @brief 保存配置失败时同时写提示行并弹框。
+     * @param[in] title 弹框标题，例如「参数未能保存」「设置未能保存」。
+     * @note 只写提示行不够：用户可能正在看录制区域，或者提示行被后续状态覆盖，
+     *       看起来就像程序没反应。弹框是同步的，关掉后录制仍按已生效的参数继续。
+     */
+    void showSaveFailure(const QString& title);
 
     /**
      * @brief 按当前音源模式重填设备下拉框。
@@ -137,21 +169,33 @@ private:
      */
     void refreshAudioDeviceList(const QString& preferredId = QString());
 
-    /** @brief 目标变了：更新分辨率提示与预览。 */
+    /** @brief 录制模式变了：只更新状态/按钮/提示，**不主动弹选择器**。 */
     void onTargetChanged();
 
-    /** @brief 区域模式变化（选了"自定义区域"或点了"选择区域"）。 */
+    /** @brief "选择"按钮：按当前录制模式去框区域或选窗口。 */
+    void chooseTarget();
+
+    /** @brief 框选录制区域（区域模式）。 */
     void chooseRegion();
 
     /**
-     * @brief 选一个窗口来录（点"选窗口…"）。
+     * @brief 选一个窗口来录（窗口模式）。
      * @note 取当前前台窗口：这是一次显式操作，"点按钮时正对着谁"就是用户的意思。
-     *       拿到之后把下拉框切到"窗口…"那一项并清掉区域，三选一互斥由这里保证。
+     *       拿到之后把下拉框切到"窗口"那一项并清掉区域。
      */
     void chooseWindow();
 
+    /** @brief 按当前录制模式刷新"选择"按钮的文案/图标/可用性。 */
+    void updateTargetModeUi();
+
     /** @brief 用当前目标抓一帧，显示在预览区。 */
     void refreshPreview();
+
+    /** @brief 把缓存的预览图按当前预览框大小重新缩放。 */
+    void updatePreviewPixmap();
+
+    /** @brief 稍后自动刷新一次预览（合并连续的尺寸/目标变化）。 */
+    void schedulePreviewRefresh();
 
     /** @brief 抓一帧存成 PNG。 */
     void takeScreenshot();
@@ -159,15 +203,31 @@ private:
     void startRecording();
     void stopRecording();
     void togglePause();
+    /** @brief 主按钮：没在录时开始；正在录/倒计时时停止。 */
+    void onPrimaryButtonClicked();
+
+    /** @brief 主按钮在"开始录制 / 停止"两种外观间切换。 */
+    void setPrimaryStopMode(bool stop);
     void browseForDirectory();
     void openOutputFolder();
-    void showPlayer();
+    void openSettings();
+    /** @brief 切换简洁/高级模式并落盘。 */
+    void setAdvancedMode(bool advanced);
+    /** @brief 打开录制历史（左侧列表 + 右侧播放器）；选中后播放。 */
+    void showRecordingList();
     void openRecordingFromDisk();
     /** @brief 从托盘/悬浮条把窗口叫回来。 */
     void restoreWindow();
 
     /** @brief 建好悬浮条（构造时一次；只建不显示，桌面不会多出窗口）。 */
     void ensureFloatingBar();
+
+    /**
+     * @brief 把悬浮条放到录制区域水平居中、区域内部靠上的位置。
+     * @note 悬浮条是独立顶层窗口（不挂在主窗口下），所以主窗口最小化/隐藏不会把它收走；
+     *       显示前先按当前录制区域摆好，避免它落在上次拖动的位置或屏幕角落。
+     */
+    void placeFloatingBarInTarget();
 
     /**
      * @brief 把计时与暂停/继续外观同步到悬浮条。
@@ -180,8 +240,35 @@ private:
     /** @brief 真正开始录制（倒计时结束后走到这里）。 */
     void beginRecording();
 
+    /** @brief 按"开始时"设置把主窗口最小化/隐藏/排除出捕获。 */
+    void enterRecordingWindowState();
+
+    /** @brief 收尾结束后恢复窗口（取消最小化、清 WDA、从托盘叫回）。 */
+    void restoreWindowAfterRecording();
+
+    /** @brief 倒计时叠加层要对准的矩形（逻辑坐标）。 */
+    [[nodiscard]] QRect countdownTargetRect() const;
+
     /** @brief 倒计时每秒一跳。 */
     void tickCountdown();
+
+    /**
+     * @brief 倒计时期间用 `SetWinEventHook` 盯着窗口的位置变化。
+     * @note 只在窗口模式、倒计时真的在跑时挂；区域/整屏目标固定，不需要事件。
+     *       用进程外钩子而不是轮询：窗口拖动/缩放是用户动作，事件到了才重算，
+     *       倒计时那三秒里不会每 100ms 空转一次。
+     */
+    void startCountdownWindowWatch();
+
+    /** @brief 摘掉窗口位置钩子；幂等，倒计时结束/取消/关窗都走这里。 */
+    void stopCountdownWindowWatch();
+
+    /**
+     * @brief 收到目标窗口的位置变化事件后，把倒计时叠层挪过去。
+     * @param[in] window 事件里的 HWND（按整数传，头文件不引入 windows.h）。
+     * @note 由 WinEvent 回调通过元对象系统排队调用，保证落在 GUI 线程。
+     */
+    Q_INVOKABLE void onCountdownWindowMoved(qulonglong window);
 
     void onStateChanged(port::WpsRecSessionState state);
     void onElapsed(qint64 milliseconds);
@@ -221,6 +308,11 @@ private:
     WpsRecSettingsStore m_settingsStore;            /**< 参数持久化；路径由入口给，测试用临时目录。 */
 
     QComboBox* m_targetCombo{nullptr};      /**< 录制目标：各显示器 + "自定义区域"。 */
+    WpsRecResolutionRow* m_resolutionRow{nullptr}; /**< 录制分辨率预设/自定义。 */
+    QFormLayout* m_paramsForm{nullptr};     /**< 参数面板表单；简洁模式按行隐藏。 */
+    QHBoxLayout* m_volumeRow{nullptr};      /**< 增益行（简洁模式隐藏）。 */
+    QHBoxLayout* m_clickRow{nullptr};       /**< 光圈半径/时长行（简洁模式隐藏）。 */
+    QHBoxLayout* m_directoryRow{nullptr};   /**< 保存目录行（简洁模式隐藏）。 */
     QComboBox* m_fpsCombo{nullptr};          /**< 帧率。 */
     QComboBox* m_qualityCombo{nullptr};      /**< 画质档 / 自定义码率。 */
     QSpinBox* m_bitrateSpin{nullptr};        /**< 自定义码率。 */
@@ -229,6 +321,8 @@ private:
     QSlider* m_volumeSlider{nullptr};        /**< 增益 0~200%。 */
     QLabel* m_volumeLabel{nullptr};          /**< 增益读数。 */
     QCheckBox* m_cursorCheck{nullptr};       /**< 画面里是否画光标。 */
+    QComboBox* m_backendCombo{nullptr};      /**< 抓取方式：自动 / GDI / DXGI。 */
+    QComboBox* m_encoderCombo{nullptr};      /**< 编码方式：自动 / 软件 / 硬件。 */
     QCheckBox* m_clickHighlightCheck{nullptr}; /**< 是否把点击画成光圈。 */
     QSpinBox* m_clickRadiusSpin{nullptr};    /**< 光圈直径（像素）。 */
     QSpinBox* m_clickDurationSpin{nullptr};  /**< 光圈持续时长（毫秒）。 */
@@ -238,18 +332,27 @@ private:
     QLineEdit* m_directoryEdit{nullptr};     /**< 输出目录。 */
 
     QPushButton* m_browseButton{nullptr};    /**< 选择目录。 */
-    QPushButton* m_regionButton{nullptr};    /**< 重新框选区域。 */
-    QPushButton* m_windowButton{nullptr};    /**< 选窗口。 */
+    QPushButton* m_selectButton{nullptr};    /**< "选择"：按模式框区域或选窗口。 */
     QPushButton* m_refreshTargetsButton{nullptr}; /**< 重新枚举设备。 */
     QPushButton* m_previewButton{nullptr};   /**< 刷新预览。 */
-    QPushButton* m_startButton{nullptr};     /**< 开始录制。 */
-    QPushButton* m_pauseButton{nullptr};     /**< 暂停 / 继续。 */
-    QPushButton* m_stopButton{nullptr};      /**< 停止录制。 */
+    QPushButton* m_startButton{nullptr};     /**< 开始 / 停止（录制中变成停止）。 */
+    QPushButton* m_pauseButton{nullptr};     /**< 暂停 / 继续；只在录制/暂停时显示。 */
     QPushButton* m_screenshotButton{nullptr}; /**< 截图。 */
-    QPushButton* m_openFolderButton{nullptr}; /**< 打开成品所在文件夹。 */
-    QPushButton* m_playButton{nullptr};      /**< 播放刚录好的文件。 */
+    QSplitter* m_contentSplitter{nullptr};  /**< 高级模式：左预览 / 右参数。 */
+    QScrollArea* m_paramsScroll{nullptr};    /**< 参数面板滚动区；高级模式行多时不挤。 */
+    QPushButton* m_openFolderButton{nullptr}; /**< 打开保存目录；不依赖是否已有成品。 */
+    QPushButton* m_settingsButton{nullptr};  /**< 打开设置窗口。 */
+    QPushButton* m_recordingListButton{nullptr}; /**< 打开录制历史。 */
+    QToolButton* m_modeButton{nullptr};      /**< 简洁/高级模式切换。 */
+
+    QGroupBox* m_previewBox{nullptr};        /**< 预览区；简洁模式隐藏。 */
+    WpsRecCountdownOverlay* m_countdownOverlay{nullptr}; /**< 录制区域上的倒计时。 */
+    QColor m_countdownBackground{31, 36, 48};           /**< 倒计时叠层背景色。 */
 
     QLabel* m_previewLabel{nullptr};         /**< 预览区。 */
+    QImage m_previewImage;                   /**< 最近一次抓到的原图；窗口缩放时重绘用。 */
+    bool m_previewHasImage{false};           /**< m_previewImage 是否是有效画面。 */
+    QTimer* m_previewRefreshTimer{nullptr};  /**< 目标/尺寸变化后的自动刷新（防抖）。 */
     QLabel* m_resolutionLabel{nullptr};      /**< 分辨率提示（只读）。 */
     QLabel* m_stateDot{nullptr};             /**< 状态灯。 */
     QLabel* m_stateText{nullptr};            /**< 状态文案。 */
@@ -260,30 +363,35 @@ private:
 
     QTimer m_countdownTimer;                 /**< 倒计时节拍。 */
     int m_countdownLeft{0};                  /**< 还剩几秒。 */
+    quintptr m_countdownWindowHook{0};       /**< 窗口位置 WinEvent 钩子。 */
+    quintptr m_countdownWatchedWindow{0};    /**< 当前钩子盯着的窗口句柄。 */
 
     QVector<port::WpsRecDeviceInfo> m_videoDevices; /**< 显示器列表。 */
     QVector<port::WpsRecDeviceInfo> m_audioDevices; /**< 麦克风与回环设备。 */
 
     QRect m_region;                          /**< 自定义区域（物理像素）。 */
-    bool m_regionMode{false};                /**< 目标是否是"自定义区域"。 */
+    CaptureMode m_captureMode{CaptureMode::Monitor}; /**< 当前录制模式。 */
 
     /**
-     * @brief 要录的窗口句柄（十进制字符串，空表示不按窗口录）。
-     * @note 与 `m_regionMode` 互斥；两者同时为假时按 `m_targetCombo` 选的那块屏录。
-     *       存字符串而不是 HWND：它会进配置文件，而句柄跨进程重启就失效——所以恢复时
-     *       只当线索，真正用之前由采集层 `IsWindow()` 复核，失效就明确报错而不是录错东西。
+     * @brief 要录的窗口句柄（十进制字符串，空表示窗口模式下还没选）。
+     * @note 只在窗口模式下有意义；区域/整屏模式下为空。存字符串而不是 HWND：
+     *       它会进配置文件，而句柄跨进程重启就失效——所以恢复时只当线索，
+     *       真正用之前由 `IsWindow()` 复核，失效就明确要求重选。
      */
     QString m_windowId;
     /**
      * @brief 正在批量重填目标下拉框。
      * @note 此时 `currentIndexChanged` 是"程序在写"，不是"用户在选"——不能因为重建列表
-     *       就弹出区域框选（启动时那次 refreshDevices 会踩到）。
+     *       就弹提示，更不能弹选择器（启动时那次 refreshDevices 会踩到）。
      */
     bool m_loadingTargets{false};
 
     QString m_lastOutput;                    /**< 最近一次成功的产物路径。 */
     QString m_lastMetricsText;               /**< 最近一组统计文案，收尾结束后要恢复它。 */
     bool m_hiddenByRecording{false};         /**< 窗口是因为录制而隐藏的，结束时该还原。 */
+    bool m_excludedFromCapture{false};       /**< "不最小化"模式下给窗口加了 WDA，收尾要清掉。 */
+    WpsRecMinimizeMode m_minimizeMode{WpsRecMinimizeMode::Tray}; /**< 开始时窗口去向。 */
+    bool m_advancedMode{false};              /**< 当前是否高级模式；默认简洁。 */
 
     /**
      * @brief 已确认停止（点过"停止"）或录制已失败、但 finished / failed 还没到。

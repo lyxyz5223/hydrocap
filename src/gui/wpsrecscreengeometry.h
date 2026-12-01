@@ -43,4 +43,14 @@ struct WpsRecScreenMap {
  */
 [[nodiscard]] QRect logicalToPhysical(const QRect& logical, const QVector<WpsRecScreenMap>& maps);
 
+/**
+ * @brief 把物理矩形换算成逻辑矩形（倒计时浮层定位用）。
+ * @param[in] physical 物理坐标下的矩形。
+ * @param[in] maps     屏幕映射表。
+ * @return 逻辑矩形；输入为空、或落在所有屏幕之外时返回空矩形。
+ * @note 与 logicalToPhysical 同一套线性换算、只按左上角所在屏计算，不做偶数对齐：
+ *       这是给窗口定位用的，不写进编码配置。
+ */
+[[nodiscard]] QRect physicalToLogical(const QRect& physical, const QVector<WpsRecScreenMap>& maps);
+
 } // namespace wpsrec::gui

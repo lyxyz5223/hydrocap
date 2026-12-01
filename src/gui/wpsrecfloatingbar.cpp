@@ -1,5 +1,7 @@
 #include "gui/wpsrecfloatingbar.h"
 
+#include "gui/wpsrecicons.h"
+
 #include <QFont>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -13,8 +15,10 @@
 namespace wpsrec::gui {
 namespace {
 
-/**
- * @brief 把窗口排除出屏幕捕获。
+/** @brief 悬浮条上的图标颜色：深色底上用浅色线条。 */
+constexpr QColor kFloatingIconColor(0xee, 0xee, 0xee);
+
+/** @brief 把窗口排除出屏幕捕获。
  * @param[in] widget 目标窗口，必须已经 `show()`（此前还没有有效的 HWND）。
  * @return true 表示系统接受了这次设置。
  * @note `WDA_EXCLUDEFROMCAPTURE` 是 Win10 2004（build 19041）才有的值；早于此的系统
@@ -37,6 +41,7 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
 {
     setWindowTitle(tr("wpsrecorder 录制中"));
+    setObjectName(QStringLiteral("floatingBar"));
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
     setFixedHeight(52);
@@ -64,10 +69,18 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     elapsedFont.setBold(true);
     m_elapsedLabel->setFont(elapsedFont);
 
-    m_pauseButton = new QPushButton(tr("暂停"), this);
+    m_pauseButton = new QPushButton(this);
     m_pauseButton->setObjectName(QStringLiteral("floatingPauseButton"));
-    m_stopButton = new QPushButton(tr("停止"), this);
+    m_pauseButton->setIcon(icon(WpsRecIcon::Pause, kFloatingIconColor));
+    m_pauseButton->setIconSize(QSize(18, 18));
+    m_pauseButton->setFixedSize(34, 34);
+    m_pauseButton->setToolTip(tr("暂停"));
+    m_stopButton = new QPushButton(this);
     m_stopButton->setObjectName(QStringLiteral("floatingStopButton"));
+    m_stopButton->setIcon(icon(WpsRecIcon::Stop, QColor(0xe5, 0x39, 0x35)));
+    m_stopButton->setIconSize(QSize(18, 18));
+    m_stopButton->setFixedSize(34, 34);
+    m_stopButton->setToolTip(tr("停止"));
 
     row->addWidget(m_dot);
     row->addWidget(m_stateLabel);
@@ -80,8 +93,8 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     // 背景不写进样式表：paintEvent 已经画了圆角底，两边都画会叠出两层半透明。
     setStyleSheet(QStringLiteral(
         "QLabel{color:#eeeeee;}"
-        "QPushButton{color:#eeeeee;background:rgba(255,255,255,28);border:none;"
-        "border-radius:8px;padding:6px 14px;}"
+        "QPushButton{background:rgba(255,255,255,28);border:none;border-radius:8px;"
+        "padding:0px;}"
         "QPushButton:hover{background:rgba(255,255,255,50);}"));
 
     connect(m_pauseButton, &QPushButton::clicked, this, &WpsRecFloatingBar::pauseToggled);
@@ -98,7 +111,11 @@ void WpsRecFloatingBar::setElapsedText(const QString& text)
 void WpsRecFloatingBar::setPaused(bool paused)
 {
     m_paused = paused;
-    m_pauseButton->setText(paused ? tr("继续") : tr("暂停"));
+    // 悬浮条只放图标：暂停时显示"播放"（继续），录制时显示"暂停"；文案放 tooltip，
+    // 不占横向空间，也避免深色底上小字看不清。
+    m_pauseButton->setIcon(icon(paused ? WpsRecIcon::Play : WpsRecIcon::Pause,
+                                kFloatingIconColor));
+    m_pauseButton->setToolTip(paused ? tr("继续") : tr("暂停"));
     setState(paused ? QStringLiteral("#fb8c00") : QStringLiteral("#e53935"),
              paused ? tr("已暂停") : tr("正在录制"));
 }

@@ -144,4 +144,32 @@ QRect logicalToPhysical(const QRect& logical, const QVector<WpsRecScreenMap>& ma
     return physical;
 }
 
+QRect physicalToLogical(const QRect& physical, const QVector<WpsRecScreenMap>& maps)
+{
+    if (physical.isEmpty() || maps.isEmpty()) {
+        return {};
+    }
+
+    const WpsRecScreenMap* host = nullptr;
+    for (const WpsRecScreenMap& map : maps) {
+        if (map.physical.contains(physical.topLeft())) {
+            host = &map;
+            break;
+        }
+    }
+    if (host == nullptr || host->physical.width() <= 0 || host->physical.height() <= 0) {
+        return {};
+    }
+
+    const double scaleX = static_cast<double>(host->logical.width()) / host->physical.width();
+    const double scaleY = static_cast<double>(host->logical.height()) / host->physical.height();
+    const int left = host->logical.x()
+                     + qRound((physical.x() - host->physical.x()) * scaleX);
+    const int top = host->logical.y()
+                    + qRound((physical.y() - host->physical.y()) * scaleY);
+    const int width = qRound(physical.width() * scaleX);
+    const int height = qRound(physical.height() * scaleY);
+    return QRect(left, top, width, height).intersected(host->logical);
+}
+
 } // namespace wpsrec::gui

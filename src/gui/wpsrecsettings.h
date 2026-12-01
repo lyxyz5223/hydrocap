@@ -14,6 +14,7 @@
 
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 
+#include <QColor>
 #include <QPoint>
 #include <QRect>
 #include <QString>
@@ -59,6 +60,52 @@ static_assert(std::find(g_frameRates.begin(), g_frameRates.end(), g_defaultFrame
 
 /** @brief 码率输入框的初值（kbps）；首次启动与"配置文件不存在"都用它。 */
 inline constexpr int g_defaultBitrateKbps = 6000;
+
+/**
+ * @brief 录制分辨率预设。
+ * @note `width == 0 && height == 0` 表示"采集原始尺寸"，不是"0 像素"。
+ *       采集端按原始像素抓，会话层按这里的宽高插入缩放；两者都不改采集区域。
+ */
+struct WpsRecResolutionPreset {
+    int width;      /**< 目标宽（像素）；0 表示原始。 */
+    int height;     /**< 目标高（像素）；0 表示原始。 */
+    const char* label; /**< 下拉框文案（交给窗口的 tr()）。 */
+};
+
+/** @brief 分辨率下拉的候选；第一条固定是"原始"。 */
+inline constexpr std::array<WpsRecResolutionPreset, 5> g_resolutionPresets{{
+    {0, 0, "原始分辨率"},
+    {1280, 720, "1280 × 720"},
+    {1920, 1080, "1920 × 1080"},
+    {2560, 1440, "2560 × 1440"},
+    {3840, 2160, "3840 × 2160"},
+}};
+
+/** @brief 默认分辨率：原始尺寸。 */
+inline constexpr int g_defaultResolutionWidth = 0;
+inline constexpr int g_defaultResolutionHeight = 0;
+
+/**
+ * @brief 录制开始时主窗口的去向。
+ * @note 录制期间窗口若留在屏幕上会被录进去；`Tray` 是原来的行为（隐藏 + 托盘图标），
+ *       `Taskbar` 最小化到任务栏，`None` 保持窗口但用 WDA 排除出捕获。
+ */
+enum class WpsRecMinimizeMode : int {
+    None = 0,  /**< 不自动最小化（窗口仍会被排除出捕获）。 */
+    Taskbar,   /**< 最小化到任务栏。 */
+    Tray,      /**< 隐藏到托盘（默认，和旧行为一致）。 */
+};
+
+/** @brief 最小化方式的名字（存盘/日志用）。 */
+[[nodiscard]] constexpr const char* minimizeModeName(WpsRecMinimizeMode mode) noexcept
+{
+    switch (mode) {
+    case WpsRecMinimizeMode::None: return "none";
+    case WpsRecMinimizeMode::Taskbar: return "taskbar";
+    case WpsRecMinimizeMode::Tray: break;
+    }
+    return "tray";
+}
 
 /**
  * @brief CRF → 下拉框序号。
@@ -112,6 +159,13 @@ struct WpsRecRecordingSettings {
     /** 目标帧率。采集端按这个节奏抓，达不到就按实际值报 fps。 */
     int frameRate{g_defaultFrameRate};
 
+    /**
+     * @brief 输出分辨率；`0,0` 表示采集原始尺寸。
+     * @note 只影响编码/缩放，不改采集区域：区域仍是物理像素那一块。
+     */
+    int resolutionWidth{g_defaultResolutionWidth};
+    int resolutionHeight{g_defaultResolutionHeight};
+
     /** 质量模式（CRF/CQ），大于 0 生效；等于 0 表示改用 bitrateKbps。 */
     int quality{g_qualityLevels[g_defaultQualityLevel]};
 
@@ -120,6 +174,21 @@ struct WpsRecRecordingSettings {
 
     /** 画面里是否画鼠标指针。 */
     bool drawCursor{true};
+
+    /**
+     * @brief 抓取方式：自动 / GDI / DXGI。
+     * @note 两种后端并存，不是替换：DXGI 快得多，但在远程桌面、无 WDDM 的虚拟机、
+     *       受保护内容上会失败；GDI 慢但几乎处处可用。默认"自动"= 优先 DXGI 失败回落。
+     *       显式选 DXGI 而环境不支持时会报错，不会悄悄换成 GDI。
+     */
+    config::WpsRecCaptureBackend captureBackend{config::WpsRecCaptureBackend::Auto};
+
+    /**
+     * @brief 视频编码后端偏好：自动 / 软件 / 硬件。
+     * @note 自动保持"30fps 软件优先（启动快）、60fps 硬件优先"；显式选择软件/硬件时
+     *       用不了会报错，不静默换到另一类。
+     */
+    port::WpsRecEncoderPreference encoderPreference{port::WpsRecEncoderPreference::Auto};
 
     /** 是否把点击画成光圈录进画面（FR-B6-5）。 */
     bool clickHighlight{false};
@@ -149,6 +218,19 @@ struct WpsRecRecordingSettings {
 
     /** 开始前倒计时秒数。**由入口自己做**：会话的 `countdown` 字段不生效。 */
     int countdownSeconds{0};
+
+    /**
+     * @brief 倒计时浮层的背景色。
+     * @note 只存 RGB；绘制时统一加半透明，避免用户选的颜色把数字“压”得看不见。
+     *       默认深蓝灰，在浅色桌面和深色桌面都能托住白色数字。
+     */
+    QColor countdownBackground{31, 36, 48};
+
+    /** 开始录制时主窗口的去向。 */
+    WpsRecMinimizeMode minimizeMode{WpsRecMinimizeMode::Tray};
+
+    /** true 表示上次退出时处于高级模式；下次打开按它恢复（默认简洁）。 */
+    bool advancedMode{false};
 
     /**
      * @brief 翻译成录制配置。

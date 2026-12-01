@@ -1,17 +1,22 @@
 #include "gui/wpsrecplayerpage.h"
 
+#include "gui/wpsrecicons.h"
+
 #include <QAudio>
 #include <QAudioOutput>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QListWidget>
 #include <QMediaPlayer>
 #include <QMessageBox>
+#include <QPalette>
 #include <QPushButton>
 #include <QSlider>
 #include <QVBoxLayout>
@@ -40,19 +45,43 @@ QString formatClock(qint64 milliseconds)
                              static_cast<long long>(total % 60));
 }
 
+/** @brief 列表里显示的文件大小。 */
+QString formatSize(qint64 bytes)
+{
+    if (bytes >= 1024LL * 1024LL * 1024LL) {
+        return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+    }
+    if (bytes >= 1024LL * 1024LL) {
+        return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+    }
+    return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 0);
+}
+
 } // namespace
 
 WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     : QDialog(parent)
 {
     setWindowTitle(tr("播放器"));
-    resize(960, 600);
+    resize(1100, 650);
 
     m_player = new QMediaPlayer(this);
     m_audio = new QAudioOutput(this);
     m_player->setAudioOutput(m_audio);
 
-    m_video = new QVideoWidget(this);
+    // 纯黑画面容器：QVideoWidget 按比例留黑边时，露出来的是这层黑底而不是窗口白底；
+    // 全屏时把页面边距也收成 0，画面四周就不会再出现一条白边。
+    m_videoArea = new QWidget(this);
+    m_videoArea->setObjectName(QStringLiteral("playerVideoArea"));
+    m_videoArea->setAutoFillBackground(true);
+    QPalette videoPalette = m_videoArea->palette();
+    videoPalette.setColor(QPalette::Window, Qt::black);
+    m_videoArea->setPalette(videoPalette);
+    auto* videoLayout = new QVBoxLayout(m_videoArea);
+    videoLayout->setContentsMargins(0, 0, 0, 0);
+    m_video = new QVideoWidget(m_videoArea);
+    m_video->setStyleSheet(QStringLiteral("background:#000;"));
+    videoLayout->addWidget(m_video);
     m_player->setVideoOutput(m_video);
 
     m_pathLabel = new QLabel(this);
@@ -67,8 +96,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_timeLabel = new QLabel(QStringLiteral("00:00 / 00:00"), this);
     m_timeLabel->setObjectName(QStringLiteral("playerTimeLabel"));
 
-    m_playButton = new QPushButton(tr("播放"), this);
+    m_playButton = new QPushButton(this);
     m_playButton->setObjectName(QStringLiteral("playerPlayButton"));
+    m_playButton->setIcon(icon(WpsRecIcon::Play));
+    m_playButton->setIconSize(QSize(18, 18));
+    m_playButton->setFixedSize(32, 32);
+    m_playButton->setToolTip(tr("播放（空格）"));
+    m_playButton->setAccessibleName(tr("播放"));
 
     m_volumeSlider = new QSlider(Qt::Horizontal, this);
     m_volumeSlider->setObjectName(QStringLiteral("playerVolumeSlider"));
@@ -77,9 +111,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_volumeSlider->setFixedWidth(90);
     m_volumeSlider->setToolTip(tr("音量"));
 
-    m_muteButton = new QPushButton(tr("静音"), this);
+    m_muteButton = new QPushButton(this);
     m_muteButton->setObjectName(QStringLiteral("playerMuteButton"));
+    m_muteButton->setIcon(icon(WpsRecIcon::Volume));
+    m_muteButton->setIconSize(QSize(18, 18));
+    m_muteButton->setFixedSize(32, 32);
     m_muteButton->setToolTip(tr("静音 / 取消静音"));
+    m_muteButton->setAccessibleName(tr("静音"));
 
     m_speedCombo = new QComboBox(this);
     m_speedCombo->setObjectName(QStringLiteral("playerSpeedCombo"));
@@ -88,9 +126,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     }
     m_speedCombo->setCurrentIndex(1);
 
-    m_fullscreenButton = new QPushButton(tr("全屏"), this);
+    m_fullscreenButton = new QPushButton(this);
     m_fullscreenButton->setObjectName(QStringLiteral("playerFullscreenButton"));
+    m_fullscreenButton->setIcon(icon(WpsRecIcon::Expand));
+    m_fullscreenButton->setIconSize(QSize(18, 18));
+    m_fullscreenButton->setFixedSize(32, 32);
     m_fullscreenButton->setToolTip(tr("全屏（F11，Esc 退出）"));
+    m_fullscreenButton->setAccessibleName(tr("全屏"));
 
     // 空格要在任何位置都落到"播放/暂停"上，所以按钮与倍速框都不取焦点：按钮会让
     // 空格去点最后用鼠标按过的那个（静音、全屏都中招）；倍速框更直接——QComboBox 把
@@ -115,11 +157,48 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     controls->addWidget(m_speedCombo);
     controls->addWidget(m_fullscreenButton);
 
-    auto* root = new QVBoxLayout(this);
-    root->addWidget(m_video, 1);
-    root->addWidget(m_pathLabel);
-    root->addWidget(m_controlsBar);
+    // 左侧录制历史 + 右侧播放区：列表和播放器在同一个窗口里，点列表项播放不会把列表关掉。
+    m_playlistPanel = new QWidget(this);
+    m_playlistPanel->setObjectName(QStringLiteral("playerPlaylistPanel"));
+    auto* playlistLayout = new QVBoxLayout(m_playlistPanel);
+    playlistLayout->setContentsMargins(0, 0, 0, 0);
+    playlistLayout->setSpacing(6);
+    auto* playlistTitle = new QLabel(tr("录制历史"), m_playlistPanel);
+    playlistTitle->setObjectName(QStringLiteral("playerPlaylistTitle"));
+    QFont playlistTitleFont = playlistTitle->font();
+    playlistTitleFont.setBold(true);
+    playlistTitle->setFont(playlistTitleFont);
+    m_playlist = new QListWidget(m_playlistPanel);
+    m_playlist->setObjectName(QStringLiteral("playerPlaylist"));
+    m_playlist->setAlternatingRowColors(true);
+    m_playlist->setMinimumWidth(200);
+    m_playlist->setMaximumWidth(280);
+    m_playlist->setToolTip(tr("双击一项播放；播放时历史列表不会关闭"));
+    m_refreshPlaylistButton = new QPushButton(m_playlistPanel);
+    m_refreshPlaylistButton->setObjectName(QStringLiteral("playerPlaylistRefreshButton"));
+    m_refreshPlaylistButton->setIcon(icon(WpsRecIcon::Refresh));
+    m_refreshPlaylistButton->setIconSize(QSize(16, 16));
+    m_refreshPlaylistButton->setFixedSize(28, 28);
+    m_refreshPlaylistButton->setToolTip(tr("刷新录制历史"));
+    m_refreshPlaylistButton->setAccessibleName(tr("刷新录制历史"));
+    playlistLayout->addWidget(playlistTitle);
+    playlistLayout->addWidget(m_playlist, 1);
+    playlistLayout->addWidget(m_refreshPlaylistButton);
 
+    auto* playerColumn = new QVBoxLayout();
+    playerColumn->setContentsMargins(0, 0, 0, 0);
+    playerColumn->addWidget(m_videoArea, 1);
+    playerColumn->addWidget(m_pathLabel);
+    playerColumn->addWidget(m_controlsBar);
+
+    auto* content = new QHBoxLayout();
+    content->setSpacing(10);
+    content->addWidget(m_playlistPanel);
+    content->addLayout(playerColumn, 1);
+    m_contentLayout = content;
+
+    auto* root = new QVBoxLayout(this);
+    root->addLayout(content, 1);
     connect(m_playButton, &QPushButton::clicked, this, &WpsRecPlayerPage::togglePlay);
     connect(m_player, &QMediaPlayer::durationChanged, this, &WpsRecPlayerPage::onDurationChanged);
     connect(m_player, &QMediaPlayer::positionChanged, this, &WpsRecPlayerPage::onPositionChanged);
@@ -131,6 +210,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     connect(m_volumeSlider, &QSlider::valueChanged, this, &WpsRecPlayerPage::onVolumeChanged);
     connect(m_muteButton, &QPushButton::clicked, this, &WpsRecPlayerPage::toggleMute);
     connect(m_fullscreenButton, &QPushButton::clicked, this, &WpsRecPlayerPage::toggleFullscreen);
+    connect(m_playlist, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
+        if (item != nullptr) {
+            openFile(item->data(Qt::UserRole).toString());
+        }
+    });
+    connect(m_refreshPlaylistButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::reloadPlaylist);
 
     // 画面双击切全屏。`QVideoWidget` 不转发双击事件，只能自己装事件过滤器。
     m_video->installEventFilter(this);
@@ -177,12 +263,24 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
         return;
     }
 
+    m_currentFile = info.absoluteFilePath();
+    // 文件不在当前列表目录里（例如从"打开录制…"选了别处的文件）时，列表跟着换目录；
+    // 已在列表里则只改选中，不重扫、不丢滚动位置。
+    if (m_recordingsDirectory != info.absolutePath()) {
+        m_recordingsDirectory = info.absolutePath();
+        reloadPlaylist();
+    } else {
+        selectCurrentInPlaylist();
+    }
+
     // 换文件前先停：不停的话上一份的 positionChanged 还会继续往进度条上写。
     m_player->stop();
     m_positionSlider->setRange(0, 0);
     m_positionSlider->setValue(0);
     m_timeLabel->setText(QStringLiteral("00:00 / 00:00"));
-    m_playButton->setText(tr("播放"));
+    m_playButton->setIcon(icon(WpsRecIcon::Play));
+    m_playButton->setToolTip(tr("播放（空格）"));
+    m_playButton->setAccessibleName(tr("播放"));
 
     m_pathLabel->setText(QDir::toNativeSeparators(info.absoluteFilePath()));
     m_player->setSource(QUrl::fromLocalFile(info.absoluteFilePath()));
@@ -193,6 +291,74 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
     activateWindow();
     // 焦点给画面，空格 / F11 才不会落到某个残留焦点上。
     m_video->setFocus();
+}
+
+void WpsRecPlayerPage::setRecordingsDirectory(const QString& directory)
+{
+    m_recordingsDirectory = directory;
+    reloadPlaylist();
+}
+
+void WpsRecPlayerPage::showRecordingList()
+{
+    if (m_playlist != nullptr && m_playlist->count() == 0 && !m_recordingsDirectory.isEmpty()) {
+        reloadPlaylist();
+    }
+    show();
+    raise();
+    activateWindow();
+    if (m_playlist != nullptr) {
+        m_playlist->setFocus();
+    }
+}
+
+QString WpsRecPlayerPage::currentFilePath() const
+{
+    return m_currentFile;
+}
+
+void WpsRecPlayerPage::reloadPlaylist()
+{
+    if (m_playlist == nullptr) {
+        return;
+    }
+    m_playlist->clear();
+
+    QDir dir(m_recordingsDirectory);
+    const QStringList filters{QStringLiteral("*.mp4"), QStringLiteral("*.mkv"),
+                              QStringLiteral("*.avi"), QStringLiteral("*.flv"),
+                              QStringLiteral("*.wav")};
+    const QFileInfoList files = dir.entryInfoList(filters, QDir::Files, QDir::Time);
+    for (const QFileInfo& info : files) {
+        const QString text = tr("%1  ·  %2  ·  %3")
+                                 .arg(info.fileName(),
+                                      info.lastModified().toString(QStringLiteral("MM-dd HH:mm")),
+                                      formatSize(info.size()));
+        auto* item = new QListWidgetItem(icon(WpsRecIcon::Video), text, m_playlist);
+        item->setData(Qt::UserRole, info.absoluteFilePath());
+        item->setToolTip(QDir::toNativeSeparators(info.absoluteFilePath()));
+    }
+
+    if (m_playlist->count() == 0) {
+        auto* empty = new QListWidgetItem(tr("还没有录制文件"), m_playlist);
+        empty->setFlags(Qt::NoItemFlags);
+    }
+    selectCurrentInPlaylist();
+}
+
+void WpsRecPlayerPage::selectCurrentInPlaylist()
+{
+    if (m_playlist == nullptr || m_currentFile.isEmpty()) {
+        return;
+    }
+    for (int row = 0; row < m_playlist->count(); ++row) {
+        QListWidgetItem* item = m_playlist->item(row);
+        if (item != nullptr && item->data(Qt::UserRole).toString() == m_currentFile) {
+            m_playlist->setCurrentItem(item);
+            m_playlist->scrollToItem(item);
+            return;
+        }
+    }
 }
 
 void WpsRecPlayerPage::closeEvent(QCloseEvent* event)
@@ -278,6 +444,19 @@ void WpsRecPlayerPage::toggleFullscreen()
         // 先把控件条放回来再退出全屏：反过来的话中间会闪一帧没有控件的画面。
         m_controlsBar->show();
         m_pathLabel->show();
+        if (m_playlistPanel != nullptr) {
+            m_playlistPanel->show();
+        }
+        if (layout() != nullptr) {
+            layout()->setContentsMargins(m_normalMargins);
+        }
+        if (m_contentLayout != nullptr) {
+            m_contentLayout->setSpacing(m_normalContentSpacing);
+        }
+        setStyleSheet(QString());
+        m_fullscreenButton->setIcon(icon(WpsRecIcon::Expand));
+        m_fullscreenButton->setToolTip(tr("全屏（F11，Esc 退出）"));
+        m_fullscreenButton->setAccessibleName(tr("全屏"));
         // 全屏时不带最大化状态，`isMaximized()` 在那里恒为 false，所以进全屏前记了一眼。
         // 不记的话，从最大化进去再出来会掉成普通尺寸。
         if (m_wasMaximized) {
@@ -288,8 +467,24 @@ void WpsRecPlayerPage::toggleFullscreen()
         return;
     }
     m_wasMaximized = isMaximized();
+    if (layout() != nullptr) {
+        m_normalMargins = layout()->contentsMargins();
+        layout()->setContentsMargins(0, 0, 0, 0);
+    }
+    if (m_contentLayout != nullptr) {
+        m_normalContentSpacing = m_contentLayout->spacing();
+        m_contentLayout->setSpacing(0);
+    }
+    // 全屏时整页黑底，画面按比例留的边也是黑的，不会再露一条窗口白边。
+    setStyleSheet(QStringLiteral("QDialog { background: black; }"));
     m_controlsBar->hide();
     m_pathLabel->hide();
+    if (m_playlistPanel != nullptr) {
+        m_playlistPanel->hide();
+    }
+    m_fullscreenButton->setIcon(icon(WpsRecIcon::Minimize));
+    m_fullscreenButton->setToolTip(tr("退出全屏（Esc）"));
+    m_fullscreenButton->setAccessibleName(tr("退出全屏"));
     showFullScreen();
 }
 
@@ -313,8 +508,11 @@ void WpsRecPlayerPage::onVolumeChanged(int percent)
     m_audio->setVolume(QAudio::convertVolume(static_cast<float>(percent) / 100.0f,
                                              QAudio::LogarithmicVolumeScale,
                                              QAudio::LinearVolumeScale));
-    // 按钮文案跟着音量走：拖到 0 也算静音，此时按钮该是"取消静音"。
-    m_muteButton->setText(percent == 0 ? tr("取消静音") : tr("静音"));
+    // 按钮图标跟着音量走：拖到 0 也算静音，此时按钮该是"取消静音"。
+    const bool muted = percent == 0;
+    m_muteButton->setIcon(icon(muted ? WpsRecIcon::VolumeMute : WpsRecIcon::Volume));
+    m_muteButton->setToolTip(muted ? tr("取消静音") : tr("静音"));
+    m_muteButton->setAccessibleName(muted ? tr("取消静音") : tr("静音"));
 }
 
 void WpsRecPlayerPage::onDurationChanged(qint64 duration)
@@ -335,7 +533,10 @@ void WpsRecPlayerPage::onPositionChanged(qint64 position)
 
 void WpsRecPlayerPage::onPlaybackStateChanged(int state)
 {
-    m_playButton->setText(state == QMediaPlayer::PlayingState ? tr("暂停") : tr("播放"));
+    const bool playing = state == QMediaPlayer::PlayingState;
+    m_playButton->setIcon(icon(playing ? WpsRecIcon::Pause : WpsRecIcon::Play));
+    m_playButton->setToolTip(playing ? tr("暂停（空格）") : tr("播放（空格）"));
+    m_playButton->setAccessibleName(playing ? tr("暂停") : tr("播放"));
 }
 
 void WpsRecPlayerPage::seekTo(int value)

@@ -1,0 +1,101 @@
+#pragma once
+
+/**
+ * @file wpsrecsettingsdialog.h
+ * @brief 独立的录制设置窗口。
+ *
+ * 主窗口的简洁模式只留"跟本次录制强相关"的几项；帧率、画质、音源、抓取/编码方式、
+ * 输出模板这些东西放进这里。它编辑的是一份 `WpsRecRecordingSettings` 副本，
+ * 点"确定"后由主窗口统一 apply + 落盘——设置窗口自己不写文件，避免两个写入口。
+ */
+
+#include "gui/wpsrecsettings.h"
+#include "wpsrec/port/iwpsrecdeviceenumerator.h"
+
+#include <QDialog>
+#include <QVector>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+
+namespace wpsrec::runtime {
+struct WpsRecRuntime;
+}
+
+namespace wpsrec::gui {
+
+class WpsRecResolutionRow;
+
+/**
+ * @brief 录制设置对话框。
+ */
+class WpsRecSettingsDialog final : public QDialog {
+    Q_OBJECT
+
+public:
+    /**
+     * @brief 构造并填入一份取值。
+     * @param[in] runtime  组合根，只借它的设备枚举器填音频设备。
+     * @param[in] settings 当前取值。
+     * @param[in] parent   Qt 父对象。
+     */
+    WpsRecSettingsDialog(runtime::WpsRecRuntime& runtime,
+                        const WpsRecRecordingSettings& settings,
+                        QWidget* parent = nullptr);
+
+    /**
+     * @brief 取编辑后的取值。
+     * @return 值对象；未点"确定"时调用方不该使用。
+     */
+    [[nodiscard]] WpsRecRecordingSettings settings() const;
+
+private:
+    void buildUi();
+    [[nodiscard]] WpsRecRecordingSettings collect() const;
+
+    /** @brief 音源模式变化：按麦克风/回环重填设备列表。 */
+    void onAudioModeChanged();
+
+    /** @brief 按当前音源模式重填设备下拉。 */
+    void refreshAudioDeviceList(const QString& preferredId = QString());
+
+    /** @brief 选倒计时背景色并刷新色块。 */
+    void chooseCountdownBackground();
+
+    runtime::WpsRecRuntime& m_runtime; /**< 设备枚举来源，不拥有。 */
+    WpsRecRecordingSettings m_initial; /**< 构造时的取值；保留不在这里编辑的字段。 */
+    QVector<port::WpsRecDeviceInfo> m_audioDevices; /**< 枚举到的音频设备。 */
+
+    WpsRecResolutionRow* m_resolution{nullptr};
+    QComboBox* m_fpsCombo{nullptr};
+    QComboBox* m_qualityCombo{nullptr};
+    QSpinBox* m_bitrateSpin{nullptr};
+    QComboBox* m_countdownCombo{nullptr};
+    QPushButton* m_countdownColorButton{nullptr};
+    QColor m_countdownBackground;
+    QComboBox* m_containerCombo{nullptr};
+    QComboBox* m_minimizeCombo{nullptr};
+
+    QComboBox* m_audioModeCombo{nullptr};
+    QComboBox* m_audioDeviceCombo{nullptr};
+    QSlider* m_volumeSlider{nullptr};
+    QLabel* m_volumeLabel{nullptr};
+    QCheckBox* m_cursorCheck{nullptr};
+
+    QCheckBox* m_clickHighlightCheck{nullptr};
+    QSpinBox* m_clickRadiusSpin{nullptr};
+    QSpinBox* m_clickDurationSpin{nullptr};
+    QComboBox* m_backendCombo{nullptr};
+    QComboBox* m_encoderCombo{nullptr};
+
+    QLineEdit* m_directoryEdit{nullptr};
+    QLineEdit* m_templateEdit{nullptr};
+    QPushButton* m_browseButton{nullptr};
+};
+
+} // namespace wpsrec::gui

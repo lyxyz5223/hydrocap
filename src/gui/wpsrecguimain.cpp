@@ -147,7 +147,7 @@ int main(int argc, char* argv[])
     if (!directoryReady) {
         // 不装作没事：扫描一个不存在的目录恒为 0，用户要等到点"开始"才知道写不进去。
         QMessageBox::warning(nullptr, QObject::tr("wpsrecorder"),
-                             QObject::tr("保存目录建不出来：%1\n"
+                             QObject::tr("无法创建保存目录：%1\n"
                                          "可以在窗口里换一个可写的目录。")
                                  .arg(QDir::toNativeSeparators(directory)));
     } else {

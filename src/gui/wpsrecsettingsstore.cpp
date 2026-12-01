@@ -1,5 +1,7 @@
 #include "gui/wpsrecsettingsstore.h"
 
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -72,7 +74,15 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     if (!isKnown(kCountdowns, settings.countdownSeconds)) {
         settings.countdownSeconds = 0;
     }
-    if (settings.container != QStringLiteral("mp4") && settings.container != QStringLiteral("mkv")) {
+    // 颜色可能被手改配置写成空串/乱码；无效值退回默认，而不是画一块透明背景。
+    if (!settings.countdownBackground.isValid()) {
+        settings.countdownBackground = QColor(31, 36, 48);
+    }
+    settings.countdownBackground.setAlpha(255);
+    // 容器白名单不能在这层另抄一份：下拉框就是按 config::allContainers() 生成的，
+    // 抄一份的后果是新增格式时两处要同时改，漏一处就"选了保存、重开变回 mp4"，
+    // 而且没有任何报错。唯一权威是容器能力表，这里只按它校验。
+    if (config::findContainer(settings.container.toStdString()) == nullptr) {
         settings.container = QStringLiteral("mp4");
     }
 
@@ -90,6 +100,30 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     if (audioMode < static_cast<int>(WpsRecAudioMode::None)
         || audioMode > static_cast<int>(WpsRecAudioMode::System)) {
         settings.audioMode = WpsRecAudioMode::None;
+    }
+
+    const int encoderPreference = static_cast<int>(settings.encoderPreference);
+    if (encoderPreference < static_cast<int>(port::WpsRecEncoderPreference::Auto)
+        || encoderPreference > static_cast<int>(port::WpsRecEncoderPreference::Hardware)) {
+        settings.encoderPreference = port::WpsRecEncoderPreference::Auto;
+    }
+
+    // 分辨率：要么原始（0,0），要么两个正偶数。单边为 0 / 奇数 / 越界一律退回原始，
+    // 不替用户猜一个"最接近的合法值"——那会录出一个他没选过的尺寸。
+    const bool resolutionValid = settings.resolutionWidth == 0 && settings.resolutionHeight == 0;
+    const bool resolutionScaled = settings.resolutionWidth >= 160
+        && settings.resolutionWidth <= 7680 && settings.resolutionHeight >= 120
+        && settings.resolutionHeight <= 4320 && settings.resolutionWidth % 2 == 0
+        && settings.resolutionHeight % 2 == 0;
+    if (!resolutionValid && !resolutionScaled) {
+        settings.resolutionWidth = g_defaultResolutionWidth;
+        settings.resolutionHeight = g_defaultResolutionHeight;
+    }
+
+    const int minimizeMode = static_cast<int>(settings.minimizeMode);
+    if (minimizeMode < static_cast<int>(WpsRecMinimizeMode::None)
+        || minimizeMode > static_cast<int>(WpsRecMinimizeMode::Tray)) {
+        settings.minimizeMode = WpsRecMinimizeMode::Tray;
     }
 
     settings.nameTemplate = settings.nameTemplate.trimmed();
@@ -170,9 +204,44 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
                             file.value(QStringLiteral("regionWidth"), 0).toInt(),
                             file.value(QStringLiteral("regionHeight"), 0).toInt());
     settings.frameRate = file.value(QStringLiteral("frameRate"), settings.frameRate).toInt();
+    settings.resolutionWidth =
+        file.value(QStringLiteral("resolutionWidth"), settings.resolutionWidth).toInt();
+    settings.resolutionHeight =
+        file.value(QStringLiteral("resolutionHeight"), settings.resolutionHeight).toInt();
     settings.quality = file.value(QStringLiteral("quality"), settings.quality).toInt();
     settings.bitrateKbps = file.value(QStringLiteral("bitrateKbps"), settings.bitrateKbps).toInt();
     settings.drawCursor = file.value(QStringLiteral("drawCursor"), settings.drawCursor).toBool();
+    // 抓取方式存枚举的整数值。读到不认识的数字（手改配置、旧版本写的）就退回"自动"，
+    // 而不是把野值塞进枚举——那会让后续 switch 落到未定义分支。
+    {
+        const int stored = file
+                               .value(QStringLiteral("captureBackend"),
+                                      static_cast<int>(settings.captureBackend))
+                               .toInt();
+        switch (static_cast<config::WpsRecCaptureBackend>(stored)) {
+        case config::WpsRecCaptureBackend::Auto:
+        case config::WpsRecCaptureBackend::Gdi:
+        case config::WpsRecCaptureBackend::Dxgi:
+            settings.captureBackend = static_cast<config::WpsRecCaptureBackend>(stored);
+            break;
+        default: settings.captureBackend = config::WpsRecCaptureBackend::Auto; break;
+        }
+    }
+    // 编码后端偏好同样按整数存；不认识的数字退回"自动"，不把野值塞进枚举。
+    {
+        const int stored = file
+                               .value(QStringLiteral("encoderPreference"),
+                                      static_cast<int>(settings.encoderPreference))
+                               .toInt();
+        switch (static_cast<port::WpsRecEncoderPreference>(stored)) {
+        case port::WpsRecEncoderPreference::Auto:
+        case port::WpsRecEncoderPreference::Software:
+        case port::WpsRecEncoderPreference::Hardware:
+            settings.encoderPreference = static_cast<port::WpsRecEncoderPreference>(stored);
+            break;
+        default: settings.encoderPreference = port::WpsRecEncoderPreference::Auto; break;
+        }
+    }
     settings.clickHighlight =
         file.value(QStringLiteral("clickHighlight"), settings.clickHighlight).toBool();
     settings.clickHighlightRadius =
@@ -189,6 +258,14 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
     settings.container = file.value(QStringLiteral("container"), settings.container).toString();
     settings.countdownSeconds =
         file.value(QStringLiteral("countdownSeconds"), settings.countdownSeconds).toInt();
+    settings.countdownBackground =
+        QColor(file.value(QStringLiteral("countdownBackground"),
+                          settings.countdownBackground.name())
+                   .toString());
+    settings.minimizeMode = static_cast<WpsRecMinimizeMode>(
+        file.value(QStringLiteral("minimizeMode"), static_cast<int>(settings.minimizeMode)).toInt());
+    settings.advancedMode =
+        file.value(QStringLiteral("advancedMode"), settings.advancedMode).toBool();
 
     file.endGroup();
 
@@ -227,9 +304,14 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     file.setValue(QStringLiteral("regionWidth"), normalized.region.width());
     file.setValue(QStringLiteral("regionHeight"), normalized.region.height());
     file.setValue(QStringLiteral("frameRate"), normalized.frameRate);
+    file.setValue(QStringLiteral("resolutionWidth"), normalized.resolutionWidth);
+    file.setValue(QStringLiteral("resolutionHeight"), normalized.resolutionHeight);
     file.setValue(QStringLiteral("quality"), normalized.quality);
     file.setValue(QStringLiteral("bitrateKbps"), normalized.bitrateKbps);
     file.setValue(QStringLiteral("drawCursor"), normalized.drawCursor);
+    file.setValue(QStringLiteral("captureBackend"), static_cast<int>(normalized.captureBackend));
+    file.setValue(QStringLiteral("encoderPreference"),
+                  static_cast<int>(normalized.encoderPreference));
     file.setValue(QStringLiteral("clickHighlight"), normalized.clickHighlight);
     file.setValue(QStringLiteral("clickHighlightRadius"), normalized.clickHighlightRadius);
     file.setValue(QStringLiteral("clickHighlightDurationMs"), normalized.clickHighlightDurationMs);
@@ -240,6 +322,10 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     file.setValue(QStringLiteral("nameTemplate"), normalized.nameTemplate);
     file.setValue(QStringLiteral("container"), normalized.container);
     file.setValue(QStringLiteral("countdownSeconds"), normalized.countdownSeconds);
+    file.setValue(QStringLiteral("countdownBackground"),
+                  normalized.countdownBackground.name(QColor::HexRgb));
+    file.setValue(QStringLiteral("minimizeMode"), static_cast<int>(normalized.minimizeMode));
+    file.setValue(QStringLiteral("advancedMode"), normalized.advancedMode);
     file.endGroup();
     file.sync();
 

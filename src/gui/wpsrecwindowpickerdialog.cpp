@@ -1,0 +1,128 @@
+#include "gui/wpsrecwindowpickerdialog.h"
+
+#include "gui/wpsrecicons.h"
+#include "gui/wpsrecwindowcandidates.h"
+
+#include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QListWidget>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QVariant>
+#include <QVBoxLayout>
+
+namespace wpsrec::gui {
+
+WpsRecWindowPickerDialog::WpsRecWindowPickerDialog(QWidget* parent)
+    : QDialog(parent)
+{
+    setWindowTitle(tr("选择录制窗口"));
+    resize(620, 460);
+
+    auto* root = new QVBoxLayout(this);
+    auto* hint = new QLabel(
+        tr("从列表里选一个窗口；也可以点「点击选择…」后把鼠标移到目标窗口上点一下。"), this);
+    hint->setWordWrap(true);
+    root->addWidget(hint);
+
+    m_list = new QListWidget(this);
+    m_list->setObjectName(QStringLiteral("windowPickerList"));
+    m_list->setAlternatingRowColors(true);
+    m_list->setToolTip(tr("双击一项直接确认"));
+    root->addWidget(m_list, 1);
+
+    m_hideCurrentCheck = new QCheckBox(tr("隐藏本程序窗口"), this);
+    m_hideCurrentCheck->setObjectName(QStringLiteral("windowPickerHideCurrentCheck"));
+    m_hideCurrentCheck->setToolTip(
+        tr("勾选后先隐藏本程序窗口，方便选到它后面的窗口；列表和「点击选择…」都生效"));
+    root->addWidget(m_hideCurrentCheck);
+
+    auto* bottom = new QHBoxLayout();
+    auto* refresh = new QPushButton(tr("刷新"), this);
+    refresh->setObjectName(QStringLiteral("windowPickerRefreshButton"));
+    refresh->setIcon(icon(WpsRecIcon::Refresh));
+    auto* clickPick = new QPushButton(tr("点击选择…"), this);
+    clickPick->setObjectName(QStringLiteral("windowPickerClickPickButton"));
+    clickPick->setToolTip(tr("把鼠标移到要录的窗口上，点一下选中；Esc 取消"));
+    clickPick->setIcon(icon(WpsRecIcon::Crop));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    buttons->setObjectName(QStringLiteral("windowPickerButtons"));
+    m_ok = buttons->button(QDialogButtonBox::Ok);
+    m_ok->setObjectName(QStringLiteral("windowPickerOkButton"));
+    m_ok->setText(tr("选择"));
+    m_ok->setEnabled(false);
+    bottom->addWidget(refresh);
+    bottom->addWidget(clickPick);
+    bottom->addStretch(1);
+    bottom->addWidget(buttons);
+    root->addLayout(bottom);
+
+    connect(refresh, &QPushButton::clicked, this, &WpsRecWindowPickerDialog::reload);
+    connect(clickPick, &QPushButton::clicked, this,
+            &WpsRecWindowPickerDialog::clickPickRequested);
+    connect(m_hideCurrentCheck, &QCheckBox::toggled, this,
+            &WpsRecWindowPickerDialog::hideCurrentChanged);
+    connect(m_list, &QListWidget::itemSelectionChanged, this, [this] {
+        m_ok->setEnabled(selectedHandle() != 0);
+    });
+    connect(m_list, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (item != nullptr && selectedHandle() != 0) {
+            accept();
+        }
+    });
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    reload();
+}
+
+quintptr WpsRecWindowPickerDialog::selectedHandle() const
+{
+    if (m_list == nullptr) {
+        return 0;
+    }
+    const QListWidgetItem* item = m_list->currentItem();
+    return item != nullptr ? item->data(Qt::UserRole).toULongLong() : 0;
+}
+
+void WpsRecWindowPickerDialog::setHideCurrentWindow(bool hide)
+{
+    if (m_hideCurrentCheck == nullptr) {
+        return;
+    }
+    const QSignalBlocker blocker(m_hideCurrentCheck);
+    m_hideCurrentCheck->setChecked(hide);
+}
+
+bool WpsRecWindowPickerDialog::hideCurrentWindow() const
+{
+    return m_hideCurrentCheck != nullptr && m_hideCurrentCheck->isChecked();
+}
+
+void WpsRecWindowPickerDialog::reload()
+{
+    m_list->clear();
+
+    for (const WpsRecWindowCandidate& candidate : enumerateWindowCandidates()) {
+        QString text = candidate.title;
+        if (!candidate.process.isEmpty()) {
+            text += tr("  ·  %1").arg(candidate.process);
+        }
+        if (candidate.minimized) {
+            text += tr("  （最小化）");
+        }
+        auto* item = new QListWidgetItem(icon(WpsRecIcon::Video), text, m_list);
+        item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(candidate.handle));
+        item->setToolTip(text);
+    }
+
+    if (m_list->count() == 0) {
+        auto* empty = new QListWidgetItem(tr("没有可选择的窗口"), m_list);
+        empty->setFlags(Qt::NoItemFlags);
+    }
+    m_ok->setEnabled(false);
+}
+
+} // namespace wpsrec::gui

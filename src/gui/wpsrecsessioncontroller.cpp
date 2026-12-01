@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace wpsrec::gui {
@@ -135,9 +137,105 @@ bool WpsRecSessionController::isBusy() const
     }
 }
 
-QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& config)
+QString WpsRecSessionController::prepare(const config::WpsRecRecordingConfig& config)
 {
     if (m_session != nullptr || m_stopThread.joinable()) {
+        return tr("上一次录制还没有收尾完成");
+    }
+
+    switch (m_sessionLock.acquire()) {
+    case ipc::WpsRecSessionLock::Outcome::Acquired:
+        break;
+    case ipc::WpsRecSessionLock::Outcome::Busy:
+        return tr("已有录制在进行（本程序或 wpsrecorder_cli），等它结束再试");
+    case ipc::WpsRecSessionLock::Outcome::Failed:
+        return tr("无法建立录制锁（错误码 %1），录制没有开始")
+            .arg(static_cast<int>(m_sessionLock.lastError()));
+    }
+
+    auto created = m_runtime.sessions->create(config);
+    if (!created.ok()) {
+        m_sessionLock.release();
+        return statusText(created.status());
+    }
+    auto session = std::move(created).value();
+
+    // 观察者等 prepare() 成功后再挂：prepare 内部的 Preparing 状态变化不需要
+    // 在倒计时开始前抢着刷界面，失败也由返回值直接报给调用方。
+    const WpsRecStatus preparedSession = session->prepare();
+    if (!preparedSession.ok()) {
+        std::filesystem::path partial = session->outputPath();
+        partial += ".part";
+        session.reset();
+        std::error_code error;
+        std::filesystem::remove(partial, error);
+        m_sessionLock.release();
+        return statusText(preparedSession);
+    }
+
+    ++m_generation;
+    m_observer = std::make_unique<Observer>(*this, m_generation);
+    session->attach(m_observer.get());
+    m_session = std::move(session);
+    m_prepared = true;
+    m_outputPath = m_session->outputPath();
+    m_pendingError.clear();
+    return {};
+}
+
+void WpsRecSessionController::discardPrepared()
+{
+    if (!m_prepared || m_session == nullptr || m_stopThread.joinable()) {
+        return;
+    }
+
+    std::filesystem::path partial = m_session->outputPath();
+    partial += ".part";
+
+    // 作废这一次准备的排队事件，再销毁会话：析构会关设备、关编码器、放弃封装器。
+    ++m_generation;
+    m_session->attach(nullptr);
+    releaseSession();
+
+    // prepare() 已经建过 `<目标>.part`（只有文件头，没有任何帧），取消时删掉，
+    // 不让用户在一个什么都没录的目录里看到一个空壳。
+    std::error_code error;
+    std::filesystem::remove(partial, error);
+}
+
+QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& config)
+{
+    if (m_stopThread.joinable()) {
+        return tr("上一次录制还没有收尾完成");
+    }
+
+    // 倒计时期间已经 prepare 过：这里只需要起采集源，不再重复打开设备/编码器。
+    if (m_prepared && m_session != nullptr) {
+        const WpsRecStatus started = m_session->start();
+        if (!started.ok()) {
+            // 与 discardPrepared() 同一口径：prepare 已经建出只有文件头的 .part，
+            // 起采集失败后这个空壳也要删掉，否则用户会看到“失败但多了个文件”。
+            std::filesystem::path partial = m_session->outputPath();
+            partial += ".part";
+            // 与普通 start 失败同一口径：作废排队回调，界面由调用方复位。
+            m_session->attach(nullptr);
+            ++m_generation;
+            releaseSession();
+            std::error_code error;
+            std::filesystem::remove(partial, error);
+            return statusText(started);
+        }
+
+        m_prepared = false;
+        m_pendingError.clear();
+        m_outputPath = m_session->outputPath();
+        m_startedAt = nowIso8601();
+        publishRecord(m_session->state());
+        m_pollTimer.start();
+        return {};
+    }
+
+    if (m_session != nullptr) {
         return tr("上一次录制还没有收尾完成");
     }
 
@@ -265,6 +363,13 @@ void WpsRecSessionController::shutdown()
     // 关窗之后队列里剩下的回调只会去碰一个正在拆的界面；作废它们。
     ++m_generation;
 
+    if (m_prepared) {
+        // 倒计时还没结束，会话只准备了设备/编码器，没有开始录；不要走 stop()，
+        // 它只接受 Recording/Paused，会绕过准备阶段的清理。
+        discardPrepared();
+        return;
+    }
+
     if (m_session) {
         // 关窗时的最后一次收尾。已处于 Completed 时它只会做清理并返回状态错误，不影响文件。
         (void)m_session->stop();
@@ -278,6 +383,7 @@ void WpsRecSessionController::releaseSession()
 {
     m_session.reset();
     m_observer.reset();
+    m_prepared = false;
     m_sessionLock.release();
 
     // 只删自己写的那一条。GUI 空闲时 CLI 的前台录制也会写同一个 session.json，
