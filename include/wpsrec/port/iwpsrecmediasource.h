@@ -131,6 +131,24 @@ public:
      */
     [[nodiscard]] virtual std::int64_t emittedFrames() const noexcept { return -1; }
 
+    /**
+     * @brief 因为跟不上节拍而没能产出的帧数（仅视频源有意义）。
+     * @return 累计数；实现不统计时返回 -1。
+     *
+     * @note 这一个数字回答"为什么帧率不够"——它只算**采集侧**自己没抓上来的帧，
+     *       不含下游拒收、也不含编码队列满丢弃（那些是另一回事，见下）。
+     *       用户报"设置 60 实际只有 50"时，先看它：
+     *         * 它非零 → 采集循环本身没跑满，节拍等待或抓屏耗时超了帧间隔；
+     *         * 它是零 → 采集在按节拍产帧，掉帧发生在这之后。
+     *
+     * @note `emitted + skipped` 约等于"按节拍本该产出的帧数"。两者都是采集侧口径，
+     *       与 `WpsRecRecordingStats::frameCount`（真正写进文件的包数）不是一个概念，
+     *       不要把三个数混着比。
+     *
+     * @note 与 emittedFrames 一样，必须 stop() 之后读才有确定含义。
+     */
+    [[nodiscard]] virtual std::int64_t skippedFrames() const noexcept { return -1; }
+
 protected:
     IWpsRecMediaSource() = default;
 };
@@ -171,6 +189,16 @@ public:
      * @return 能力结构，可在 start 之前调用。
      */
     [[nodiscard]] virtual WpsRecVideoSourceCaps capabilities() const noexcept = 0;
+
+    /**
+     * @brief start() 里"等到能出第一帧"花掉的时间。
+     * @return 纳秒；没有预热成本的实现在 start() 之前或未 start 时返回 0。
+     * @note 首帧的内容出现在 start() 之后这么久的时刻，所以实现必须把它算进帧的 pts
+     *       （本工程的桌面源把这段加在每一帧上，首帧 pts 因此不是 0）。调用方**不要**
+     *       再把它加进音画偏移：那是双重补偿，画面会比声音晚一个预热时长。
+     *       这个查询留给诊断与需要解释首帧起点的人（例如日志、统计）。
+     */
+    [[nodiscard]] virtual std::int64_t startupDelayNs() const noexcept { return 0; }
 };
 
 /**

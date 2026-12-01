@@ -161,9 +161,20 @@ public:
     virtual void attach(IWpsRecSessionObserver* observer) = 0;
 
     /**
+     * @brief 预先把设备、编码器和封装器准备好，但先不启动采集。
+     * @return 成功返回 Ok；设备不可用/配置非法等错误原样返回。
+     * @post 成功时状态为 Preparing，`start()` 只需启动采集源，耗时通常只有几十毫秒；
+     *       失败或调用方不再需要时，直接销毁会话即可释放设备与编码器。
+     * @note 默认实现什么都不做，保证只实现 `start()` 的替身仍然可用。真实实现会把
+     *       打开设备、打开硬件编码器这些"首次要几秒"的动作放在这里。
+     */
+    virtual WpsRecStatus prepare() { return WpsRecStatus{}; }
+
+    /**
      * @brief 开始录制。
      * @return 成功返回 Ok；重复开始返回 AlreadyExists；设备不可用返回 DeviceUnavailable。
-     * @post 成功时状态从 Idle 进入 Preparing，随后进入 Recording。
+     * @post 成功时状态从 Idle 进入 Preparing，随后进入 Recording；已经 `prepare()`
+     *       过的会话直接从 Preparing 进入 Recording。
      */
     virtual WpsRecStatus start() = 0;
 

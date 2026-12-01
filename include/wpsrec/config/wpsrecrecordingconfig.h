@@ -11,14 +11,73 @@
 #include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
+#include <array>
+#include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace wpsrec::config {
+
+/**
+ * @brief 屏幕抓取方式。
+ * @note 两种后端并存，不是替换关系：DXGI Desktop Duplication 更快，但在远程桌面、
+ *       无 WDDM 的虚拟机、受保护的视频内容上会失败；GDI 慢但几乎处处可用。
+ *       默认 Auto：优先 DXGI，不可用时回落 GDI。
+ */
+enum class WpsRecCaptureBackend {
+    Auto, /**< 优先 DXGI，失败回落 GDI。 */
+    Gdi,  /**< 强制 GDI。 */
+    Dxgi, /**< 强制 DXGI；环境不支持时**报错**而不是静默回落。 */
+};
+
+/**
+ * @brief 抓取方式的可读名字。
+ * @param[in] backend 枚举值。
+ * @return "auto" / "gdi" / "dxgi"。
+ */
+[[nodiscard]] constexpr const char* captureBackendName(WpsRecCaptureBackend backend) noexcept
+{
+    switch (backend) {
+    case WpsRecCaptureBackend::Gdi: return "gdi";
+    case WpsRecCaptureBackend::Dxgi: return "dxgi";
+    case WpsRecCaptureBackend::Auto: break;
+    }
+    return "auto";
+}
+
+/**
+ * @brief 从文本解析抓取方式。
+ * @param[in] text "auto" / "gdi" / "dxgi"，大小写不敏感。
+ * @param[out] backend 解析结果。
+ * @return true 表示解析成功。
+ */
+[[nodiscard]] inline bool parseCaptureBackend(std::string_view text,
+                                              WpsRecCaptureBackend& backend) noexcept
+{
+    std::string lowered{text};
+    for (char& character : lowered) {
+        character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    }
+    if (lowered == "auto" || lowered.empty()) {
+        backend = WpsRecCaptureBackend::Auto;
+        return true;
+    }
+    if (lowered == "gdi") {
+        backend = WpsRecCaptureBackend::Gdi;
+        return true;
+    }
+    if (lowered == "dxgi" || lowered == "dda") {
+        backend = WpsRecCaptureBackend::Dxgi;
+        return true;
+    }
+    return false;
+}
 
 /**
  * @brief 视频轨道配置。
@@ -33,6 +92,19 @@ struct WpsRecVideoTrackConfig {
     std::int32_t regionHeight{0};        /**< 区域高，regionEnabled 时必须为正。 */
     media::WpsRecVideoFormat format{};   /**< 期望格式；采集端可协商替换。宽高见 scaleToNativeSize()。 */
     port::WpsRecEncoderConfig encoder{}; /**< 视频编码参数。 */
+    /**
+     * @brief 目标视频编码标识，如 `"h264"` / `"hevc"`；空表示由实现自选。
+     * @note 容器会限制可选值（见 `WpsRecContainerProfile`）。为空时由封装层按容器
+     *       挑第一个可用的；非空但容器不接受时由调用方报错，不静默改。
+     */
+    std::string codecId;
+    /**
+     * @brief 抓取方式：Auto（默认）/ Gdi / Dxgi。
+     * @note 两种后端并存。Auto 时优先 DXGI，不可用回落 GDI；显式选 Dxgi 而环境
+     *       不支持时 start() 报 DeviceUnavailable，**不静默回落**——用户点明了要 DXGI，
+     *       偷偷换成 GDI 只会让"为什么这么卡"变成一个查不出原因的问题。
+     */
+    WpsRecCaptureBackend captureBackend{WpsRecCaptureBackend::Auto};
     bool drawCursor{true};               /**< 画面里是否包含鼠标指针。 */
     /**
      * @brief 只录这个窗口（`HWND` 的十进制字符串，如 `"196717"`）；空表示不按窗口录。
@@ -73,6 +145,12 @@ struct WpsRecAudioTrackConfig {
     bool loopback{false};                /**< true 表示录系统声音而非麦克风。 */
     media::WpsRecAudioFormat format{};   /**< 期望格式；采集端可协商替换。 */
     port::WpsRecEncoderConfig encoder{}; /**< 音频编码参数。 */
+    /**
+     * @brief 目标音频编码标识，如 `"aac"` / `"mp3"` / `"pcm_s16le"`；空表示由实现自选。
+     * @note 容器会限制可选值。avi 不接受 aac（没有 AudioSpecificConfig 的位置），
+     *       wav 只接受 pcm。`resolveAudioCodecForContainer()` 负责按容器把它落定。
+     */
+    std::string codecId;
     double volume{1.0};                  /**< 软件增益，范围 0.0 ~ 2.0。 */
 };
 
@@ -82,7 +160,7 @@ struct WpsRecAudioTrackConfig {
 struct WpsRecOutputConfig {
     std::filesystem::path directory;           /**< 输出目录，不能为空。 */
     std::string nameTemplate{"{date}_{time}"}; /**< 文件名模板。 */
-    std::string container{"mp4"};              /**< 容器："mp4" / "mkv"。 */
+    std::string container{"mp4"};              /**< 容器名，见 allContainers()。 */
     bool fastStart{true};                      /**< moov 前置。 */
     bool keepSegments{false};                  /**< 保留分段文件，便于排障与续录。 */
 };
@@ -140,6 +218,119 @@ struct WpsRecRecordingConfig {
 [[nodiscard]] constexpr bool scaleToNativeSize(const WpsRecRecordingConfig& config) noexcept
 {
     return scaleToNativeSize(config.video);
+}
+
+/**
+ * @brief 一种输出容器的能力描述。
+ * @note 这是"容器 ↔ 编码"约束的唯一数据来源。
+ */
+struct WpsRecContainerProfile {
+    const char* name;                 /**< 容器名，如 "mp4"。 */
+    const char* extension;            /**< 带点的扩展名，如 ".mp4"。 */
+    bool acceptsVideo;                /**< 是否含视频流。 */
+    bool acceptsAudio;                /**< 是否含音频流。 */
+    const char* const* videoCodecs;   /**< 允许的视频编码，nullptr 结尾。 */
+    const char* const* audioCodecs;   /**< 允许的音频编码，nullptr 结尾。 */
+};
+
+// ── 容器能力表 ──────────────────────────────────────────────────────────────
+//
+// 容器与编码器不是自由组合。这张表是**唯一**的约束来源：CLI 解析、GUI 构配置、
+// 封装层写文件都读它，避免"提示说支持、实际不支持"或"解析过了、写文件才失败"。
+
+namespace detail {
+
+// 各容器允许的编码标识。以 nullptr 结尾，便于线性查找。
+inline constexpr const char* g_mp4Video[] = {"h264", "hevc", nullptr};
+inline constexpr const char* g_mp4Audio[] = {"aac", "mp3", "opus", nullptr};
+inline constexpr const char* g_mkvVideo[] = {"h264", "hevc", nullptr};
+inline constexpr const char* g_mkvAudio[] = {"aac", "mp3", "opus", nullptr};
+// AVI 装不了 AAC：它的音频流头里没有 AudioSpecificConfig 的落脚处，只有固定码率的
+// MP3 这类。所以这里只列 mp3。
+inline constexpr const char* g_aviVideo[] = {"h264", nullptr};
+inline constexpr const char* g_aviAudio[] = {"mp3", nullptr};
+// FLV 允许 H.264，音频只认 AAC 与 MP3。
+inline constexpr const char* g_flvVideo[] = {"h264", nullptr};
+inline constexpr const char* g_flvAudio[] = {"aac", "mp3", nullptr};
+// WAV 是纯音频容器，没有任何视频流。
+inline constexpr const char* g_noVideo[] = {nullptr};
+inline constexpr const char* g_wavAudio[] = {"pcm_s16le", nullptr};
+
+/** @brief 容器表本体，顺序即"自动选格式"时的优先级。 */
+inline constexpr WpsRecContainerProfile g_containers[] = {
+    {"mp4", ".mp4", true, true, g_mp4Video, g_mp4Audio},
+    {"mov", ".mov", true, true, g_mp4Video, g_mp4Audio},
+    {"mkv", ".mkv", true, true, g_mkvVideo, g_mkvAudio},
+    {"avi", ".avi", true, true, g_aviVideo, g_aviAudio},
+    {"flv", ".flv", true, true, g_flvVideo, g_flvAudio},
+    {"wav", ".wav", false, true, g_noVideo, g_wavAudio},
+};
+
+/**
+ * @brief 容器表的指针数组，以 nullptr 结尾。
+ * @note 由 g_containers 现场生成，不再手写第二份"表项地址"清单——加一种格式只改上面数组。
+ */
+inline constexpr std::array<const WpsRecContainerProfile*, std::size(g_containers) + 1>
+    g_containerTable = [] {
+        std::array<const WpsRecContainerProfile*, std::size(g_containers) + 1> table{};
+        for (std::size_t index = 0; index < std::size(g_containers); ++index) {
+            table[index] = &g_containers[index];
+        }
+        return table;
+    }();
+
+/** @brief 判断编码标识是否在允许列表里。 */
+inline bool listContains(const char* const* list, std::string_view codecId) noexcept
+{
+    for (const char* const* item = list; *item != nullptr; ++item) {
+        if (codecId == *item) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
+/**
+ * @brief 取全部容器描述。
+ * @return 以 nullptr 结尾的指针表。
+ */
+inline const WpsRecContainerProfile* const* allContainers() noexcept
+{
+    return detail::g_containerTable.data();
+}
+
+/**
+ * @brief 按名字查容器。
+ * @param[in] container 容器名，如 "mp4"。
+ * @return 描述指针；不认识时为空。
+ */
+inline const WpsRecContainerProfile* findContainer(std::string_view container) noexcept
+{
+    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+        if (container == (*item)->name) {
+            return *item;
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief 把所有可用容器的名字拼成一句可读清单。
+ * @return 形如 `mp4 / mov / mkv / avi / flv / wav`。
+ * @note 报错文案里"支持哪些格式"只能有这一个来源。
+ */
+inline std::string availableContainerList()
+{
+    std::string result;
+    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+        if (!result.empty()) {
+            result += " / ";
+        }
+        result += (*item)->name;
+    }
+    return result;
 }
 
 /**
@@ -214,8 +405,18 @@ struct WpsRecRecordingConfig {
     if (config.output.directory.empty()) {
         return fail("输出目录为空");
     }
-    if (config.output.container != "mp4" && config.output.container != "mkv") {
-        return fail("仅支持 mp4 / mkv 容器");
+    // 容器走能力表校验，新增格式时不用在这里再加一条 if。
+    const WpsRecContainerProfile* profile = findContainer(config.output.container);
+    if (profile == nullptr) {
+        return fail("不支持的容器：" + config.output.container + "（可用 "
+                    + availableContainerList() + "）");
+    }
+    // 有视频却选了纯音频容器（wav）是配置错误；反过来纯音频容器要求关掉视频。
+    if (!profile->acceptsVideo && config.video.enabled) {
+        return fail("容器 " + config.output.container + " 不含视频流，请关闭视频录制");
+    }
+    if (!profile->acceptsAudio && config.audio.enabled) {
+        return fail("容器 " + config.output.container + " 不含音频流，请关闭音频录制");
     }
     if (!config.timebase.valid()) {
         return fail("时间基不合法");
@@ -224,6 +425,92 @@ struct WpsRecRecordingConfig {
         return fail("音量增益超出 [0,2] 范围");
     }
     return true;
+}
+
+/**
+ * @brief 扩展名 → 容器名。
+ * @param[in] extension 带点的扩展名，不区分大小写。
+ * @return 容器名；不支持时为空。
+ */
+inline std::string containerFromExtension(std::string_view extension)
+{
+    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+        const std::string_view candidate{(*item)->extension};
+        if (candidate.size() != extension.size()) {
+            continue;
+        }
+        bool same = true;
+        for (std::size_t i = 0; i < candidate.size(); ++i) {
+            const auto lhs = static_cast<unsigned char>(candidate[i]);
+            const auto rhs = static_cast<unsigned char>(extension[i]);
+            if (std::tolower(lhs) != std::tolower(rhs)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return (*item)->name;
+        }
+    }
+    return {};
+}
+
+/**
+ * @brief 该容器是否接受该视频编码。
+ * @param[in] profile 容器描述。
+ * @param[in] codecId 视频编码标识。
+ * @return true 表示允许。
+ */
+inline bool containerAcceptsVideoCodec(const WpsRecContainerProfile& profile,
+                                       std::string_view codecId) noexcept
+{
+    if (!profile.acceptsVideo) {
+        return false;
+    }
+    return detail::listContains(profile.videoCodecs, codecId);
+}
+
+/**
+ * @brief 该容器是否接受该音频编码。
+ * @param[in] profile 容器描述。
+ * @param[in] codecId 音频编码标识。
+ * @return true 表示允许。
+ */
+inline bool containerAcceptsAudioCodec(const WpsRecContainerProfile& profile,
+                                       std::string_view codecId) noexcept
+{
+    if (!profile.acceptsAudio) {
+        return false;
+    }
+    return detail::listContains(profile.audioCodecs, codecId);
+}
+
+/**
+ * @brief 按容器落定音频编码。
+ * @param[in]  profile   容器描述。
+ * @param[in]  preferred 用户想要的编码；空表示没有偏好。
+ * @param[out] rejected  被换掉的编码；没换时清空。
+ * @return 最终使用的编码；容器不含音频时为空。
+ * @note 容器存不了用户点的编码时**换成第一个可用的**，并把被换掉的写进 rejected，
+ *       由调用方提示用户。不静默替换——用户以为录的是 aac、实际是 mp3，事后对不上。
+ */
+inline std::string resolveAudioCodecForContainer(const WpsRecContainerProfile& profile,
+                                                 std::string_view preferred,
+                                                 std::string& rejected)
+{
+    rejected.clear();
+    if (!profile.acceptsAudio || profile.audioCodecs == nullptr
+        || profile.audioCodecs[0] == nullptr) {
+        return {};
+    }
+    if (preferred.empty()) {
+        return profile.audioCodecs[0];
+    }
+    if (detail::listContains(profile.audioCodecs, preferred)) {
+        return std::string{preferred};
+    }
+    rejected = std::string{preferred};
+    return profile.audioCodecs[0];
 }
 
 } // namespace wpsrec::config

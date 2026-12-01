@@ -28,6 +28,7 @@
 #include "wpsrec/media/wpsrecvideoframe.h"
 #include "wpsrec/port/iwpsrecframesink.h"
 
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -35,13 +36,74 @@
 namespace wpsrec::port {
 
 /**
- * @brief 编码参数：码率 / 质量 / 调优档。
+ * @brief 视频编码后端的偏好。
+ * @note 只影响视频编码器；音频编码器忽略它。
+ * @note 这是**性能/可控性**选择，不是编码质量档：`Software` 打开快（几十毫秒），
+ *       `Hardware` 每帧更快但初始化要 1~3 秒。显式选择的后端一个都打不开时
+ *       报 `NotSupported`，不偷偷跨类回落——用户点明了要软件/硬件，静默换掉
+ *       只会让"为什么还是这么慢/这么快"变成查不出的问题。`Auto` 才跨类兜底。
+ */
+enum class WpsRecEncoderPreference {
+    Auto,     /**< 按目标负载自动选：30fps 软件优先，60fps 硬件优先。 */
+    Software, /**< 只用软件后端（libx264 / libopenh264 / libx265）。 */
+    Hardware, /**< 只用硬件后端（nvenc / qsv / amf / mf）。 */
+};
+
+/**
+ * @brief 编码后端偏好的稳定名字。
+ * @param[in] preference 枚举值。
+ * @return "auto" / "software" / "hardware"。
+ */
+[[nodiscard]] constexpr const char* encoderPreferenceName(WpsRecEncoderPreference preference) noexcept
+{
+    switch (preference) {
+    case WpsRecEncoderPreference::Software: return "software";
+    case WpsRecEncoderPreference::Hardware: return "hardware";
+    case WpsRecEncoderPreference::Auto: break;
+    }
+    return "auto";
+}
+
+/**
+ * @brief 从文本解析编码后端偏好（大小写不敏感）。
+ * @param[in]  text "auto" / "software" / "hardware"。
+ * @param[out] preference 解析结果。
+ * @return true 表示解析成功。
+ */
+inline bool parseEncoderPreference(std::string_view text, WpsRecEncoderPreference& preference) noexcept
+{
+    std::string lowered{text};
+    for (char& character : lowered) {
+        character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    }
+    if (lowered == "auto") {
+        preference = WpsRecEncoderPreference::Auto;
+        return true;
+    }
+    if (lowered == "software") {
+        preference = WpsRecEncoderPreference::Software;
+        return true;
+    }
+    if (lowered == "hardware") {
+        preference = WpsRecEncoderPreference::Hardware;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * @brief 编码参数：码率 / 质量 / 调优档 / 后端偏好。
  */
 struct WpsRecEncoderConfig {
     std::uint32_t bitrateKbps{0};  /**< 目标码率；0 表示让实现按分辨率与质量自选。 */
     int quality{0};                /**< 大于 0 走 CRF/CQ 质量模式，等于 0 走码率模式。 */
     std::string preset;            /**< "veryfast" 等调优档；空表示实现默认。 */
     bool zeroLatency{false};       /**< 关闭 B 帧、缩短 GOP，供实时录制使用。 */
+    /**
+     * @brief 后端偏好；音频编码器忽略它。
+     * @note 默认 Auto 保持"30fps 软件优先、60fps 硬件优先"的快速启动策略。
+     */
+    WpsRecEncoderPreference preference{WpsRecEncoderPreference::Auto};
 };
 
 /**
