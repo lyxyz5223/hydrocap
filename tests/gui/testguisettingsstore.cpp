@@ -11,6 +11,8 @@
 
 #include "gui/wpsrecsettingsstore.h"
 
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+
 #include <QDir>
 #include <QFile>
 #include <QRect>
@@ -29,6 +31,7 @@ using wpsrec::gui::defaultNameTemplate;
 using wpsrec::gui::defaultOutputDirectory;
 using wpsrec::gui::sanitizeSettings;
 using wpsrec::gui::WpsRecAudioMode;
+using wpsrec::gui::WpsRecMinimizeMode;
 using wpsrec::gui::WpsRecRecordingSettings;
 using wpsrec::gui::WpsRecSettingsStore;
 
@@ -76,6 +79,13 @@ WpsRecRecordingSettings customSettings()
     settings.nameTemplate = QStringLiteral("demo_{date}");
     settings.container = QStringLiteral("mkv");
     settings.countdownSeconds = 5;
+    settings.countdownBackground = QColor(90, 40, 70);
+    settings.resolutionWidth = 1920;
+    settings.resolutionHeight = 1080;
+    settings.minimizeMode = WpsRecMinimizeMode::Taskbar;
+    settings.advancedMode = true;
+    // 显式选一个非默认值：RoundTrip 才能证明这个字段真的落盘/读回了。
+    settings.encoderPreference = wpsrec::port::WpsRecEncoderPreference::Software;
     return settings;
 }
 
@@ -96,6 +106,12 @@ void expectSame(const WpsRecRecordingSettings& actual, const WpsRecRecordingSett
     EXPECT_EQ(actual.nameTemplate, expected.nameTemplate) << "nameTemplate";
     EXPECT_EQ(actual.container, expected.container) << "container";
     EXPECT_EQ(actual.countdownSeconds, expected.countdownSeconds) << "countdownSeconds";
+    EXPECT_EQ(actual.countdownBackground, expected.countdownBackground) << "countdownBackground";
+    EXPECT_EQ(actual.encoderPreference, expected.encoderPreference) << "encoderPreference";
+    EXPECT_EQ(actual.resolutionWidth, expected.resolutionWidth) << "resolutionWidth";
+    EXPECT_EQ(actual.resolutionHeight, expected.resolutionHeight) << "resolutionHeight";
+    EXPECT_EQ(actual.minimizeMode, expected.minimizeMode) << "minimizeMode";
+    EXPECT_EQ(actual.advancedMode, expected.advancedMode) << "advancedMode";
 }
 
 // ── 读写 ──────────────────────────────────────────────────────────────
@@ -257,8 +273,13 @@ TEST(WpsRecSettingsStoreTest, HandEditedValuesAreSanitizedOnLoad)
         "bitrateKbps=1\n"
         "volume=9.5\n"
         "countdownSeconds=7\n"
-        "container=avi\n"
+        "countdownBackground=not-a-color\n"
+        "container=webm\n"
         "audioMode=42\n"
+        "encoderPreference=42\n"
+        "resolutionWidth=1921\n"
+        "resolutionHeight=1080\n"
+        "minimizeMode=99\n"
         "nameTemplate=   \n"
         "directory=\n"));
 
@@ -270,10 +291,42 @@ TEST(WpsRecSettingsStoreTest, HandEditedValuesAreSanitizedOnLoad)
     EXPECT_EQ(settings.bitrateKbps, 500); // 裁到控件下限
     EXPECT_DOUBLE_EQ(settings.volume, 2.0);
     EXPECT_EQ(settings.countdownSeconds, 0);
+    EXPECT_EQ(settings.countdownBackground, QColor(31, 36, 48))
+        << "无效颜色退回默认背景色";
     EXPECT_EQ(settings.container, QStringLiteral("mp4"));
     EXPECT_EQ(settings.audioMode, WpsRecAudioMode::None);
+    EXPECT_EQ(settings.encoderPreference, wpsrec::port::WpsRecEncoderPreference::Auto)
+        << "不认识的编码方式退回自动，不把野值塞进枚举";
+    // 1921 是奇数：整个分辨率退回"原始"，不替用户猜一个 1920。
+    EXPECT_EQ(settings.resolutionWidth, 0);
+    EXPECT_EQ(settings.resolutionHeight, 0);
+    EXPECT_EQ(settings.minimizeMode, WpsRecMinimizeMode::Tray);
     EXPECT_EQ(settings.nameTemplate, defaultNameTemplate());
     EXPECT_EQ(settings.directory, defaultOutputDirectory());
+}
+
+TEST(WpsRecSettingsStoreTest, SanitizeKeepsEvenResolutionAndRejectsInvalidMinimize)
+{
+    WpsRecRecordingSettings settings;
+    settings.resolutionWidth = 1920;
+    settings.resolutionHeight = 1080;
+    EXPECT_EQ(sanitizeSettings(settings).resolutionWidth, 1920);
+    EXPECT_EQ(sanitizeSettings(settings).resolutionHeight, 1080);
+
+    settings.resolutionWidth = 1921;
+    const auto odd = sanitizeSettings(settings);
+    EXPECT_EQ(odd.resolutionWidth, 0) << "奇数宽不合法";
+    EXPECT_EQ(odd.resolutionHeight, 0);
+
+    settings.resolutionWidth = 1920;
+    settings.resolutionHeight = 0;
+    const auto half = sanitizeSettings(settings);
+    EXPECT_EQ(half.resolutionWidth, 0) << "单边为 0 时按原始处理";
+    EXPECT_EQ(half.resolutionHeight, 0);
+
+    settings.resolutionHeight = 1080;
+    settings.minimizeMode = static_cast<WpsRecMinimizeMode>(99);
+    EXPECT_EQ(sanitizeSettings(settings).minimizeMode, WpsRecMinimizeMode::Tray);
 }
 
 TEST(WpsRecSettingsStoreTest, OddRegionIsMadeEvenAndKeepsNegativeOrigin)
@@ -321,7 +374,7 @@ TEST(WpsRecSettingsStoreTest, SaveAlsoNormalizesWhatItWrites)
     bogus.directory = QStringLiteral("D:/tmp");
     bogus.frameRate = 7;
     bogus.volume = 9.0;
-    bogus.container = QStringLiteral("avi");
+    bogus.container = QStringLiteral("webm");
     ASSERT_TRUE(store.save(bogus));
 
     WpsRecSettingsStore reloaded(file.path());
@@ -329,6 +382,29 @@ TEST(WpsRecSettingsStoreTest, SaveAlsoNormalizesWhatItWrites)
     EXPECT_EQ(settings.frameRate, 30);
     EXPECT_DOUBLE_EQ(settings.volume, 2.0);
     EXPECT_EQ(settings.container, QStringLiteral("mp4"));
+}
+
+TEST(WpsRecSettingsStoreTest, EveryOfferedContainerSurvivesSaveAndLoad)
+{
+    // 回归：主窗口与设置对话框的下拉都按 config::allContainers() 生成，所以列出的每一种
+    // 容器都必须存得下来、读回来还是它自己。旧实现的白名单只写了 mp4/mkv，选
+    // avi/flv/wav/mov 保存后重开会静默变回 mp4——本次就是这条用例抓的。
+    TempSettingsFile file;
+    const wpsrec::config::WpsRecContainerProfile* const* item =
+        wpsrec::config::allContainers();
+    ASSERT_NE(*item, nullptr) << "容器表不该是空的";
+
+    for (; *item != nullptr; ++item) {
+        WpsRecSettingsStore store(file.path());
+        WpsRecRecordingSettings settings;
+        settings.container = QString::fromUtf8((*item)->name);
+
+        ASSERT_TRUE(store.save(settings)) << (*item)->name;
+
+        WpsRecSettingsStore reloaded(file.path());
+        EXPECT_EQ(reloaded.load().container, settings.container)
+            << "容器 " << (*item)->name << " 存进去之后读回来变了样";
+    }
 }
 
 TEST(WpsRecSettingsStoreTest, SanitizeDoesNotKeepRegionWhileItIsOff)

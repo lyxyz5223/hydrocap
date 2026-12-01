@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -98,17 +99,56 @@ TEST(WpsRecClickHighlight, RingIsPaintedInBgraOrder)
                                                    Frame::kWidth * 4, Frame::kWidth, Frame::kHeight)
                     .ok());
 
-    // 圆心那一列、半径 10 的环上：判"被画过"用红色分量升高（底色是 40，目标色 R=255, G=B=0）。
-    const auto* onRing = frame.at(30 + 9, 24);
-    EXPECT_GT(onRing[2], Frame::kBackground) << "BGRA 的第三个字节才是红";
-    EXPECT_LT(onRing[0], Frame::kBackground) << "蓝色分量应该被压向 0";
+    // 环分三段：外侧黑、中间红、内侧白。半径 10 时环厚 3.5，三段各约 1.17 像素。
+    const auto* outerEdge = frame.at(30 + 9, 24);
+    EXPECT_EQ(outerEdge[0], 0) << "外侧黑边：浅色背景上的对比";
+    EXPECT_EQ(outerEdge[1], 0);
+    EXPECT_EQ(outerEdge[2], 0);
+
+    const auto* middle = frame.at(30 + 8, 24);
+    EXPECT_GT(middle[2], Frame::kBackground) << "中间保留配置色（红），BGRA 第三个字节是红";
+    EXPECT_LT(middle[0], Frame::kBackground) << "蓝色分量应该被压向 0";
+
+    const auto* innerEdge = frame.at(30 + 7, 24);
+    EXPECT_EQ(innerEdge[0], 255) << "内侧白边：深色背景上的对比";
+    EXPECT_EQ(innerEdge[1], 255);
+    EXPECT_EQ(innerEdge[2], 255);
 
     // 圆心本身不画（画的是环不是实心圆），否则会糊住被点的那个控件。
     const auto* center = frame.at(30, 24);
     EXPECT_EQ(center[2], Frame::kBackground) << "圆心不该被涂";
 
     // alpha 通道保持原样：写成 0 会让预览里出现一个个黑洞。
-    EXPECT_EQ(onRing[3], Frame::kBackground);
+    EXPECT_EQ(outerEdge[3], Frame::kBackground);
+}
+
+TEST(WpsRecClickHighlight, RingHasBlackAndWhiteBandsOnLightAndDarkScenes)
+{
+    // 纯色光圈在白底或黑底上会消失。黑/白包边保证两种极端背景下都至少有一侧可见。
+    for (const std::uint8_t background : {std::uint8_t{20}, std::uint8_t{235}}) {
+        Frame frame;
+        std::fill(frame.pixels.begin(), frame.pixels.end(), background);
+
+        auto style = styleForTest();
+        style.radiusPx = 20;
+        std::vector<WpsRecClickMark> marks{{32, 24, 0}};
+        ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(frame),
+                                                       frame.pixels.data(), Frame::kWidth * 4,
+                                                       Frame::kWidth, Frame::kHeight)
+                        .ok());
+
+        int darkest = 255;
+        int brightest = 0;
+        for (int y = 24 - 21; y <= 24 + 21; ++y) {
+            for (int x = 32 - 21; x <= 32 + 21; ++x) {
+                const int red = frame.at(x, y)[2];
+                darkest = std::min(darkest, red);
+                brightest = std::max(brightest, red);
+            }
+        }
+        EXPECT_LT(darkest, 40) << "背景 " << int(background) << " 上应有黑边";
+        EXPECT_GT(brightest, 220) << "背景 " << int(background) << " 上应有白边";
+    }
 }
 
 TEST(WpsRecClickHighlight, AlphaChannelIsUntouched)

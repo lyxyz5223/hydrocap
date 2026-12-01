@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wpsrec::cli {
@@ -95,6 +96,46 @@ TEST(CliParserTest, RecordDefaultsMatchTheRequirement)
     EXPECT_FALSE(config.audio.enabled) << "CLI 默认无声：与 GUI 的\"开箱有声\"有意不同";
     EXPECT_EQ(config.output.container, "mp4");
     EXPECT_EQ(parsed.value().duration, std::chrono::seconds{3});
+}
+
+TEST(CliParserTest, EncoderPreferenceIsExplicitAndValidated)
+{
+    // 默认 auto：不写 --encoder 时行为不变（30fps 软件优先、60fps 硬件优先）。
+    const auto defaults = parse({"--record", "--duration", "3"});
+    ASSERT_TRUE(defaults.ok()) << defaults.status().message();
+    EXPECT_EQ(defaults.value().config.video.encoder.preference,
+              port::WpsRecEncoderPreference::Auto);
+
+    const auto software = parse({"--record", "--duration", "3", "--encoder", "software"});
+    ASSERT_TRUE(software.ok()) << software.status().message();
+    EXPECT_EQ(software.value().config.video.encoder.preference,
+              port::WpsRecEncoderPreference::Software);
+
+    // 也支持 --key=value，和别的参数一致。
+    const auto hardware = parse({"--record", "--duration", "3", "--encoder=hardware"});
+    ASSERT_TRUE(hardware.ok()) << hardware.status().message();
+    EXPECT_EQ(hardware.value().config.video.encoder.preference,
+              port::WpsRecEncoderPreference::Hardware);
+
+    // 与 --backend 一致，大小写不敏感：Windows 用户习惯把枚举写成 AUTO/HW。
+    const auto upper = parse({"--record", "--duration", "3", "--encoder", "AUTO"});
+    ASSERT_TRUE(upper.ok()) << upper.status().message();
+    EXPECT_EQ(upper.value().config.video.encoder.preference,
+              port::WpsRecEncoderPreference::Auto);
+    const auto mixed = parse({"--record", "--duration", "3", "--encoder", "HardWare"});
+    ASSERT_TRUE(mixed.ok()) << mixed.status().message();
+    EXPECT_EQ(mixed.value().config.video.encoder.preference,
+              port::WpsRecEncoderPreference::Hardware);
+
+    for (const std::string& value : {"gpu", "fast", ""}) {
+        expectRejected(parse({"--record", "--duration", "3", "--encoder", value}),
+                       WpsRecErrorCode::InvalidArgument);
+    }
+
+    // 录制参数只对 --record/--start 有意义；`--status --encoder software` 说明
+    // 调用方以为它能改正在录的那一场，必须报错而不是安静忽略。
+    expectRejected(parse({"--status", "--encoder", "software"}),
+                   WpsRecErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, ResolutionIsAScaleTargetNotACaptureRegion)
@@ -232,13 +273,22 @@ TEST(CliParserTest, OutputExtensionDecidesContainer)
     ASSERT_TRUE(mkv.ok()) << mkv.status().message();
     EXPECT_EQ(mkv.value().config.output.container, "mkv");
 
-    // 不认识的扩展名是"不支持"，不是"参数写错"：退出码 4 与 2 要分开。
-    expectRejected(parse({"--record", "--duration", "3", "--output", "c.avi"}),
-                   WpsRecErrorCode::NotSupported);
+    // 新增的四种格式，逐一确认能解析成对应容器。
+    // 这条用例原本把 avi / mov 当作"必须被拒绝"的反例，那些断言现在反过来了：
+    // 它们的真正问题（avi 装不了 AAC、mov 的扩展名与容器不符）已经在容器能力表
+    // 与 extensionFor() 里解决，不需要在解析层拒绝。
+    for (const auto& [extension, expected] : std::initializer_list<std::pair<const char*, const char*>>{
+             {".mov", "mov"}, {".avi", "avi"}, {".flv", "flv"}, {".wav", "wav"}}) {
+        // 带 --audio mic：wav 是纯音频容器，不给音源就是"录不出任何内容"，
+        // 那是解析层有意拒绝的，不属于扩展名解析的范畴。
+        const auto parsed = parse({"--record", "--duration", "3", "--audio", "mic", "--output",
+                                   std::string{"x"} + extension});
+        ASSERT_TRUE(parsed.ok()) << extension << ": " << parsed.status().message();
+        EXPECT_EQ(parsed.value().config.output.container, expected) << extension;
+    }
 
-    // `.mov` 本次明确拒绝：接受它只会被装成 mp4 容器，产出叫 `.mp4`，
-    // 输入与产出的扩展名对不上。等需求完成后再把 mov 容器真正接上。
-    expectRejected(parse({"--record", "--duration", "3", "--output", "d.mov"}),
+    // 不认识的扩展名仍然是"不支持"（退出码 4），不是"参数写错"（2）。
+    expectRejected(parse({"--record", "--duration", "3", "--output", "c.3gp"}),
                    WpsRecErrorCode::NotSupported);
 }
 

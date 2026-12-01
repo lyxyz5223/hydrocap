@@ -139,7 +139,8 @@ TEST(RecordingConfigTest, RejectsUnsupportedContainer)
 {
     config::WpsRecRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
-    cfg.output.container = "avi";
+    // 原来填 "avi"；avi 现在已支持，换一个真正不认识的名字当反例。
+    cfg.output.container = "3gp";
 
     std::string reason;
     EXPECT_FALSE(config::validate(cfg, &reason));

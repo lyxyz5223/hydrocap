@@ -148,6 +148,39 @@ TEST(WpsRecGuiSettings, ZeroQualityFallsBackToBitrateMode)
     EXPECT_EQ(encoder.bitrateKbps, 6000u);
 }
 
+TEST(WpsRecGuiSettings, EncoderPreferenceReachesTheEncoderConfig)
+{
+    // 编码方式是显式选择：界面选了软件/硬件，就要原样进 open()，不能在这里被
+    // 某个"自动"规则改回去——否则用户点"硬件"却还是软件编码，查不出原因。
+    WpsRecRecordingSettings settings = baselineSettings();
+    for (const auto preference : {wpsrec::port::WpsRecEncoderPreference::Auto,
+                                  wpsrec::port::WpsRecEncoderPreference::Software,
+                                  wpsrec::port::WpsRecEncoderPreference::Hardware}) {
+        settings.encoderPreference = preference;
+        EXPECT_EQ(settings.toConfig().video.encoder.preference, preference);
+    }
+}
+
+TEST(WpsRecGuiSettings, ResolutionChangesOnlyTheEncoderTarget)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.resolutionWidth = 1920;
+    settings.resolutionHeight = 1080;
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.format.width, 1920);
+    EXPECT_EQ(config.video.format.height, 1080);
+    EXPECT_FALSE(config.video.regionEnabled) << "分辨率不是区域裁切";
+
+    // 非法/单边为 0 时按原始尺寸，不拼一个 validate() 会拒的配置。
+    settings.resolutionWidth = 1921;
+    EXPECT_EQ(settings.toConfig().video.format.width, 0);
+    settings.resolutionWidth = 0;
+    settings.resolutionHeight = 0;
+    EXPECT_EQ(settings.toConfig().video.format.width, 0);
+    EXPECT_EQ(settings.toConfig().video.format.height, 0);
+}
+
 // ── 输出 ────────────────────────────────────────────────────────────
 
 TEST(WpsRecGuiSettings, EmptyTemplateFallsBackToTheDefault)
@@ -162,7 +195,8 @@ TEST(WpsRecGuiSettings, EmptyTemplateFallsBackToTheDefault)
 TEST(WpsRecGuiSettings, UnknownContainerFallsBackToMp4)
 {
     WpsRecRecordingSettings settings = baselineSettings();
-    settings.container = QStringLiteral("avi");
+    // 原来用的是 "avi"；avi 现在已是合法容器，换一个真正不认识的名字。
+    settings.container = QStringLiteral("3gp");
 
     EXPECT_EQ(settings.toConfig().output.container, std::string("mp4"));
 }

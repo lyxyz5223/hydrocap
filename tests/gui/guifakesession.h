@@ -55,8 +55,16 @@ public:
         m_observer.store(observer, std::memory_order_release);
     }
 
+    WpsRecStatus prepare() override
+    {
+        ++m_prepareCalls;
+        m_state.store(port::WpsRecSessionState::Preparing, std::memory_order_release);
+        return {};
+    }
+
     WpsRecStatus start() override
     {
+        ++m_startCalls;
         m_state.store(port::WpsRecSessionState::Preparing, std::memory_order_release);
         notify(port::WpsRecSessionState::Preparing);
 
@@ -160,6 +168,12 @@ public:
 
     [[nodiscard]] std::filesystem::path outputPath() const override { return m_outputPath; }
 
+    /** @brief prepare() 被调用过几次。 */
+    [[nodiscard]] int prepareCalls() const noexcept { return m_prepareCalls; }
+
+    /** @brief start() 被调用过几次。 */
+    [[nodiscard]] int startCalls() const noexcept { return m_startCalls; }
+
     /**
      * @brief 收尾可以被按住的位置。
      */
@@ -254,6 +268,8 @@ private:
     }
 
     Mode m_mode;
+    int m_prepareCalls{0};             /**< prepare() 调用次数，验证倒计时前预初始化。 */
+    int m_startCalls{0};               /**< start() 调用次数，验证 start 没有重复装配。 */
     std::atomic<port::WpsRecSessionState> m_state{port::WpsRecSessionState::Idle};
     std::atomic<port::IWpsRecSessionObserver*> m_observer{nullptr};
     WpsRecStatus m_firstError{};

@@ -32,6 +32,18 @@ namespace wpsrec {
 namespace {
 
 /**
+ * @brief 只丢弃帧的测试出口：本用例只关心停止回调，不检查像素。
+ */
+class DiscardingVideoSink final : public port::IWpsRecVideoFrameSink {
+public:
+    /**
+     * @brief 丢弃一帧。
+     * @return 恒为成功。
+     */
+    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame&) override { return {}; }
+};
+
+/**
  * @brief 把一个句柄写成配置里那种十进制字符串。
  * @param[in] window 窗口句柄。
  * @return 十进制文本。
@@ -114,6 +126,83 @@ TEST(WindowCapture, PrepareReportsADeadWindow)
     region.height = 60;
     EXPECT_EQ(grabber->prepare(region).code(), WpsRecErrorCode::DeviceUnavailable)
         << "要录的窗口没了，含义是设备不可用，不是参数写错";
+}
+
+TEST(WindowCapture, FactoryUsesTheClientArea)
+{
+    // 录窗口时输出尺寸必须是**客户区**，不是整窗：整窗会把标题栏、左边白边、上面主题色边
+    // 一起算进来。这里用真窗口的 GetClientRect 对一下源格式，不碰 PrintWindow。
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"wpsrec-client-area-window";
+    (void)RegisterClassExW(&wc);
+
+    const HWND window = CreateWindowExW(0, wc.lpszClassName, L"client", WS_OVERLAPPEDWINDOW,
+                                        100, 100, 400, 300, nullptr, nullptr,
+                                        GetModuleHandleW(nullptr), nullptr);
+    if (window == nullptr) {
+        GTEST_SKIP() << "当前会话建不出窗口（没有窗口站）";
+    }
+
+    RECT client{};
+    RECT full{};
+    ASSERT_NE(GetClientRect(window, &client), FALSE);
+    ASSERT_NE(GetWindowRect(window, &full), FALSE);
+    const int clientWidth = static_cast<int>(client.right - client.left);
+    const int clientHeight = static_cast<int>(client.bottom - client.top);
+    if (clientWidth == static_cast<int>(full.right - full.left)
+        || clientHeight == static_cast<int>(full.bottom - full.top)) {
+        DestroyWindow(window);
+        GTEST_SKIP() << "这个窗口没有非客户区，区分不出整窗与客户区";
+    }
+
+    auto clock = capture::createSteadyClock();
+    ASSERT_NE(clock, nullptr);
+    const auto factory = capture::createWin32SourceFactory(*clock);
+
+    config::WpsRecVideoTrackConfig track;
+    track.windowId = windowIdOf(window);
+    const auto created = factory->createVideoSource(track);
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    const auto format = created.value()->format();
+    EXPECT_EQ(format.width, clientWidth & ~1) << "窗口录制应只算客户区宽";
+    EXPECT_EQ(format.height, clientHeight & ~1) << "窗口录制应只算客户区高";
+
+    DestroyWindow(window);
+}
+
+TEST(WindowCapture, StopForwarderWaitsForStop)
+{
+    // 回归：工厂曾把 onStop 放在“生成停止回调”的那一刻直接调用。start() 只负责装钩子，
+    // 这里提前卸掉，点击高亮会在录制开始前就失效；必须等 stop() 才调用。
+    int startCalls = 0;
+    int stopCalls = 0;
+    capture::WpsRecClickHighlightHooks hooks;
+    hooks.onStart = [&startCalls](capture::WpsRecClickHotspot&) {
+        ++startCalls;
+        return WpsRecStatus{};
+    };
+    hooks.onStop = [&stopCalls] { ++stopCalls; };
+
+    auto clock = capture::createSteadyClock();
+    ASSERT_NE(clock, nullptr);
+    const auto factory = capture::createWin32SourceFactory(*clock, hooks);
+
+    config::WpsRecVideoTrackConfig track;
+    auto created = factory->createVideoSource(track);
+    ASSERT_TRUE(created.ok()) << created.status().message();
+
+    auto source = std::move(created.value());
+    DiscardingVideoSink sink;
+    const auto started = source->start(sink);
+    ASSERT_TRUE(started.ok()) << started.message();
+    EXPECT_EQ(startCalls, 1) << "start() 应该装上点击钩子";
+    EXPECT_EQ(stopCalls, 0) << "start() 不能提前卸钩子";
+
+    ASSERT_TRUE(source->stop().ok());
+    EXPECT_EQ(stopCalls, 1) << "stop() 才应该卸钩子";
 }
 
 TEST(WindowCapture, FactoryRejectsADeadWindow)

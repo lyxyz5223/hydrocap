@@ -16,6 +16,7 @@
 
 #include "codec/wpsreclibavencoderfactory.h"
 #include "codec/wpsreclibavvideoencoder.h"
+#include "codec/wpsrecpackettiming.h"
 #include "contract/videoencodercontract.h"
 #include "mux/wpsreclibavmuxer.h"
 
@@ -328,6 +329,74 @@ std::unique_ptr<WpsRecLibavVideoEncoder> openEncoder(const media::WpsRecVideoFor
 } // namespace
 
 // ── 1. 与 Fake 共用同一套生命周期契约 ────────────────────────────────
+TEST(WpsRecLibavVideoEncoderTest, FastStartDecisionFollowsFrameRateAndPixelRate)
+{
+    // 准备时长是用户直接感受得到的：qsv/mf 的初始化在本机 1.2 s 起，还要开两次；
+    // 30fps 的普通录屏用软件后端几十毫秒就能开始。判据只看目标帧率与像素率，
+    // 不看机器上装了什么——真正的可用性仍由 open() 的探测决定。
+    const auto format = [](int width, int height, int num, int den = 1) {
+        return media::WpsRecVideoFormat{width, height, media::WpsRecPixelFormat::Bgra,
+                                        media::WpsRecRational{num, den}};
+    };
+
+    EXPECT_TRUE(preferFastStartBackend(format(1280, 720, 30)));
+    EXPECT_TRUE(preferFastStartBackend(format(1920, 1080, 30)));
+    EXPECT_TRUE(preferFastStartBackend(format(3072, 1920, 30)))
+        << "本机实测 libopenh264 在 3072x1920@30 有 29.3 fps，够用";
+    EXPECT_TRUE(preferFastStartBackend(format(1280, 720, 30000, 1001)))
+        << "29.97 fps 也是 30fps 档，不能因为不是整除就退回硬件";
+    EXPECT_FALSE(preferFastStartBackend(format(1280, 720, 60)))
+        << "60fps 需要硬件编码器的吞吐，值得先付初始化成本";
+    EXPECT_FALSE(preferFastStartBackend(format(1920, 1080, 60)));
+    EXPECT_FALSE(preferFastStartBackend(format(3840, 2160, 30)))
+        << "超出实测的软件吞吐上限，保守交给硬件；30fps 本身并不是选硬件的理由";
+    EXPECT_TRUE(preferFastStartBackend(media::WpsRecVideoFormat{}))
+        << "帧率未知时先试快的软件后端，而不是先等硬件初始化";
+}
+
+TEST(WpsRecLibavVideoEncoderTest, BackendOrderFollowsTheExplicitPreference)
+{
+    // 显式偏好只返回同类后端：选了 software 却退回硬件，等于把用户的选择改掉；
+    // 一个都打不开时由 open() 报 NotSupported（错误里带 preference）。
+    const auto format = [](int width, int height, int num, int den = 1) {
+        return media::WpsRecVideoFormat{width, height, media::WpsRecPixelFormat::Bgra,
+                                        media::WpsRecRational{num, den}};
+    };
+    const auto software = videoEncoderBackendOrder(
+        "h264", port::WpsRecEncoderPreference::Software, format(1280, 720, 30));
+    ASSERT_EQ(software.size(), 2U);
+    EXPECT_EQ(software[0], "libx264");
+    EXPECT_EQ(software[1], "libopenh264");
+
+    const auto hardware = videoEncoderBackendOrder(
+        "h264", port::WpsRecEncoderPreference::Hardware, format(1280, 720, 60));
+    ASSERT_EQ(hardware.size(), 4U);
+    EXPECT_EQ(hardware[0], "h264_nvenc");
+    EXPECT_EQ(hardware[1], "h264_qsv");
+    EXPECT_EQ(hardware[2], "h264_amf");
+    EXPECT_EQ(hardware[3], "h264_mf");
+
+    // Auto 仍按负载选，但**不是**只给同类：它是"软件优先 + 硬件兜底"的完整顺序，
+    // 与显式 software/hardware 的纯列表不是一回事。
+    const auto autoSixty = videoEncoderBackendOrder(
+        "h264", port::WpsRecEncoderPreference::Auto, format(1280, 720, 60));
+    EXPECT_EQ(autoSixty, (std::vector<std::string_view>{"h264_nvenc", "h264_qsv", "h264_amf",
+                                                        "h264_mf", "libx264", "libopenh264"}));
+    const auto autoThirty = videoEncoderBackendOrder(
+        "h264", port::WpsRecEncoderPreference::Auto, format(1280, 720, 30));
+    EXPECT_EQ(autoThirty, (std::vector<std::string_view>{"libx264", "libopenh264", "h264_qsv",
+                                                         "h264_nvenc", "h264_amf", "h264_mf"}));
+
+    // 别名与 hevc 也要按同一套规则；未知编码返回空（交给 open 报 NotSupported）。
+    const auto hevcSoftware = videoEncoderBackendOrder(
+        "h265", port::WpsRecEncoderPreference::Software, format(1280, 720, 30));
+    ASSERT_EQ(hevcSoftware.size(), 1U);
+    EXPECT_EQ(hevcSoftware[0], "libx265");
+    EXPECT_TRUE(videoEncoderBackendOrder("vp8", port::WpsRecEncoderPreference::Auto,
+                                         format(320, 180, 30))
+                    .empty());
+}
+
 TEST(WpsRecLibavVideoEncoderTest, SatisfiesVideoEncoderContract)
 {
     test::runVideoEncoderContract(
@@ -628,6 +697,40 @@ TEST(WpsRecLibavVideoEncoderTest, RejectsBackendsThatCannotEncode)
         EXPECT_EQ(std::string(encoder.backendName()), usable.front())
             << "open 选中的后端必须与探测列出的首个候选一致";
     }
+}
+
+// ── 14. 缺 pts 的兜底：按"上一包 + 间隔"补，绝不写 0 ──────────────
+TEST(WpsRecLibavVideoEncoderTest, PacketPtsFallbackKeepsTheTimelineMonotonic)
+{
+    // 现有三个后端都没丢过 pts，这条分支端到端不可达，所以策略抽成了纯函数
+    // （codec/wpsrecpackettiming.h）在这里逐档钉住。逐档的意思是：优先级顺序
+    // 写反了也必须红——只断言"最后不是 0"会让错误实现照样通过。
+    constexpr std::int64_t interval = 512; // 30fps 在 1/15360 时间基下一格的 tick
+
+    // 1) 编码器给了 pts：原样采用。哪怕它比上一包小也不修正——兜底代码替编码器
+    //    "修"时间轴，会把真实的不单调掩盖成一次静默跳帧。
+    EXPECT_EQ(resolvePacketPts(std::int64_t{777}, std::int64_t{1024}, interval, std::int64_t{2048}),
+              777);
+
+    // 2) 编码器没给、但有上一包：必须用上一包 + 间隔，**不是**输入帧的 pts。
+    //    重试/补帧时输入帧 pts 可能与上一包倒挂，用它就会再次触发不单调。
+    EXPECT_EQ(resolvePacketPts(std::nullopt, std::int64_t{1024}, interval, std::int64_t{0}),
+              1024 + interval);
+
+    // 3) 首包（还没有上一包）：退回输入帧的 pts。分段续录从非零起点开始，
+    //    写 0 会把整条时间轴拉回零点。
+    EXPECT_EQ(resolvePacketPts(std::nullopt, std::nullopt, interval, std::int64_t{15360}), 15360);
+
+    // 4) 首包且输入帧 pts 恰好是 0：0 是合法时间戳，不是缺失。
+    EXPECT_EQ(resolvePacketPts(std::nullopt, std::nullopt, interval, std::int64_t{0}), 0);
+
+    // 5) 三档全缺才允许落到 0（防御性最后一级，正常路径不可达）。
+    EXPECT_EQ(resolvePacketPts(std::nullopt, std::nullopt, interval, std::nullopt), 0);
+
+    // 6) 连着补两包必须严格前进：第二包以第一包为"上一包"，间隔要真的累加。
+    const std::int64_t first = resolvePacketPts(std::nullopt, std::nullopt, interval, std::int64_t{0});
+    const std::int64_t second = resolvePacketPts(std::nullopt, first, interval, std::nullopt);
+    EXPECT_GT(second, first);
 }
 
 } // namespace wpsrec::codec

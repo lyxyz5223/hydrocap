@@ -8,6 +8,7 @@
 // 断言的落点：**码流没被解过码**。所以不比字节，也不看像素——只验"流还在、参数一致、
 // 包数不变、时间轴单调"。时间戳精度是已知代价（MKV 固定 1/1000），单独一条用例钉住它。
 
+#include "codec/wpsreclibavvideoencoder.h"
 #include "mux/wpsreclibavmuxer.h"
 #include "mux/wpsreclibavmuxerfactory.h"
 #include "mux/wpsreclibavremuxer.h"
@@ -30,8 +31,10 @@ extern "C" {
 #include "wpsrec/media/wpsrecframebuffer.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -328,6 +331,306 @@ port::WpsRecRemuxConfig makeRequest(const fs::path& source, const fs::path& targ
     return config;
 }
 
+/**
+ * @brief 造一帧有运动的 BGRA 画面：渐变底 + 随时间移动的白色方块。
+ * @param[in] format 帧格式，必须是 BGRA。
+ * @param[in] index  帧序号，决定方块位置。
+ * @return 视频帧。
+ * @note 与 tests/codec 里那台编码器用例的素材同款：有运动才有 P 帧，
+ *       码流才不是"每帧都是 I 帧"的假货。
+ */
+media::WpsRecVideoFrame makeMotionFrame(const media::WpsRecVideoFormat& format, int index)
+{
+    const auto width = static_cast<std::size_t>(format.width);
+    const auto height = static_cast<std::size_t>(format.height);
+    const std::size_t stride = width * 4;
+
+    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(stride * height);
+    std::uint8_t* pixels = buffer->data();
+    for (std::size_t y = 0; y < height; ++y) {
+        std::uint8_t* row = pixels + y * stride;
+        for (std::size_t x = 0; x < width; ++x) {
+            const auto shade = static_cast<std::uint8_t>((x * 255 / width + y * 255 / height) / 2);
+            row[x * 4 + 0] = shade; // B
+            row[x * 4 + 1] = shade; // G
+            row[x * 4 + 2] = shade; // R
+            row[x * 4 + 3] = 0xFF;  // A
+        }
+    }
+
+    // 32x32 的白色方块，每帧右移 8 像素。
+    const std::size_t box = 32;
+    const std::size_t left = static_cast<std::size_t>(index * 8) % (width - box);
+    for (std::size_t y = 40; y < 40 + box; ++y) {
+        std::memset(pixels + y * stride + left * 4, 0xFF, box * 4);
+    }
+
+    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::WpsRecPlaneView{pixels, static_cast<std::ptrdiff_t>(stride)};
+    return media::WpsRecVideoFrame(
+        format, media::WpsRecMediaTime{std::chrono::milliseconds{index * 33}}, buffer, planes, 1);
+}
+
+/**
+ * @brief 把编码包原样写进封装器的包出口。
+ */
+class WpsRecWritingSink final : public port::IWpsRecPacketSink {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] muxer 已写头的封装器。
+     */
+    explicit WpsRecWritingSink(port::IWpsRecMuxer& muxer)
+        : m_muxer(muxer)
+    {
+    }
+
+    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    {
+        return m_muxer.writePacket(packet);
+    }
+
+private:
+    port::IWpsRecMuxer& m_muxer;
+};
+
+/**
+ * @brief 用真实编码器写一个只含 H.264 视频轨的 mkv 源文件。
+ * @param[in] path   输出路径。
+ * @param[in] frames 帧数。
+ * @return 成功返回 Ok。
+ * @note 必须用真编码器：avi 的 annexb 转换只对 H.264 生效，而 H.264 的
+ *       extradata 得是真正的 avcC，假码流造不出来。
+ */
+WpsRecStatus writeH264File(const fs::path& path, int frames)
+{
+    const media::WpsRecVideoFormat format{320, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
+    // 只有一路流，addStream 必然返回 0，编码器的 streamIndex 用默认值即可。
+    codec::WpsRecLibavVideoEncoder encoder{"h264"};
+    port::WpsRecEncoderConfig encoderConfig;
+    encoderConfig.zeroLatency = true; // 一帧一包，包数才能和帧数对上
+    WpsRecStatus status = encoder.open(format, encoderConfig);
+    if (!status.ok()) {
+        return status;
+    }
+
+    port::WpsRecMuxerConfig muxerConfig;
+    muxerConfig.path = path;
+    muxerConfig.container = "mkv";
+    WpsRecLibavMuxer muxer;
+    status = muxer.open(muxerConfig);
+    if (!status.ok()) {
+        return status;
+    }
+    const WpsRecResult<int> index = muxer.addStream(encoder.parameters());
+    if (!index.ok()) {
+        return index.status();
+    }
+    status = muxer.writeHeader();
+    if (!status.ok()) {
+        return status;
+    }
+
+    WpsRecWritingSink sink{muxer};
+    for (int i = 0; i < frames; ++i) {
+        status = encoder.encode(makeMotionFrame(format, i), sink);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    status = encoder.flush(sink);
+    if (!status.ok()) {
+        return status;
+    }
+    return muxer.finalize();
+}
+
+/**
+ * @brief 写一个"参数集是真的、负载是垃圾"的 H.264 mp4。
+ * @param[in] path   输出路径。
+ * @param[in] frames 垃圾包个数。
+ * @return 成功返回 Ok。
+ * @note 用 mp4 而不是 mkv 装垃圾包：matroska 的解复用端会给 H.264 挂解析器，
+ *       长度前缀不成立的块在解析阶段就被丢掉，根本到不了重封装；mov 的解复用端
+ *       直接交原始包，重封装才能把它送进 h264_mp4toannexb，命中"filter 已分配、
+ *       转换包时失败"的那条分支。
+ *       参数集来自真编码器，所以 avformat 认它是 H.264。实测 mp4 回读出来的每个
+ *       包只剩 1 字节的 access unit，h264_mp4toannexb 解析长度前缀必然失败。
+ *       这里必须关掉 faststart：开着时同一条路径会写出 mdat 为空的文件，
+ *       解复用端一个包都读不到，用例就退化成"什么都没发生"。
+ */
+WpsRecStatus writeGarbageH264File(const fs::path& path, int frames)
+{
+    const media::WpsRecVideoFormat format{320, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
+    codec::WpsRecLibavVideoEncoder encoder{"h264"};
+    WpsRecStatus status = encoder.open(format, {});
+    if (!status.ok()) {
+        return status;
+    }
+
+    port::WpsRecMuxerConfig muxerConfig;
+    muxerConfig.path = path;
+    muxerConfig.container = "mp4";
+    muxerConfig.fastStart = false;
+    WpsRecLibavMuxer muxer;
+    status = muxer.open(muxerConfig);
+    if (!status.ok()) {
+        return status;
+    }
+    const WpsRecResult<int> index = muxer.addStream(encoder.parameters());
+    if (!index.ok()) {
+        return index.status();
+    }
+    status = muxer.writeHeader();
+    if (!status.ok()) {
+        return status;
+    }
+    for (int i = 0; i < frames; ++i) {
+        status = muxer.writePacket(
+            makePacket(media::WpsRecMediaKind::Video, index.value(), i * 33'000, 33'000, 256));
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    return muxer.finalize();
+}
+
+/**
+ * @brief 判断一段字节是否以 annexb 起始码开头。
+ * @param[in] data 数据指针，可为空。
+ * @param[in] size 字节数。
+ * @return true 表示以 00 00 01 或 00 00 00 01 开头。
+ */
+bool startsWithStartCode(const std::uint8_t* data, std::size_t size)
+{
+    if (data == nullptr) {
+        return false;
+    }
+    if (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1) {
+        return true;
+    }
+    return size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1;
+}
+
+/**
+ * @brief 回读目标 avi 的 H.264 流形态。
+ */
+struct WpsRecAviProbe {
+    bool ok{false};                             /**< 是否成功打开。 */
+    std::string codecName;                      /**< 视频流的编码名（FFmpeg 口径）。 */
+    std::vector<std::uint8_t> extradata;        /**< 视频流的 extradata。 */
+    std::size_t packetCount{0};                 /**< 视频包数。 */
+    bool allPacketsAnnexb{true};                /**< 是否每个包都以起始码开头。 */
+};
+
+/**
+ * @brief 打开目标文件，检查流描述与每个包的起始码。
+ * @param[in] path 文件路径。
+ * @return 探测结果；打不开时 ok 为 false。
+ */
+WpsRecAviProbe probeAnnexb(const fs::path& path)
+{
+    WpsRecAviProbe result;
+
+    AVFormatContext* context = nullptr;
+    const std::string utf8 = toUtf8(path);
+    if (avformat_open_input(&context, utf8.c_str(), nullptr, nullptr) < 0) {
+        return result;
+    }
+    // 这里要 find_stream_info：avi 的 SPS/PPS 写在 BITMAPINFOHEADER 的扩展字节里，
+    // 有些 muxer 会把它们留到探测阶段才补进 codecpar。
+    if (avformat_find_stream_info(context, nullptr) < 0) {
+        avformat_close_input(&context);
+        return result;
+    }
+
+    const int index = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (index < 0) {
+        avformat_close_input(&context);
+        return result;
+    }
+
+    const AVCodecParameters* codecpar = context->streams[index]->codecpar;
+    result.codecName = avcodec_get_name(codecpar->codec_id);
+    if (codecpar->extradata != nullptr && codecpar->extradata_size > 0) {
+        result.extradata.assign(codecpar->extradata, codecpar->extradata + codecpar->extradata_size);
+    }
+
+    AVPacket* packet = av_packet_alloc();
+    while (packet != nullptr && av_read_frame(context, packet) >= 0) {
+        if (packet->stream_index == index) {
+            ++result.packetCount;
+            if (!startsWithStartCode(packet->data, static_cast<std::size_t>(packet->size))) {
+                result.allPacketsAnnexb = false;
+            }
+        }
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&context);
+
+    result.ok = true;
+    return result;
+}
+
+/**
+ * @brief 解码一个文件里的视频帧数。
+ * @param[in] path 文件路径。
+ * @return 解出的帧数；打不开或没有可用的解码器返回 -1。
+ */
+int decodeFrameCount(const fs::path& path)
+{
+    AVFormatContext* format = nullptr;
+    const std::string utf8 = toUtf8(path);
+    if (avformat_open_input(&format, utf8.c_str(), nullptr, nullptr) < 0) {
+        return -1;
+    }
+    if (avformat_find_stream_info(format, nullptr) < 0) {
+        avformat_close_input(&format);
+        return -1;
+    }
+
+    const int index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (index < 0) {
+        avformat_close_input(&format);
+        return -1;
+    }
+
+    const AVCodec* decoder = avcodec_find_decoder(format->streams[index]->codecpar->codec_id);
+    AVCodecContext* codec = decoder != nullptr ? avcodec_alloc_context3(decoder) : nullptr;
+    if (codec == nullptr || avcodec_parameters_to_context(codec, format->streams[index]->codecpar) < 0
+        || avcodec_open2(codec, decoder, nullptr) < 0) {
+        avcodec_free_context(&codec);
+        avformat_close_input(&format);
+        return -1;
+    }
+
+    int frames = 0;
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    const auto drain = [&] {
+        while (frame != nullptr && avcodec_receive_frame(codec, frame) == 0) {
+            ++frames;
+            av_frame_unref(frame);
+        }
+    };
+    while (packet != nullptr && av_read_frame(format, packet) >= 0) {
+        if (packet->stream_index == index && avcodec_send_packet(codec, packet) >= 0) {
+            drain();
+        }
+        av_packet_unref(packet);
+    }
+    if (packet != nullptr) {
+        avcodec_send_packet(codec, nullptr);
+        drain();
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&codec);
+    avformat_close_input(&format);
+    return frames;
+}
+
 } // namespace
 
 TEST(RemuxTest, MkvToMp4KeepsEveryPacketAndTheSource)
@@ -451,8 +754,10 @@ TEST(RemuxTest, RejectsUnknownContainer)
     ASSERT_TRUE(writeVideoFile(source, "mkv", media::g_millisecondTimebase, 3, 33'000).ok());
 
     WpsRecLibavRemuxer remuxer;
+    // 原来用 "avi" 当未知容器；avi 现已支持（且 remux 到 avi 会自动加
+    // h264_mp4toannexb），换成真正不认识的名字。
     const WpsRecStatus status =
-        remuxer.remux(makeRequest(source, dir.file("a.avi"), "avi"));
+        remuxer.remux(makeRequest(source, dir.file("a.3gp"), "3gp"));
     EXPECT_EQ(status.code(), WpsRecErrorCode::NotSupported);
 }
 
@@ -496,6 +801,65 @@ TEST(RemuxTest, FactoryCreatesARemuxer)
     const WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> remuxer = factory.createRemuxer();
     ASSERT_TRUE(remuxer.ok());
     EXPECT_NE(remuxer.value(), nullptr);
+}
+
+TEST(RemuxTest, H264ToAviIsAnnexbAndStaysDecodable)
+{
+    // avi 的 H.264 必须两条腿一起走：包负载过 h264_mp4toannexb，extradata 也转成 annexb。
+    // 只做前一半时文件写得出来、ffprobe 也能读，但解不出画面——所以这里不看"能不能打开"，
+    // 而是直接解码数帧，并且逐包检查起始码。
+    WpsRecTempDir dir;
+    const fs::path source = dir.file("h264.mkv");
+    const fs::path target = dir.file("h264.avi");
+    ASSERT_TRUE(writeH264File(source, 12).ok());
+
+    const WpsRecProbeFile before = probeFile(source);
+    ASSERT_TRUE(before.ok) << "源文件自己就读不回来，后面的断言没有意义";
+    ASSERT_EQ(before.streams.size(), 1U);
+    const auto sourcePackets = before.packetPtsMs.size();
+    ASSERT_EQ(sourcePackets, 12U) << "零延迟编码应是一帧一包，否则包数断言没有可比性";
+
+    WpsRecLibavRemuxer remuxer;
+    ASSERT_TRUE(remuxer.remux(makeRequest(source, target, "avi")).ok());
+
+    const WpsRecAviProbe after = probeAnnexb(target);
+    ASSERT_TRUE(after.ok) << "目标 avi 打不开";
+    EXPECT_EQ(after.codecName, "h264") << "重封装不许改编码";
+
+    // extradata 仍是 AVCC（`[1][profile]...[0xE1][len][SPS]`）时，AVI 的解码端会把它
+    // 当起始码解析，报 "Invalid NAL unit size"。起始码是这里唯一确定的判据。
+    ASSERT_FALSE(after.extradata.empty()) << "没有 SPS/PPS，AVI 的解码端会直接放弃";
+    EXPECT_TRUE(startsWithStartCode(after.extradata.data(), after.extradata.size()))
+        << "extradata 还是 AVCC 形态，只转了包、没转参数集";
+
+    EXPECT_TRUE(after.allPacketsAnnexb) << "有包没转成 annexb，播放到那一帧就会花";
+    EXPECT_EQ(after.packetCount, sourcePackets) << "h264_mp4toannexb 是一进一出，包数必须不变";
+
+    // 最终判据：解出来的帧数与源包数一致。extradata 或负载有一处不对，
+    // 解码器要么直接报错，要么在解出关键帧后停住。
+    EXPECT_EQ(decodeFrameCount(target), static_cast<int>(sourcePackets))
+        << "avi 里的 H.264 解不出完整帧，说明 annexb 转换只做对了表面";
+}
+
+TEST(RemuxTest, FilterStageFailureIsReportedAndRemovesTheTarget)
+{
+    // bsf 的释放分支只能从"filter 已分配之后失败"的路径进去。这里用合法参数集 +
+    // 垃圾负载把失败精确地钉在转换包这一步：avformat 认它是 H.264，但回读出来的
+    // 包是 1 字节的 access unit，h264_mp4toannexb 必然报错。
+    //
+    // 说明：泄漏本身在没有内存检测工具时不可断言；本用例钉的是这条分支的外部行为
+    // （错误归类、错误信息、目标清理），fail 出口里那三次释放正是这段代码的执行路径。
+    WpsRecTempDir dir;
+    const fs::path source = dir.file("broken.mp4");
+    const fs::path target = dir.file("broken.avi");
+    ASSERT_TRUE(writeGarbageH264File(source, 4).ok());
+
+    WpsRecLibavRemuxer remuxer;
+    const WpsRecStatus status = remuxer.remux(makeRequest(source, target, "avi"));
+    EXPECT_EQ(status.code(), WpsRecErrorCode::MuxFailed);
+    EXPECT_NE(std::string(status.message()).find("h264_mp4toannexb"), std::string::npos)
+        << "错误信息必须指出是哪个过滤器，否则分不清失败发生在头部还是 bsf：" << status.message();
+    EXPECT_FALSE(fs::exists(target)) << "失败必须删掉自己创建的半成品";
 }
 
 } // namespace wpsrec::mux

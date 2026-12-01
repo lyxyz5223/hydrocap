@@ -660,6 +660,29 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
     EXPECT_EQ(second.code(), WpsRecErrorCode::AlreadyExists);
 }
 
+TEST(RecordingSessionTest, PrepareOpensThePipelineWithoutStartingSources)
+{
+    Harness harness;
+    harness.muxers.setCreateFileOnOpen(true);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->prepare().ok());
+    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Preparing);
+
+    auto part = std::filesystem::path(harness.session->outputPath());
+    part += ".part";
+    EXPECT_TRUE(std::filesystem::exists(part)) << "prepare() 要先把 .part 和文件头建出来";
+
+    ASSERT_NE(harness.sources.lastVideoSource(), nullptr);
+    EXPECT_FALSE(harness.sources.lastVideoSource()->running())
+        << "prepare() 只开设备/编码器，不能启动采集源";
+
+    ASSERT_TRUE(harness.session->start().ok());
+    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Recording);
+    EXPECT_TRUE(harness.sources.lastVideoSource()->running())
+        << "start() 在已 prepare 的会话上只负责启动采集源";
+}
+
 TEST(RecordingSessionTest, MixCreatesTwoAudioSourcesAndOneMixer)
 {
     // FR-B3-3：混音要两路音频源、一个混音器，最终仍只有**一条**音轨。
@@ -1414,7 +1437,9 @@ TEST(RecordingSessionTest, AudioPacketsDoNotCountAsVideoFrames)
     EXPECT_GE(audioPackets, 4U);
 
     const auto stats = harness.session->stats();
-    EXPECT_NEAR(stats.fps, 30.0, 0.5)
+    // 容差比"只有帧间隔"时宽一点：视频时间轴带着起始偏移（按音频首块内容起点后移的
+    // 那一块），它会算进 fps 的分母。偏移量级是毫秒，30 fps 下约 0.3~0.9。
+    EXPECT_NEAR(stats.fps, 30.0, 2.0)
         << "fps 按视频帧算：3 帧覆盖 0.1 s（最后一帧 pts 66.7 ms 加上它自己那一格），"
            "得 30；把音频包算进来会变成 90 以上";
     EXPECT_EQ(stats.frameCount, 3U) << "stats 里的帧数同样只数视频包（CLI --status 的 frames_written）";
@@ -1451,17 +1476,30 @@ TEST(RecordingSessionTest, InterleavedAudioPacketsDoNotRewindTheElapsedTime)
     ASSERT_EQ(packets.back().kind(), media::WpsRecMediaKind::Audio);
     EXPECT_EQ(packets.back().pts(), interval * 2 - WpsRecMediaTime{10'000'000});
 
+    // 视频整条时间轴带着起始偏移（按音频首块内容起点后移的量），所以期望值从
+    // **实际的首个视频包**推，而不是写死 interval*N。偏移本身不是这条用例要验的东西，
+    // 但它会让绝对时间戳整体平移。
+    WpsRecMediaTime firstVideoPts{-1};
+    for (const auto& packet : packets) {
+        if (packet.kind() == media::WpsRecMediaKind::Video) {
+            firstVideoPts = packet.pts();
+            break;
+        }
+    }
+    ASSERT_GE(firstVideoPts.count(), 0) << "没有视频包";
+    const WpsRecMediaTime expectedEnd = firstVideoPts + interval * 3;
+
     const auto stats = harness.session->stats();
-    EXPECT_EQ(stats.elapsed, interval * 3)
+    EXPECT_EQ(stats.elapsed, expectedEnd)
         << "elapsed 是\"已录制时长\"，算到最后一帧的**结束**（66.7 + 33.3 = 100 ms）；"
            "被最后写入的音频包覆盖就会倒退成 56.7 + 21 = 77.7 ms";
-    EXPECT_NEAR(stats.fps, 30.0, 0.5)
+    EXPECT_NEAR(stats.fps, 30.0, 2.0)
         << "fps 的分子只数视频包，分母必须是视频自己的时间（66.7 ms 加一格 = 100 ms）；"
            "拿被音频拖短的进度当分母会虚高到约 33";
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok());
-    EXPECT_EQ(stopped.value().duration, interval * 3)
+    EXPECT_EQ(stopped.value().duration, expectedEnd)
         << "产物时长取各流\"最大 pts + 该包时长\"的最大值："
            "视频 66.7+33.3 胜过音频 56.7+21，也才和容器 mvhd 对得上";
 }
@@ -1541,6 +1579,21 @@ TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
     ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{10'000'000}).ok()); // 音频 10
 
     ASSERT_TRUE(harness.session->pause().ok());
+
+    // 暂停前的包已经全部写给封装器了（pause 不 flush 编码器，但假编码器逐帧出包）。
+    // 记下视频的最后一帧：anchor = 它的 pts + 一帧，所以期望值不能写死 66.7 ms——
+    // 起始偏移（视频按音频首块内容起点后移的那一块/几毫秒）会让整条视频时间轴平移。
+    const auto& packetsBefore = harness.muxers.lastMuxer()->packets();
+    const std::size_t beforeCount = packetsBefore.size();
+    WpsRecMediaTime lastPrePauseVideo{-1};
+    for (const auto& packet : packetsBefore) {
+        if (packet.kind() == media::WpsRecMediaKind::Video) {
+            lastPrePauseVideo = packet.pts();
+        }
+    }
+    ASSERT_GE(lastPrePauseVideo.count(), 0) << "暂停前没有视频包";
+    const WpsRecMediaTime expected = lastPrePauseVideo + interval;
+
     ASSERT_TRUE(harness.session->resume().ok());
 
     // 恢复后两路都从 0 重新开始（源的行为），会话必须把它们接到同一个位置上。
@@ -1548,23 +1601,20 @@ TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
     ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
-    ASSERT_GE(packets.size(), 6U);
+    ASSERT_GE(packets.size(), beforeCount + 2U);
 
     WpsRecMediaTime resumedVideo{-1};
     WpsRecMediaTime resumedAudio{-1};
-    for (const auto& packet : packets) {
-        if (packet.pts() < interval * 2) {
-            continue; // 暂停前的包
-        }
+    for (std::size_t index = beforeCount; index < packets.size(); ++index) {
+        const auto& packet = packets[index];
         if (packet.kind() == media::WpsRecMediaKind::Video && resumedVideo.count() < 0) {
             resumedVideo = packet.pts();
         } else if (packet.kind() == media::WpsRecMediaKind::Audio && resumedAudio.count() < 0) {
             resumedAudio = packet.pts();
         }
     }
-
-    // 暂停前的终点：视频 33.3 + 33.3 = 66.7，音频 10 + 10 = 20 → anchor = 66.7。
-    const WpsRecMediaTime expected = interval * 2;
+    ASSERT_GE(resumedVideo.count(), 0) << "恢复之后没有视频包";
+    ASSERT_GE(resumedAudio.count(), 0) << "恢复之后没有音频包";
     EXPECT_EQ(resumedVideo, expected) << "视频没有接在暂停前的终点之后";
     EXPECT_EQ(resumedAudio, expected)
         << "音频与视频接到了不同的位置，恢复之后音画就错开了";
@@ -1572,13 +1622,16 @@ TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
     ASSERT_TRUE(harness.session->stop().ok());
 }
 
-TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioStartupDelay)
+TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioFirstBlock)
 {
-    // 音频先起、等到首块，再起视频。视频的 pts 必须整体后移"音频已经走过的那一段"，
-    // 否则文件里的 0 秒对不上：音频已经有内容了，视频却从 0 开始，声音就整体提前。
+    // 音频先起、等到首块，再起视频。视频的起点（videoOrigin）比音频首块的**内容起点**晚。
     //
-    // 这段差距用假源的启动延迟造出来（真设备打开声卡也要几十毫秒），而不是靠等满
-    // 300 ms 超时——超时是另一条路径，见 AudioPreheatTimeoutKeepsTheVideoClockAtZero。
+    // 首块在 arrival 交付，内容覆盖 [arrival - 一块, arrival]；预热在 arrival 之后立刻
+    // 返回、视频紧接着开始。所以视频要后移的量 ≈ **一块**，与设备打开/首块延迟无关：
+    // 延迟只决定音频首块多晚出现，而视频也一直等到它出现才开始，两者一起往后走。
+    //
+    // 假源用 60 ms 启动延迟造出"首块不是立刻到"的场景。旧算法按 start() 返回时刻算，
+    // 会把视频后移整整 60 ms（比声音慢 50 ms）；这一条钉住"只按一块平移"。
     Harness harness;
     harness.sources.setAudioStartDelay(std::chrono::milliseconds{60});
     harness.enableAudio();
@@ -1599,10 +1652,132 @@ TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioStartupDelay)
     }
     ASSERT_GE(videoPts.count(), 0) << "没有视频包";
     ASSERT_GE(audioPts.count(), 0) << "没有音频包";
-    EXPECT_GE(videoPts.count(), 50'000'000)
-        << "视频首帧没有后移：它应该落在音频已经走过的那段之后";
-    EXPECT_LE(videoPts.count(), 1'500'000'000) << "平移量不该比启动延迟大太多";
+    // 一块 = 480 采样 @ 48 kHz = 10 ms；上下界留出调度抖动，但必须明显小于 60 ms。
+    EXPECT_GE(videoPts.count(), 5'000'000)
+        << "视频首帧没有后移：它应该落在音频首块的内容起点之后";
+    EXPECT_LE(videoPts.count(), 40'000'000)
+        << "平移量应该只有一块，不是整个设备启动延迟（那会让画面比声音快 50 ms）";
     EXPECT_EQ(audioPts, WpsRecMediaTime{0}) << "音频是主时钟，自己的起点不动";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, VideoOffsetUsesTheFirstAudioArrivalNotItsEncodeTime)
+{
+    // 预热信号在"编码 + 写盘"之后才放，而视频要等信号返回才开始。所以从音频首块
+    // **到达**到视频开始之间隔着这段编码耗时；视频偏移必须把它算进去，否则画面会
+    // 比声音提前整整一个编码耗时（真机上 1~3 ms，编码器忙时会更大）。
+    Harness harness;
+    harness.sources.setAudioStartDelay(std::chrono::milliseconds{10});
+    harness.encoders.setAudioEncodeDelay(std::chrono::milliseconds{80});
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    WpsRecMediaTime videoPts{-1};
+    WpsRecMediaTime audioPts{-1};
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+            videoPts = packet.pts();
+        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+            audioPts = packet.pts();
+        }
+    }
+    ASSERT_GE(videoPts.count(), 0);
+    ASSERT_GE(audioPts.count(), 0);
+    // 首块 10 ms + 编码 80 ms ≈ 90 ms。用"处理完"的时刻当音频起点只会得到 10 ms。
+    EXPECT_GE(videoPts.count(), 70'000'000)
+        << "视频偏移没把首块的编码耗时算进去：画面会比声音提前一个编码耗时";
+    EXPECT_LE(videoPts.count(), 200'000'000);
+    EXPECT_EQ(audioPts, WpsRecMediaTime{0});
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, LateFirstAudioBlockIsShiftedToItsArrivalTime)
+{
+    // 预热超时（回环静默时常见）之后音频才出第一块：视频已经当主时钟起跑了。
+    // 音频源的 pts 0 只是"本路第一块"的约定，不代表它发生在录制零点。不补这一下，
+    // 这块声音会被写到文件开头——听感是"声音比画面早几百毫秒甚至几秒"。
+    Harness harness;
+    harness.sources.setAudioEmitOnStart(false); // 预热会一直等到超时
+    harness.enableAudio();
+    ASSERT_TRUE(harness.create());
+
+    const auto startBegan = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startBegan);
+    ASSERT_GE(waited.count(), 250) << "用例前提不成立：预热没有走超时分支";
+
+    // 视频先录一帧（此时视频是主时钟），然后音频才交出它的首块。
+    ASSERT_TRUE(harness.emit(0).ok());
+    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+
+    WpsRecMediaTime videoPts{-1};
+    WpsRecMediaTime audioPts{-1};
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+            videoPts = packet.pts();
+        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+            audioPts = packet.pts();
+        }
+    }
+    ASSERT_GE(videoPts.count(), 0) << "没有视频包";
+    ASSERT_GE(audioPts.count(), 0) << "没有音频包";
+    EXPECT_EQ(videoPts, WpsRecMediaTime{0}) << "音频没出数据之前，视频就是主时钟";
+    // 音频首块晚到约 300 ms（预热超时）；它的内容结束于到达时刻，所以要落在
+    // [到达 - 一块] ≈ 290 ms 之后，而不是 0。
+    EXPECT_GE(audioPts.count(), 200'000'000)
+        << "晚到的首块还落在 0：它的内容其实发生在几百毫秒之后，声音会整体提前";
+    EXPECT_LE(audioPts.count(), 600'000'000) << "平移量不该超过实际等待量太多";
+
+    ASSERT_TRUE(harness.session->stop().ok());
+}
+
+TEST(RecordingSessionTest, MixModeAlsoUsesTheAudioBlockAsTheVideoShift)
+{
+    // 混音路径的预热信号在"混音器接收首块"时就放了，此时还没有任何混合输出，
+    // encodeAudioFrame 一次都没跑过。若"一块"的时长只在 encodeAudioFrame 里记，
+    // 视频偏移会少算一块（混音录像画面比声音快约 10 ms）。
+    Harness harness;
+    harness.enableAudio();
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    // 真实设备的首块在 start() 返回之后才到；同步在 start() 里交付的替身会让首块内容
+    // 早于录制零点（物理上不可能），偏移会被"不越过音频零点"的夹取吃掉。用 30 ms
+    // 延迟把场景拉回真实时序。
+    harness.sources.setAudioStartDelay(std::chrono::milliseconds{30});
+    ASSERT_TRUE(harness.create());
+
+    const auto startBegan = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto startCost = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startBegan);
+    EXPECT_LT(startCost.count(), 250) << "混音模式的 start() 不该等满预热超时";
+
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    WpsRecMediaTime videoPts{-1};
+    for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
+        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+            videoPts = packet.pts();
+            break;
+        }
+    }
+    ASSERT_GE(videoPts.count(), 0) << "没有视频包";
+    EXPECT_GE(videoPts.count(), 5'000'000)
+        << "混音路径的视频偏移少算了一块：这里取不到已编码音频的块长";
+    EXPECT_LE(videoPts.count(), 40'000'000);
+
+    // 收尾的零帧检查要求两路都交过帧。第二路的首块也被 30 ms 延迟推迟了，测试停得
+    // 比它早，这里补一块，免得用例变成"设备没供数"的失败。
+    ASSERT_TRUE(harness.sources.audioSourceAt(1)->emitFrames(480, WpsRecMediaTime{0}).ok());
 
     ASSERT_TRUE(harness.session->stop().ok());
 }

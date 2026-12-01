@@ -8,7 +8,9 @@
 #include "capture/wpsrecscreengrabber.h"
 
 #include <cstring>
+#include <functional>
 #include <string_view>
+#include <utility>
 
 namespace wpsrec::test {
 
@@ -35,6 +37,14 @@ public:
     WpsRecStatus grab(const capture::WpsRecGrabRegion& region, capture::WpsRecGrabResult& result) override
     {
         ++m_grabCalls;
+        // 第一次 grab 的钩子：模拟 DDA "等桌面真的出画面"的那段预热。测试在里面睡
+        // 真实时间（让 start() 量到非零预热）并把注入时钟推同样多（让 pacer 的
+        // 零点与真实经过的时间一致）。
+        if (m_grabCalls == 1 && m_firstGrabHook) {
+            const auto hook = std::move(m_firstGrabHook);
+            m_firstGrabHook = nullptr;
+            hook();
+        }
         if (m_failGrab) {
             return {WpsRecErrorCode::DeviceUnavailable, "假后端：抓屏失败"};
         }
@@ -60,6 +70,9 @@ public:
     /** @brief 设置填充字节，用于区分不同帧。 */
     void fillByte(std::uint8_t value) noexcept { m_fillByte = value; }
 
+    /** @brief 第一次 grab 之前执行一次；用来造非零的预热耗时。 */
+    void setFirstGrabHook(std::function<void()> hook) { m_firstGrabHook = std::move(hook); }
+
     [[nodiscard]] int grabCalls() const noexcept { return m_grabCalls; }
     [[nodiscard]] int prepareCalls() const noexcept { return m_prepareCalls; }
     [[nodiscard]] int releaseCalls() const noexcept { return m_releaseCalls; }
@@ -68,6 +81,7 @@ private:
     bool m_failPrepare{false};   /**< 是否让 prepare 失败。 */
     bool m_failGrab{false};      /**< 是否让 grab 失败。 */
     std::uint8_t m_fillByte{0x7F}; /**< 填充字节。 */
+    std::function<void()> m_firstGrabHook; /**< 首次 grab 前的钩子，只执行一次。 */
     int m_grabCalls{0};          /**< grab 调用次数。 */
     int m_prepareCalls{0};       /**< prepare 调用次数。 */
     int m_releaseCalls{0};       /**< release 调用次数。 */

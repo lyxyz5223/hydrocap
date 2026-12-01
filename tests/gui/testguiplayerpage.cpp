@@ -21,11 +21,15 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLayout>
+#include <QListWidget>
 #include <QMediaPlayer>
 #include <QPushButton>
 #include <QSlider>
+#include <QTemporaryDir>
 #include <QUrl>
 
 #include <gtest/gtest.h>
@@ -112,6 +116,8 @@ TEST(WpsRecGuiPlayer, NoControlStealsTheSpaceKey)
         ASSERT_NE(button, nullptr) << name;
         EXPECT_EQ(button->focusPolicy(), Qt::NoFocus)
             << name << " 拿到焦点的话，空格会去点它而不是播放/暂停";
+        EXPECT_TRUE(button->text().isEmpty()) << name << " 应该是纯图标按钮";
+        EXPECT_FALSE(button->icon().isNull()) << name << " 图标不能是空的";
     }
 
     // 进度条与音量条要保住焦点：方向键有意义，而空格对滑块是 ignore()，会冒泡到本页。
@@ -133,23 +139,59 @@ TEST(WpsRecGuiPlayer, MuteButtonAndSliderAreOneState)
     ASSERT_NE(audio, nullptr);
 
     volume->setValue(60);
-    EXPECT_EQ(mute->text(), QStringLiteral("静音"));
+    EXPECT_EQ(mute->toolTip(), QStringLiteral("静音"));
 
     mute->click();
     EXPECT_EQ(volume->value(), 0) << "静音就是把音量拖到 0，没有第二个开关";
     EXPECT_NEAR(audio->volume(), 0.0, 1e-6);
-    EXPECT_EQ(mute->text(), QStringLiteral("取消静音"));
+    EXPECT_EQ(mute->toolTip(), QStringLiteral("取消静音"));
 
     mute->click();
     EXPECT_EQ(volume->value(), 60) << "取消静音要回到静音前的音量，不是固定 100";
     EXPECT_GT(audio->volume(), 0.0) << "取消静音之后声音要真的回来";
-    EXPECT_EQ(mute->text(), QStringLiteral("静音"));
+    EXPECT_EQ(mute->toolTip(), QStringLiteral("静音"));
 
-    // 反过来：手动拖到 0 也得算静音，否则按钮写着"静音"而声音已经没了。
+    // 反过来：手动拖到 0 也得算静音，否则按钮画着喇叭而声音已经没了。
     volume->setValue(0);
-    EXPECT_EQ(mute->text(), QStringLiteral("取消静音"));
+    EXPECT_EQ(mute->toolTip(), QStringLiteral("取消静音"));
     mute->click();
     EXPECT_EQ(volume->value(), 60) << "拖到 0 之后再点取消静音，回到上一次的非零音量";
+}
+
+TEST(WpsRecGuiPlayer, RecordingsListIsInsideThePlayerAndStaysOpen)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    for (const char* name : {"demo.mp4", "second.mkv"}) {
+        QFile file(dir.filePath(QString::fromLatin1(name)));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write("not a real video");
+        file.close();
+    }
+
+    WpsRecPlayerPage page;
+    page.setRecordingsDirectory(dir.path());
+
+    auto* list = page.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
+    ASSERT_NE(list, nullptr) << "录制历史应该在播放器里，而不是另开一个会关掉的弹窗";
+    auto* title = page.findChild<QLabel*>(QStringLiteral("playerPlaylistTitle"));
+    ASSERT_NE(title, nullptr);
+    EXPECT_EQ(title->text(), QStringLiteral("录制历史"));
+    ASSERT_EQ(list->count(), 2) << "应扫描到目录里的两个文件";
+    bool foundDemo = false;
+    for (int row = 0; row < list->count(); ++row) {
+        foundDemo = foundDemo || list->item(row)->text().contains(QStringLiteral("demo.mp4"));
+    }
+    EXPECT_TRUE(foundDemo);
+
+    // 只打开列表、不播放：播放器和列表都保持打开，选中项不会把窗口关掉。
+    page.showRecordingList();
+    EXPECT_TRUE(page.isVisible());
+    EXPECT_TRUE(list->isVisible());
+    list->setCurrentRow(0);
+    EXPECT_TRUE(page.isVisible());
+    EXPECT_TRUE(list->isVisible());
+    page.close();
 }
 
 TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
@@ -159,10 +201,14 @@ TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
     auto* path = page.findChild<QLabel*>(QStringLiteral("playerPathLabel"));
     auto* play = page.findChild<QPushButton*>(QStringLiteral("playerPlayButton"));
     auto* volume = page.findChild<QSlider*>(QStringLiteral("playerVolumeSlider"));
+    auto* playlistPanel = page.findChild<QWidget*>(QStringLiteral("playerPlaylistPanel"));
+    auto* videoArea = page.findChild<QWidget*>(QStringLiteral("playerVideoArea"));
     ASSERT_NE(fullscreen, nullptr);
     ASSERT_NE(path, nullptr);
     ASSERT_NE(play, nullptr);
     ASSERT_NE(volume, nullptr);
+    ASSERT_NE(playlistPanel, nullptr);
+    ASSERT_NE(videoArea, nullptr);
 
     page.show();
     QCoreApplication::processEvents();
@@ -170,13 +216,18 @@ TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
     ASSERT_FALSE(page.isFullScreen());
     EXPECT_TRUE(play->isVisible()) << "全屏前控件条要在";
     EXPECT_TRUE(volume->isVisible());
+    EXPECT_TRUE(playlistPanel->isVisible()) << "全屏前左侧录制历史要在";
 
+    const QMargins normalMargins = page.layout()->contentsMargins();
     fullscreen->click();
     QCoreApplication::processEvents();
     EXPECT_TRUE(page.isFullScreen());
     EXPECT_FALSE(play->isVisible()) << "全屏时控件条要整条收起，否则压住画面";
     EXPECT_FALSE(volume->isVisible());
     EXPECT_FALSE(path->isVisible()) << "路径行在全屏时也没有意义";
+    EXPECT_FALSE(playlistPanel->isVisible()) << "全屏时左侧历史列表也要收起";
+    EXPECT_EQ(page.layout()->contentsMargins(), QMargins()) << "全屏时页面不能留白边";
+    EXPECT_TRUE(videoArea->isVisible()) << "画面容器要铺满";
 
     // 按钮本身也被收起来了，`click()` 不要求可见，正好可以在这里模拟 Esc 之外的第二条出路。
     fullscreen->click();
@@ -185,6 +236,8 @@ TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
     EXPECT_TRUE(play->isVisible()) << "退出全屏要把控件条放回来";
     EXPECT_TRUE(volume->isVisible());
     EXPECT_TRUE(path->isVisible());
+    EXPECT_TRUE(playlistPanel->isVisible());
+    EXPECT_EQ(page.layout()->contentsMargins(), normalMargins) << "退出全屏要恢复原来的边距";
 
     page.close();
 }

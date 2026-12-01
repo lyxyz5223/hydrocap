@@ -11,9 +11,15 @@ add_executable(wpsrec_gui_tests
     testguicontroller.cpp
     testguimainwindow.cpp
     testguiplayerpage.cpp
+    testguiresolutionrow.cpp
     testguiscreengeometry.cpp
     testguisettings.cpp
+    testguisettingsdialog.cpp
     testguisettingsstore.cpp
+    testguicountdownoverlay.cpp
+    testguiframegrab.cpp
+    testguiicons.cpp
+    testguiwindowpickerdialog.cpp
     guieventpump.h
     guifakesession.h)
 

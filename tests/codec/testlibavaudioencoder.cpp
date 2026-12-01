@@ -478,9 +478,26 @@ TEST(WpsRecLibavAudioEncoderTest, ReportsUsableBackends)
         EXPECT_FALSE(name.empty());
     }
     EXPECT_TRUE(availableAudioEncoderBackends("opus").empty());
+
+    // isSupportedAudioCodec 只查"这个名字认不认识"，不探测本机编进了哪些编码器
+    // （见头文件说明）。所以下面断言的是名字表，与 FFmpeg 构建带了哪些编码器无关；
+    // "本机能不能真打开"由 availableAudioEncoderBackends 回答，别混着写。
     EXPECT_TRUE(isSupportedAudioCodec(""));
     EXPECT_TRUE(isSupportedAudioCodec("aac"));
-    EXPECT_FALSE(isSupportedAudioCodec("mp3"));
+    EXPECT_TRUE(isSupportedAudioCodec("mp4a"));
+    EXPECT_TRUE(isSupportedAudioCodec("aac_lc"));
+    // mp3 是 avi 的唯一音频出口：AVI 装不了 AAC，容器层会把 aac 换过来，
+    // 这里若还为假，avi 录制就没有可用的音频编码器了。
+    EXPECT_TRUE(isSupportedAudioCodec("mp3"));
+    EXPECT_TRUE(isSupportedAudioCodec("libmp3lame"));
+    EXPECT_TRUE(isSupportedAudioCodec("pcm"));
+    EXPECT_TRUE(isSupportedAudioCodec("pcm_s16le"));
+    EXPECT_TRUE(isSupportedAudioCodec("wav"));
+
+    // 认不出来的名字必须为假：不猜、也不悄悄兜底到 aac。
+    EXPECT_FALSE(isSupportedAudioCodec("opus"));
+    EXPECT_FALSE(isSupportedAudioCodec("amr_nb"));
+    EXPECT_FALSE(isSupportedAudioCodec("nonesuch"));
 }
 
 // ── 8. 输入 pts 跳变：包时间轴必须跟着跳（暂停恢复靠它才对得上）────────

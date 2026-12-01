@@ -19,6 +19,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
 #endif
@@ -391,13 +393,32 @@ TEST(WpsRecLibavMuxerTest, OpenRejectsEmptyPath)
     EXPECT_EQ(muxer.open(config).code(), WpsRecErrorCode::InvalidArgument);
 }
 
+TEST(WpsRecLibavMuxerTest, FlushesPeriodicallyInsteadOfEveryPacket)
+{
+    // 磁盘满时最糟的形态不是"写包失败"，而是包全被 AVIO 缓冲住、直到 finalize 的
+    // av_write_trailer 才报 ENOSPC。那时用户已经录了很久，看到错误却是在点停止之后。
+    // 但也不需要每包 flush：500 ms 一次足够让错误在录制过程中暴露出来。
+    WpsRecTempDir dir;
+    WpsRecLibavMuxer muxer;
+    port::WpsRecMuxerConfig config;
+    config.path = dir.file("flush.mp4");
+    config.container = "mp4";
+
+    ASSERT_TRUE(muxer.open(config).ok());
+    EXPECT_EQ(muxer.periodicFlushIntervalForTest(), std::chrono::milliseconds(500))
+        << "录制期间必须周期 flush，否则写盘错误会被 32 KiB AVIO 缓冲拖到 finalize";
+    muxer.abort();
+}
+
 TEST(WpsRecLibavMuxerTest, OpenRejectsUnsupportedContainer)
 {
     WpsRecTempDir dir;
     WpsRecLibavMuxer muxer;
     port::WpsRecMuxerConfig config;
-    config.path = dir.file("out.avi");
-    config.container = "avi";
+    // 用真正不认识的名字。原来填 "avi"，那是只支持 mp4/mkv 时的写法；
+    // avi 现在已支持，拿它当反例这条用例会恒失败。
+    config.path = dir.file("out.3gp");
+    config.container = "3gp";
 
     EXPECT_EQ(muxer.open(config).code(), WpsRecErrorCode::NotSupported);
     EXPECT_FALSE(fs::exists(config.path)) << "参数不支持时不应该留下任何文件";
@@ -788,8 +809,8 @@ TEST(WpsRecLibavMuxerFactoryTest, RejectsUnsupportedContainer)
 {
     WpsRecLibavMuxerFactory factory;
     port::WpsRecMuxerConfig config;
-    config.path = "whatever.avi";
-    config.container = "avi";
+    config.path = "whatever.3gp";
+    config.container = "3gp";
 
     const auto result = factory.createMuxer(config);
     ASSERT_FALSE(result.ok());

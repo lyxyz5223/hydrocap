@@ -29,6 +29,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,7 +92,61 @@ bool sessionRecordExists()
     return !error && exists;
 }
 
-// ── 1. start 失败：不许留下任何排队事件 ────────────────────────────────
+// ── 1. prepare：倒计时前装配好，start 只负责起采集 ────────────────────
+TEST(WpsRecGuiController, PrepareThenStartDoesNotReopenThePipeline)
+{
+    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+
+    ASSERT_TRUE(harness.controller->prepare(harness.config()).isEmpty());
+    EXPECT_TRUE(harness.controller->isBusy()) << "prepare 成功后设备/编码器已被占住";
+    ASSERT_NE(harness.factory->last(), nullptr);
+    EXPECT_EQ(harness.factory->last()->prepareCalls(), 1);
+    EXPECT_EQ(harness.factory->last()->startCalls(), 0);
+
+    ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
+    pumpEvents();
+
+    EXPECT_EQ(harness.factory->last()->prepareCalls(), 1) << "start 不能重新 prepare 一次";
+    EXPECT_EQ(harness.factory->last()->startCalls(), 1);
+    EXPECT_TRUE(harness.controller->isBusy());
+}
+
+TEST(WpsRecGuiController, DiscardPreparedReleasesTheLockWithoutStarting)
+{
+    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+
+    ASSERT_TRUE(harness.controller->prepare(harness.config()).isEmpty());
+    harness.controller->discardPrepared();
+
+    EXPECT_FALSE(harness.controller->isBusy());
+    wpsrec::ipc::WpsRecSessionLock probe;
+    EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired)
+        << "取消倒计时后必须放掉录制锁，否则下一次开始会被自己挡住";
+}
+
+TEST(WpsRecGuiController, PreparedStartFailureRemovesThePartialFile)
+{
+    Harness harness(WpsRecFakeGuiSession::Mode::FailOnStart);
+    const std::filesystem::path partial = "fake-output.mp4.part";
+    {
+        std::ofstream header(partial, std::ios::binary);
+        ASSERT_TRUE(header.good()) << "先把 prepare() 会建出的 .part 文件头放好";
+        header << "header";
+    }
+    ASSERT_TRUE(std::filesystem::exists(partial));
+
+    ASSERT_TRUE(harness.controller->prepare(harness.config()).isEmpty());
+    const QString error = harness.controller->start(harness.config());
+
+    EXPECT_FALSE(error.isEmpty()) << "起采集失败必须由返回值报出原因";
+    EXPECT_FALSE(std::filesystem::exists(partial))
+        << "prepare 阶段建出的空 .part 不能在 start 失败后留在目录里";
+    EXPECT_FALSE(harness.controller->isBusy());
+    std::error_code ignored;
+    std::filesystem::remove(partial, ignored);
+}
+
+// ── 2. start 失败：不许留下任何排队事件 ────────────────────────────────
 TEST(WpsRecGuiController, StartFailureLeavesNoQueuedEvents)
 {
     Harness harness(WpsRecFakeGuiSession::Mode::FailOnStart);

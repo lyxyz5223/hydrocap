@@ -9,6 +9,7 @@ set(WPSREC_TEST_SOURCES
     unit/testpipelineflow.cpp
     unit/testheaderhygiene.cpp
     unit/testnamingconvention.cpp
+    unit/testcontainerprofile.cpp
     contract/videoencodercontract.cpp
     contract/testvideoencodercontract.cpp
     contract/audioencodercontract.cpp
