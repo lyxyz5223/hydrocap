@@ -70,6 +70,14 @@ struct WpsRecCliRequest {
      */
     config::WpsRecRecordingConfig config{};
 
+    /**
+     * @brief 解析期间做过的、需要告诉用户的自动调整。
+     * @note 目前是两种：容器存不了用户指定的音频编码（已自动换掉）、纯音频容器
+     *       （已自动关掉视频）。这类调整**不能静默**——用户以为录出来的是 aac、
+     *       实际是 mp3，事后对不上会以为程序有 bug。由 CLI 在开始录制前打印。
+     */
+    std::vector<std::string> appliedNotices;
+
     /** @brief `--record` 的录制时长；其它子命令为 0。 */
     std::chrono::seconds duration{0};
 

@@ -79,22 +79,15 @@ bool parseSize(std::string_view text, std::int32_t& width, std::int32_t& height)
  * @brief 取容器名。
  * @param[in] extension 带点的扩展名（不区分大小写）。
  * @return 容器名；不支持时为空。
+ * @note 直接查 config 层的容器能力表，不再自己写 if 链：加一种格式只改表一处，
+ *       不会出现"CLI 认、封装不认"。
  */
 std::string containerFromExtension(std::string extension)
 {
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) {
         return static_cast<char>(std::tolower(character));
     });
-    // `.mov` 本次不接受：它会被装成 mp4 容器，产出却叫 `.mp4`，输入与产出的扩展名对不上。
-    // 需求只要求 mp4 / mkv，先拒绝这个没人要求的输入，等需求完成后再把 mov 容器真正接上
-    // （见 docs/02 §8.7）。底层不受影响：containerFormatName() 仍认识 "mov"。
-    if (extension == ".mp4") {
-        return "mp4";
-    }
-    if (extension == ".mkv") {
-        return "mkv";
-    }
-    return {};
+    return config::containerFromExtension(extension);
 }
 
 /**
@@ -107,9 +100,10 @@ WpsRecStatus applyOutputPath(const std::filesystem::path& path, config::WpsRecOu
 {
     const std::string container = containerFromExtension(path.extension().string());
     if (container.empty()) {
+        // 支持哪些格式只能有一个出处（容器表），不在报错文案里写死一份清单。
         return WpsRecStatus{WpsRecErrorCode::NotSupported,
-                            "不支持的容器扩展名：\"" + path.extension().string()
-                                + "\"（只支持 .mp4 / .mkv）"};
+                            "不支持的容器扩展名：\"" + path.extension().string() + "\"（支持 "
+                                + config::availableContainerList() + "，写成对应的扩展名）"};
     }
     if (path.stem().empty()) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
@@ -213,6 +207,9 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
     bool sawFps = false;
     bool sawBitrate = false;
     bool sawAudio = false;
+    bool sawAudioFormat = false;
+    bool sawBackend = false;
+    bool sawEncoder = false;
     bool sawRecoveryPolicy = false;
     bool sawRecoveryDirectory = false;
 
@@ -450,6 +447,46 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             continue;
         }
 
+        if (token == "--backend") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            config::WpsRecCaptureBackend backend{};
+            if (!config::parseCaptureBackend(value, backend)) {
+                return usageError("--backend 取值非法：\"" + value + "\"（auto / gdi / dxgi）");
+            }
+            request.config.video.captureBackend = backend;
+            sawBackend = true;
+            continue;
+        }
+
+        if (token == "--encoder") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            port::WpsRecEncoderPreference preference{};
+            if (!port::parseEncoderPreference(value, preference)) {
+                return usageError("--encoder 取值非法：\"" + value
+                                  + "\"（auto / software / hardware）");
+            }
+            request.config.video.encoder.preference = preference;
+            sawEncoder = true;
+            continue;
+        }
+
+        if (token == "--audio-format") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            // 只记下来；能不能用由后面的容器适配决定（avi 存不了 aac 等）。
+            request.config.audio.codecId = value;
+            sawAudioFormat = true;
+            continue;
+        }
+
         if (token == "--duration") {
             std::string value;
             if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
@@ -479,10 +516,11 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
     const bool records = request.command == WpsRecCliCommand::Record
                          || request.command == WpsRecCliCommand::Start;
     if (!records) {
-        if (sawOutput || sawResolution || sawFps || sawBitrate || sawAudio || sawDuration) {
+        if (sawOutput || sawResolution || sawFps || sawBitrate || sawAudio || sawDuration
+            || sawAudioFormat || sawBackend || sawEncoder) {
             return usageError(std::string{"--"} + commandName(request.command)
                               + " 不接受录制参数（--output / --res / --fps / --bitrate / "
-                                "--audio / --duration）");
+                                "--audio / --audio-format / --backend / --encoder / --duration）");
         }
     }
 
@@ -527,6 +565,68 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
     if (request.config.isMixedAudio()) {
         request.config.audioMixWith->encoder = request.config.audio.encoder;
         request.config.audioMixWith->volume = request.config.audio.volume;
+        request.config.audioMixWith->codecId = request.config.audio.codecId;
+    }
+
+    // ── 按容器落定轨道与编码器 ──────────────────────────────────────────────
+    // 容器与编码器不是自由组合（见 WpsRecContainerProfile）。这里做三件事：
+    //   1. 纯音频容器（wav）自动关掉视频，并记一条提示；视频音频都关时明确报错。
+    //   2. 用户指定了容器**存不了**的音频编码 → 换成容器支持的第一个，并把换掉的
+    //      写进 appliedNotices，由 CLI 打印。不静默。
+    //   3. 视频编码为空 → 用容器支持的第一个；非空但容器不接受 → 明确报错。
+    //
+    // 为什么音频可以自动换、视频不换：换音频只影响音质（aac→mp3 对这个用途几乎无差别），
+    // 用户关心的"能听见"不受影响；换视频编码会改变整个产物的兼容性，用户点名了
+    // h264/hevc 通常是有意的，静默换掉等于骗他。视频冲突交给 validate() 报错。
+    if (records) {
+        const config::WpsRecContainerProfile* profile =
+            config::findContainer(request.config.output.container);
+        if (profile != nullptr) {
+            if (!profile->acceptsVideo && request.config.video.enabled) {
+                // wav 是纯音频容器。用户选了 .wav 就是想要音频，自动关视频比报错更贴合
+                // 意图——否则他还得再补一个不存在的 --no-video。
+                request.config.video.enabled = false;
+                request.appliedNotices.push_back("容器 " + request.config.output.container
+                                                 + " 只存音频，已自动关闭视频");
+            }
+            if (!request.config.video.enabled && !request.config.audio.enabled) {
+                return usageError("容器 " + request.config.output.container
+                                  + " 无视频流，且音频已关闭，这样录不出任何内容");
+            }
+
+            if (request.config.audio.enabled) {
+                std::string rejected;
+                const std::string resolved = config::resolveAudioCodecForContainer(
+                    *profile, request.config.audio.codecId, rejected);
+                if (resolved.empty()) {
+                    return usageError("容器 " + request.config.output.container
+                                      + " 不支持任何音频编码，请用 --audio none 关闭音频");
+                }
+                if (!rejected.empty()) {
+                    request.appliedNotices.push_back("容器 " + request.config.output.container
+                                                     + " 不支持 " + rejected + " 音频，已自动改用 "
+                                                     + resolved);
+                }
+                request.config.audio.codecId = resolved;
+                if (request.config.audioMixWith) {
+                    request.config.audioMixWith->codecId = resolved;
+                }
+            }
+
+            if (request.config.video.enabled) {
+                if (request.config.video.codecId.empty()) {
+                    request.config.video.codecId =
+                        profile->videoCodecs != nullptr && profile->videoCodecs[0] != nullptr
+                            ? profile->videoCodecs[0]
+                            : std::string{};
+                } else if (!config::containerAcceptsVideoCodec(*profile,
+                                                               request.config.video.codecId)) {
+                    return usageError("容器 " + request.config.output.container
+                                      + " 不支持视频编码 " + request.config.video.codecId
+                                      + "，请改用该容器支持的编码或换容器");
+                }
+            }
+        }
     }
 
     if (records) {

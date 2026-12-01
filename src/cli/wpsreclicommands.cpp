@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -281,7 +282,13 @@ int runRecord(const WpsRecCliRequest& request)
     g_interrupted.store(false, std::memory_order_relaxed);
     SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
 
+    if (std::getenv("WPSREC_SYNC_MARK") != nullptr) {
+        std::fprintf(stderr, "[sync-mark] start-begin\n");
+    }
     const WpsRecStatus started = session->start();
+    if (std::getenv("WPSREC_SYNC_MARK") != nullptr) {
+        std::fprintf(stderr, "[sync-mark] start-returned\n");
+    }
     if (!started.ok()) {
         std::cerr << started.message() << '\n';
         SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);

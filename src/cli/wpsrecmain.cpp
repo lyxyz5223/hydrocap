@@ -70,6 +70,12 @@ int wmain(int argc, wchar_t** argv)
         return wpsrec::cli::runWorker(request);
     }
 
+    // 解析期做过的自动调整要告诉用户（如 avi 存不了 aac、已换成 mp3）。
+    // 走 stderr：stdout 要被 `--status` 的 JSON 独占，混一行提示进去评测脚本就解析不了。
+    for (const std::string& notice : request.appliedNotices) {
+        std::fprintf(stderr, "[调整] %s\n", notice.c_str());
+    }
+
     switch (request.command) {
     case wpsrec::cli::WpsRecCliCommand::Version:
         std::printf("wpsrecorder %s (build %s %s)\n", WPSREC_CLI_VERSION, __DATE__, __TIME__);
