@@ -34,3 +34,23 @@ debug.log
 
 # 本地工作数据（不含源码）
 .workbuddy/
+
+# 打包脚本用来记住上次构建配置的标记文件
+.wpsrec_package_config
+
+# 历史遗留：一次 vcvars 调用写错路径时，报错被重定向到了叫 nul 的文件。
+# Win32 的 nul 是保留设备名，任何路径 API（含 \\?\ 前缀）都无法定位或删除
+# （DeleteFileW 报 2，FindFirstFileW 报 123）。它从不入库，这里只让 git status 不再列出它。
+nul
+
+# 第三方源码的本地副本（googletest 等），来自镜像，不入库
+third_party/
+
+# 本地私有脚本：为方便在这台机器上一键构建，允许写死工具链绝对路径，因此不入库。
+# 需要随仓库分发的构建入口是 scripts/build.bat，它不含任何绝对路径。
+_*.bat
+*.local.bat
+
+# CTest 输出与本地调试留档（配置/构建日志、showIncludes 探针 .obj、目录 ACL 备份）
+/Testing/
+/tmp/
