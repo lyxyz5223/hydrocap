@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 struct SwsContext;
@@ -26,21 +27,25 @@ struct SwsContext;
 namespace wpsrec::codec {
 
 /**
- * @brief 把 BGRA/RGBA 的帧缩放到目标宽高。
+ * @brief 把 BGRA/RGBA 的帧缩放到目标宽高（可同时改像素格式）。
  * @note 线程契约：只在采集线程上串行调用（与会话层的流水线锁同一路），实现无需自带锁。
- * @note 像素格式不变，只改宽高：采集层永远给 BGRA，编码器统一吃 4:2:0，中间这一步就只做
- *       几何变换。这样 "缩放" 与 "像素格式转换" 不耦合在两个地方，排障时只需看一个。
+ * @note 目标像素格式省略时保持输入格式（只做几何变换）。会话层会显式传
+ *       `Yuv420p`：编码器统一以 4:2:0 打开，缩放直接输出它就能一次完成
+ *       "缩放 + RGB→YUV"，不必先生成一份 BGRA 中间帧再由编码器转一遍。
+ *       实测（1920x1080 → 1280x720）单线程：BGRA 目标 21.5 ms，YUV420P 目标约 5 ms。
  */
 class WpsRecLibavScaler final : public port::IWpsRecVideoProcessor {
 public:
     /**
      * @brief 构造。
-     * @param[in] targetWidth  目标宽（必须为正偶数）。
-     * @param[in] targetHeight 目标高（必须为正偶数）。
+     * @param[in] targetWidth       目标宽（必须为正偶数）。
+     * @param[in] targetHeight      目标高（必须为正偶数）。
+     * @param[in] targetPixelFormat 目标像素格式；省略表示跟随输入格式。
      * @note 构造不分配 sws 上下文：第一次 process() 才按真实输入格式建，
      *       这样同一对象在参数没到时也能先造出来。
      */
-    WpsRecLibavScaler(std::int32_t targetWidth, std::int32_t targetHeight);
+    WpsRecLibavScaler(std::int32_t targetWidth, std::int32_t targetHeight,
+                      std::optional<media::WpsRecPixelFormat> targetPixelFormat = std::nullopt);
 
     ~WpsRecLibavScaler() override;
 
@@ -65,7 +70,7 @@ public:
     /**
      * @brief 预判输出格式。
      * @param[in] in 输入格式。
-     * @return 宽高换成目标值、其余字段不变的格式。
+     * @return 宽高换成目标值、像素格式换成目标格式（未指定时与输入相同）的格式。
      */
     [[nodiscard]] media::WpsRecVideoFormat outputFormat(
         const media::WpsRecVideoFormat& in) const override;
@@ -80,6 +85,8 @@ public:
 private:
     std::int32_t m_targetWidth{0};   /**< 目标宽。 */
     std::int32_t m_targetHeight{0};  /**< 目标高。 */
+    /** 目标像素格式；空表示跟随输入。 */
+    std::optional<media::WpsRecPixelFormat> m_targetPixelFormat{};
     SwsContext* m_sws{nullptr};      /**< sws 上下文，按第一次输入格式建。 */
 };
 

@@ -35,8 +35,8 @@ WpsRecLibavEncoderFactory::createAudioEncoder(std::string_view codecId)
 WpsRecResult<std::unique_ptr<port::IWpsRecVideoProcessor>>
 WpsRecLibavEncoderFactory::createVideoProcessor(const media::WpsRecVideoFormat& target)
 {
-    // 只校验"缩过去编得进编不编得进"这一层：宽高为正且偶数。像素格式不在这里管——
-    // 缩放器按输入帧自己的格式建上下文，与目标格式无关。
+    // 只校验"缩过去编得进编不编得进"这一层：宽高为正且偶数。目标像素格式由调用方
+    // 通过 `target.pixelFormat` 指定，交给缩放器照做；不指定就等于跟随输入格式。
     if (target.width <= 0 || target.height <= 0) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
                             "the scaler needs a positive target size"};
@@ -46,7 +46,7 @@ WpsRecLibavEncoderFactory::createVideoProcessor(const media::WpsRecVideoFormat& 
                             "the scaler needs even target dimensions (4:2:0 encoding)"};
     }
     return std::unique_ptr<port::IWpsRecVideoProcessor>{
-        std::make_unique<WpsRecLibavScaler>(target.width, target.height)};
+        std::make_unique<WpsRecLibavScaler>(target.width, target.height, target.pixelFormat)};
 }
 
 WpsRecResult<std::unique_ptr<port::IWpsRecAudioProcessor>>

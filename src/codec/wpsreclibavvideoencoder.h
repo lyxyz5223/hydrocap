@@ -19,6 +19,7 @@
  *   * 永远不开 B 帧：录制端要的是"喂进去就吐出来"，且 B 帧会让包内 pts 不再单调。
  */
 
+#include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
 #include <string>
@@ -40,6 +41,32 @@ namespace wpsrec::codec {
  *       后者由 open() 在真实探测后回答（返回 NotSupported）。
  */
 [[nodiscard]] bool isSupportedVideoCodec(std::string_view codecId) noexcept;
+
+/**
+ * @brief 这个目标格式是否应该优先用"启动快"的软件后端。
+ * @param[in] format 编码器实际打开的目标格式（宽高是缩放之后的尺寸）。
+ * @return true 表示先试 libx264 / libopenh264 等软件后端。
+ * @note 判据是"帧率 ≤ 30 且像素率 ≤ 3072x1920@30 的 1.1 倍"。qsv / mf 的初始化在本机
+ *       实测 1.2 s 起，而且探测要开两次；软件后端只要几十毫秒。普通 30fps 录屏不值得
+ *       为吞吐付这笔启动成本（libopenh264 在 3072x1920@30 实测 29.3 fps，够用）。
+ *       60fps 或更大像素率仍然硬件优先。
+ * @note `WPSREC_VIDEO_BACKEND` 可以覆盖这个选择，固定到某个后端。
+ */
+[[nodiscard]] bool preferFastStartBackend(const media::WpsRecVideoFormat& format) noexcept;
+
+/**
+ * @brief 按偏好给出视频编码后端的尝试顺序。
+ * @param[in] codecId    "h264" / "hevc"（也接受别名，空表示 h264）。
+ * @param[in] preference Auto / Software / Hardware。
+ * @param[in] format     编码器的目标格式；只有 Auto 会用它判断负载。
+ * @return 后端名列表；名字不认识时为空。
+ * @note `Software` / `Hardware` 只返回同类后端，**不跨类兜底**——调用方点明了
+ *       软件/硬件，静默换掉等于把选择改掉。Auto 才按 `preferFastStartBackend` 选顺序。
+ * @note `WPSREC_VIDEO_BACKEND` 环境变量在 open() 里仍然最高优先，用于诊断。
+ */
+[[nodiscard]] std::vector<std::string_view> videoEncoderBackendOrder(
+    std::string_view codecId, port::WpsRecEncoderPreference preference,
+    const media::WpsRecVideoFormat& format);
 
 /**
  * @brief 列出本机真正能打开的视频编码后端，按优先级排序。
@@ -176,7 +203,17 @@ private:
     void releaseNative() noexcept;
 
     AVCodecContext* m_context{nullptr}; /**< 编码器上下文。 */
-    AVFrame* m_converted{nullptr};      /**< 复用的转换目标帧（编码器要求的格式）。 */
+    /**
+     * @brief 轮转使用的两块转换目标帧（编码器要求的格式）。
+     * @note 单块不够：`avcodec_send_frame` 之后编码器可能仍持有这一帧的像素指针
+     *       （MediaFoundation 这类异步后端要等到 `ProcessOutput` 才真正读完）。
+     *       立刻复写同一块内存，正在被读的那帧就被后一帧覆盖，画面出现条纹/色块。
+     *       两块轮转把"下一次写入"推到两帧之后，正常编码延迟下不会再撞上。
+     *       `av_frame_make_writable` 仍是最后一道保险：万一后端确实 hold 着引用
+     *       （引用计数 > 1），它会另分配一块而不是原地写。
+     */
+    AVFrame* m_convertFrames[2]{nullptr, nullptr};
+    int m_convertCursor{0};             /**< 下一次写入 m_convertFrames 的哪一块。 */
     AVPacket* m_packet{nullptr};        /**< 复用的输出包。 */
     SwsContext* m_sws{nullptr};         /**< 色彩空间转换上下文，按需重建。 */
 

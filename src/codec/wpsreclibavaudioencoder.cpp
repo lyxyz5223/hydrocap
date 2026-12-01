@@ -55,6 +55,19 @@ constexpr media::WpsRecTimebase g_packetTimebase{1, 1'000'000};
  */
 constexpr std::array<std::string_view, 2> g_aacBackends{"aac", "aac_mf"};
 
+/**
+ * @brief MP3 后端。
+ * @note 只有 libmp3lame：系统 MFT 里没有 MP3 编码器。avi 容器需要它
+ *       （AVI 装不了 AAC），构建没带 lame 时 open() 会报出来。
+ */
+constexpr std::array<std::string_view, 1> g_mp3Backends{"libmp3lame"};
+
+/**
+ * @brief PCM 后端。
+ * @note 只给 wav 用。pcm_s16le 没有"硬件/软件"之分，也无损、无质量档可言。
+ */
+constexpr std::array<std::string_view, 1> g_pcmBackends{"pcm_s16le"};
+
 /** @brief 未指定码率时的默认值（kbps）。docs/01 FR-B3-5 的默认口径就是 128 kbps。 */
 constexpr std::uint32_t g_defaultBitrateKbps = 128;
 
@@ -68,6 +81,12 @@ std::string normalizeCodecId(std::string_view codecId)
     if (codecId.empty() || codecId == "aac" || codecId == "mp4a" || codecId == "aac_lc") {
         return "aac";
     }
+    if (codecId == "mp3" || codecId == "libmp3lame") {
+        return "mp3";
+    }
+    if (codecId == "pcm" || codecId == "pcm_s16le" || codecId == "wav") {
+        return "pcm_s16le";
+    }
     return std::string(codecId);
 }
 
@@ -80,6 +99,12 @@ std::span<const std::string_view> backendsFor(std::string_view codecId) noexcept
 {
     if (codecId == "aac") {
         return g_aacBackends;
+    }
+    if (codecId == "mp3") {
+        return g_mp3Backends;
+    }
+    if (codecId == "pcm_s16le") {
+        return g_pcmBackends;
     }
     return {};
 }
@@ -322,9 +347,13 @@ AVCodecContext* openAudioBackend(std::string_view backend,
     context->sample_fmt = sampleFormat;
     // 音频编码器的时间基惯例是 1/采样率，AVFrame 的 pts 就是采样序号。
     context->time_base = AVRational{1, sampleRate};
-    context->bit_rate = static_cast<std::int64_t>(
-                            config.bitrateKbps > 0 ? config.bitrateKbps : g_defaultBitrateKbps)
-        * 1000;
+    // 无损编码（pcm_s16le）的码率由采样参数算出来，是定值：给它赋 bit_rate 会被忽略，
+    // 有些构建还会在 open 时报错。只在有损编码上设置。
+    if (codec->id != AV_CODEC_ID_PCM_S16LE) {
+        context->bit_rate = static_cast<std::int64_t>(
+                                config.bitrateKbps > 0 ? config.bitrateKbps : g_defaultBitrateKbps)
+            * 1000;
+    }
     // 让 AudioSpecificConfig 落在 extradata 里，而不是塞进第一个包的 side data：
     // mp4 的 esds 就是按这份配置写的。
     context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -334,6 +363,16 @@ AVCodecContext* openAudioBackend(std::string_view backend,
         error = std::string(backend) + ": " + avErrorText(ret);
         avcodec_free_context(&context);
         return nullptr;
+    }
+
+    // PCM 没有固有的编码帧长：一个样本就是一个"帧"，编码器因此声明 frame_size = 0。
+    // 本实现靠 FIFO 攒满整帧再送，需要一个确定的数字。1024 是 wav 生态的惯例值，
+    // 对无损编码来说帧长只影响包的粒度、不影响音质。
+    //
+    // 只对 PCM 这么做：像 aac_mf 那样真正"每帧长度都可能不同"的实现，攒满固定长度
+    // 会切出它不接受的分片，那种情况仍由下面的拒绝兜住。
+    if (codec->id == AV_CODEC_ID_PCM_S16LE && context->frame_size <= 0) {
+        context->frame_size = 1024;
     }
 
     if (context->frame_size <= 0) {
