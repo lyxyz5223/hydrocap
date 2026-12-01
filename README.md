@@ -6,14 +6,21 @@ C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）
 出可播文件，音频作主时钟把两路首包对齐，录制写 `<目标名>.part` 并在停止时换封装成目标容器，
 强杀后已写内容仍可播）+ CLI 入口（六个子命令、退出码、单行 JSON、后台录制的 worker + 命名管道 +
 `session.json`、启动时给无冲突的残留 `.part` 收尾、`--recover` 按策略处理冲突）+ GUI 入口
-（`wpsrecorder.exe`：参数面板、采集源预览、显示器/区域/窗口目标选择、开始/暂停/继续/停止、录制计时、
-截图、状态提示、停止后定位文件与播放器页（播放/暂停、拖动、音量与静音、0.5×–2× 倍速、全屏，
-空格/F11/Esc 与画面双击都能操作）；参数落盘、重启回填；窗口单实例、启动时收尾残留 `.part`、录制期间写 `session.json`
-供 `--status` 读取；录制锁只在使用期间持有，空闲时 CLI 照常可用；录制时主窗口收起、悬浮条用
-`WDA_EXCLUDEFROMCAPTURE` 排除出捕获；窗口录制按 `PrintWindow` 抓、被遮挡也能录；点击高亮按
-`WH_MOUSE_LL` 记点击、逐帧合成光圈）已落地**。
-`ctest` 405 条全绿，其中 GUI 84 条在 `tests/gui`（控制器 9 + 主窗口 22 + 参数映射 21 + 坐标换算 8 +
-参数持久化 16 + 播放器 8），采集层新增窗口录制 11、点击高亮 11、鼠标钩子 6（见 `docs/02` §9.1）。
+（`wpsrecorder.exe`：简洁/高级两种主界面、设置窗口、参数面板、采集源预览、录制模式（整屏/区域/窗口）+
+「选择」按钮、
+录制分辨率（缩放输出）、录制区域上的大号倒计时浮层（窗口模式用进程外 `SetWinEventHook` 监听目标窗口的移动/缩放并跟随，整屏/区域开始时定位一次，主窗口最小化也不消失；倒计时开始前先把设备、编码器、封装器准备好，倒计时结束只剩启动采集源，工具栏出现时计时从 `00:00:00` 开始；浮层是圆形卡片，数字在上、说明在下，带淡入与每秒脉冲、半透明底和投影，背景色可在设置里改）、开始（录制中变为停止）/暂停/继续、录制计时、录制历史（播放器左侧，
+双击回放，播放时列表不关闭）、截图、图标化按钮（SVG，iconoir 风格）、状态提示、停止后定位文件与播放器页（播放/暂停、拖动、
+音量与静音、0.5×–2× 倍速、全屏，空格/F11/Esc 与画面双击都能操作）；开始录制时可选"最小化到任务栏 /
+隐藏到托盘 / 不最小化（用 WDA 排除出捕获）"；参数落盘、重启回填；窗口单实例、启动时收尾残留 `.part`、
+录制期间写 `session.json` 供 `--status` 读取；录制锁只在使用期间持有，空闲时 CLI 照常可用；悬浮条与倒计时都是
+没有 Qt 父窗口、也没有 Win32 owner 的顶层窗口，最小化/隐藏主窗口时不会跟着消失；悬浮条显示在录制区域水平居中的上方，
+并用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获；窗口录制按 `PrintWindow` 抓**客户区**（不含标题栏/边框/主题色边），
+窗口缩放时把内容等比缩到固定帧，被遮挡也能录；开始菜单/游戏全屏/最小化导致 DDA 短暂失效时保留上一帧并自动重建，
+不中断录制；点击高亮按
+`WH_MOUSE_LL` 记点击、逐帧合成光圈（外黑、中配置色、内白三段环，深浅背景都可见））已落地**。
+`ctest` 509 条全绿，其中 GUI 116 条在 `tests/gui`（控制器 12 + 主窗口 31 + 参数映射 23 + 坐标换算 8 +
+参数持久化 17 + 播放器 9 + 预览抓帧 2 + 分辨率行/倒计时浮层/图标/设置窗口 10 + 窗口选择/点选 4），采集层新增窗口录制 12、
+点击高亮 11、鼠标钩子 6（见 `docs/02` §9.1）。
 仍未做：`--audio mix` 混音、剪辑页（转码器与分段拼接器
 都还没有实现），原因见 `docs/02` §7.4。
 
@@ -185,51 +192,89 @@ virtual WpsRecStatus open(const media::WpsRecVideoFormat& format,
 | 编译器 | MSVC 19.3x（VS 2022）或 GCC 13+ / Clang 16+，需 C++20 |
 | CMake | ≥ 3.20 |
 | GoogleTest | 自备，或配置时加 `-DWPSREC_FETCH_GTEST=ON` 自动下载 |
-| FFmpeg | 编/解封装与编码适配层需要**开发包**（`include/` + `lib/`，共享版另需 `bin/` 下的 DLL）。不开则相关模块整体跳过 |
-| Qt6 | **只有 GUI 需要**（`-DWPSREC_BUILD_GUI=ON`，组件：Widgets）。不开则 `src/gui` 整个不进构建 |
+| FFmpeg | **完整构建必需**：编/解封装与编码适配层要开发包（`include/` + `lib/`，共享版另需 `bin/` 下的 DLL）。`scripts/build.bat` 默认打开并校验路径 |
+| Qt6 | **完整构建必需**（GUI）。组件：Widgets、Multimedia、MultimediaWidgets、Svg（图标渲染）。只要内核与测试时用 `scripts\build.bat --no-gui` |
 
 ## 3. 构建与测试
 
-最短路径（Windows，自动加载 MSVC 环境）：
+默认是**完整构建**：FFmpeg 编解码/封装层、CLI、Qt GUI、全部测试。缺依赖直接报错，
+不静默降级——少了 FFmpeg，编出来的录制器根本不能编码。
+
+最短路径（Windows，脚本自己加载 MSVC 环境）：
 
 ```bat
 scripts\build.bat
 ```
 
-手动：
+Release 构建，或只要内核与测试（没装 Qt 的机器）：
 
 ```bat
-cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
-      -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON
-cmake --build build
+scripts\build.bat Release
+scripts\build.bat Debug --no-gui
+```
+
+生成器固定 **Ninja**：NMake 会静默忽略 `--parallel`（本工程全量 435 秒 vs Ninja 88 秒，
+增量 13 秒）。
+
+中文版 MSVC 的 `/showIncludes` 输出是「注意: 包含文件:」，如果构建系统没有识别这个前缀，
+改了头文件 `.obj` 也不会重编，最后链接出布局不一致的 exe（典型症状是关窗时
+`Run-Time Check Failure #2 - Stack around the variable 'window' was corrupted`）。
+CMake 3.30 会先尝试自行检测；检测不到时，`CMakeLists.txt` 用当前 `cl.exe` 编译一个只含
+`<stdio.h>` 的探针，从真实输出里取前缀，不写死语言。若探针也失败，再用 `VSLANG=1033`
+强制英文重试，并且只有确实拿到英文前缀 `Note: including file:` 才采用，同时用编译器
+launcher 让实际编译也输出英文；两次都失败（包括系统没装英文语言资源、`VSLANG` 被忽略）
+会给出警告，头文件依赖可能失效。这时可从 vcvars 重新配置，或用
+`-DCMAKE_CL_SHOWINCLUDES_PREFIX=...` 显式指定。从旧构建目录升级、或仍遇到这类 ABI 崩溃时，
+删掉 `build` 重新配置/全量构建一次即可。
+
+**依赖路径一条都不写死**，每个根目录按顺序取：命令行参数 `--ffmpeg <dir>` / `--qt <dir>` →
+环境变量 `WPSREC_FFMPEG_ROOT` / `WPSREC_QT_ROOT` → 项目内 `third_party\ffmpeg` /
+`third_party\Qt6`。三者都没有时报错退出并列出这三种方式，不会退回某个作者机器上的路径。
+装在别处时就靠参数或环境变量：
+
+```bat
+scripts\build.bat --ffmpeg <FFmpeg 开发包根目录> --qt <Qt6 根目录>
+set WPSREC_FFMPEG_ROOT=<FFmpeg 开发包根目录>
+set WPSREC_QT_ROOT=<Qt6 根目录>
+```
+
+与脚本等价的手动命令（`%...%` 是上面那两个环境变量）：
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug ^
+      -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON ^
+      -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT="%WPSREC_FFMPEG_ROOT%" ^
+      -DWPSREC_BUILD_GUI=ON -DWPSREC_QT_ROOT="%WPSREC_QT_ROOT%"
+cmake --build build --parallel
 cd build && ctest --output-on-failure
 ```
 
-GitHub 访问不稳定时，先把 googletest 源码放到本地，再指向它：
+`third_party/googletest-1.15.2/` 是约定的本地副本位置（已在 `.gitignore` 里，不入库）。
+它存在时 `scripts/build.bat` 会自动带上 `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST`，不再访问
+GitHub；本机走代理访问 github.com 是 502，所以这一步是必需的。手工配置时同理：
 
 ```bat
-cmake -S . -B build -G "NMake Makefiles" -DWPSREC_FETCH_GTEST=ON ^
-      -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=D:/deps/googletest-1.15.2
+cmake -S . -B build -G Ninja -DWPSREC_FETCH_GTEST=ON ^
+      -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=third_party/googletest-1.15.2
 ```
 
-带封装模块（FFmpeg 装在自己目录下时用 `WPSREC_FFMPEG_ROOT` 指过去）：
+取源码（镜像可用时）：
 
 ```bat
-cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
-      -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON ^
-      -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT=E:/C++/Libraries/ffmpeg-shared
+git clone --depth 1 --branch v1.15.2 https://gitee.com/mirrors/googletest.git third_party/googletest-1.15.2
 ```
 
-共享版会把 `avformat/avcodec/avutil/swresample/swscale` 五个 DLL 拷到测试程序旁边，
+共享版 FFmpeg 会把 `avformat/avcodec/avutil/swresample/swscale` 五个 DLL 拷到测试程序旁边，
 因此 `ctest` 不需要额外的 `PATH` 配置。
 
-**GUI（`wpsrecorder.exe`）默认不构建**，要多带两个参数：
+**CMake 选项本身**仍是保守默认：`WPSREC_WITH_FFMPEG` 与 `WPSREC_BUILD_GUI` 都默认 `OFF`
+（`cmake/wpsrecoptions.cmake`），只有走 `scripts/build.bat` 才是完整构建。手工配置时若漏了
+这两个开关，得到的是不含编码/封装模块的版本，录制会直接失败。
+
+**GUI（`wpsrecorder.exe`）** 在 `scripts/build.bat` 里默认就编。只想单独重建这个 exe 时：
 
 ```bat
-cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
-      -DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT=E:/C++/Libraries/ffmpeg-shared ^
-      -DWPSREC_BUILD_GUI=ON -DWPSREC_QT_ROOT=D:/Qt/6.7.2/msvc2019_64
-cmake --build build --target wpsrecorder
+cmake --build build --target wpsrecorder --parallel
 ```
 
 产物在 `build/src/gui/wpsrecorder.exe`。构建后会自动做两件事：拷 FFmpeg 的五个 DLL；
@@ -284,7 +329,7 @@ cmake --build build --target wpsrecorder
 
 ```bat
 wpsrecorder_cli.exe --version
-wpsrecorder_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30
+wpsrecorder_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30 --encoder auto
 wpsrecorder_cli.exe --start --output bg.mp4     :: 起后台录制后立即返回
 wpsrecorder_cli.exe --status                    :: 一行 JSON
 wpsrecorder_cli.exe --stop                      :: 停下并落盘
@@ -293,6 +338,10 @@ wpsrecorder_cli.exe --recover --dir out --rename   :: 冲突时收尾成 <名>.<
 wpsrecorder_cli.exe --recover --dir out --overwrite :: 冲突时先把旧成品备份成 <名>.<时间戳>.bak.mp4
 wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
 ```
+
+`--encoder auto|software|hardware`（默认 `auto`）：`auto` 按目标负载选——30fps 软件优先
+（开始快），60fps 硬件优先（每帧预算更紧）。`software` / `hardware` 是显式选择：这一类里
+一个可用后端都没有时报错（错误里带 `preference=`），**不会静默换到另一类**。
 
 `--record` / `--start` 启动时也会扫一遍输出目录，但只收尾**没有同名成品**的 `.part`；
 遇到冲突把两份文件都留着并提示用 `--recover` 处理。默认策略是 `--keep`，程序不替用户决定
@@ -329,19 +378,37 @@ GUI 录制期间读到的也是这一份记录，同样是降级读数。
 `wpsrecorder.exe`（需求 B4 的最小集，见 `docs/02` §7）。
 
 1. 选保存目录（默认 `<视频库>/wpsrecorder`）；
-2. 点「开始录制」——先显示"正在准备…"（开设备与协商编码器在这段时间里同步跑），随后状态灯变红、计时开始、状态条显示帧数/丢帧/体积/帧率；
+2. 点「开始录制」——倒计时开始前先显示"正在准备…"（开设备、协商编码器、建封装器在这段时间里同步跑；没有倒计时就在开始前做），随后才进入倒计时；倒计时结束只剩启动采集源，通常几十毫秒进入录制。状态灯变红、计时从 `00:00:00` 开始、状态条显示帧数/丢帧/体积/帧率；
 3. 点「停止」——按钮立刻变成"正在收尾"，界面不卡（收尾在后台线程跑）；
-4. 完成后窗口显示成品路径，「打开文件夹」直达所在目录。
+4. 完成后高级模式显示成品路径；「打开文件夹」两种模式都可用（简洁模式为图标，没有成品也能先打开保存目录）。
+
+主界面默认是**简洁模式**：窗口本身是一个小工具（480×360），顶栏只有标题和两个图标（切高级/设置）；
+「录制设置」里只放录制模式（整屏/区域/窗口）、分辨率、倒计时、视频格式；底部是开始（录制中变成停止）/暂停、
+录制历史和状态/计时。预览、截图、成品路径、刷新目标和菜单栏都不显示；「打开文件夹」保留为右侧的图标按钮，
+「录制历史」始终可见。暂停按钮只在录制/暂停时出现。
+「录制模式」下拉只改状态，**不会主动弹选择器**；点「选择」才按当前模式去框区域或选窗口，整屏模式下该
+按钮禁用。窗口模式会打开一个窗口列表，列表里的「点击选择…」进入全屏点选：鼠标移到哪个窗口，就用黄色
+虚线框出它并显示标题和大小，单击选中，Esc/右键取消；列表和点选都保留。窗口列表里可勾选
+「隐藏本程序窗口」，勾选后立即隐藏主窗口（列表和点选都生效），方便选到它后面的窗口。区域/窗口模式还没选就点开始
+会被提示先选择，不会偷偷按整屏录。点右上「高级模式」
+才展开帧率、画质/码率、音源、光标、抓取/编码方式、点击高亮、输出模板等参数，并显示预览和菜单栏。
+高级模式是"左侧大预览 + 右侧可滚动设置"；预览随窗口/预览框尺寸重绘，切目标或改分辨率时自动刷新。
+「设置」打开独立的三页窗口（录制 / 音视频 / 输出），两处改的是同一份配置。倒计时除了状态条，
+还会在**要录的区域中央**浮一个大号秒数（鼠标穿透、不会录进成片；只有窗口模式用进程外 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 监听目标窗口，拖动/缩放事件一到就重算位置，整屏/区域在开始时定位一次，主窗口最小化时也不消失）。
+倒计时期间目标与参数会锁住，避免浮层位置和最终录到的区域对不上。悬浮条显示时按录制区域水平居中、放在区域内部上方。「录制历史」按钮打开播放器，
+历史列表在视频左侧；双击列表项播放，列表不会关闭；播放/暂停、静音、全屏是图标按钮，全屏纯黑底、不留白边。开始录制时可选隐藏到托盘（默认）、最小化到任务栏，
+或保持窗口但用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获。
 
 参数面板的取值会自动保存：点「开始录制」时存一次，关窗时再存一次。配置文件在
 `%LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini`（标准 INI，可手改）。重启后目标显示器、区域、
-帧率、画质/码率、音源与增益、光标开关、倒计时、容器、文件名模板、保存目录都会回填；手改坏的
-值（下拉框里没有的选项、越界数字、空目录）在读入时被规整回默认值，不会让界面留空白栏。
+分辨率、帧率、画质/码率、音源与增益、光标开关、倒计时、容器、文件名模板、保存目录、简洁/高级模式、
+开始时窗口去向都会回填；手改坏的值（下拉框里没有的选项、越界数字、空目录、奇数分辨率）在读入时被
+规整回默认值，不会让界面留空白栏。
 启动时扫描残留 `.part` 用的也是这份配置里的目录，不是固定的默认目录。
 
-存不下时不会装作没事：点「开始录制」那次写失败会在提示行写"参数未能保存：…"，关窗那次写失败会
-弹框——提示行会随窗口一起消失，只写提示行就等于没写。落点是在真机上跑出来的（启动一次、关窗，
-文件出现在上面那个路径），不是从文档推的。
+存不下时不会装作没事：点「开始录制」、在设置窗口点确定、关窗这三次写失败都会弹框；前两次还会同时
+把原因留在提示行。只写提示行不够——用户可能正看着录制区域，或者提示行又被后续状态覆盖，看起来就像
+程序没反应。落点是在真机上跑出来的（启动一次、关窗，文件出现在上面那个路径），不是从文档推的。
 
 录制中关窗会先问一句，确认后同步收尾再退出；直接关资源管理器里的窗口不会被吞掉。
 
@@ -366,8 +433,9 @@ GUI 的能力边界（都是**内核没有对应能力**，不是界面偷懒）
 | `mix` 音源 | 只给"不录声音/麦克风/系统声音" | 会话层对 `mix` 明确回 NotSupported |
 | 剪辑页 | 未做 | `IWpsRecTranscoder` 与 `IWpsRecSegmentJoiner` 只有接口，`src/` 下没有任何实现，`WpsRecRuntime` 里也没有后期处理工厂 |
 
-播放器页用 Qt Multimedia（`QMediaPlayer` + `QVideoWidget`）；`WPSREC_BUILD_GUI=ON` 时
-`find_package` 会一并要求 `Multimedia` / `MultimediaWidgets`，缺了会当场报错而不是等点"播放"才失败。
+播放器页用 Qt Multimedia（`QMediaPlayer` + `QVideoWidget`）；图标用 Qt Svg 渲染随工程分发的
+SVG。`WPSREC_BUILD_GUI=ON` 时 `find_package` 会一并要求 `Multimedia` / `MultimediaWidgets` /
+`Svg`，缺了会当场报错而不是等点"播放"/渲染图标才失败。
 
 ## 9. 已知环境坑（本机实测）
 
