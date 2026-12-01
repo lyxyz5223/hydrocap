@@ -6,6 +6,7 @@
 add_library(wpsrec_capture STATIC
     wpsrecclickhighlight.cpp
     wpsrecdesktopvideosource.cpp
+    wpsrecdxgigrabber.cpp
     wpsrecframepacer.cpp
     wpsrecgdiscreengrabber.cpp
     wpsrecmousehook.cpp
@@ -23,5 +24,11 @@ target_link_libraries(wpsrec_capture PUBLIC wpsrec::api)
 target_include_directories(wpsrec_capture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 target_link_libraries(wpsrec_capture PRIVATE user32 gdi32 dwmapi shcore ole32 uuid)
+# DDA 后端要 D3D11 与 DXGI（都是 Windows 自带系统库，无需分发）。
+
+target_link_libraries(wpsrec_capture PRIVATE d3d11 dxgi)
+# timeBeginPeriod：采集线程要把系统定时器精度提到 1 ms，否则 sleep_for(5ms) 实际睡
+# 15.4 ms，帧率硬顶在 15 fps（见 wpsrecdesktopvideosource.cpp 的守卫类）。
+target_link_libraries(wpsrec_capture PRIVATE winmm)
 
 wpsrec_set_warnings(wpsrec_capture)

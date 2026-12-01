@@ -18,7 +18,10 @@
 #include "wpsrec/port/iwpsrecmediasource.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -56,9 +59,22 @@ using WpsRecStartFn = std::function<WpsRecStatus(WpsRecClickHotspot& hotspot)>;
 
 /**
  * @brief 采集终点钩子：在 `stop()` 收完线程之后调用一次。
+ * @param[in] startupDelayNs 本次 start() 在预热上花掉的时间（纳秒）。
  * @note 与 `WpsRecStartFn` 配对，用来卸钩子。必须幂等——`stop()` 本身是幂等的。
+ *       带这个参数是因为调用方需要它来算音画偏移：首帧 pts 从"线程起跑"算 0，
+ *       而录制零点记在 start() 被调用的时刻，两者之间就是这段等待。
  */
-using WpsRecStopFn = std::function<void()>;
+using WpsRecStopFn = std::function<void(std::int64_t startupDelayNs)>;
+
+/**
+ * @brief 采集终点钩子的生成器：每次 start() 用它现场生成一份本次专用的回调。
+ * @param[in] startupDelayNs 本次 start() 在预热上花掉的时间（纳秒）。
+ * @return 交给本次 stop() 的停止回调。
+ * @note 为什么要生成器：同一个源会反复 start/stop（暂停续录），每次的预热耗时都不同。
+ *       start() 里 bind 一次就把本次的值锁死了；若只是一份无参回调再去读成员变量，
+ *       stop() 里读到的可能是下一次 start 已经覆盖掉的新值。
+ */
+using WpsRecMakeStopFn = std::function<WpsRecStopFn(std::int64_t startupDelayNs)>;
 
 /**
  * @brief 把"谁填热点表"接进采集源。
@@ -89,6 +105,7 @@ public:
      *                     注入时钟，否则采集线程会忙等。
      * @param[in] onStart  采集起点钩子，可为空；用来挂点击来源（见 `WpsRecStartFn`）。
      * @param[in] onStop   采集终点钩子，可为空；用来卸掉 `onStart` 挂的东西。
+     *                     入参是"本次 start 的预热耗时"，见 `WpsRecStopFn`。
      * @param[in] wiring   点击表的移交方式；`hotspot` 非空就改用它，见 `WpsRecSourceClickWiring`。
      */
     WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenGrabber> grabber,
@@ -96,7 +113,7 @@ public:
                              WpsRecDesktopSourceOptions options,
                              WpsRecWaitFn wait = {},
                              WpsRecStartFn onStart = {},
-                             WpsRecStopFn onStop = {},
+                             WpsRecMakeStopFn onStop = {},
                              WpsRecSourceClickWiring wiring = {});
 
     ~WpsRecDesktopVideoSource() override;
@@ -167,7 +184,21 @@ public:
      * @brief 因为卡顿被跳过的帧数。
      * @return 累计跳过帧数。
      */
-    [[nodiscard]] std::int64_t skippedFrames() const noexcept;
+    [[nodiscard]] std::int64_t skippedFrames() const noexcept override;
+
+    /**
+     * @brief 编码队列满而丢掉的帧数。
+     * @return 累计数。
+     * @note 与 skippedFrames 分开：那个是"采集没跟上节拍"，这个是"采集抓到了但排队排不下"。
+     *       两者都算掉帧，但原因和修法完全不同，混成一个数就没法定位问题。
+     */
+    [[nodiscard]] std::int64_t droppedByQueue() const noexcept;
+
+    /**
+     * @brief 取 start() 里等待首帧花掉的时间。
+     * @return 纳秒；本次 start 还没来得及抓到首帧时为 0。
+     */
+    [[nodiscard]] std::int64_t startupDelayNs() const noexcept override;
 
     /**
      * @brief 取导致采集终止的错误。
@@ -177,8 +208,11 @@ public:
     [[nodiscard]] WpsRecStatus lastError() const;
 
 private:
-    /** @brief 采集线程主体：等节拍 → 抓帧 → 推给 sink。 */
+    /** @brief 采集线程主体：等节拍 → 抓帧 → 入队。 */
     void runLoop();
+
+    /** @brief 编码线程主体：从队列取帧 → 交给下游（缩放 + 编码在这里同步完成）。 */
+    void encodeLoop();
 
     /**
      * @brief 抓一帧并交给下游。
@@ -204,7 +238,14 @@ private:
     WpsRecDesktopSourceOptions m_options;           /**< 采集参数。 */
     WpsRecWaitFn m_wait;                            /**< 等待钩子，为空则真睡。 */
     WpsRecStartFn m_onStart;                        /**< 采集起点钩子，可为空。 */
-    WpsRecStopFn m_onStop;                          /**< 采集终点钩子，可为空。 */
+    /**
+     * @brief 采集终点钩子生成器：start() 用它把"这次 start 的预热耗时"带给 stop()。
+     * @note 直接传一个无参函数做不到——回放与暂停续录时同一个源会被反复 start/stop，
+     *       每次的预热耗时都不一样，读"当前值"可能读到下一次的。所以让 start() 在
+     *       结束时现场生成一个绑定了本次耗时的回调，本次 stop() 用的就是本次的数。
+     */
+    WpsRecStopFn m_onStop;                          /**< 本次 start 生成、供本次 stop 用的终点钩子。 */
+    WpsRecMakeStopFn m_makeOnStop;                  /**< 每次 start 用它生成本次的 m_onStop。 */
     WpsRecClickHotspot m_hotspot;                   /**< 内部热点表（没有外部表时用它）。 */
     WpsRecClickHotspot* m_externalHotspot{nullptr}; /**< 外部热点表，空表示用内部的。 */
     media::WpsRecVideoFormat m_format{};            /**< 对外的帧格式。 */
@@ -222,6 +263,45 @@ private:
     std::atomic<bool> m_stopRequested{false};       /**< 停止信号。 */
     std::atomic<std::int64_t> m_emitted{0};         /**< 已出帧数。 */
     std::atomic<std::int64_t> m_skipped{0};         /**< 跳过帧数。 */
+
+    // ── 采集与编码解耦 ──────────────────────────────────────────────────────
+    // `onVideoFrame` 是同步的，里面做缩放与编码。实测（3072x1920 屏、输出 1280x720、
+    // libx264 veryfast）grab 约 14 ms、编码约 18~23 ms，串在一条线程上合计 32~37 ms，
+    // 而 30 fps 的帧间隔只有 33 ms——刚好卡在临界线，几乎每帧都被 pacer 判迟到而
+    // 跳掉一帧，帧率硬顶 15；60 fps 更差（实测 26 fps）。
+    //
+    // 拆成两条线程后采集周期只剩 grab，编码在另一条线程并行。队列满时**丢最旧的帧**：
+    // 录屏的价值在节拍稳定与时间戳准确，卡住采集会把整段节奏拖垮，丢一帧只是少一帧画面。
+    std::thread m_encodeThread;                     /**< 编码线程。 */
+    std::mutex m_queueMutex;                        /**< 保护 m_queue。 */
+    std::condition_variable m_queueCv;              /**< 有帧 / 有空位 / 退出时唤醒。 */
+
+    /** @brief 待编码的一帧。 */
+    struct PendingFrame {
+        std::shared_ptr<media::WpsRecFrameBuffer> buffer; /**< 像素。 */
+        media::WpsRecMediaTime pts{0};                    /**< 时间戳。 */
+        std::ptrdiff_t stride{0};                         /**< 行跨度。 */
+    };
+    std::deque<PendingFrame> m_queue;               /**< 有界队列。 */
+    std::size_t m_queueLimit{12};                    /**< 队列上限，超出丢最旧。 */
+    std::atomic<bool> m_encodeStop{false};          /**< 编码线程退出信号。 */
+    std::atomic<std::int64_t> m_droppedByQueue{0};  /**< 队列满丢弃的帧数。 */
+
+    /**
+     * @brief 启动前那次预热抓屏是否失败。
+     * @note 预热失败不改写 start() 的返回值：抓屏故障的既有契约是"线程起来后自行停止
+     *       并记录原因"，调用方按 running()/lastError() 观察。置位后采集线程一进来就
+     *       按这个原因收尾，不再重复抓一次（否则 grab 调用次数会比旧行为多一次）。
+     */
+    std::atomic<bool> m_warmupFailed{false};
+
+    /**
+     * @brief start() 里"等到第一帧真的能立刻出图"所花的时间。
+     * @note 首帧的内容出现在这段时间**之后**，所以每帧 pts 都把它加进去
+     *       （见 runLoop 的 startupOffset）。不能改 pacer 零点：零点前移会让
+     *       advance() 把开头的帧当成迟到跳过，第一帧被冻住一整段预热。
+     */
+    std::atomic<std::int64_t> m_startupDelayNs{0};
 
     mutable std::mutex m_errorMutex;                /**< 保护 m_lastError。 */
     WpsRecStatus m_lastError;                       /**< 最近一次终止原因。 */

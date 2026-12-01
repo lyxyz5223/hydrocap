@@ -51,10 +51,35 @@ struct WpsRecGrabRegion {
     const WpsRecClickHotspot* clickHotspot{nullptr};
 
     /**
+     * @brief 输出目标宽；0 表示与区域宽相同（不缩放）。
+     * @note 给**支持在抓取阶段缩放**的后端用（目前是 DDA 的 GPU 缩放路径）。
+     *       不支持的实现必须忽略它并原样输出区域尺寸——采集源会把两者是否相等
+     *       当作"要不要在编码侧再缩一次"的依据，所以忽略是安全的，报错反而不对。
+     */
+    std::int32_t targetWidth{0};
+
+    /** @brief 输出目标高；0 表示与区域高相同。见 targetWidth 的说明。 */
+    std::int32_t targetHeight{0};
+
+    /**
      * @brief 判断区域是否可用。
      * @return true 表示宽高均为正。
      */
     [[nodiscard]] constexpr bool valid() const noexcept { return width > 0 && height > 0; }
+
+    /**
+     * @brief 取真正的输出尺寸。
+     * @param[out] outWidth  输出宽。
+     * @param[out] outHeight 输出高。
+     * @note 目标为 0 时退回区域尺寸。做成函数是为了让"0 表示跟随区域"这条规则
+     *       只有一个实现，不至于各处各写一遍三元表达式。
+     */
+    constexpr void resolvedOutputSize(std::int32_t& outWidth,
+                                      std::int32_t& outHeight) const noexcept
+    {
+        outWidth = targetWidth > 0 ? targetWidth : width;
+        outHeight = targetHeight > 0 ? targetHeight : height;
+    }
 };
 
 /**

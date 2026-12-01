@@ -1,13 +1,13 @@
 #include "capture/wpsrecwindowssourcefactory.h"
 
 #include "capture/wpsrecdesktopvideosource.h"
+#include "capture/wpsrecdxgigrabber.h"
 #include "capture/wpsrecgdiscreengrabber.h"
 #include "capture/wpsrecscreengrabber.h"
 #include "capture/wpsrecwasapiaudiosource.h"
 #include "capture/wpsrecwindowgrabber.h"
 
 #include <windows.h>
-#include <dwmapi.h>
 
 #include <cstdlib>
 #include <string>
@@ -41,6 +41,28 @@ std::uintptr_t parseWindowHandleText(const std::string& text) noexcept
 namespace {
 
 /**
+ * @brief 把点击钩子里的停止回调包成采集源要的"停止钩子生成器"。
+ * @param[in] onStop 点击钩子的停止回调，可为空。
+ * @return 生成器；`onStop` 为空时返回空生成器。
+ * @note 采集源要求**生成器**（每次 start 现场生成一份，好把本次预热耗时绑进去），
+ *       而点击钩子的停止回调只关心"卸钩子"，不需要那个数。真正要用这个数的是会话层，
+ *       它走 `startupDelayNs()` 单独读。
+ */
+WpsRecMakeStopFn makeStopForwarder(std::function<void()> onStop)
+{
+    if (!onStop) {
+        return {};
+    }
+    // 这个 lambda 是**生成器**：start() 只调用它拿到"本次的停止钩子"，不能在这里卸钩子，
+    // 否则采集还没开始钩子就没了。真正的 onStop 要放进返回的那份回调里，等 stop() 再调。
+    return [onStop = std::move(onStop)](std::int64_t startupDelayNs) -> WpsRecStopFn {
+        // 采集源在 start() 里已经把本次耗时绑进来；点击钩子这边不需要，原样丢掉。
+        (void)startupDelayNs;
+        return [onStop](std::int64_t) { onStop(); };
+    };
+}
+
+/**
  * @brief 把点击高亮的配置搬进抓屏区域。
  * @param[in]  track  视频轨道配置。
  * @param[out] region 抓屏区域。
@@ -67,24 +89,34 @@ HWND parseWindowId(const std::string& text)
 }
 
 /**
- * @brief 取窗口的物理像素矩形。
+ * @brief 取窗口**客户区**的物理像素矩形。
  * @param[in]  window 目标窗口。
- * @param[out] rect   写入虚拟桌面坐标下的矩形。
+ * @param[out] rect   写入虚拟桌面坐标下的客户区矩形。
  * @return true 表示取到了非空矩形。
- * @note 优先 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`：`GetWindowRect` 含
- *       玻璃边框与不可见阴影，1080p 上左右各多出 8 像素左右的黑边。DWM 取不到时（部分
- *       远程会话）退回 `GetWindowRect`。
+ * @note 这里录的是客户区，不是整窗：`PrintWindow` 默认会把标题栏/边框/主题色边一起画进来，
+ *       用户看到的就是左边一条白边、上边一条主题色边。客户区从 `ClientToScreen(0,0)` 开始，
+ *       宽高由 `GetClientRect` 给出，标题栏与边框自然被排除。
  */
-bool resolveWindowRect(HWND window, RECT& rect)
+bool resolveWindowClientRect(HWND window, RECT& rect)
 {
-    constexpr DWORD kExtendedFrameBounds = 9; // DWMWA_EXTENDED_FRAME_BOUNDS
-    if (SUCCEEDED(DwmGetWindowAttribute(window, kExtendedFrameBounds, &rect, sizeof(rect)))) {
-        return rect.right > rect.left && rect.bottom > rect.top;
-    }
-    if (GetWindowRect(window, &rect) == FALSE) {
+    RECT client{};
+    if (GetClientRect(window, &client) == FALSE) {
         return false;
     }
-    return rect.right > rect.left && rect.bottom > rect.top;
+    POINT origin{0, 0};
+    if (ClientToScreen(window, &origin) == FALSE) {
+        return false;
+    }
+    const LONG width = client.right - client.left;
+    const LONG height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    rect.left = origin.x;
+    rect.top = origin.y;
+    rect.right = origin.x + width;
+    rect.bottom = origin.y + height;
+    return true;
 }
 
 /**
@@ -141,6 +173,69 @@ bool findMonitorRect(const std::string& deviceId, RECT& rect)
  * @param[in] track 视频轨道配置。
  * @return 抓屏区域；宽高为 0 表示无法确定（调用方据此报 DeviceUnavailable）。
  */
+/**
+ * @brief 按目标宽高比裁掉屏幕边缘的多余部分（居中）。
+ * @param[in,out] region 整屏区域；只在**宽高比不一致**时缩小宽或高。
+ * @param[in] track      视频轨道配置，取 format 里的目标宽高。
+ *
+ * @note **它不是"缩放到目标尺寸"**，只保证抓到的画面宽高比与目标一致，尺寸仍是
+ *       屏幕的物理像素量：3072×1920 屏选 1280×720，裁完是 3072×1728（少 10% 面积），
+ *       不是 1280×720。屏幕本来与目标同比例（如 2560×1440 对 720p）时一个像素都不裁。
+ *       所以下面几点都不能当它的收益：
+ *         - 编码器**仍要做缩放**：会话层的判据是"配置尺寸 ≠ 采集源报回的尺寸"，
+ *           3072≠1280 依然成立，缩放处理器照插；
+ *         - 抓取量只降约 10%，解决不了帧率。帧率达标靠的是 DDA 的 GPU 路径（少搬
+ *           面积）+ 采集/编码解耦，不是这个函数。
+ *
+ * @note 保留它只有一条理由：宽高比与目标不同时，直接缩放会把画面拉变形
+ *       （16:9 的目标塞进 16:10 的屏幕）。裁掉一点边缘比变形更符合录屏预期，
+ *       与 OBS"缩放滤镜：裁切"同义。收益就是"不变形"，值这点裁剪。
+ */
+void cropRegionToTargetAspect(WpsRecGrabRegion& region,
+                             const config::WpsRecVideoTrackConfig& track)
+{
+    // 区域录制的人已经自己指定了矩形，不再裁。
+    if (track.regionEnabled) {
+        return;
+    }
+    if (config::scaleToNativeSize(track)) {
+        return;
+    }
+    const std::int32_t targetWidth = track.format.width;
+    const std::int32_t targetHeight = track.format.height;
+    if (targetWidth <= 0 || targetHeight <= 0 || !region.valid()) {
+        return;
+    }
+    if (targetWidth >= region.width && targetHeight >= region.height) {
+        // 目标比屏幕还大：没有可裁的，保持整屏（由编码侧放大）。
+        return;
+    }
+
+    // 按目标宽高比算出在屏幕里能放下的最大矩形，再居中对齐。
+    const double targetAspect = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+    const double screenAspect = static_cast<double>(region.width) / static_cast<double>(region.height);
+
+    std::int32_t cropWidth = region.width;
+    std::int32_t cropHeight = region.height;
+    if (targetAspect > screenAspect) {
+        // 目标更宽：宽度占满，高度裁短。
+        cropHeight = static_cast<std::int32_t>(static_cast<double>(region.width) / targetAspect);
+    } else {
+        cropWidth = static_cast<std::int32_t>(static_cast<double>(region.height) * targetAspect);
+    }
+    // 偶数对齐：H.264 的 4:2:0 色度采样要求宽高是偶数。
+    cropWidth &= ~1;
+    cropHeight &= ~1;
+    if (cropWidth <= 0 || cropHeight <= 0) {
+        return;
+    }
+
+    region.x += (region.width - cropWidth) / 2;
+    region.y += (region.height - cropHeight) / 2;
+    region.width = cropWidth;
+    region.height = cropHeight;
+}
+
 WpsRecGrabRegion resolveRegion(const config::WpsRecVideoTrackConfig& track)
 {
     WpsRecGrabRegion region;
@@ -212,7 +307,7 @@ public:
             }
 
             RECT rect{};
-            if (!resolveWindowRect(window, rect)) {
+            if (!resolveWindowClientRect(window, rect)) {
                 return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "取不到窗口的尺寸"};
             }
 
@@ -242,26 +337,62 @@ public:
             }
             return std::unique_ptr<port::IWpsRecVideoSource>(new WpsRecDesktopVideoSource(
                 std::move(grabber), m_clock, std::move(options), {}, m_clickHooks.onStart,
-                m_clickHooks.onStop, WpsRecSourceClickWiring{m_clickHooks.hotspot}));
+                makeStopForwarder(m_clickHooks.onStop), WpsRecSourceClickWiring{m_clickHooks.hotspot}));
         }
 
-        const WpsRecGrabRegion region = resolveRegion(config);
+        WpsRecGrabRegion region = resolveRegion(config);
         if (!region.valid()) {
             return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "无法确定采集区域"};
+        }
+        // 只裁宽高比、不改尺寸：让画面不变形，别的收益没有。见 cropRegionToTargetAspect()。
+        cropRegionToTargetAspect(region, config);
+        // 把目标尺寸告诉后端：支持抓取阶段缩放的（DDA 的 GPU 路径）先把画面缩到
+        // 目标尺寸再读回，每帧搬的像素从整屏 21 MB 降到目标尺寸那么大。
+        // 不支持的后端忽略这两个字段，此时采集尺寸仍等于区域尺寸，会话层看到
+        // "配置尺寸 ≠ 源尺寸"就照常在编码前缩放——行为与以前完全一致。
+        if (!config::scaleToNativeSize(config)) {
+            region.targetWidth = config.format.width;
+            region.targetHeight = config.format.height;
         }
 
         WpsRecDesktopSourceOptions options;
         options.region = region;
-        options.sourceId = config.deviceId.empty() ? "gdi:primary" : "gdi:" + config.deviceId;
         if (config.format.frameRate.valid()) {
             options.frameRate = config.format.frameRate;
         }
 
-        // 本轮固定 GDI；DXGI 落地后这里换成"探测可用性 → 优先 DDA，失败降级 GDI"
-        auto grabber = createGdiScreenGrabber();
+        // ── 选抓屏后端 ────────────────────────────────────────────────────────
+        // 两种后端并存，由配置显式控制（Auto / Gdi / Dxgi）：
+        //   * Auto：DXGI 可用就用，否则静默回落 GDI —— 绝大多数用户的选择；
+        //   * Gdi ：强制 GDI，兼容性优先；
+        //   * Dxgi：强制 DXGI。环境不支持时**报错**，不回落：用户点明了要 DXGI，
+        //           偷偷换成 GDI 只会让"为什么还是这么卡"变成查不出原因的问题。
+        const config::WpsRecCaptureBackend backend = config.captureBackend;
+        std::unique_ptr<WpsRecScreenGrabber> grabber;
+        std::string prefix = "gdi";
+        // 可用性只在一处判断，避免"强制"与"Auto"两条路各写一遍探测。
+        const bool dxgiUsable =
+            backend != config::WpsRecCaptureBackend::Gdi && isDxgiDuplicationAvailable();
+        if (dxgiUsable) {
+            grabber = createDxgiScreenGrabber();
+            prefix = "ddi";
+        } else if (backend == config::WpsRecCaptureBackend::Dxgi) {
+            // 这里就该失败，不能等到 prepare()：那时用户已看到"正在录制"，
+            // 报错太晚，还会留下一个空的输出文件。
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                "已指定 DXGI 抓取，但当前会话不支持 Desktop Duplication"
+                                "（远程桌面、无 WDDM 驱动或受保护内容）。"
+                                "改用 --backend auto 或 --backend gdi"};
+        } else {
+            // Auto 模式下 DXGI 不可用：回落 GDI 是正常路径，不是错误。
+            grabber = createGdiScreenGrabber();
+        }
+        options.sourceId = prefix + ":"
+            + (config.deviceId.empty() ? std::string{"primary"} : config.deviceId);
+
         return std::unique_ptr<port::IWpsRecVideoSource>(new WpsRecDesktopVideoSource(
             std::move(grabber), m_clock, std::move(options), {}, m_clickHooks.onStart,
-            m_clickHooks.onStop, WpsRecSourceClickWiring{m_clickHooks.hotspot}));
+            makeStopForwarder(m_clickHooks.onStop), WpsRecSourceClickWiring{m_clickHooks.hotspot}));
     }
 
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(

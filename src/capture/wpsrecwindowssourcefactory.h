@@ -34,7 +34,9 @@ struct WpsRecClickHighlightHooks {
     std::function<WpsRecStatus(WpsRecClickHotspot&)> onStart;
 
     /**
-     * @brief 采集停止后调用。
+     * @brief 采集停止后调用，用来卸掉 `onStart` 挂的东西。
+     * @note 不带参数：卸钩子不需要预热耗时那个数，它只给会话层用来算音画偏移
+     *       （见 `IWpsRecVideoSource::startupDelayNs`）。
      */
     std::function<void()> onStop;
 

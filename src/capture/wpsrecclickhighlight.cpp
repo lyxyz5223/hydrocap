@@ -50,6 +50,11 @@ std::int64_t WpsRecClickHighlightRenderer::drawRing(std::uint8_t* buffer, std::p
     // 环厚至少 1 像素：半径小到 2、3 像素时，按比例算出来的厚度会不到 1，整圈就消失了。
     const double thickness = std::max(1.0, outer * g_ringThicknessRatio);
     const double inner = outer - thickness;
+    // 环分三段：外圈黑、中间用户颜色、内圈白。纯色在浅色背景（白）或深色背景（黑）
+    // 上会消失；黑/白包边保证至少有一侧与背景形成对比，任何场景都看得见。
+    const double band = thickness / 3.0;
+    const double blackStart = outer - band;
+    const double colorStart = outer - band * 2.0;
 
     const std::int32_t left = std::max(centerX - radius, 0);
     const std::int32_t right = std::min(centerX + radius, width - 1);
@@ -73,13 +78,29 @@ std::int64_t WpsRecClickHighlightRenderer::drawRing(std::uint8_t* buffer, std::p
             if (distanceSquared > outerSquared || distanceSquared < innerSquared) {
                 continue;
             }
+            const double distance = std::sqrt(distanceSquared);
+            std::uint8_t bandRed = 255;
+            std::uint8_t bandGreen = 255;
+            std::uint8_t bandBlue = 255;
+            if (distance >= blackStart) {
+                // 外侧包边：浅色背景上的对比。
+                bandRed = 0;
+                bandGreen = 0;
+                bandBlue = 0;
+            } else if (distance >= colorStart) {
+                // 中间保留配置颜色。
+                bandRed = red;
+                bandGreen = green;
+                bandBlue = blue;
+            }
+            // 内侧保持白色：深色背景上的对比。
             // 帧是 BGRA：字节序 B、G、R、A。alpha 通道保持原样，不写 0——
             // 写 0 会把这一帧变成"有透明洞"的半透明像素，编码器按 BGR 读没事，
             // 但预览把它当 ARGB32 画出来就是一个个黑洞。
             auto* pixel = line + static_cast<std::ptrdiff_t>(column) * 4;
-            pixel[0] = blend(pixel[0], blue, alpha);
-            pixel[1] = blend(pixel[1], green, alpha);
-            pixel[2] = blend(pixel[2], red, alpha);
+            pixel[0] = blend(pixel[0], bandBlue, alpha);
+            pixel[1] = blend(pixel[1], bandGreen, alpha);
+            pixel[2] = blend(pixel[2], bandRed, alpha);
             ++painted;
         }
     }
