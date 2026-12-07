@@ -67,6 +67,12 @@ private:
     /** @brief 选倒计时背景色并刷新色块。 */
     void chooseCountdownBackground();
 
+    /** @brief 选光圈主色并刷新色块。 */
+    void chooseClickColor();
+
+    /** @brief 选光圈阴影色并刷新色块。 */
+    void chooseClickShadowColor();
+
     runtime::WpsRecRuntime& m_runtime; /**< 设备枚举来源，不拥有。 */
     WpsRecRecordingSettings m_initial; /**< 构造时的取值；保留不在这里编辑的字段。 */
     QVector<port::WpsRecDeviceInfo> m_audioDevices; /**< 枚举到的音频设备。 */
@@ -75,6 +81,7 @@ private:
     QComboBox* m_fpsCombo{nullptr};
     QComboBox* m_qualityCombo{nullptr};
     QSpinBox* m_bitrateSpin{nullptr};
+    QSpinBox* m_queueMemorySpin{nullptr};
     QComboBox* m_countdownCombo{nullptr};
     QPushButton* m_countdownColorButton{nullptr};
     QColor m_countdownBackground;
@@ -83,6 +90,7 @@ private:
 
     QComboBox* m_audioModeCombo{nullptr};
     QComboBox* m_audioDeviceCombo{nullptr};
+    QComboBox* m_audioDevice2Combo{nullptr}; /**< 混音第二路（系统回环）设备。 */
     QSlider* m_volumeSlider{nullptr};
     QLabel* m_volumeLabel{nullptr};
     QCheckBox* m_cursorCheck{nullptr};
@@ -90,8 +98,22 @@ private:
     QCheckBox* m_clickHighlightCheck{nullptr};
     QSpinBox* m_clickRadiusSpin{nullptr};
     QSpinBox* m_clickDurationSpin{nullptr};
+    QPushButton* m_clickColorButton{nullptr};       /**< 光圈主色色块。 */
+    QPushButton* m_clickShadowColorButton{nullptr}; /**< 光圈阴影色色块。 */
+    QColor m_clickColor;                            /**< 主色（环本身）。 */
+    QColor m_clickShadowColor;                      /**< 阴影色（衬在环背后）。 */
     QComboBox* m_backendCombo{nullptr};
     QComboBox* m_encoderCombo{nullptr};
+
+    QCheckBox* m_cameraCheck{nullptr};
+    QComboBox* m_cameraDeviceCombo{nullptr};
+    QComboBox* m_cameraCornerCombo{nullptr};
+    QSpinBox* m_cameraScaleSpin{nullptr};
+    QCheckBox* m_cameraMirrorCheck{nullptr};
+    QCheckBox* m_cameraPreviewCheck{nullptr};      /**< 录制时在屏幕上显示画中画。 */
+    QCheckBox* m_cameraClickThroughCheck{nullptr}; /**< 画中画窗口鼠标穿透。 */
+
+    QCheckBox* m_highBandCheck{nullptr}; /**< 实验：悬浮条压过任务栏。 */
 
     QLineEdit* m_directoryEdit{nullptr};
     QLineEdit* m_templateEdit{nullptr};

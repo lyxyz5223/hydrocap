@@ -45,7 +45,7 @@ WpsRecCountdownOverlay::WpsRecCountdownOverlay(QWidget* parent)
     // 整窗淡入，而不是逐帧改画刷：窗口本身带透明通道，透明度动画由合成器做，
     // 比在 paintEvent 里重算几十层阴影便宜，也不会让数字边缘发虚。
     m_fadeAnimation = new QPropertyAnimation(this, "windowOpacity", this);
-    m_fadeAnimation->setDuration(200);
+    m_fadeAnimation->setDuration(120);
     m_fadeAnimation->setEasingCurve(QEasingCurve::OutCubic);
 }
 

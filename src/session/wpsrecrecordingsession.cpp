@@ -236,8 +236,39 @@ private:
 };
 
 /**
- * @brief 音频采集线程进来的唯一入口。
+ * @brief 缩放与附加处理器之间的转接。
+ * @note 只有"目标尺寸与源不同，且配置带了 overlay"时才创建。它把缩放结果交给
+ *       overlay，overlay 再把叠好内容的帧交给 `ScaledFrameSink` 送进编码器。
+ *       中间这层不能省：`IWpsRecVideoProcessor::process()` 的输出口是调用方给的，
+ *       一个处理器只能有一条下游，链式处理必须显式串起来。
  */
+class WpsRecRecordingSession::OverlayFrameSink final : public port::IWpsRecVideoFrameSink {
+public:
+    /**
+     * @brief 绑定会话、附加处理器与最终出口。
+     * @param[in] session 所属会话。
+     * @param[in] overlay 附加处理器，本对象不拥有它（由会话的 shared_ptr 持有）。
+     * @param[in] finalSink 叠完之后的出口，生命周期必须长于本对象。
+     */
+    OverlayFrameSink(WpsRecRecordingSession& session,
+                     port::IWpsRecVideoProcessor& overlay,
+                     port::IWpsRecVideoFrameSink& finalSink) noexcept
+        : m_session(session)
+        , m_overlay(overlay)
+        , m_finalSink(finalSink)
+    {
+    }
+
+    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    {
+        return m_overlay.process(frame, m_finalSink);
+    }
+
+private:
+    WpsRecRecordingSession& m_session;      /**< 所属会话。 */
+    port::IWpsRecVideoProcessor& m_overlay; /**< 附加处理器。 */
+    port::IWpsRecVideoFrameSink& m_finalSink; /**< 叠完之后的出口。 */
+};
 class WpsRecRecordingSession::AudioFrameSink final : public port::IWpsRecAudioFrameSink {
 public:
     /**
@@ -592,6 +623,25 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
                 m_videoProcessor = std::move(processor).value();
                 m_scaledSink = std::make_unique<ScaledFrameSink>(*this);
                 encoderFormat = m_videoProcessor->outputFormat(format);
+            }
+        }
+
+        // 附加处理器（摄像头画中画等）由调用方在配置里带进来。它不改输出格式，只改
+        // 像素内容，所以编码器仍按上面的 encoderFormat 打开。
+        //
+        // 链式顺序固定为"先缩放、后叠加"：overlay 里的画中画尺寸是按**最终帧**的宽高
+        // 与摄像头画面的宽高比实时算的，若先叠后缩，框会跟着源分辨率一起被缩，窗口一变
+        // 大小就显得被拉伸。先缩到目标尺寸，叠加时再按目标尺寸摆框，比例永远正确。
+        m_overlay = m_config.videoOverlay;
+        if (m_overlay != nullptr) {
+            // 没有缩放时 overlay 的下游就是编码入口，补一个 `ScaledFrameSink` 即可；
+            // 有缩放时再串一层 `OverlayFrameSink`，缩放结果先过 overlay 再进编码入口。
+            if (m_scaledSink == nullptr) {
+                m_scaledSink = std::make_unique<ScaledFrameSink>(*this);
+            }
+            if (m_videoProcessor != nullptr) {
+                m_overlaySink =
+                    std::make_unique<OverlayFrameSink>(*this, *m_overlay, *m_scaledSink);
             }
         }
 
@@ -1459,10 +1509,31 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
                             "session is not accepting frames"};
     }
 
-    // 有处理器就先过它，处理器的下游 `m_scaledSink` 会回到 encodeVideoFrame。
+    // 有处理器就先过它，处理器的下游最终回到 encodeVideoFrame。
     // **不能在持有流水线锁时调处理器**：处理器的回调最后落进 encodeVideoFrame，
     // 那里要取同一把非递归锁，持锁再进就是死锁。所以这里只做"锁内检查 + 锁外处理"。
-    if (m_videoProcessor != nullptr && m_scaledSink != nullptr) {
+    //
+    // 处理链最多两段：缩放（m_videoProcessor）→ 叠加（m_overlay）。
+    //   * 两段都有：缩放输出进 m_overlaySink，它调 overlay，overlay 再进编码入口；
+    //   * 只有缩放：缩放直接进 m_scaledSink；
+    //   * 只有叠加：原始帧进 overlay，overlay 再进 m_scaledSink；
+    //   * 都没有：直接 encodeVideoFrame。
+    // 把"用哪个处理器、输出到哪个 sink"先算成两个指针，下面只有一份判闸门与计时逻辑，
+    // 避免三条几乎相同的分支各自漂移。
+    port::IWpsRecVideoProcessor* processor = nullptr;
+    port::IWpsRecVideoFrameSink* downstream = nullptr;
+    if (m_videoProcessor != nullptr && m_overlaySink != nullptr) {
+        processor = m_videoProcessor.get();
+        downstream = m_overlaySink.get();
+    } else if (m_videoProcessor != nullptr && m_scaledSink != nullptr) {
+        processor = m_videoProcessor.get();
+        downstream = m_scaledSink.get();
+    } else if (m_overlay != nullptr && m_scaledSink != nullptr) {
+        processor = m_overlay.get();
+        downstream = m_scaledSink.get();
+    }
+
+    if (processor != nullptr && downstream != nullptr) {
         {
             std::lock_guard lock(pipelineMutexFor(media::WpsRecMediaKind::Video));
             if (m_encoder == nullptr || !m_encoder->isOpen() || m_encoder->isDrained()) {
@@ -1480,12 +1551,12 @@ WpsRecStatus WpsRecRecordingSession::acceptFrame(const media::WpsRecVideoFrame& 
         // 里的 rebaseIfNeeded —— 而它不是幂等的（offsetNs 非 0 时每调一次加一次），
         // 暂停恢复之后每帧 pts 都被加了两次偏移；不带处理器的路径只加一次，两条路结果不同。
         // 缩放本身不改 pts，提前 rebase 没有任何必要。
-        const bool profiling = videoProfileEnabled();
-        const auto scaleStart = std::chrono::steady_clock::now();
-        const WpsRecStatus processed = m_videoProcessor->process(frame, *m_scaledSink);
+        const bool profiling = processor == m_videoProcessor.get() && videoProfileEnabled();
+        const auto processStart = std::chrono::steady_clock::now();
+        const WpsRecStatus processed = processor->process(frame, *downstream);
         if (profiling) {
             g_scaleNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - scaleStart)
+                                    std::chrono::steady_clock::now() - processStart)
                                     .count());
             g_scaleCount.fetch_add(1);
         }

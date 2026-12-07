@@ -140,16 +140,16 @@ bool WpsRecSessionController::isBusy() const
 QString WpsRecSessionController::prepare(const config::WpsRecRecordingConfig& config)
 {
     if (m_session != nullptr || m_stopThread.joinable()) {
-        return tr("上一次录制还没有收尾完成");
+        return tr("上一次录制仍在保存，请稍候");
     }
 
     switch (m_sessionLock.acquire()) {
     case ipc::WpsRecSessionLock::Outcome::Acquired:
         break;
     case ipc::WpsRecSessionLock::Outcome::Busy:
-        return tr("已有录制在进行（本程序或 wpsrecorder_cli），等它结束再试");
+        return tr("已有录制正在进行（本程序或 wpsrecorder_cli），请等待其结束后重试");
     case ipc::WpsRecSessionLock::Outcome::Failed:
-        return tr("无法建立录制锁（错误码 %1），录制没有开始")
+        return tr("无法建立录制锁（错误码 %1），录制未开始")
             .arg(static_cast<int>(m_sessionLock.lastError()));
     }
 
@@ -206,7 +206,7 @@ void WpsRecSessionController::discardPrepared()
 QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& config)
 {
     if (m_stopThread.joinable()) {
-        return tr("上一次录制还没有收尾完成");
+        return tr("上一次录制仍在保存，请稍候");
     }
 
     // 倒计时期间已经 prepare 过：这里只需要起采集源，不再重复打开设备/编码器。
@@ -230,13 +230,16 @@ QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& conf
         m_pendingError.clear();
         m_outputPath = m_session->outputPath();
         m_startedAt = nowIso8601();
+        m_wallClock.start();
+        m_pausedMs = 0;
+        m_pauseBeganMs = -1;
         publishRecord(m_session->state());
         m_pollTimer.start();
         return {};
     }
 
     if (m_session != nullptr) {
-        return tr("上一次录制还没有收尾完成");
+        return tr("上一次录制仍在保存，请稍候");
     }
 
     // 先拿锁再建设备：锁被占说明别处正在录（CLI 的 --record / --start 的 worker），
@@ -245,9 +248,9 @@ QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& conf
     case ipc::WpsRecSessionLock::Outcome::Acquired:
         break;
     case ipc::WpsRecSessionLock::Outcome::Busy:
-        return tr("已有录制在进行（本程序或 wpsrecorder_cli），等它结束再试");
+        return tr("已有录制正在进行（本程序或 wpsrecorder_cli），请等待其结束后重试");
     case ipc::WpsRecSessionLock::Outcome::Failed:
-        return tr("无法建立录制锁（错误码 %1），录制没有开始")
+        return tr("无法建立录制锁（错误码 %1），录制未开始")
             .arg(static_cast<int>(m_sessionLock.lastError()));
     }
 
@@ -282,6 +285,9 @@ QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& conf
     m_pendingError.clear();
     m_outputPath = m_session->outputPath();
     m_startedAt = nowIso8601();
+    m_wallClock.start();
+    m_pausedMs = 0;
+    m_pauseBeganMs = -1;
 
     // 先落一次 session.json：`--status` 在开始后的第一秒内就能看到 recording。
     publishRecord(m_session->state());
@@ -301,7 +307,7 @@ void WpsRecSessionController::stop()
 
     m_pollTimer.stop();
 
-    // 不变量：收尾线程存活期间绝不 reset m_session。
+    // 不变量：保存线程存活期间绝不 reset m_session。
     //   * handleFinished 先 join 再 reset；
     //   * handleState 的失败分支见到 joinable() 直接返回；
     //   * shutdown 先 join 再 reset。
@@ -309,7 +315,7 @@ void WpsRecSessionController::stop()
     // "后台线程读 m_session、UI 线程 reset"的那个 data race。
     port::IWpsRecRecordingSession* session = m_session.get();
     m_stopThread = std::thread([this, session] {
-        // 同步收尾：停采集 → flush → close/finalize → 换封装发布成品。
+        // 同步保存：停采集 → flush → close/finalize → 换封装发布成品。
         // 这段时间界面必须还能响应，所以整段放在这里，结果用队列投回 UI 线程。
         auto stopped = session->stop();
         if (stopped.ok()) {
@@ -326,15 +332,18 @@ void WpsRecSessionController::stop()
 
 QString WpsRecSessionController::pause()
 {
-    // 收尾线程正在同一个对象上跑 stop()：这条请求只能排队，直接在 UI 线程上撞过去
+    // 保存线程正在同一个对象上跑 stop()：这条请求只能排队，直接在 UI 线程上撞过去
     // 会与 join 里的采集线程停等交错，结果不确定。
     if (!m_session || m_stopThread.joinable()) {
-        return tr("当前没有可暂停的录制");
+        return tr("当前无可暂停的录制");
     }
 
     const WpsRecStatus paused = m_session->pause();
     if (!paused.ok()) {
         return statusText(paused);
+    }
+    if (m_pauseBeganMs < 0) {
+        m_pauseBeganMs = m_wallClock.isValid() ? m_wallClock.elapsed() : 0;
     }
     return {};
 }
@@ -342,12 +351,16 @@ QString WpsRecSessionController::pause()
 QString WpsRecSessionController::resume()
 {
     if (!m_session || m_stopThread.joinable()) {
-        return tr("当前没有可继续的录制");
+        return tr("当前无可继续的录制");
     }
 
     const WpsRecStatus resumed = m_session->resume();
     if (!resumed.ok()) {
         return statusText(resumed);
+    }
+    if (m_pauseBeganMs >= 0 && m_wallClock.isValid()) {
+        m_pausedMs += m_wallClock.elapsed() - m_pauseBeganMs;
+        m_pauseBeganMs = -1;
     }
     return {};
 }
@@ -371,7 +384,7 @@ void WpsRecSessionController::shutdown()
     }
 
     if (m_session) {
-        // 关窗时的最后一次收尾。已处于 Completed 时它只会做清理并返回状态错误，不影响文件。
+        // 关窗时的最后一次保存。已处于 Completed 时它只会做清理并返回状态错误，不影响文件。
         (void)m_session->stop();
         releaseSession();
         return;
@@ -409,9 +422,9 @@ void WpsRecSessionController::handleState(port::WpsRecSessionState state,
     // 记录里的状态也要跟上来。`stop()` 一进来就停了 poll 定时器，此后的状态变化
     // 只能靠这里写：不补这一笔，`session.json` 会一直停在最后一次 poll 写的
     // "recording"。
-    // 写的是**回调带来的 state**，不是 `m_session->state()`：收尾很快时内核发完
+    // 写的是**回调带来的 state**，不是 `m_session->state()`：保存很快时内核发完
     // Finalizing 立刻就 Completed，等 UI 处理这条事件时会话已经是 Completed，读成员
-    // 会把记录写成 completed——界面在"正在收尾"，记录却说已经完了。
+    // 会把记录写成 completed——界面在"正在保存"，记录却说已经完了。
     // 只写"还占着设备"的几跳：Failed / Completed 之后记录马上会被删掉。
     switch (state) {
     case port::WpsRecSessionState::Preparing:
@@ -427,7 +440,7 @@ void WpsRecSessionController::handleState(port::WpsRecSessionState state,
 
     m_pollTimer.stop();
 
-    // 停止线程正在收尾时，由它投回来的 handleFinished 报错；这里重复报就成了两个弹窗。
+    // 停止线程正在保存时，由它投回来的 handleFinished 报错；这里重复报就成了两个弹窗。
     if (m_stopThread.joinable()) {
         return;
     }
@@ -438,7 +451,7 @@ void WpsRecSessionController::handleState(port::WpsRecSessionState state,
     if (!m_session) {
         // 契约上走不到：Failed 只在本次录制的会话还在时发出。留着是为了不改"失败一定
         // 报一次"的口径。
-        emit failed(message.isEmpty() ? tr("录制过程中出错，会话已终止") : message);
+        emit failed(message.isEmpty() ? tr("录制过程中发生错误，会话已终止") : message);
         return;
     }
 
@@ -505,14 +518,25 @@ void WpsRecSessionController::poll()
     if (!m_session) {
         return;
     }
-    // 收尾线程正在同一个对象上跑 stop()。stats() 的契约只承诺"任意时刻可调"，
+    // 保存线程正在同一个对象上跑 stop()。stats() 的契约只承诺"任意时刻可调"，
     // 没有承诺与另一线程的 stop() 并发安全；这一格窗口很窄，但没有理由留着。
     if (m_stopThread.joinable()) {
         return;
     }
 
     const port::WpsRecSessionStats stats = m_session->stats();
-    emit elapsedChanged(static_cast<qint64>(stats.elapsed.count() / 1'000'000));
+    // `stats.elapsed` 是"已经编码到哪儿"：4K 标注合成把编码线程拖慢时它会停住，
+    // 用户就会看到录制计时卡死。墙钟按真实时间走（扣掉暂停），两者取大保证单调；
+    // 计数器只负责显示，成片时长仍由内核按实际写入的包算。
+    qint64 wallMs = 0;
+    if (m_wallClock.isValid()) {
+        const qint64 nowMs = m_wallClock.elapsed();
+        const qint64 pausedMs =
+            m_pausedMs + (m_pauseBeganMs >= 0 ? nowMs - m_pauseBeganMs : 0);
+        wallMs = nowMs - pausedMs;
+    }
+    const qint64 encodedMs = static_cast<qint64>(stats.elapsed.count() / 1'000'000);
+    emit elapsedChanged(encodedMs > wallMs ? encodedMs : wallMs);
     emit metricsChanged(stats.frameCount, stats.droppedFrames, stats.fps, stats.bytesWritten);
 
     // 与 CLI 的 worker 同频（200 ms）刷新同一条记录：GUI 录制期间 `--status` 读到的
@@ -535,7 +559,7 @@ void WpsRecSessionController::publishRecord(port::WpsRecSessionState state)
     record.foreground = true;
 
     // 写不进去只是降级（`--status` 读不到实时状态），不该打断录制。
-    // 但"写成功过"要记下来：收尾时只删自己确实写出去的那条记录。
+    // 但"写成功过"要记下来：保存时只删自己确实写出去的那条记录。
     if (ipc::writeSessionRecord(ipc::sessionFilePath(), record).ok()) {
         m_recordWritten = true;
     }

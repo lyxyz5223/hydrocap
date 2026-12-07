@@ -27,9 +27,19 @@ endif()
 # 而不是安静地不生成那个"必须叫 wpsrecorder.exe"的产物。
 # Multimedia 只给播放器页用（QMediaPlayer + QVideoWidget）；它跟 Widgets 一样是 Qt 官方
 # 安装器里可勾选的模块，缺了就在这里报错，而不是等到点"播放"才失败。
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Svg)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Svg Concurrent)
 
 add_library(wpsrec_gui STATIC
+    wpsrecannotation.cpp
+    wpsrecannotation.h
+    wpsreccamera.cpp
+    wpsreccamera.h
+    wpsrecffmpeg.cpp
+    wpsrecffmpeg.h
+    wpsrecprocessorchain.cpp
+    wpsrecprocessorchain.h
+    wpsreccolorswatch.cpp
+    wpsreccolorswatch.h
     wpsreccountdownoverlay.cpp
     wpsreccountdownoverlay.h
     wpsrecfloatingbar.cpp
@@ -41,6 +51,8 @@ add_library(wpsrec_gui STATIC
     wpsrecmainwindow.cpp
     wpsrecmainwindow.h
     wpsrecplayerpage.cpp
+    wpsrecpipwindow.cpp
+    wpsrecpipwindow.h
     wpsrecplayerpage.h
     wpsrecregionselector.cpp
     wpsrecregionselector.h
@@ -56,6 +68,14 @@ add_library(wpsrec_gui STATIC
     wpsrecsettingsdialog.h
     wpsrecsettingsstore.cpp
     wpsrecsettingsstore.h
+    wpsrecsubtitle.cpp
+    wpsrecsubtitle.h
+    wpsrecsubtitledialog.cpp
+    wpsrecsubtitledialog.h
+    wpsrectaskbar.cpp
+    wpsrectaskbar.h
+    wpsrecwindowband.cpp
+    wpsrecwindowband.h
     wpsrecwindowcandidates.cpp
     wpsrecwindowcandidates.h
     wpsrecwindowpickerdialog.cpp
@@ -69,14 +89,21 @@ add_library(wpsrec_gui STATIC
 qt_add_resources(wpsrec_gui "wpsrecicons"
     PREFIX "/"
     FILES
+        icons/arrow.svg
         icons/camera.svg
         icons/close.svg
         icons/crop.svg
+        icons/eraser.svg
         icons/expand.svg
         icons/eye.svg
         icons/folder.svg
+        icons/grip.svg
+        icons/highlighter.svg
         icons/list.svg
         icons/minimize.svg
+        icons/pen.svg
+        icons/rectangle.svg
+        icons/undo.svg
         icons/pause.svg
         icons/play.svg
         icons/record.svg
@@ -95,8 +122,17 @@ add_library(wpsrec::gui ALIAS wpsrec_gui)
 set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
 
 target_link_libraries(wpsrec_gui
-    PUBLIC wpsrec::runtime wpsrec::ipc Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets
-           Qt6::Svg)
+    PUBLIC wpsrec::runtime wpsrec::ipc wpsrec::codec Qt6::Widgets Qt6::Multimedia
+           Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent)
+
+if (WIN32)
+    # SHAppBarMessage 在 shell32 里。
+    target_link_libraries(wpsrec_gui PRIVATE shell32)
+    # window band 是 Windows 8 才有的未公开接口；目标系统版本不够时整段代码不编译。
+    if (CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 6.2)
+        target_compile_definitions(wpsrec_gui PRIVATE WPSREC_HAS_WINDOW_BAND=1)
+    endif()
+endif()
 
 # 内部头的写法是 "gui/xxx.h"，所以 src/ 要在自己和消费者（测试）的搜索路径上。
 # 用 CURRENT_SOURCE_DIR 而不是 CMAKE_SOURCE_DIR：本项目被 add_subdirectory 引进

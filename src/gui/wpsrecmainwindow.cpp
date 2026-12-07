@@ -1,5 +1,6 @@
 #include "gui/wpsrecmainwindow.h"
 
+#include "gui/wpsreccolorswatch.h"
 #include "gui/wpsreccountdownoverlay.h"
 #include "gui/wpsrecfloatingbar.h"
 #include "gui/wpsrecframegrabber.h"
@@ -9,6 +10,8 @@
 #include "gui/wpsrecsessioncontroller.h"
 #include "gui/wpsrecsettings.h"
 #include "gui/wpsrecsettingsdialog.h"
+#include "gui/wpsrectaskbar.h"
+#include "gui/wpsrecwindowband.h"
 #include "gui/wpsrecwindowpickerdialog.h"
 #include "gui/wpsrecwindowpickeroverlay.h"
 #include "gui/wpsrecregionselector.h"
@@ -36,6 +39,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QFormLayout>
+#include <QFutureWatcher>
 #include <QFrame>
 #include <QGroupBox>
 #include <QGuiApplication>
@@ -62,8 +66,16 @@
 #include <QSplitter>
 #include <QSystemTrayIcon>
 #include <QTimer>
+
+#include <algorithm>
+#include <optional>
+#include <utility>
+#include <vector>
+#include <QThread>
 #include <QToolButton>
+#include <QProcess>
 #include <QUrl>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -245,6 +257,15 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
     // 顺序反过来的话，`refreshDevices()` 会把刚选好的目标换回默认项。
     applySettings(loaded.settings);
     ensureFloatingBar();
+    // 窗口录制时目标可能被拖动/缩放，覆盖层要跟着走；200ms 一次足够跟手，也不至于
+    // 像逐帧轮询那样白白占 CPU。
+    m_annotationFollowTimer = new QTimer(this);
+    m_annotationFollowTimer->setInterval(200);
+    connect(m_annotationFollowTimer, &QTimer::timeout, this, [this] {
+        if (m_annotationActive) {
+            placeAnnotationWindows();
+        }
+    });
     refreshDevices();
     restoreDeviceSelection(loaded.settings);
     applyState(port::WpsRecSessionState::Idle);
@@ -265,9 +286,36 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
 
 WpsRecMainWindow::~WpsRecMainWindow()
 {
+    // 预览窗口没有父对象（见 syncPipWindow 的注释），这里显式释放，免得关掉主窗口后
+    // 屏幕上还挂着一块它的画面。
+    delete m_pipWindow;
+    m_pipWindow = nullptr;
+    // 后台截图可能还在用 runtime 抓帧；先等它结束再释放窗口与 runtime，
+    // 否则任务线程会在退出时踩到已经销毁的对象。
+    if (m_screenshotWatcher != nullptr && m_screenshotWatcher->isRunning()) {
+        m_screenshotWatcher->waitForFinished();
+    }
+    // 后台 prepare 正在访问控制器；不等它结束就放控制器，任务线程会踩到已销毁对象。
+    if (m_prepareWatcher != nullptr && m_prepareWatcher->isRunning()) {
+        m_prepareWatcher->waitForFinished();
+    }
+
     // 先摘 WinEvent 钩子：系统可能在回调里还拿着这个对象的指针，销毁控件之后
     // 再摘就更危险；摘钩子本身会等回调返回。
     stopCountdownWindowWatch();
+
+    // 标注覆盖层与绘制工具条都是无父顶层窗口。先停跟随定时器，再显式收掉
+    // 工具条，最后释放覆盖层，避免定时器或父子析构顺序摸到悬空指针。
+    if (m_annotationFollowTimer != nullptr) {
+        m_annotationFollowTimer->stop();
+    }
+    delete m_annotationToolbar;
+    m_annotationToolbar = nullptr;
+    if (m_annotation != nullptr) {
+        m_annotation->end();
+        m_annotation->hide();
+        m_annotation.reset();
+    }
 
     // 悬浮条与倒计时是**没有父窗口**的顶层工具窗（见 buildUi()/ensureFloatingBar()），
     // 不会随 QObject 父子关系自动删；这里显式收掉，避免退出后还留着两个空壳窗口。
@@ -334,7 +382,7 @@ void WpsRecMainWindow::buildUi()
     m_previewLabel->setAlignment(Qt::AlignCenter);
     m_previewLabel->setMinimumSize(320, 180);
     m_previewLabel->setStyleSheet(QStringLiteral("background:#1b1b1d;color:#9e9e9e;border-radius:6px;"));
-    m_previewLabel->setText(tr("点\"刷新预览\"抓一帧看看"));
+    m_previewLabel->setText(tr("点击「刷新预览」获取一帧画面"));
     m_previewLabel->installEventFilter(this);
     m_previewButton = new QPushButton(tr("刷新预览"), m_previewBox);
     m_previewButton->setObjectName(QStringLiteral("previewButton"));
@@ -378,7 +426,7 @@ void WpsRecMainWindow::buildUi()
     m_resolutionLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_resolutionLabel->setMinimumWidth(80);
     m_resolutionLabel->setToolTip(
-        tr("采集端按原始像素抓屏，输出按\"分辨率\"缩放；区域框选只改采集范围。"));
+        tr("采集端按原始像素抓取画面，输出按\"分辨率\"缩放；区域框选仅改变采集范围。"));
     form->addRow(QString(), m_resolutionLabel);
 
     m_fpsCombo = new QComboBox(paramsBox);
@@ -416,13 +464,20 @@ void WpsRecMainWindow::buildUi()
 
     m_audioModeCombo = new QComboBox(paramsBox);
     m_audioModeCombo->setObjectName(QStringLiteral("audioModeCombo"));
-    m_audioModeCombo->addItem(tr("不录声音"), static_cast<int>(WpsRecAudioMode::None));
+    m_audioModeCombo->addItem(tr("不录制声音"), static_cast<int>(WpsRecAudioMode::None));
     m_audioModeCombo->addItem(tr("麦克风"), static_cast<int>(WpsRecAudioMode::Microphone));
     m_audioModeCombo->addItem(tr("系统声音"), static_cast<int>(WpsRecAudioMode::System));
+    // 混音：两路同时采、在会话里相加成一条音轨（FR-B3-3）。放最后不影响旧配置里
+    // 已存的 0/1/2 取值。
+    m_audioModeCombo->addItem(tr("麦克风 + 系统声音"), static_cast<int>(WpsRecAudioMode::Mix));
 
     m_audioDeviceCombo = new QComboBox(paramsBox);
     m_audioDeviceCombo->setObjectName(QStringLiteral("audioDeviceCombo"));
     m_audioDeviceCombo->setEnabled(false);
+
+    m_audioDevice2Combo = new QComboBox(paramsBox);
+    m_audioDevice2Combo->setObjectName(QStringLiteral("audioDevice2Combo"));
+    m_audioDevice2Combo->setEnabled(false);
 
     m_volumeSlider = new QSlider(Qt::Horizontal, paramsBox);
     m_volumeSlider->setObjectName(QStringLiteral("volumeSlider"));
@@ -435,7 +490,7 @@ void WpsRecMainWindow::buildUi()
     volumeRow->addWidget(m_volumeLabel);
     m_volumeRow = volumeRow;
 
-    m_cursorCheck = new QCheckBox(tr("画面里包含鼠标指针"), paramsBox);
+    m_cursorCheck = new QCheckBox(tr("画面中显示鼠标指针"), paramsBox);
     m_cursorCheck->setObjectName(QStringLiteral("cursorCheck"));
     m_cursorCheck->setChecked(true);
 
@@ -444,15 +499,20 @@ void WpsRecMainWindow::buildUi()
     // 开始录制会明确报错而不是偷偷换回 GDI，否则"为什么还是这么卡"会查不出原因。
     m_backendCombo = new QComboBox(paramsBox);
     m_backendCombo->setObjectName(QStringLiteral("backendCombo"));
-    m_backendCombo->addItem(tr("自动（优先 DXGI）"),
+    m_backendCombo->addItem(tr("自动（优先系统捕获）"),
                             static_cast<int>(config::WpsRecCaptureBackend::Auto));
+    m_backendCombo->addItem(tr("系统捕获 WGC（推荐）"),
+                            static_cast<int>(config::WpsRecCaptureBackend::Wgc));
+    m_backendCombo->addItem(tr("桌面复制 DXGI"),
+                            static_cast<int>(config::WpsRecCaptureBackend::Dxgi));
     m_backendCombo->addItem(tr("GDI（兼容性优先）"),
                             static_cast<int>(config::WpsRecCaptureBackend::Gdi));
-    m_backendCombo->addItem(tr("DXGI（更快）"),
-                            static_cast<int>(config::WpsRecCaptureBackend::Dxgi));
     m_backendCombo->setToolTip(
-        tr("DXGI 通过显卡直接取画面，帧率更高；远程桌面或虚拟机里可能不可用。\n"
-           "GDI 兼容性最好，但高分辨率下帧率较低。"));
+        tr("WGC 为系统提供的捕获接口，可降低双显卡、远程桌面和游戏画面出现黑屏的概率。\n"
+           "DXGI 使用桌面复制，速度最快，但同一块屏幕同时最多支持 4 个程序复制，"
+           "双显卡设备上也可能录出全黑画面。\n"
+           "GDI 兼容性最好，但高分辨率下帧率较低。\n"
+           "自动：依次尝试 WGC、DXGI、GDI，采用首个可用接口。"));
 
     // 编码方式：自动是"按目标负载选"，不是"永远选硬件"。软件编码器打开只要几十毫秒，
     // 硬件编码器每帧更快但初始化要 1~3 秒；30fps 档两者实际帧率相同（29.3 vs 29.5），
@@ -461,22 +521,22 @@ void WpsRecMainWindow::buildUi()
     m_encoderCombo->setObjectName(QStringLiteral("encoderCombo"));
     m_encoderCombo->addItem(tr("自动（30fps 软件优先，60fps 硬件优先）"),
                             static_cast<int>(port::WpsRecEncoderPreference::Auto));
-    m_encoderCombo->addItem(tr("软件编码（启动快，CPU 占用高）"),
+    m_encoderCombo->addItem(tr("软件编码（启动较快，CPU 占用较高）"),
                             static_cast<int>(port::WpsRecEncoderPreference::Software));
-    m_encoderCombo->addItem(tr("硬件编码（帧率稳，启动慢）"),
+    m_encoderCombo->addItem(tr("硬件编码（帧率稳定，启动较慢）"),
                             static_cast<int>(port::WpsRecEncoderPreference::Hardware));
     m_encoderCombo->setToolTip(
-        tr("自动：30fps 的普通录屏优先软件编码器（开始得快），60fps 优先硬件。\n"
-           "软件/硬件：显式指定；这一类里没有可用编码器时会报错，不会静默换成另一类。"));
+        tr("自动：30fps 常规录屏优先使用软件编码器（启动较快），60fps 优先使用硬件编码器。\n"
+           "软件/硬件：显式指定；若所选类别中没有可用编码器，将报告错误，不会静默切换类别。"));
 
     // 点击高亮：勾选才出现光圈，半径与时长只有勾上才可调（关着调了也不生效，摆着只会误导）。
     m_clickHighlightCheck = new QCheckBox(tr("点击时显示光圈"), paramsBox);
     m_clickHighlightCheck->setObjectName(QStringLiteral("clickHighlightCheck"));
-    m_clickHighlightCheck->setToolTip(tr("光圈的尺寸与持续时间可以调，它会一起录进视频"));
+    m_clickHighlightCheck->setToolTip(tr("光圈的尺寸与持续时间可调整，并会一并录入视频"));
     m_clickRadiusSpin = new QSpinBox(paramsBox);
     m_clickRadiusSpin->setObjectName(QStringLiteral("clickRadiusSpin"));
     m_clickRadiusSpin->setRange(2, 400);
-    m_clickRadiusSpin->setValue(72);
+    m_clickRadiusSpin->setValue(WpsRecRecordingSettings{}.clickHighlightRadius);
     m_clickRadiusSpin->setSuffix(tr(" px"));
     m_clickRadiusSpin->setMinimumWidth(100);
     m_clickRadiusSpin->setToolTip(tr("光圈外圈半径（像素）"));
@@ -490,6 +550,42 @@ void WpsRecMainWindow::buildUi()
     m_clickDurationSpin->setMinimumWidth(110);
     m_clickDurationSpin->setToolTip(tr("光圈从出现到完全消失的时间"));
     m_clickDurationSpin->setEnabled(false);
+    m_clickColor = WpsRecRecordingSettings{}.clickHighlightColor;
+    m_clickColorButton = new QPushButton(paramsBox);
+    m_clickColorButton->setObjectName(QStringLiteral("clickColorButton"));
+    m_clickColorButton->setFixedSize(44, 22);
+    m_clickColorButton->setCursor(Qt::PointingHandCursor);
+    applyColorSwatch(m_clickColorButton, tr("光圈颜色"), m_clickColor);
+    m_clickColorButton->setEnabled(false);
+    connect(m_clickColorButton, &QPushButton::clicked, this, [this] {
+        const QColor picked = pickColor(m_clickColor, this, tr("选择光圈颜色"));
+        if (!picked.isValid()) {
+            return;
+        }
+        m_clickColor = picked;
+        applyColorSwatch(m_clickColorButton, tr("光圈颜色"), m_clickColor);
+        // 改颜色是"立刻看得见"的偏好，不等用户再点保存：面板上没有保存按钮，
+        // 不落盘的话下次开窗又回到白色。
+        (void)persistSettings();
+    });
+    m_clickShadowColor = WpsRecRecordingSettings{}.clickHighlightShadowColor;
+    m_clickShadowColorButton = new QPushButton(paramsBox);
+    m_clickShadowColorButton->setObjectName(QStringLiteral("clickShadowColorButton"));
+    m_clickShadowColorButton->setFixedSize(44, 22);
+    m_clickShadowColorButton->setCursor(Qt::PointingHandCursor);
+    applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
+    m_clickShadowColorButton->setEnabled(false);
+    m_clickShadowColorButton->setToolTip(
+        tr("光圈背后的衬底色：当光圈与背景颜色相近时用于增强对比"));
+    connect(m_clickShadowColorButton, &QPushButton::clicked, this, [this] {
+        const QColor picked = pickColor(m_clickShadowColor, this, tr("选择光圈阴影颜色"));
+        if (!picked.isValid()) {
+            return;
+        }
+        m_clickShadowColor = picked;
+        applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
+        (void)persistSettings();
+    });
     auto* clickRadiusLabel = new QLabel(tr("半径"), paramsBox);
     auto* clickDurationLabel = new QLabel(tr("时长"), paramsBox);
     auto* clickRow = new QHBoxLayout();
@@ -497,17 +593,22 @@ void WpsRecMainWindow::buildUi()
     clickRow->addWidget(m_clickRadiusSpin);
     clickRow->addWidget(clickDurationLabel);
     clickRow->addWidget(m_clickDurationSpin);
+    clickRow->addWidget(new QLabel(tr("颜色"), paramsBox));
+    clickRow->addWidget(m_clickColorButton);
+    clickRow->addWidget(m_clickShadowColorButton);
     clickRow->addStretch(1);
     m_clickRow = clickRow;
 
     m_countdownCombo = new QComboBox(paramsBox);
     m_countdownCombo->setObjectName(QStringLiteral("countdownCombo"));
+    m_countdownCombo->setMinimumWidth(220);
     for (const int seconds : {0, 3, 5, 10}) {
         m_countdownCombo->addItem(seconds == 0 ? tr("立即开始") : tr("%1 秒").arg(seconds), seconds);
     }
 
     m_containerCombo = new QComboBox(paramsBox);
     m_containerCombo->setObjectName(QStringLiteral("containerCombo"));
+    m_containerCombo->setMinimumWidth(220);
     // 条目从容器能力表生成，不在界面代码里另写一份清单：加一种格式只改表一处。
     // 显示名用大写（MP4/MKV…），data 里存容器名。
     for (const config::WpsRecContainerProfile* const* item = config::allContainers();
@@ -519,10 +620,12 @@ void WpsRecMainWindow::buildUi()
     m_templateEdit = new QLineEdit(paramsBox);
     m_templateEdit->setObjectName(QStringLiteral("templateEdit"));
     m_templateEdit->setText(defaultNameTemplate());
+    m_templateEdit->setMinimumWidth(260);
     m_templateEdit->setToolTip(tr("可用占位符：{date} 日期、{time} 时间"));
 
     m_directoryEdit = new QLineEdit(paramsBox);
     m_directoryEdit->setObjectName(QStringLiteral("directoryEdit"));
+    m_directoryEdit->setMinimumWidth(260);
     m_directoryEdit->setPlaceholderText(tr("录制文件的存放目录"));
     m_browseButton = new QPushButton(tr("浏览…"), paramsBox);
     m_browseButton->setObjectName(QStringLiteral("browseButton"));
@@ -536,9 +639,10 @@ void WpsRecMainWindow::buildUi()
     form->addRow(tr("码率"), m_bitrateSpin);
     form->addRow(tr("音源"), m_audioModeCombo);
     form->addRow(tr("设备"), m_audioDeviceCombo);
+    form->addRow(tr("系统声音设备"), m_audioDevice2Combo);
     form->addRow(tr("增益"), volumeRow);
     form->addRow(QString(), m_cursorCheck);
-    form->addRow(tr("抓取方式"), m_backendCombo);
+    form->addRow(tr("采集方式"), m_backendCombo);
     form->addRow(tr("编码方式"), m_encoderCombo);
     form->addRow(QString(), m_clickHighlightCheck);
     form->addRow(tr("光圈"), clickRow);
@@ -553,12 +657,12 @@ void WpsRecMainWindow::buildUi()
     m_paramsScroll->setWidgetResizable(true);
     m_paramsScroll->setFrameShape(QFrame::NoFrame);
     m_paramsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_paramsScroll->setMinimumWidth(330);
+    m_paramsScroll->setMinimumWidth(420);
     m_paramsScroll->setWidget(paramsBox);
     contentSplitter->addWidget(m_paramsScroll);
     contentSplitter->setStretchFactor(0, 3);
     contentSplitter->setStretchFactor(1, 2);
-    contentSplitter->setSizes({560, 360});
+    contentSplitter->setSizes({520, 500});
 
     root->addWidget(contentSplitter, 1);
 
@@ -725,9 +829,12 @@ void WpsRecMainWindow::connectSignals()
     connect(m_openFolderButton, &QPushButton::clicked, this, &WpsRecMainWindow::openOutputFolder);
     connect(m_selectButton, &QPushButton::clicked, this, &WpsRecMainWindow::chooseTarget);
     connect(m_clickHighlightCheck, &QCheckBox::toggled, this, [this](bool on) {
-        // 关着的时候半径与时长不可调：它们只对光圈有意义，能改却不起作用最容易让人误会。
+        // 关着的时候半径、时长与两个颜色都不可调：它们只对光圈有意义，能改却不起作用最容易
+        // 让人误会（会以为自己已经设好了，录出来却没有）。
         m_clickRadiusSpin->setEnabled(on);
         m_clickDurationSpin->setEnabled(on);
+        m_clickColorButton->setEnabled(on);
+        m_clickShadowColorButton->setEnabled(on);
     });
     connect(m_previewButton, &QPushButton::clicked, this, &WpsRecMainWindow::refreshPreview);
     connect(m_refreshTargetsButton, &QPushButton::clicked, this, &WpsRecMainWindow::refreshDevices);
@@ -755,9 +862,14 @@ void WpsRecMainWindow::connectSignals()
         m_volumeLabel->setText(QStringLiteral("%1%").arg(value));
     });
     connect(m_audioModeCombo, &QComboBox::currentIndexChanged, this,
-            [this](int) { refreshAudioDeviceList(); });
+            // 切音源时把当前设备 id 传回去：混音与单路共用一条"选中哪个扬声器/麦克风"的
+            // 记忆，切回来不该把用户刚选的设备丢掉。
+            [this](int) {
+                refreshAudioDeviceList(m_audioDeviceCombo->currentData().toString());
+            });
 
-    m_countdownTimer.setInterval(1000);
+    // 100ms 刷新一次，按真实时间计算剩余秒数；只改显示，不依赖 tick 次数。
+    m_countdownTimer.setInterval(100);
     connect(&m_countdownTimer, &QTimer::timeout, this, &WpsRecMainWindow::tickCountdown);
 
     // 窗口位置跟随用 SetWinEventHook 的事件，不在这里建轮询定时器；挂/摘都在
@@ -777,8 +889,9 @@ void WpsRecMainWindow::refreshDevices()
 {
     // 记住当前选中的目标：刷新设备不该把用户刚选的屏换掉。
     const QString previousId = m_targetCombo->currentData().toString();
+    // 第二路的选中项由 refreshAudioDeviceList() 自己记（它在清空之前读 currentData()），
+    // 这里只传第一路。
     const QString previousAudio = m_audioDeviceCombo->currentData().toString();
-
     m_loadingTargets = true;
     m_targetCombo->blockSignals(true);
     m_targetCombo->clear();
@@ -799,9 +912,9 @@ void WpsRecMainWindow::refreshDevices()
         // 每块屏就是一个"整屏录制"模式；data 仍是设备 id，采集层不用改。
         m_targetCombo->addItem(tr("整屏 · %1").arg(name), QString::fromStdString(device.id));
     }
-    m_targetCombo->addItem(tr("区域（点「选择」框选）"), QStringLiteral("region"));
+    m_targetCombo->addItem(tr("区域（点击「选择」框选）"), QStringLiteral("region"));
     // 窗口不预先枚举：下拉里列一堆没标题的句柄对用户没意义，点「选择」时现取。
-    m_targetCombo->addItem(tr("窗口（点「选择」选取）"), QStringLiteral("window"));
+    m_targetCombo->addItem(tr("窗口（点击「选择」选取）"), QStringLiteral("window"));
 
     int restored = -1;
     for (int index = 0; index < m_targetCombo->count(); ++index) {
@@ -842,24 +955,37 @@ void WpsRecMainWindow::refreshAudioDeviceList(const QString& preferredId)
 {
     const auto mode = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
 
+    const QString preferredId2 = m_audioDevice2Combo->currentData().toString();
+
     m_audioDeviceCombo->blockSignals(true);
     m_audioDeviceCombo->clear();
+    m_audioDevice2Combo->blockSignals(true);
+    m_audioDevice2Combo->clear();
+
+    // 第二路只在混音时才有意义：别的模式下整行都不显示，免得"选了个系统声设备
+    // 却没生效"这种情况看起来像 bug。行的显隐统一走 setRowVisible（标签一起收），
+    // 高级/简洁模式的判断交给 `m_advancedMode`。
+    const bool mixing = mode == WpsRecAudioMode::Mix;
+    if (m_paramsForm != nullptr) {
+        m_paramsForm->setRowVisible(m_audioDevice2Combo, mixing && m_advancedMode);
+    }
 
     if (mode == WpsRecAudioMode::None) {
-        m_audioDeviceCombo->addItem(tr("（不录声音）"), QString());
+        m_audioDeviceCombo->addItem(tr("（不录制声音）"), QString());
         m_audioDeviceCombo->setEnabled(false);
         m_audioDeviceCombo->blockSignals(false);
+        m_audioDevice2Combo->setEnabled(false);
+        m_audioDevice2Combo->blockSignals(false);
         return;
     }
 
     m_audioDeviceCombo->setEnabled(true);
 
     // 空 id 表示"系统默认设备"：会话层对空 deviceId 就是按默认设备解析的。
-    m_audioDeviceCombo->addItem(mode == WpsRecAudioMode::System ? tr("默认系统输出")
-                                                               : tr("默认麦克风"),
-                                QString());
-
+    // 混音时第一路固定是麦克风，回环那一路在下面那个下拉里。
     const bool wantLoopback = mode == WpsRecAudioMode::System;
+    m_audioDeviceCombo->addItem(wantLoopback ? tr("默认系统输出") : tr("默认麦克风"),
+                                QString());
     for (const port::WpsRecDeviceInfo& device : m_audioDevices) {
         if (device.isLoopback != wantLoopback) {
             continue;
@@ -876,6 +1002,33 @@ void WpsRecMainWindow::refreshAudioDeviceList(const QString& preferredId)
         }
     }
     m_audioDeviceCombo->blockSignals(false);
+
+    if (mixing) {
+        m_audioDevice2Combo->setEnabled(true);
+        // 第二路固定是回环（系统声）：validate() 要求一路输入一路回环。
+        m_audioDevice2Combo->addItem(tr("默认系统输出"), QString());
+        for (const port::WpsRecDeviceInfo& device : m_audioDevices) {
+            if (!device.isLoopback) {
+                continue;
+            }
+            const QString name = QString::fromUtf8(device.displayName.data(),
+                                                   static_cast<int>(device.displayName.size()));
+            m_audioDevice2Combo->addItem(name, QString::fromStdString(device.id));
+        }
+        if (!preferredId2.isEmpty()) {
+            const int index = m_audioDevice2Combo->findData(preferredId2);
+            if (index >= 0) {
+                m_audioDevice2Combo->setCurrentIndex(index);
+            }
+        }
+    } else {
+        m_audioDevice2Combo->setEnabled(false);
+        // 非混音时也放一个占位项：空下拉的 currentData() 是无效值，
+        // collectSettings() 直接 toString() 会拿到空字符串，虽然恰好等于"默认"，
+        // 但那是碰巧，不是设计。
+        m_audioDevice2Combo->addItem(tr("（仅混音时使用）"), QString());
+    }
+    m_audioDevice2Combo->blockSignals(false);
 }
 
 void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
@@ -897,8 +1050,18 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_qualityCombo->setCurrentIndex(qualityLevel);
     m_bitrateSpin->setEnabled(qualityLevel == g_customQualityLevel);
     m_bitrateSpin->setValue(settings.bitrateKbps);
+    m_queueMemoryLimitMb = settings.queueMemoryLimitMb;
 
     selectByData(m_audioModeCombo, static_cast<int>(settings.audioMode), 0);
+    // 音源切换会重建设备列表（`currentIndexChanged` → `refreshAudioDeviceList`），
+    // 所以第二路的选中项必须在这之后再塞回去，否则会被刚重建的列表冲掉。
+    refreshAudioDeviceList(settings.audioDeviceId);
+    if (settings.audioMode == WpsRecAudioMode::Mix && !settings.audioDeviceId2.isEmpty()) {
+        const int index = m_audioDevice2Combo->findData(settings.audioDeviceId2);
+        if (index >= 0) {
+            m_audioDevice2Combo->setCurrentIndex(index);
+        }
+    }
     m_volumeSlider->setValue(qRound(settings.volume * 100.0));
     m_volumeLabel->setText(QStringLiteral("%1%").arg(m_volumeSlider->value()));
     m_cursorCheck->setChecked(settings.drawCursor);
@@ -907,9 +1070,15 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_clickHighlightCheck->setChecked(settings.clickHighlight);
     m_clickRadiusSpin->setValue(settings.clickHighlightRadius);
     m_clickDurationSpin->setValue(settings.clickHighlightDurationMs);
-    // `setChecked()` 没改变状态时不会发 `toggled`，那两个数字框的可用性得在这里对一次。
+    m_clickColor = settings.clickHighlightColor;
+    applyColorSwatch(m_clickColorButton, tr("光圈颜色"), m_clickColor);
+    m_clickShadowColor = settings.clickHighlightShadowColor;
+    applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
+    // `setChecked()` 没改变状态时不会发 `toggled`，那几个控件的可用性得在这里对一次。
     m_clickRadiusSpin->setEnabled(settings.clickHighlight);
     m_clickDurationSpin->setEnabled(settings.clickHighlight);
+    m_clickColorButton->setEnabled(settings.clickHighlight);
+    m_clickShadowColorButton->setEnabled(settings.clickHighlight);
     selectByData(m_countdownCombo, settings.countdownSeconds, 0);
     m_countdownBackground = settings.countdownBackground;
     if (m_countdownOverlay != nullptr) {
@@ -919,7 +1088,30 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_templateEdit->setText(settings.nameTemplate);
     m_directoryEdit->setText(QDir::toNativeSeparators(settings.directory));
     m_minimizeMode = settings.minimizeMode;
+    m_floatingBarHighBand = settings.floatingBarHighBand && isWindowBandSupported();
+    if (m_floatingBar != nullptr) {
+        applyWindowBand(m_floatingBar, m_floatingBarHighBand);
+    }
     setAdvancedMode(settings.advancedMode);
+
+    // 画中画参数没有出现在主窗口面板里，但必须在这里接住：设置对话框改的是同一份
+    // 配置，主窗口如果只保留默认值，下次 collectSettings() 就会把它覆盖回去。
+    m_cameraEnabled = settings.cameraEnabled;
+    m_cameraDeviceId = settings.cameraDeviceId;
+    m_cameraMargin = settings.cameraMargin;
+    m_cameraOptions.corner = settings.cameraCorner;
+    m_cameraOptions.scale = settings.cameraScale;
+    m_cameraOptions.margin = settings.cameraMargin;
+    m_cameraOptions.mirror = settings.cameraMirror;
+    m_cameraOptions.hasCustomRect = settings.cameraHasRect;
+    m_cameraOptions.rectX = settings.cameraRectX;
+    m_cameraOptions.rectY = settings.cameraRectY;
+    m_cameraOptions.rectWidth = settings.cameraRectWidth;
+    m_cameraPreview = settings.cameraPreview;
+    m_cameraClickThrough = settings.cameraClickThrough;
+    if (m_camera != nullptr) {
+        m_camera->setOptions(m_cameraOptions);
+    }
 }
 
 void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& settings)
@@ -937,7 +1129,7 @@ void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& set
             reinterpret_cast<HWND>(static_cast<std::uintptr_t>(settings.windowId.toULongLong()));
         if (window == nullptr || IsWindow(window) == FALSE) {
             m_windowId.clear();
-            setHint(tr("上次录的窗口已经关了，请点「选择」重新选取"));
+            setHint(tr("上次录制的窗口已关闭，请点击「选择」重新选取"));
         }
     } else if (settings.regionEnabled && !settings.region.isEmpty()) {
         m_region = settings.region;
@@ -959,6 +1151,13 @@ void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& set
     // 音频设备列表只在有声音时才枚举；按 id 选不中就保留"系统默认"那一项。
     if (settings.audioMode != WpsRecAudioMode::None) {
         refreshAudioDeviceList(settings.audioDeviceId);
+        // 第二路（系统回环）同理：混音时才有它，选不中就留在"默认系统输出"。
+        if (settings.audioMode == WpsRecAudioMode::Mix && !settings.audioDeviceId2.isEmpty()) {
+            const int index = m_audioDevice2Combo->findData(settings.audioDeviceId2);
+            if (index >= 0) {
+                m_audioDevice2Combo->setCurrentIndex(index);
+            }
+        }
     }
 
     updateTargetModeUi();
@@ -978,8 +1177,8 @@ void WpsRecMainWindow::showSaveFailure(const QString& title)
     // 提示行留给"关掉弹框之后还能看到"；弹框负责确保用户当时就知道。
     setHint(tr("%1：%2").arg(title, detail));
     QMessageBox::warning(this, title,
-                         tr("参数已经生效，但没能写进配置文件：%1\n"
-                            "下次启动会回到上一次保存的那一套，请检查配置目录是否可写。")
+                         tr("参数已生效，但未能写入配置文件：%1\n"
+                            "下次启动将恢复为上一次保存的配置，请检查配置目录是否可写。")
                              .arg(detail));
 }
 
@@ -1006,8 +1205,8 @@ void WpsRecMainWindow::onTargetChanged()
     // 这里只提示下一步，**绝不**主动弹选择器：用户选模式时可能只是想先看看。
     // 只清理本函数写过的那两句，别把"参数未能保存"这类更重要的提示抹掉。
     if (!m_loadingTargets) {
-        const QString areaHint = tr("点「选择」框出要录的区域");
-        const QString windowHint = tr("点「选择」选取要录的窗口");
+        const QString areaHint = tr("点击「选择」框选要录制的区域");
+        const QString windowHint = tr("点击「选择」选择要录制的窗口");
         const QString current = m_hintLabel->text();
         if (m_captureMode == CaptureMode::Region) {
             if (m_region.isEmpty()) {
@@ -1046,7 +1245,7 @@ void WpsRecMainWindow::updateTargetModeUi()
         m_selectButton->setEnabled(false);
         m_selectButton->setText(tr("选择…"));
         m_selectButton->setIcon(icon(WpsRecIcon::Crop));
-        m_selectButton->setToolTip(tr("整屏模式不需要选择；把录制模式切到区域或窗口再点"));
+        m_selectButton->setToolTip(tr("整屏模式无需选择；请先将录制模式切换为区域或窗口"));
         break;
     case CaptureMode::Region:
         m_selectButton->setEnabled(true);
@@ -1058,7 +1257,7 @@ void WpsRecMainWindow::updateTargetModeUi()
         m_selectButton->setEnabled(true);
         m_selectButton->setText(tr("选择…"));
         m_selectButton->setIcon(icon(WpsRecIcon::Video));
-        m_selectButton->setToolTip(tr("打开窗口列表，选一个要录的窗口"));
+        m_selectButton->setToolTip(tr("打开窗口列表，选择要录制的窗口"));
         break;
     }
 }
@@ -1155,7 +1354,7 @@ void WpsRecMainWindow::chooseWindow()
     QString title = QString::fromStdString(windowTitleOf(window));    if (title.isEmpty()) {
         title = tr("（无标题）");
     }
-    setHint(tr("已选窗口「%1」。录制时窗口被遮挡也照样能录；最小化时画面会冻住。").arg(title));
+    setHint(tr("已选择窗口「%1」。录制期间窗口被遮挡仍可录制；窗口最小化时画面将停止更新。").arg(title));
 }
 
 void WpsRecMainWindow::chooseRegion()
@@ -1175,7 +1374,7 @@ void WpsRecMainWindow::chooseRegion()
     }
 
     if (selected.isEmpty()) {
-        setHint(tr("没有选中区域"));
+        setHint(tr("未选择区域"));
         return;
     }
 
@@ -1202,13 +1401,13 @@ void WpsRecMainWindow::refreshPreview()
     if (!m_advancedMode || !isVisible() || m_previewLabel == nullptr) {
         return;
     }
-    // 录制/收尾期间不抢屏：预览是独立的一次性抓帧，会和采集线程抢同一块桌面。
+    // 录制/保存期间不抢屏：预览是独立的一次性抓帧，会和采集线程抢同一块桌面。
     if (!m_startButton->isEnabled() || m_teardownPending) {
         return;
     }
 
     if (!automatic) {
-        m_previewLabel->setText(tr("正在抓取…"));
+        m_previewLabel->setText(tr("正在采集…"));
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
 
@@ -1219,7 +1418,7 @@ void WpsRecMainWindow::refreshPreview()
         if (automatic) {
             // 自动刷新失败（例如窗口模式还没选目标）不弹错误，只把提示留在预览框里；
             // 用户手动点"刷新预览"时再给出具体原因。
-            m_previewLabel->setText(tr("点\"刷新预览\"抓一帧看看"));
+            m_previewLabel->setText(tr("点击「刷新预览」获取一帧画面"));
         } else {
             m_previewLabel->setText(tr("预览不可用"));
             setHint(grabbed.error);
@@ -1264,6 +1463,19 @@ bool WpsRecMainWindow::eventFilter(QObject* watched, QEvent* event)
     if (watched == m_previewLabel && event->type() == QEvent::Resize) {
         updatePreviewPixmap();
     }
+    if (m_annotationActive
+        && (watched == m_annotation.get() || watched == m_annotationToolbar)) {
+        switch (event->type()) {
+        case QEvent::Show:
+        case QEvent::WindowActivate:
+            // 画布或绘制工具栏一旦被激活，Windows 会把它抬到最前；
+            // 这里立刻按“录制工具栏 > 绘制工具栏 > 画布”重新排一次。
+            raiseOverlayStack();
+            break;
+        default:
+            break;
+        }
+    }
     return QMainWindow::eventFilter(watched, event);
 }
 
@@ -1280,8 +1492,163 @@ void WpsRecMainWindow::showEvent(QShowEvent* event)
     }
 }
 
+void WpsRecMainWindow::ensureCameraOverlay()
+{
+    if (!m_cameraEnabled) {
+        return;
+    }
+    if (m_camera == nullptr) {
+        m_camera = std::make_shared<WpsRecCameraOverlay>();
+        connect(m_camera.get(), &WpsRecCameraOverlay::errorOccurred, this,
+                [this](const QString& message) {
+                    if (!m_cameraEnabled) {
+                        return;
+                    }
+                    syncPipWindow();
+                    if (m_recordingWindowStateEntered) {
+                        // 录制已经进入正式状态：这里只提示，不打断录制，也不调用 stopRecording()。
+                        setHint(tr("摄像头画中画不可用：%1。本次录制将继续，但输出画面不包含摄像头图像。")
+                                    .arg(message));
+                    } else {
+                        setHint(tr("摄像头画中画不可用：%1").arg(message));
+                    }
+                });
+    }
+    m_camera->setOptions(m_cameraOptions);
+}
+
+bool WpsRecMainWindow::startCameraOverlay()
+{
+    if (!m_cameraEnabled) {
+        stopCameraOverlay();
+        return true;
+    }
+    ensureCameraOverlay();
+    // 摄像头已经在跑（设置页的预览开过）时下面会直接返回，所以预览窗口必须在这之前同步：
+    // 它该出现和收起的时机是"录制开始/结束"，跟摄像头设备的生命周期不是一回事。
+    syncPipWindow();
+    if (!m_camera->running()) {
+        const WpsRecStatus status =
+            m_camera->start(m_cameraDeviceId.toStdString(), m_cameraOptions);
+        if (failed(status)) {
+            return false;
+        }
+    }
+
+    // 准备阶段必须等第一帧：设备打开了但一帧都没出，录制开始后画中画就是黑的。
+    // 等待期间只处理必要的 Qt 事件，不接受用户输入；取帧与 RGB 转换在采集线程，
+    // 主线程只收成品 QImage，所以这里不会像旧实现那样把倒计时拖慢。
+    QElapsedTimer clock;
+    clock.start();
+    constexpr int kFirstFrameTimeoutMs = 3000;
+    while (clock.elapsed() < kFirstFrameTimeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+        if (!m_camera->lastError().isEmpty()) {
+            m_camera->stop();
+            syncPipWindow();
+            return false;
+        }
+        if (!m_camera->latestImage().isNull()) {
+            syncPipWindow();
+            return true;
+        }
+        QThread::msleep(10);
+    }
+
+    m_camera->stop();
+    syncPipWindow();
+    return false;
+}
+
+void WpsRecMainWindow::stopCameraOverlay()
+{
+    if (m_camera != nullptr) {
+        m_camera->stop();
+    }
+    // 预览只是"录制时看一眼"，录制结束就收起来，免得留在屏幕上挡东西。
+    if (m_pipWindow != nullptr) {
+        m_pipWindow->hide();
+    }
+}
+
+void WpsRecMainWindow::syncPipWindow()
+{
+    const bool wanted = m_cameraPreview && m_cameraEnabled && m_camera != nullptr
+                        && m_camera->running();
+    if (!wanted) {
+        if (m_pipWindow != nullptr) {
+            m_pipWindow->hide();
+        }
+        return;
+    }
+
+    if (m_pipWindow == nullptr) {
+        // 不挂父窗口：录制时主窗口会被收起（最小化到托盘），Qt 会连带把同一父窗口下的
+        // Tool 窗口一起隐藏，于是"屏幕上显示画中画"永远看不到。生命周期自己管。
+        m_pipWindow = new WpsRecPipWindow(nullptr);
+        m_pipWindow->setImageProvider([this] {
+            return m_camera == nullptr ? QImage{} : m_camera->latestImage();
+        });
+        connect(m_pipWindow, &WpsRecPipWindow::geometryEdited, this,
+                &WpsRecMainWindow::onPipGeometryEdited);
+        connect(m_pipWindow, &WpsRecPipWindow::clickThroughChanged, this, [this](bool enabled) {
+            m_cameraClickThrough = enabled;
+            m_cameraOptions.hasCustomRect = true;
+            m_camera->setOptions(m_cameraOptions);
+            (void)persistSettings();
+        });
+        connect(m_pipWindow, &WpsRecPipWindow::hideRequested, this, [this] {
+            if (m_pipWindow != nullptr) {
+                m_pipWindow->hide();
+            }
+            setHint(tr("画中画预览已隐藏。在设置里重新勾选“录制时显示画中画”可以再打开。"));
+        });
+    }
+
+    // 位置：上次拖到哪就放回哪；没拖过则按角落与比例摆一次，之后用户拖它就变成自定义。
+    const QRect frame = countdownTargetRect();
+    if (m_cameraOptions.hasCustomRect) {
+        m_pipWindow->applyNormalizedRect(
+            frame, QRectF(m_cameraOptions.rectX, m_cameraOptions.rectY, m_cameraOptions.rectWidth,
+                          0.0));
+    } else {
+        const QImage image = m_camera->latestImage();
+        const WpsRecCameraRect box = computeCameraRect(
+            std::max(1, frame.width()), std::max(1, frame.height()),
+            image.isNull() ? 16 : image.width(), image.isNull() ? 9 : image.height(),
+            m_cameraOptions);
+        m_pipWindow->setGeometry(frame.x() + box.x, frame.y() + box.y, std::max(64, box.width),
+                                 std::max(36, box.height));
+    }
+    m_pipWindow->setClickThrough(m_cameraClickThrough);
+    m_pipWindow->show();
+    m_pipWindow->raise();
+}
+
+void WpsRecMainWindow::onPipGeometryEdited()
+{
+    if (m_pipWindow == nullptr || m_camera == nullptr) {
+        return;
+    }
+    const QRect frame = countdownTargetRect();
+    const QRectF rect = m_pipWindow->normalizedRect(frame);
+    if (!rect.isValid() || rect.width() <= 0.0) {
+        return;
+    }
+    m_cameraOptions.hasCustomRect = true;
+    m_cameraOptions.rectX = std::clamp(rect.x(), 0.0, 1.0);
+    m_cameraOptions.rectY = std::clamp(rect.y(), 0.0, 1.0);
+    m_cameraOptions.rectWidth = std::clamp(rect.width(), 0.05, 0.8);
+    m_camera->setOptions(m_cameraOptions);
+}
+
 void WpsRecMainWindow::takeScreenshot()
 {
+    if (m_screenshotInFlight) {
+        setHint(tr("正在保存上一张截图，请稍候…"));
+        return;
+    }
+
     const QString directory = outputDirectory();
     if (directory.isEmpty() || !QDir().mkpath(directory)) {
         setHint(tr("无法创建保存目录：%1").arg(QDir::toNativeSeparators(directory)));
@@ -1289,21 +1656,250 @@ void WpsRecMainWindow::takeScreenshot()
     }
 
     setHint(tr("正在截图…"));
-    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
-    const WpsRecGrabbedFrame grabbed = grabSingleFrame(m_runtime, currentVideoTrack());
-    if (!grabbed.error.isEmpty()) {
-        setHint(tr("截图失败：%1").arg(grabbed.error));
+    // 录制中优先取链路上的最近一帧：不新建采集源、不碰视频处理线程。
+    // 没在录制时才退回一次性抓帧，而且同样放到后台线程里做。
+    const bool useTap = m_frameTap != nullptr
+                        && m_controller->isBusy() && !m_countdownTimer.isActive();
+    auto tap = m_frameTap;
+    runtime::WpsRecRuntime* runtime = &m_runtime;
+    const config::WpsRecVideoTrackConfig video = currentVideoTrack();
+
+    if (m_screenshotWatcher == nullptr) {
+        m_screenshotWatcher = new QFutureWatcher<ScreenshotOutcome>(this);
+        connect(m_screenshotWatcher, &QFutureWatcher<ScreenshotOutcome>::finished, this,
+                &WpsRecMainWindow::onScreenshotFinished);
+    }
+
+    m_screenshotInFlight = true;
+    m_screenshotWatcher->setFuture(QtConcurrent::run(
+        [tap, useTap, runtime, video, directory]() -> ScreenshotOutcome {
+            WpsRecGrabbedFrame grabbed;
+            if (useTap) {
+                if (tap == nullptr) {
+                    return {QString{}, QStringLiteral("录制画面取样点不可用")};
+                }
+                std::optional<media::WpsRecVideoFrame> frame;
+                // 刚开始录制时链路里可能还没有第一帧，短暂等待，避免用户点得太早直接失败。
+                for (int attempt = 0; attempt < 100 && !frame.has_value(); ++attempt) {
+                    frame = tap->latest();
+                    if (!frame.has_value()) {
+                        QThread::msleep(20);
+                    }
+                }
+                if (!frame.has_value()) {
+                    return {QString{}, QStringLiteral("录制画面尚未就绪")};
+                }
+                grabbed = frameToImage(*frame);
+            } else {
+                grabbed = grabSingleFrame(*runtime, video);
+            }
+            if (!grabbed.error.isEmpty()) {
+                return {QString{}, grabbed.error};
+            }
+            const QString path = defaultScreenshotPath(directory);
+            const QString error = saveFrameAsPng(grabbed.image, path);
+            return {path, error};
+        }));
+}
+
+void WpsRecMainWindow::onScreenshotFinished()
+{
+    m_screenshotInFlight = false;
+    if (m_screenshotWatcher == nullptr) {
+        return;
+    }
+    const ScreenshotOutcome outcome = m_screenshotWatcher->result();
+    if (!outcome.error.isEmpty()) {
+        setHint(tr("截图失败：%1").arg(outcome.error));
+        return;
+    }
+    setHint(tr("截图已保存：%1").arg(QDir::toNativeSeparators(outcome.path)));
+}
+
+void WpsRecMainWindow::toggleAnnotation(bool enabled)
+{
+    if (enabled) {
+        if (m_annotation == nullptr) {
+            m_annotation = std::make_shared<WpsRecAnnotationOverlay>();
+            m_annotation->installEventFilter(this);
+            m_annotation->setTool(m_annotationTool);
+            m_annotation->setColor(m_annotationColor);
+            m_annotation->setWidthPixels(m_annotationWidth);
+            connect(m_annotation.get(), &WpsRecAnnotationOverlay::closeRequested, this, [this] {
+                if (m_floatingBar != nullptr) {
+                    m_floatingBar->setAnnotationActive(false);
+                }
+                toggleAnnotation(false);
+            });
+            connect(m_annotation.get(), &WpsRecAnnotationOverlay::strokesChanged, this,
+                    [this] { syncAnnotationToolbar(); });
+        }
+        if (m_annotationToolbar == nullptr) {
+            // 绘制工具必须是独立顶层窗口：它要能像录制工具一样用原生 startSystemMove()
+            // 拖动，不能挂到全屏画布下面当子控件。层次由 raiseOverlayStack() 统一维护：
+            // 录制工具在最上、绘制工具居中、画布在最下。
+            m_annotationToolbar = new WpsRecAnnotationToolbar(nullptr);
+            m_annotationToolbar->installEventFilter(this);
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::toolChanged, this,
+                    [this](WpsRecAnnotationTool tool) {
+                        m_annotationTool = tool;
+                        if (m_annotation != nullptr) {
+                            m_annotation->setTool(tool);
+                        }
+                    });
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::colorChanged, this,
+                    [this](const QColor& color) {
+                        m_annotationColor = color;
+                        if (m_annotation != nullptr) {
+                            m_annotation->setColor(color);
+                        }
+                    });
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::widthChanged, this,
+                    [this](int width) {
+                        m_annotationWidth = std::clamp(width, 1, 40);
+                        if (m_annotation != nullptr) {
+                            m_annotation->setWidthPixels(m_annotationWidth);
+                        }
+                    });
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::undoRequested, this, [this] {
+                if (m_annotation == nullptr) {
+                    return;
+                }
+                m_annotation->undo();
+                syncAnnotationToolbar();
+            });
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::clearRequested, this, [this] {
+                if (m_annotation == nullptr) {
+                    return;
+                }
+                m_annotation->clear();
+                syncAnnotationToolbar();
+            });
+            connect(m_annotationToolbar, &WpsRecAnnotationToolbar::closeRequested, this, [this] {
+                if (m_floatingBar != nullptr) {
+                    m_floatingBar->setAnnotationActive(false);
+                }
+                toggleAnnotation(false);
+            });
+        }
+        if (m_annotation == nullptr) {
+            return;
+        }
+
+        m_annotationActive = true;
+        m_annotation->begin();
+        syncAnnotationToolbar();
+        // 先在隐藏状态摆好覆盖层与工具条，再一起显示，避免工具条在 (0,0) 闪一下。
+        placeAnnotationWindows();
+        m_annotation->show();
+        m_annotation->raise();
+        m_annotation->activateWindow();
+        m_annotationToolbar->show();
+        m_annotationToolbar->raise();
+        if (m_floatingBar != nullptr) {
+            m_floatingBar->raise();
+        }
+        raiseOverlayStack();
+
+        if (m_annotationFollowTimer != nullptr) {
+            if (m_captureMode == CaptureMode::Window) {
+                m_annotationFollowTimer->start();
+            } else {
+                m_annotationFollowTimer->stop();
+            }
+        }
+        if (m_floatingBar != nullptr) {
+            m_floatingBar->setAnnotationActive(true);
+        }
+        setHint(tr("标注已启用：可直接在画面上绘制；按 Esc 或悬浮条「画笔」按钮退出。"));
         return;
     }
 
-    const QString path = defaultScreenshotPath(directory);
-    const QString error = saveFrameAsPng(grabbed.image, path);
-    if (!error.isEmpty()) {
-        setHint(tr("截图失败：%1").arg(error));
+    m_annotationActive = false;
+    if (m_annotationFollowTimer != nullptr) {
+        m_annotationFollowTimer->stop();
+    }
+    if (m_annotation != nullptr) {
+        m_annotation->end();
+        m_annotation->hide();
+    }
+    if (m_annotationToolbar != nullptr) {
+        m_annotationToolbar->hide();
+    }
+    if (m_floatingBar != nullptr) {
+        m_floatingBar->setAnnotationActive(false);
+    }
+}
+
+void WpsRecMainWindow::raiseOverlayStack()
+{
+#ifdef _WIN32
+    if (!m_annotationActive || m_annotation == nullptr || !m_annotation->isVisible()) {
         return;
     }
-    setHint(tr("截图已保存：%1").arg(QDir::toNativeSeparators(path)));
+    auto bringToFront = [](QWidget* widget) {
+        if (widget == nullptr || !widget->isVisible()) {
+            return;
+        }
+        // 这几个窗口都是独立的原生置顶窗口。Qt 的 raise() 只调整 Qt 记录的层次，
+        // 覆盖层被点击激活后仍会跑到最前；这里用 Win32 明确排一次 z 序。
+        SetWindowPos(reinterpret_cast<HWND>(widget->winId()), HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+    // 从下往上抬：画布 → 绘制工具 → 录制工具，最后一次 SetWindowPos 在最上面。
+    bringToFront(m_annotation.get());
+    bringToFront(m_annotationToolbar);
+    bringToFront(m_floatingBar);
+#endif
+}
+
+void WpsRecMainWindow::placeAnnotationWindows()
+{
+    if (m_annotation == nullptr || m_annotationToolbar == nullptr) {
+        return;
+    }
+    QRect target = countdownTargetRect();
+    if (target.width() < 32 || target.height() < 32) {
+        if (QScreen* screen = QGuiApplication::screenAt(QCursor::pos())) {
+            target = screen->availableGeometry();
+        }
+    }
+    if (target.width() < 32 || target.height() < 32) {
+        return;
+    }
+    m_annotation->setGeometry(target);
+
+    // 绘制工具是独立顶层窗口，位置用屏幕坐标。只在首次显示时摆到顶部居中，
+    // 之后窗口跟随/用户拖动都保留用户自己的位置。
+    const bool firstShow = !m_annotationToolbar->isVisible();
+    if (firstShow) {
+        m_annotationToolbar->adjustSize();
+        const int x = target.left()
+                      + std::max(8, (target.width() - m_annotationToolbar->width()) / 2);
+        int y = target.top() + 10;
+        // 录制工具也在目标顶部居中：绘制工具让到它下面，避免两者叠在一起。
+        if (m_floatingBar != nullptr && m_floatingBar->isVisible()) {
+            y = std::max(y, m_floatingBar->frameGeometry().bottom() + 8);
+        }
+        y = std::min(y, target.bottom() - m_annotationToolbar->height());
+        m_annotationToolbar->move(x, y);
+    }
+    if (m_annotationActive && firstShow) {
+        raiseOverlayStack();
+    }
+}
+
+void WpsRecMainWindow::syncAnnotationToolbar()
+{
+    if (m_annotationToolbar == nullptr || m_annotation == nullptr) {
+        return;
+    }
+    m_annotationToolbar->setTool(m_annotationTool);
+    m_annotationToolbar->setColor(m_annotationColor);
+    m_annotationToolbar->setWidthPixels(m_annotationWidth);
+    m_annotationToolbar->setCanUndo(m_annotation->strokeCount() > 0);
+    m_annotationToolbar->setCanClear(m_annotation->hasStrokes());
 }
 
 void WpsRecMainWindow::onPrimaryButtonClicked()
@@ -1324,27 +1920,138 @@ void WpsRecMainWindow::setPrimaryStopMode(bool stop)
     m_startButton->setToolTip(stop ? tr("停止录制") : tr("开始录制"));
 }
 
+void WpsRecMainWindow::startPreparing()
+{
+    // 先把"准备中"画出来，再启动设备：摄像头枚举/协商仍会同步几分钟之一秒到几秒，
+    // 但帧转换在采集线程；真正的编码器/封装器准备放到后台线程，窗口不会再被卡住。
+    applyState(port::WpsRecSessionState::Preparing);
+    // "参数未能保存"这类提示比"正在准备"更重要，已经有内容时不要覆盖它。
+    if (m_hintLabel->text().isEmpty()) {
+        setHint(tr("正在准备编码器…"));
+    }
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+
+    // 准备阶段就要启动摄像头：录制开始时如果设备还没出帧，画中画会先空着一段。
+    // 取帧与 RGB 转换都在 WpsRecCameraOverlay 的采集线程里完成，主线程只接收成品
+    // QImage，所以随后的准备和倒计时不会被逐帧转换阻塞。
+    if (!startCameraOverlay()) {
+        const QString detail = m_camera != nullptr ? m_camera->lastError() : QString();
+        stopCameraOverlay();
+        if (m_clickHook != nullptr) {
+            m_clickHook->detach();
+        }
+        applyState(port::WpsRecSessionState::Idle);
+        setHint(tr("摄像头画中画启动失败，本次录制未开始。"));
+        QMessageBox::warning(
+            this, tr("无法开始录制"),
+            tr("摄像头画中画无法启动：%1。\n本次录制未开始，请检查摄像头后重试。")
+                .arg(detail.isEmpty() ? tr("摄像头没有输出画面") : detail));
+        return;
+    }
+
+    // prepare 会打开采集源、协商编码器、写封装器文件头，耗时由设备和编码器决定，
+    // 没有可靠上界。放到后台线程，UI 期间仍可重绘/响应关闭请求。
+    m_prepareInFlight = true;
+    m_prepareWatcher = new QFutureWatcher<QString>(this);
+    connect(m_prepareWatcher, &QFutureWatcher<QString>::finished, this,
+            &WpsRecMainWindow::onPrepareFinished);
+    const config::WpsRecRecordingConfig config = makeConfig();
+    m_prepareWatcher->setFuture(
+        QtConcurrent::run([this, config] { return m_controller->prepare(config); }));
+}
+
+void WpsRecMainWindow::onPrepareFinished()
+{
+    if (m_prepareWatcher == nullptr) {
+        return;
+    }
+    QFutureWatcher<QString>* watcher = m_prepareWatcher;
+    m_prepareWatcher = nullptr;
+    m_prepareInFlight = false;
+    const QString error = watcher->result();
+    watcher->deleteLater();
+
+    if (!error.isEmpty()) {
+        stopCameraOverlay();
+        if (m_clickHook != nullptr) {
+            m_clickHook->detach();
+        }
+        applyState(port::WpsRecSessionState::Idle);
+        QMessageBox::warning(this, tr("无法开始录制"), error);
+        return;
+    }
+    continueAfterPrepare();
+}
+
+void WpsRecMainWindow::continueAfterPrepare()
+{
+    // 准备成功之后、倒计时开始之前就收起窗口：倒计时属于录制流程，用户勾了“开始录制时
+    // 隐藏窗口”，却在倒计时这几秒里还看得见主窗口，既像设置没生效，也让倒计时期间的主
+    // 窗口有机会被后面的采集/预览带进去。悬浮条和倒计时浮层都是独立顶层窗，不受影响；
+    // 取消倒计时会走 restoreWindowAfterRecording() 把窗口放回来。
+    // 归零必须同时写悬浮条：悬浮条在倒计时开始前就显示出来了，只改主窗口标签的
+    // 话它会一直显示上一段的时长，直到倒计时结束才被 beginRecording() 覆盖。
+    m_elapsedLabel->setText(QStringLiteral("00:00:00"));
+    if (m_floatingBar != nullptr) {
+        m_floatingBar->setElapsedText(QStringLiteral("00:00:00"));
+    }
+    enterRecordingWindowState();
+
+    const int countdown = m_countdownCombo->currentData().toInt();
+    if (countdown <= 0) {
+        beginRecording();
+        return;
+    }
+
+    // 倒计时由入口自己做：会话层的 countdown 字段不生效（见 wpsrecrecordingconfig.h）。
+    // 按真实经过时间算剩余秒数，而不是每次 timeout 减一：定时器事件迟到时，
+    // 减一法会让 3-2-1 忽快忽慢，甚至看起来"一下跳完"。
+    m_countdownTotal = countdown;
+    m_countdownLeft = countdown;
+    if (m_countdownOverlay != nullptr) {
+        // 叠在要录的那块区域中央；它自己用 WDA 排除了捕获，不会录进成片。
+        m_countdownOverlay->start(countdownTargetRect(), countdown);
+    }
+    // 只有窗口会被用户拖动/缩放；全屏和区域模式目标固定，钩子函数自己会判断模式。
+    startCountdownWindowWatch();
+
+    // 计时从浮层真正显示出来之后才开始：首次 show/raise + WDA 设置本身可能占用
+    // 几百毫秒，先启动时钟会把第一个数字（比如 3）吃掉，用户看到的就是 3 一闪而过。
+    m_countdownClock.start();
+    m_countdownTimer.start();
+
+    // 必须在 timer 启动之后再 applyState：applyState() 靠 isActive() 判断“倒计时中”，
+    // 进而把主按钮切成“停止”并锁住参数；先 apply 会让用户点第二下变成重新开始。
+    applyState(port::WpsRecSessionState::Idle);
+    m_stateText->setText(tr("%1 秒后开始…").arg(m_countdownLeft));
+    m_stateDot->setStyleSheet(QStringLiteral("background:#fb8c00;border-radius:7px;"));
+}
+
 void WpsRecMainWindow::startRecording()
 {
     // 托盘那条"开始录制"与按钮连的是同一个槽，但按钮有 applyState() 在忙时禁用，
     // 托盘 action 没有这层保护。没有这个守卫，录制中从托盘点一次就会撞上控制器的
-    // "上一次录制还没有收尾完成"，beginRecording() 据此把界面复位成"就绪"——
+    // "上一次录制还在保存，请稍候"，beginRecording() 据此把界面复位成"就绪"——
     // 按钮全亮、参数可改，而录制、计时、悬浮条都还在跑。
     // 倒计时这一段要单独挡：这段时间控制器还没 start()，isBusy() 与 m_teardownPending
     // 都是 false，只看它们挡不住。不挡的话，从托盘再点一次会重新拉起计数器——
     // 10 秒数到 2 秒时误点，就会退回 10 秒。
+    if (m_prepareInFlight) {
+        setHint(tr("正在准备编码器，请稍候…"));
+        return;
+    }
     if (m_countdownTimer.isActive()) {
-        setHint(tr("正在倒计时，点\"停止\"可以取消"));
+        setHint(tr("正在倒计时，点击「停止」可取消"));
         return;
     }
     if (m_controller->isBusy() || m_teardownPending) {
-        setHint(tr("正在录制，先停止当前录制"));
+        setHint(tr("正在录制，请先停止当前录制"));
         return;
     }
 
     // 模式选了区域/窗口但还没选：不弹选择器（那是"选择"按钮的事），也不偷偷按整屏录。
     if (m_captureMode == CaptureMode::Region && m_region.isEmpty()) {
-        setHint(tr("先点「选择」框出要录的区域"));
+        setHint(tr("请先点击「选择」框选录制区域"));
         return;
     }
     if (m_captureMode == CaptureMode::Window) {
@@ -1352,7 +2059,7 @@ void WpsRecMainWindow::startRecording()
             ? nullptr
             : reinterpret_cast<HWND>(static_cast<std::uintptr_t>(m_windowId.toULongLong()));
         if (window == nullptr || IsWindow(window) == FALSE) {
-            setHint(tr("先点「选择」选取一个仍然打开的窗口"));
+            setHint(tr("请先点击「选择」选取仍处于打开状态的窗口"));
             return;
         }
     }
@@ -1366,6 +2073,32 @@ void WpsRecMainWindow::startRecording()
         QMessageBox::warning(this, tr("无法开始录制"),
                              tr("目录不存在且创建失败：%1").arg(QDir::toNativeSeparators(directory)));
         return;
+    }
+
+    // 每次录制从一张白纸开始：上一次的箭头留到这一次会莫名其妙地烧进画面。
+    // 覆盖层在 prepare 之前就建好并挂进处理器链，录制中再点“标”才能立刻生效。
+    if (m_annotation == nullptr) {
+        m_annotation = std::make_shared<WpsRecAnnotationOverlay>();
+        m_annotation->installEventFilter(this);
+        m_annotation->setTool(m_annotationTool);
+        m_annotation->setColor(m_annotationColor);
+        m_annotation->setWidthPixels(m_annotationWidth);
+        connect(m_annotation.get(), &WpsRecAnnotationOverlay::closeRequested, this, [this] {
+            if (m_floatingBar != nullptr) {
+                m_floatingBar->setAnnotationActive(false);
+            }
+            toggleAnnotation(false);
+        });
+        connect(m_annotation.get(), &WpsRecAnnotationOverlay::strokesChanged, this,
+                [this] { syncAnnotationToolbar(); });
+    }
+    if (m_annotationActive) {
+        toggleAnnotation(false);
+    }
+    m_annotation->reset();
+    m_processorChain.reset();
+    if (m_frameTap != nullptr) {
+        m_frameTap->clear();
     }
 
     m_elapsedLabel->setText(QStringLiteral("00:00:00"));
@@ -1399,11 +2132,11 @@ void WpsRecMainWindow::startRecording()
         const WpsRecStatus hooked = m_clickHook->attach(m_clickHotspot);
         if (failed(hooked)) {
             m_clickHook->detach();
-            setHint(tr("点击高亮启不来（装不上鼠标钩子），没有开始录制。"
-                       "可以取消勾选「点击高亮」再试。"));
+            setHint(tr("点击高亮无法启用（鼠标钩子安装失败），录制未开始。"
+                       "可取消勾选「点击高亮」后重试。"));
             QMessageBox::warning(this, tr("无法开始录制"),
-                                 tr("装不上鼠标钩子，点击高亮开不了。\n"
-                                    "请取消勾选「点击高亮」后再试。"));
+                                 tr("鼠标钩子安装失败，点击高亮无法启用。\n"
+                                    "请取消勾选「点击高亮」后重试。"));
             return;
         }
     } else if (m_clickHook != nullptr) {
@@ -1412,44 +2145,11 @@ void WpsRecMainWindow::startRecording()
         m_clickHook->detach();
     }
 
-    const int countdown = m_countdownCombo->currentData().toInt();
-    if (countdown <= 0) {
-        beginRecording();
-        return;
-    }
-
-    // 倒计时开始前先把设备、编码器和封装器准备好。硬件编码器首次打开要几秒，
-    // 放到倒计时结束再做，用户会盯着倒计时归零却还没开始录；放在这里，倒计时
-    // 一结束只剩启动采集源，通常几十毫秒就进入录制。
-    // 这里同步等待，所以先把"正在准备"画出来并处理一次事件，避免窗口看起来卡死。
-    applyState(port::WpsRecSessionState::Preparing);
-    setHint(tr("正在准备编码器…"));
-    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-    const QString prepareError = m_controller->prepare(makeConfig());
-    if (!prepareError.isEmpty()) {
-        if (m_clickHook != nullptr) {
-            m_clickHook->detach();
-        }
-        applyState(port::WpsRecSessionState::Idle);
-        QMessageBox::warning(this, tr("无法开始录制"), prepareError);
-        return;
-    }
-
-    // 倒计时由入口自己做：会话层的 countdown 字段不生效（见 wpsrecrecordingconfig.h）。
-    m_countdownLeft = countdown;
-    m_countdownTimer.start();
-    // 目标在这一刻就锁死：倒计时里改目标/分辨率只会让浮层、录到的画面和用户看到的
-    // 不一致，不如不让改。applyState() 会按 countingDown 收起所有可编辑项，只留
-    // 主按钮作为取消入口。
-    applyState(port::WpsRecSessionState::Idle);
-    m_stateText->setText(tr("%1 秒后开始…").arg(m_countdownLeft));
-    m_stateDot->setStyleSheet(QStringLiteral("background:#fb8c00;border-radius:7px;"));
-    if (m_countdownOverlay != nullptr) {
-        // 叠在要录的那块区域中央；它自己用 WDA 排除了捕获，不会录进成片。
-        m_countdownOverlay->start(countdownTargetRect(), countdown);
-    }
-    // 只有窗口会被用户拖动/缩放；全屏和区域模式目标固定，钩子函数自己会判断模式。
-    startCountdownWindowWatch();
+    // 无论有没有倒计时，顺序都必须一样：启动设备 → prepare 成功 → 收起窗口 → 开始倒计时/录制。
+    // 立即开始模式以前直接进 beginRecording()，窗口在 start() 内部 prepare 之前就被收掉了，
+    // 用户会看到窗口先消失、然后干等编码器；这里先把准备做完再收窗口。
+    // prepare 在后台线程，返回后由 onPrepareFinished() 接上倒计时或立即开始。
+    startPreparing();
 }
 
 void WpsRecMainWindow::startCountdownWindowWatch()
@@ -1516,8 +2216,16 @@ void WpsRecMainWindow::onCountdownWindowMoved(qulonglong window)
 
 void WpsRecMainWindow::tickCountdown()
 {
-    --m_countdownLeft;
-    if (m_countdownLeft > 0) {
+    const qint64 elapsedMs = m_countdownClock.isValid() ? m_countdownClock.elapsed() : 0;
+    // 向下取整：经过 0–999ms 仍显示 3，1000ms 才显示 2，3000ms 显示 0。
+    // 若向上取整，第一个 100ms 刷新就会把 3 直接减成 2，用户几乎看不到 3。
+    const int remaining =
+        std::max(0, m_countdownTotal - static_cast<int>(elapsedMs / 1000));
+    if (remaining > 0) {
+        if (remaining == m_countdownLeft) {
+            return;
+        }
+        m_countdownLeft = remaining;
         m_stateText->setText(tr("%1 秒后开始…").arg(m_countdownLeft));
         if (m_countdownOverlay != nullptr) {
             m_countdownOverlay->setSeconds(m_countdownLeft);
@@ -1525,6 +2233,8 @@ void WpsRecMainWindow::tickCountdown()
         return;
     }
 
+    m_countdownLeft = 0;
+    m_countdownClock.invalidate();
     m_countdownTimer.stop();
     stopCountdownWindowWatch();
     if (m_countdownOverlay != nullptr) {
@@ -1559,7 +2269,7 @@ void WpsRecMainWindow::beginRecording()
         || (encoderPreference == port::WpsRecEncoderPreference::Auto && selectedFps > 30);
     bool hardwareHintShown = false;
     if (hardwareLikely && m_hintLabel->text().isEmpty()) {
-        setHint(tr("正在启动硬件编码器（首次可能需要几秒）…"));
+        setHint(tr("正在启动硬件编码器（首次可能需要数秒）…"));
         hardwareHintShown = true;
     }
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
@@ -1570,7 +2280,11 @@ void WpsRecMainWindow::beginRecording()
 
     // 在 start() **之前**就把窗口收掉/最小化：start() 一返回采集线程就已经在出帧了，
     // 等 Recording 状态事件再收，前几帧会把主窗口录进去。失败时下面会恢复。
-    enterRecordingWindowState();
+    // 有倒计时的那条路已经在倒计时开始前收过了，这里不能重复收：重复摆悬浮条会覆盖
+    // 用户在倒计时里拖动的位置。
+    if (!m_recordingWindowStateEntered) {
+        enterRecordingWindowState();
+    }
     if (m_floatingBar != nullptr) {
         m_floatingBar->setElapsedText(QStringLiteral("00:00:00"));
     }
@@ -1578,6 +2292,7 @@ void WpsRecMainWindow::beginRecording()
     const QString error = m_controller->start(makeConfig());
     if (!error.isEmpty()) {
         // 控制器已经把这次 start 的排队回调作废，状态只能由这里复位。
+        stopCameraOverlay();
         if (wantHighlight && m_clickHook != nullptr) {
             m_clickHook->detach();
         }
@@ -1594,22 +2309,40 @@ void WpsRecMainWindow::beginRecording()
     if (hardwareHintShown || wantHighlight) {
         setHint(QString());
     }
+
+    // 摄像头已经在 prepare 阶段启动；这里不再重复 start，避免重新打开设备把
+    // 已经稳定的画中画清掉。
 }
 
 void WpsRecMainWindow::stopRecording()
 {
+    // prepare 在后台线程里开着设备/编码器，此时没有可取消的会话；让用户等到完成或
+    // 失败，避免在控制器仍被后台线程访问时去 discard/stop。
+    if (m_prepareInFlight) {
+        setHint(tr("正在准备编码器，请稍候…"));
+        return;
+    }
     // 倒计时阶段按"停止"= 取消这一次开始。
     // 钩子已经在 beginRecording() 之前挂上了（为了不丢开抓前的点击），这里必须摘掉：
     // 视频根本没开始，留着它只会一路往热点表里写，下次开录时表里躺着这轮的点击。
     if (m_countdownTimer.isActive()) {
         m_countdownTimer.stop();
+        m_countdownClock.invalidate();
         stopCountdownWindowWatch();
         // 倒计时开始前已经打开了设备/编码器，取消时一并释放，否则会一直占着
         // 摄像头/麦克风和硬件编码器，下一次开始也会被自己挡住。
         m_controller->discardPrepared();
+        stopCameraOverlay();
+        toggleAnnotation(false);
         if (m_countdownOverlay != nullptr) {
             m_countdownOverlay->finish();
         }
+        // 倒计时开始前已经把主窗口收起来了（见 startRecording），取消时必须把它放回来：
+        // 否则用户按了“取消”，窗口还藏在托盘里，只剩一条悬浮条。
+        if (m_floatingBar != nullptr) {
+            m_floatingBar->hide();
+        }
+        restoreWindowAfterRecording();
         if (m_clickHook != nullptr) {
             m_clickHook->detach();
         }
@@ -1618,22 +2351,33 @@ void WpsRecMainWindow::stopRecording()
         return;
     }
 
-    // 从这一刻起，到 finished / failed 到达为止，都不能开始下一次录制：控制器要等收尾
-    // 线程 join 完、录制锁放掉才接得住 start()。收尾快时 Completed 那条状态事件会先到，
-    // 它只说明内核收完尾了，不代表控制器已经空闲——见 applyState() 里的说明。
+    // 从这一刻起，到 finished / failed 到达为止，都不能开始下一次录制：控制器要等后台
+    // 保存线程 join 完、录制锁放掉才接得住 start()。保存很快时 Completed 那条状态事件
+    // 会先到，它只说明内核写完了文件，不代表控制器已经空闲——见 applyState() 里的说明。
     m_teardownPending = true;
 
-    // 立刻摘钩子，不等 finished：从这一刻到收尾完成（含 remux）可能有好几百毫秒，
+    // 停止之后不会再有帧进入合成器，设备可以立刻放掉；编码器/封装器的收尾仍由控制器负责。
+    stopCameraOverlay();
+    toggleAnnotation(false);
+
+    // 立刻摘钩子，不等 finished：从这一刻到文件写完（含换封装）可能有好几百毫秒，
     // 这期间的点击还会往热点表里写。表容量是 8，塞满了会把下一轮开头的点击挤掉。
     // `detach()` 幂等，onFinished / onFailed 里再调一次没有副作用。
     if (m_clickHook != nullptr) {
         m_clickHook->detach();
     }
 
-    // 收尾在后台线程跑，界面立刻回到"正在收尾…"；按钮由状态回调重新启用。
+    // 停止一按就收起悬浮条、把主窗口摆回用户面前，再去等保存：保存可能要几百毫秒到
+    // 几秒，让用户对着一个点不动的悬浮条干等，不如直接看到主窗口里的进度提示。
+    if (m_floatingBar != nullptr) {
+        m_floatingBar->hide();
+    }
+    bringWindowBackForSaving();
+
+    // 保存跑在后台线程里，界面先显示"正在保存"；按钮由状态回调重新启用。
     m_startButton->setEnabled(false);
     m_pauseButton->setEnabled(false);
-    setMetricsText(tr("正在收尾，请稍候…"));
+    setMetricsText(tr("正在保存录制，请稍候…"));
     m_controller->stop();
 }
 
@@ -1656,9 +2400,26 @@ void WpsRecMainWindow::browseForDirectory()
 
 void WpsRecMainWindow::openOutputFolder()
 {
+    // 有成品时直接让资源管理器把那个文件选中：按"打开文件夹"的人十有八九是在找刚录的那一个，
+    // 打开目录之后还要在一堆 wpsrec_YYYYMMDD_HHMMSS.mp4 里靠时间戳挨个认。
+    // 文件被移走/删掉时（onFinished 之后用户可能已经整理过）就退回开目录，不报错——
+    // 这时"目录在哪"仍然是有用的答案。
+    if (!m_lastOutput.isEmpty()) {
+        const QFileInfo info(m_lastOutput);
+        if (info.exists()) {
+            const QString native = QDir::toNativeSeparators(info.absoluteFilePath());
+            // 路径里带空格时必须整体作为一个参数传：分开传的话 explorer 会在第一个空格处
+            // 截断，然后打开一个不存在的路径。
+            if (QProcess::startDetached(QStringLiteral("explorer.exe"),
+                                        {QStringLiteral("/select,") + native})) {
+                return;
+            }
+        }
+    }
+
     const QString directory = outputDirectory();
     if (directory.isEmpty()) {
-        setHint(tr("还没有设置保存目录"));
+        setHint(tr("尚未设置保存目录"));
         return;
     }
     // 还没录过时目录可能不存在：先建出来，否则资源管理器会打开失败，用户以为按钮坏了。
@@ -1679,6 +2440,9 @@ void WpsRecMainWindow::openRecordingFromDisk()
     if (m_playerPage == nullptr) {
         m_playerPage = new WpsRecPlayerPage(this);
     }
+    // 从对话框选中的文件同样要能剪：这一页是唯一的剪辑入口，能力不能按"从哪条路进来"
+    // 分成两种。这里传的工厂可能是 nullptr（裁剪版构建），页面自己会把入口关掉。
+    m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
     m_playerPage->openFile(file);
 }
 
@@ -1690,6 +2454,12 @@ void WpsRecMainWindow::ensureFloatingBar()
     // 同样不给主窗口当父窗口：有 owner 的 tool window 会跟着主窗口一起最小化，
     // 用户点最小化后连"停止"都找不到。生命周期由析构函数手动管理。
     m_floatingBar = new WpsRecFloatingBar(nullptr);
+    // 录制中主窗口可能已被收起（托盘/最小化），悬浮条是用户唯一能点到的入口，
+    // 所以截图也挂在这里；takeScreenshot() 自己会写提示，不依赖主窗口可见。
+    connect(m_floatingBar, &WpsRecFloatingBar::screenshotRequested, this,
+            &WpsRecMainWindow::takeScreenshot);
+    connect(m_floatingBar, &WpsRecFloatingBar::annotationToggled, this,
+            &WpsRecMainWindow::toggleAnnotation);
     connect(m_floatingBar, &WpsRecFloatingBar::pauseToggled, this,
             &WpsRecMainWindow::togglePause);
 
@@ -1723,28 +2493,22 @@ void WpsRecMainWindow::placeFloatingBarInTarget()
     m_floatingBar->adjustSize();
     const QSize size = m_floatingBar->size();
 
-    // 水平居中；区域比悬浮条还窄时靠左，保证至少能看见并点到"停止"。
+    // 先按目标区域摆，再约束到屏幕工作区：任务栏、自动隐藏任务栏滑出的位置都要让开，
+    // 否则悬浮条会被任务栏盖住，"停止"就点不到了。
+    QScreen* screen = QGuiApplication::screenAt(target.center());
+    if (screen == nullptr) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    const QRect available = screen != nullptr ? screen->availableGeometry() : QRect();
+    const WpsRecTaskbarInfo taskbar = queryTaskbar(screen);
+    const QRect placed = placeFloatingBar(target, size, available, taskbar);
+    if (placed.isValid()) {
+        m_floatingBar->move(placed.topLeft());
+        return;
+    }
+
     int x = target.left() + (target.width() - size.width()) / 2;
-    if (size.width() <= target.width()) {
-        x = qBound(target.left(), x, target.right() - size.width() + 1);
-    } else {
-        x = target.left();
-    }
-
-    // 区域内部靠上；区域高度不够时尽量贴住区域上边，而不是跑到区域外面。
-    constexpr int kMargin = 12;
-    int y = target.top() + kMargin;
-    if (y + size.height() > target.bottom() + 1) {
-        y = qMax(target.top(), target.bottom() - size.height() + 1);
-    }
-
-    // 区域可能有一半在屏外（多屏/负坐标），不要把悬浮条也推到看不见的地方。
-    if (QScreen* screen = QGuiApplication::screenAt(target.center())) {
-        const QRect area = screen->availableGeometry();
-        x = qBound(area.left(), x, area.right() - size.width() + 1);
-        y = qBound(area.top(), y, area.bottom() - size.height() + 1);
-    }
-
+    int y = target.top() + 12;
     m_floatingBar->move(x, y);
 }
 
@@ -1758,9 +2522,17 @@ void WpsRecMainWindow::restoreWindow()
 void WpsRecMainWindow::onStateChanged(port::WpsRecSessionState state)
 {
     if (state == port::WpsRecSessionState::Failed) {
-        // 失败之后控制器还要在后台 teardown（join 采集线程、关编码器、abort 封装），
+        // 失败之后控制器还要在后台 teardown（join 采集线程、关编码器、abort 封装器），
         // 录制锁到那时才放。与点"停止"一样，这段时间不许开始下一次，关窗也别再问一遍。
         m_teardownPending = true;
+
+        // 悬浮条与主窗口也按"停止"同一套处理：teardown 同样要几百毫秒到几秒，
+        // 挂着一条点不动的悬浮条、窗口还不见，用户会以为程序死了。恢复统计行与
+        // 失败提示仍等 onFailed()——那时后台已经收完尾。
+        if (m_floatingBar != nullptr) {
+            m_floatingBar->hide();
+        }
+        bringWindowBackForSaving();
     }
 
     m_paused = state == port::WpsRecSessionState::Paused;
@@ -1819,6 +2591,12 @@ void WpsRecMainWindow::setAdvancedMode(bool advanced)
     m_paramsForm->setRowVisible(m_bitrateSpin, advanced);
     m_paramsForm->setRowVisible(m_audioModeCombo, advanced);
     m_paramsForm->setRowVisible(m_audioDeviceCombo, advanced);
+    // 第二路只在"混音"时出现：简洁模式下整行收起，高级模式下也由音源决定显不显示。
+    if (m_audioDevice2Combo != nullptr) {
+        m_paramsForm->setRowVisible(m_audioDevice2Combo,
+                                    advanced && m_audioModeCombo->currentData().toInt()
+                                                    == static_cast<int>(WpsRecAudioMode::Mix));
+    }
     if (m_volumeRow != nullptr) {
         m_paramsForm->setRowVisible(m_volumeRow, advanced);
     }
@@ -1834,8 +2612,9 @@ void WpsRecMainWindow::setAdvancedMode(bool advanced)
         m_paramsForm->setRowVisible(m_directoryRow, advanced);
     }
 
-    // 简洁模式不显示预览、刷新目标、原生分辨率提示、截图、上次成品入口和菜单栏——
-    // 用户要的只有：录制/暂停/停止、格式、区域、分辨率、倒计时、录制历史、设置、状态/计时。
+    // 截图按钮在简洁模式也显示（见 setAdvancedMode），这里同步更新那条注释描述。
+    // 简洁模式不显示预览、刷新目标、原生分辨率提示、上次成品入口和菜单栏——
+    // 用户要的只有：录制/暂停/停止、截图、格式、区域、分辨率、倒计时、录制历史、设置、状态/计时。
     if (m_previewBox != nullptr) {
         m_previewBox->setVisible(advanced);
     }
@@ -1846,7 +2625,9 @@ void WpsRecMainWindow::setAdvancedMode(bool advanced)
         m_paramsForm->setRowVisible(m_resolutionLabel, advanced);
     }
     if (m_screenshotButton != nullptr) {
-        m_screenshotButton->setVisible(advanced);
+        // 截图不依赖高级模式：简洁模式同样要能截。用户在小工具窗口里点一下就能存图，
+        // 不必先切到高级模式再切回来。
+        m_screenshotButton->setVisible(true);
     }
     if (menuBar() != nullptr) {
         menuBar()->setVisible(advanced);
@@ -1897,7 +2678,13 @@ void WpsRecMainWindow::enterRecordingWindowState()
     if (m_floatingBar != nullptr) {
         placeFloatingBarInTarget();
         m_floatingBar->show();
+        // 实验开关：把悬浮条放到更高的 window band，压过任务栏。接口失败时保持普通置顶，
+        // 位置仍由上面的工作区避让保证可见。
+        applyWindowBand(m_floatingBar, m_floatingBarHighBand);
     }
+    // 即使下面因为窗口本就不可见而提前返回，也记成"已进入"：调用方（beginRecording）
+    // 据此不再重复摆悬浮条。
+    m_recordingWindowStateEntered = true;
     if (!isVisible()) {
         // 测试/无窗口场景：只维护悬浮条，不动窗口显隐。
         return;
@@ -1933,8 +2720,33 @@ void WpsRecMainWindow::restoreWindowAfterRecording()
 
     const bool wasHidden = m_hiddenByRecording;
     m_hiddenByRecording = false;
+    m_recordingWindowStateEntered = false;
     if (wasHidden || isMinimized()) {
         restoreWindow();
+    }
+}
+
+void WpsRecMainWindow::bringWindowBackForSaving()
+{
+    // 窗口在录制开始时可能被藏起来或最小化了（见 enterRecordingWindowState）。
+    // 先补一次"排除出捕获"：采集线程此刻还在退出的路上，刚显示出来的窗口会被抓进最后几帧。
+    // Tray/Taskbar 模式录制时窗口本来是藏着的，靠"看不见"躲开采集；一旦提前显示就得靠 WDA。
+    // 清理留给 restoreWindowAfterRecording()——那时采集线程已经 join，窗口再被录到也无所谓。
+    if (!m_excludedFromCapture) {
+        const HWND handle = reinterpret_cast<HWND>(winId());
+        m_excludedFromCapture = handle != nullptr
+            && SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE) != FALSE;
+    }
+
+    const bool wasHidden = m_hiddenByRecording;
+    m_hiddenByRecording = false;
+    if (wasHidden || isMinimized()) {
+        restoreWindow();
+    } else if (isVisible()) {
+        // 一直留在屏幕上（最小化方式为"不处理"）时也提到前台：否则"正在保存"可能被
+        // 别的窗口盖着，用户只看到悬浮条消失，以为程序卡住了。
+        raise();
+        activateWindow();
     }
 }
 
@@ -2016,6 +2828,8 @@ void WpsRecMainWindow::showRecordingList()
     }
     // 列表就在播放器左侧：打开它不会开始播放，点列表项也不会把列表关掉。
     m_playerPage->setRecordingsDirectory(outputDirectory());
+    // 这一页同时是剪辑页：从「录制历史」进去也得能剪，否则同一条链路会有两种能力。
+    m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
     m_playerPage->showRecordingList();
 }
 
@@ -2040,9 +2854,14 @@ void WpsRecMainWindow::onMetrics(quint64 frames, quint64 droppedFrames, double f
 
 void WpsRecMainWindow::onFinished(const QString& outputPath)
 {
-    // 走到这里说明控制器已经 join 了收尾线程、放掉了录制锁，下一次录制真的能开始了。
+    // 走到这里说明控制器已经 join 了保存线程、放掉了录制锁，下一次录制真的能开始了。
     m_teardownPending = false;
     m_paused = false;
+    if (m_frameTap != nullptr) {
+        m_frameTap->clear();
+    }
+    stopCameraOverlay();
+    toggleAnnotation(false);
     if (m_countdownOverlay != nullptr) {
         m_countdownOverlay->finish();
     }
@@ -2062,19 +2881,40 @@ void WpsRecMainWindow::onFinished(const QString& outputPath)
     // 简洁模式不显示成品路径；回放走「录制历史」。
     m_resultLabel->setVisible(m_advancedMode);
 
-    // 收尾期间那一行写的是"正在收尾，请稍候…"，现在结束了得把它换回最后一组统计，
+    // 保存期间那一行写的是"正在保存录制，请稍候…"，现在结束了得把它换回最后一组统计，
     // 否则用户会看到一句永远停在"请稍候"的提示。
     if (!m_lastMetricsText.isEmpty()) {
         setMetricsText(m_lastMetricsText);
     }
     applyState(port::WpsRecSessionState::Completed);
+
+    // 录完就地弹出剪辑页：刚录的素材最想做的第一件事几乎总是掐掉开头等命中和结尾那句
+    // "谢谢"，让人再去翻「录制历史」是多绕一步。失败/取消路径上 outputPath 为空，这里
+    // 直接不弹。`exists()` 那半句同样必要：`openFile()` 对不存在的路径会弹一个模态框，
+    // 而"路径在手但文件还没落盘"的会话（以及测试里的假会话）走到这里会因此卡住整窗。
+    if (!outputPath.isEmpty() && QFileInfo::exists(outputPath)) {
+        if (m_playerPage == nullptr) {
+            m_playerPage = new WpsRecPlayerPage(this);
+        }
+        // 复用同一个页面对象：它在窗口选择器里已经被登记为"不录"的窗口（
+        // selectWindow() 里按 isVisible() 过滤），所以自动弹出也照样不会把自己录进画面。
+        m_playerPage->setRecordingsDirectory(outputDirectory());
+        m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
+        m_playerPage->openFile(outputPath);
+        m_playerPage->showEditPanel();
+    }
 }
 
 void WpsRecMainWindow::onFailed(const QString& message)
 {
-    // 失败之后控制器也已收尾完毕（可能没有收尾线程），按钮同样要放开。
+    // 失败之后控制器也已保存完毕（可能没有保存线程），按钮同样要放开。
     m_teardownPending = false;
     m_paused = false;
+    if (m_frameTap != nullptr) {
+        m_frameTap->clear();
+    }
+    stopCameraOverlay();
+    toggleAnnotation(false);
     if (m_countdownOverlay != nullptr) {
         m_countdownOverlay->finish();
     }
@@ -2099,7 +2939,7 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
     case port::WpsRecSessionState::Preparing: m_stateText->setText(tr("正在准备…")); break;
     case port::WpsRecSessionState::Recording: m_stateText->setText(tr("正在录制")); break;
     case port::WpsRecSessionState::Paused: m_stateText->setText(tr("已暂停")); break;
-    case port::WpsRecSessionState::Finalizing: m_stateText->setText(tr("正在收尾…")); break;
+    case port::WpsRecSessionState::Finalizing: m_stateText->setText(tr("正在保存…")); break;
     case port::WpsRecSessionState::Completed: m_stateText->setText(tr("已完成")); break;
     case port::WpsRecSessionState::Failed: m_stateText->setText(tr("失败")); break;
     }
@@ -2116,11 +2956,11 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
     const bool editable = !busy && !m_teardownPending && !m_countdownTimer.isActive();
 
     // `Completed` 只说明内核收完尾了，不代表控制器能接下一次录制：这条状态事件先于
-    // `finished` 入队，此刻收尾线程还没 join、录制锁还攥在控制器手里。这时放开"开始"，
-    // 用户点下去只会撞出"上一次录制还没有收尾完成"，紧接着又跳出一条"已保存"。
+    // `finished` 入队，此刻保存线程还没 join、录制锁还攥在控制器手里。这时放开"开始"，
+    // 用户点下去只会撞出"上一次录制还在保存，请稍候"，紧接着又跳出一条"已保存"。
     // 所以能不能开始由 m_teardownPending 决定，只有 finished / failed 才把它清掉。
     //
-    // 主按钮一钮两用：空闲时是"开始录制"，倒计时/录制/暂停/收尾时是"停止"。
+    // 主按钮一钮两用：空闲时是"开始录制"，倒计时/录制/暂停/保存时是"停止"。
     // 暂停按钮只在录制/暂停时出现，空闲时不占位置。
     const bool countingDown = m_countdownTimer.isActive();
     const bool stopMode = countingDown || state == port::WpsRecSessionState::Preparing
@@ -2133,7 +2973,7 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
     if (countingDown) {
         m_startButton->setEnabled(true);
     } else if (stopMode) {
-        // 收尾/准备阶段不再接受第二次停止；真正在录或暂停时主按钮负责停止。
+        // 保存/准备阶段不再接受第二次停止；真正在录或暂停时主按钮负责停止。
         m_startButton->setEnabled(state == port::WpsRecSessionState::Recording
                                   || state == port::WpsRecSessionState::Paused);
     } else {
@@ -2159,7 +2999,7 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
         widget->setEnabled(editable);
     }
     // "选择"按钮的可用性由录制模式决定（整屏禁用），不能跟其它控件一起统一放开；
-    // 录制/收尾期间再加一层总闸。
+    // 录制/保存期间再加一层总闸。
     updateTargetModeUi();
     if (!editable) {
         m_selectButton->setEnabled(false);
@@ -2169,10 +3009,13 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
     m_audioDeviceCombo->setEnabled(
         editable && static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt())
                         != WpsRecAudioMode::None);
+    m_audioDevice2Combo->setEnabled(
+        editable && static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt())
+                        == WpsRecAudioMode::Mix);
     // 录制中不让人打开录制历史/播放器：播放器窗口本身会出现在录制画面里。
     m_recordingListButton->setEnabled(editable);
 
-    // 截图随时可点：它走的是独立的抓帧路径，不占录制锁。只有收尾那一小段关掉，
+    // 截图随时可点：它走的是独立的抓帧路径，不占录制锁。只有保存那一小段关掉，
     // 免得和重新发布产物抢同一块屏幕的拷贝。
     m_screenshotButton->setEnabled(!m_teardownPending);
 
@@ -2216,7 +3059,7 @@ void WpsRecMainWindow::updateResolutionHint()
             const QString title = QString::fromStdString(
                 windowTitleOf(reinterpret_cast<void*>(static_cast<std::uintptr_t>(
                     m_windowId.toULongLong()))));
-            base = title.isEmpty() ? tr("窗口（已失效，点「选择」重选）")
+            base = title.isEmpty() ? tr("窗口（已失效，点击「选择」重新选择）")
                                    : tr("窗口 %1").arg(title);
         }
     } else if (m_captureMode == CaptureMode::Region) {
@@ -2268,6 +3111,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.resolutionHeight = m_resolutionRow->resolutionHeight();
     settings.quality = m_qualityCombo->currentData().toInt(); // 项数据就是 CRF，见 buildUi()
     settings.bitrateKbps = m_bitrateSpin->value();
+    settings.queueMemoryLimitMb = m_queueMemoryLimitMb;
     settings.drawCursor = m_cursorCheck->isChecked();
     settings.captureBackend = static_cast<config::WpsRecCaptureBackend>(
         m_backendCombo->currentData().toInt());
@@ -2276,9 +3120,12 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.clickHighlight = m_clickHighlightCheck->isChecked();
     settings.clickHighlightRadius = m_clickRadiusSpin->value();
     settings.clickHighlightDurationMs = m_clickDurationSpin->value();
+    settings.clickHighlightColor = m_clickColor;
+    settings.clickHighlightShadowColor = m_clickShadowColor;
 
     settings.audioMode = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
     settings.audioDeviceId = m_audioDeviceCombo->currentData().toString();
+    settings.audioDeviceId2 = m_audioDevice2Combo->currentData().toString();
     settings.volume = m_volumeSlider->value() / 100.0;
 
     settings.directory = outputDirectory();
@@ -2288,13 +3135,48 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.countdownBackground = m_countdownBackground;
     settings.minimizeMode = m_minimizeMode;
     settings.advancedMode = m_advancedMode;
+    settings.floatingBarHighBand = m_floatingBarHighBand;
+    settings.cameraEnabled = m_cameraEnabled;
+    settings.cameraDeviceId = m_cameraDeviceId;
+    settings.cameraCorner = m_cameraOptions.corner;
+    settings.cameraScale = m_cameraOptions.scale;
+    settings.cameraPreview = m_cameraPreview;
+    settings.cameraClickThrough = m_cameraClickThrough;
+    settings.cameraHasRect = m_cameraOptions.hasCustomRect;
+    settings.cameraRectX = m_cameraOptions.rectX;
+    settings.cameraRectY = m_cameraOptions.rectY;
+    settings.cameraRectWidth = m_cameraOptions.rectWidth;
+    settings.cameraMargin = m_cameraMargin;
+    settings.cameraMirror = m_cameraOptions.mirror;
 
     return settings;
 }
 
 config::WpsRecRecordingConfig WpsRecMainWindow::makeConfig() const
 {
-    return collectSettings().toConfig();
+    config::WpsRecRecordingConfig config = collectSettings().toConfig();
+    if (m_processorChain == nullptr) {
+        // 处理器链在 prepare 之前建一次：倒计时期间用户就能打开标注，等 start 再建
+        // 就晚了——会话在 prepare 时已经把 overlay 收下了。
+        std::vector<std::shared_ptr<port::IWpsRecVideoProcessor>> processors;
+        if (m_cameraEnabled && m_camera != nullptr) {
+            processors.push_back(m_camera);
+        }
+        if (m_annotation != nullptr) {
+            // 即使此刻没开标注也挂上：录制中随时可以点“标”，链里没有它就画不进画面。
+            processors.push_back(m_annotation);
+        }
+        // 截帧取样点总是放在最后：它记下的是最终送编码的那一帧，截图与成片才一致。
+        if (m_frameTap == nullptr) {
+            m_frameTap = std::make_shared<WpsRecFrameTap>();
+        }
+        processors.push_back(m_frameTap);
+        m_processorChain = std::make_shared<WpsRecVideoProcessorChain>(std::move(processors));
+    }
+    if (m_processorChain != nullptr) {
+        config.videoOverlay = m_processorChain;
+    }
+    return config;
 }
 
 config::WpsRecVideoTrackConfig WpsRecMainWindow::currentVideoTrack() const
@@ -2306,18 +3188,29 @@ config::WpsRecVideoTrackConfig WpsRecMainWindow::currentVideoTrack() const
 
 void WpsRecMainWindow::closeEvent(QCloseEvent* event)
 {
+    // 准备在后台线程进行，此时拆窗口会让工作线程访问已销毁的控制器；先拒绝关闭。
+    if (m_prepareInFlight) {
+        setHint(tr("正在准备编码器，请稍候再关闭。"));
+        event->ignore();
+        return;
+    }
     // 倒计时还没结束就关窗：直接取消，不要留下一个还在跑的定时器。
     if (m_countdownTimer.isActive()) {
         m_countdownTimer.stop();
+        m_countdownClock.invalidate();
     }
     stopCountdownWindowWatch();
     if (m_countdownOverlay != nullptr) {
         m_countdownOverlay->finish();
     }
+    // 关窗时无论录制有没有正常收尾，摄像头句柄都要放掉：Qt Multimedia 的后端
+    // 是进程级的，不 stop 会让下一次启动枚举到一个被自己占着的设备。
+    stopCameraOverlay();
+    toggleAnnotation(false);
 
     // 已经确认过停止（点过"停止"，或录制刚失败）就不再问一遍：这一问的措辞是
-    // "当前正在录制，停止并退出？"，可用户此刻看到的是"正在收尾…"。
-    // 判据只能是 m_teardownPending：内核在收尾期间的状态是 Finalizing，isBusy() 照样为真。
+    // "当前正在录制，停止并退出？"，可用户此刻看到的是"正在保存…"。
+    // 判据只能是 m_teardownPending：内核在保存期间的状态是 Finalizing，isBusy() 照样为真。
     if (!m_teardownPending && m_controller->isBusy()) {
         const auto answer = QMessageBox::question(this, tr("正在录制"),
                                                   tr("当前正在录制，停止并退出？"),
@@ -2333,12 +3226,12 @@ void WpsRecMainWindow::closeEvent(QCloseEvent* event)
     // 提示行随窗口一起消失，所以这里只能弹框：存不下就意味着这次的参数下次不会在。
     if (!persistSettings()) {
         QMessageBox::warning(this, tr("参数未能保存"),
-                             tr("这次的参数没能写进配置文件：%1\n"
-                                "下次启动会回到上一次保存的那一套。")
+                             tr("本次参数未能写入配置文件：%1\n"
+                                "下次启动将恢复为上一次保存的配置。")
                                  .arg(m_settingsStore.lastError()));
     }
 
-    // 同步收尾：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。
+    // 同步保存：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。
     m_controller->shutdown();
 
     if (m_floatingBar != nullptr) {

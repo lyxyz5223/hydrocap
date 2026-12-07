@@ -12,6 +12,7 @@
  * 它不含任何 QWidget：窗口负责把控件值填进来，这里只负责翻译。
  */
 
+#include "gui/wpsreccamera.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 
 #include <QColor>
@@ -124,13 +125,16 @@ enum class WpsRecMinimizeMode : int {
 
 /**
  * @brief 音源模式。
- * @note 需求里的 `mix`（麦克风 + 系统混音）**没有对应能力**：会话层对 `mix` 明确回
- *       NotSupported，所以这里不给这个选项，而不是给一个点了会失败的下拉项。
+ * @note `Mix` 对应需求 FR-B3-3：两路同时采、在会话里相加成**一条**音轨
+ *       （`WpsRecRecordingConfig::audioMixWith` + `WpsRecLibavAudioMixer`）。
+ *       两路的方向是固定的——主路麦克风、第二路系统回环，因为 `config::validate()`
+ *       要求一路输入一路回环，两路同向既没意义也会抢同一台设备。
  */
 enum class WpsRecAudioMode : int {
     None = 0,   /**< 不录声音。 */
     Microphone, /**< 麦克风 / 采集卡的输入。 */
     System,     /**< 系统回环（扬声器）。 */
+    Mix,        /**< 麦克风 + 系统回环，混成一条音轨。 */
 };
 
 /**
@@ -172,6 +176,12 @@ struct WpsRecRecordingSettings {
     /** 目标码率（kbps），quality 为 0 时才有意义；0 表示让编码器自选。 */
     int bitrateKbps{0};
 
+    /**
+     * @brief 待编码帧队列的内存上限（MB）；0 表示不限制，只按帧数（最多 12 帧）。
+     * @note 这是录制性能选项，不改变成片参数。默认 0，优先保证帧数。
+     */
+    int queueMemoryLimitMb{0};
+
     /** 画面里是否画鼠标指针。 */
     bool drawCursor{true};
 
@@ -199,12 +209,39 @@ struct WpsRecRecordingSettings {
     /** 光圈从出现到消失的时长（毫秒）。 */
     int clickHighlightDurationMs{500};
 
+    /**
+     * @brief 光圈主色：环本身。
+     * @note 默认白。白色在浅色文档上会糊掉，所以真正让它可辨认的是下面那个阴影色——
+     *       两个颜色是一对，只改一个等于把可以互相遮挡的对比放弃掉一半。
+     */
+    QColor clickHighlightColor{255, 255, 255};
+
+    /**
+     * @brief 光圈阴影色：衬在环背后偏右下一点。
+     * @note 默认黑。它只在环附近露出很窄的一道，作用是给"主色与背景同色"的场合兜底对比。
+     */
+    QColor clickHighlightShadowColor{0, 0, 0};
+
     WpsRecAudioMode audioMode{WpsRecAudioMode::None};
 
-    /** 音频设备 id；空表示默认设备。 */
+    /**
+     * @brief 第一路音频设备 id；空表示默认设备。
+     * @note 混音时这一路**固定是麦克风**（回环那一侧在 `audioDeviceId2`）。
+     */
     QString audioDeviceId;
 
-    /** 软件增益，范围 [0,2]（会话层校验的就是这个区间）。 */
+    /**
+     * @brief 混音第二路（系统回环）的设备 id；空表示默认系统输出。
+     * @note 只有 `audioMode == Mix` 时才读它：其它模式下留着值也不会被翻译进配置，
+     *       这样"切回单路再切回来"还能记住上次选的扬声器。
+     */
+    QString audioDeviceId2;
+
+    /**
+     * @brief 软件增益，范围 [0,2]（会话层校验的就是这个区间）。
+     * @note 混音时两路用同一个增益：面板上只有一个滑条，两路各调要再加一组控件，
+     *       在"先能用"和"控得细"之间选了前者。
+     */
     double volume{1.0};
 
     /** 输出目录。 */
@@ -231,6 +268,56 @@ struct WpsRecRecordingSettings {
 
     /** true 表示上次退出时处于高级模式；下次打开按它恢复（默认简洁）。 */
     bool advancedMode{false};
+
+    /// 实验功能：尝试用 Windows window band 把悬浮条放到任务栏之上。
+    bool floatingBarHighBand{false};
+
+    /** 是否把摄像头画面叠进录制画面（FR-A2）。 */
+    bool cameraEnabled{false};
+
+    /**
+     * @brief 摄像头设备 id；空表示系统默认摄像头。
+     * @note 用 Qt 的设备 id，与采集/编码设备 id 不是同一套命名空间。
+     */
+    QString cameraDeviceId;
+
+    /** 画中画所在角落。 */
+    WpsRecCameraCorner cameraCorner{WpsRecCameraCorner::BottomRight};
+
+    /** 画中画宽度占最终画面的比例，范围 0.05 ~ 0.8。 */
+    double cameraScale{0.22};
+
+    /** 画中画边距占画面短边的比例，范围 0 ~ 0.2。 */
+    double cameraMargin{0.02};
+
+    /** 是否左右镜像摄像头画面。 */
+    bool cameraMirror{true};
+
+    /**
+     * @brief 录制时是否在屏幕上显示画中画预览窗口。
+     *
+     * 与 `cameraEnabled` 分开是为了让用户能选：要画中画进成片、但不想屏幕上多一块
+     * 挡住内容时，关掉预览即可。预览只在 `cameraEnabled` 为真时出现——没有画面可显示。
+     */
+    bool cameraPreview{false};
+
+    /** 画中画预览窗口是否鼠标穿透（穿透后它不接收鼠标，也不挡下面的窗口）。 */
+    bool cameraClickThrough{false};
+
+    /**
+     * @brief 是否使用自定义画中画位置（录制时拖动/缩放过预览窗口）。
+     * @note 为 false 时按 `cameraCorner` + `cameraScale` + `cameraMargin` 摆放。
+     */
+    bool cameraHasRect{false};
+
+    /** 自定义画中画左边距 / 成片宽度，0 ~ 1。 */
+    double cameraRectX{0.0};
+
+    /** 自定义画中画上边距 / 成片高度，0 ~ 1。 */
+    double cameraRectY{0.0};
+
+    /** 自定义画中画宽度 / 成片宽度，0.05 ~ 0.8。 */
+    double cameraRectWidth{0.3};
 
     /**
      * @brief 翻译成录制配置。

@@ -1,13 +1,16 @@
 #include "gui/wpsrecfloatingbar.h"
 
 #include "gui/wpsrecicons.h"
+#include "gui/wpsrectaskbar.h"
 
 #include <QFont>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QScreen>
 #include <QShowEvent>
 
 #include <windows.h>
@@ -69,6 +72,22 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     elapsedFont.setBold(true);
     m_elapsedLabel->setFont(elapsedFont);
 
+    // 截图放在暂停左边：录制中主窗口可能已经藏起来了，用户只能从这里截屏。
+    m_annotationButton = new QPushButton(this);
+    m_annotationButton->setObjectName(QStringLiteral("floatingAnnotationButton"));
+    m_annotationButton->setIcon(icon(WpsRecIcon::Pen, kFloatingIconColor));
+    m_annotationButton->setIconSize(QSize(18, 18));
+    m_annotationButton->setCheckable(true);
+    m_annotationButton->setFixedSize(34, 34);
+    m_annotationButton->setToolTip(tr("画笔标注"));
+
+    m_screenshotButton = new QPushButton(this);
+    m_screenshotButton->setObjectName(QStringLiteral("floatingScreenshotButton"));
+    m_screenshotButton->setIcon(icon(WpsRecIcon::Camera, kFloatingIconColor));
+    m_screenshotButton->setIconSize(QSize(18, 18));
+    m_screenshotButton->setFixedSize(34, 34);
+    m_screenshotButton->setToolTip(tr("截图"));
+
     m_pauseButton = new QPushButton(this);
     m_pauseButton->setObjectName(QStringLiteral("floatingPauseButton"));
     m_pauseButton->setIcon(icon(WpsRecIcon::Pause, kFloatingIconColor));
@@ -87,6 +106,8 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     row->addSpacing(6);
     row->addWidget(m_elapsedLabel);
     row->addSpacing(6);
+    row->addWidget(m_annotationButton);
+    row->addWidget(m_screenshotButton);
     row->addWidget(m_pauseButton);
     row->addWidget(m_stopButton);
 
@@ -95,8 +116,13 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
         "QLabel{color:#eeeeee;}"
         "QPushButton{background:rgba(255,255,255,28);border:none;border-radius:8px;"
         "padding:0px;}"
-        "QPushButton:hover{background:rgba(255,255,255,50);}"));
+        "QPushButton:hover{background:rgba(255,255,255,50);}"
+        "QPushButton:checked{background:#3d7eff;}"));
 
+    connect(m_annotationButton, &QPushButton::toggled, this,
+            &WpsRecFloatingBar::annotationToggled);
+    connect(m_screenshotButton, &QPushButton::clicked, this,
+            &WpsRecFloatingBar::screenshotRequested);
     connect(m_pauseButton, &QPushButton::clicked, this, &WpsRecFloatingBar::pauseToggled);
     connect(m_stopButton, &QPushButton::clicked, this, &WpsRecFloatingBar::stopRequested);
 
@@ -122,34 +148,89 @@ void WpsRecFloatingBar::setPaused(bool paused)
 
 void WpsRecFloatingBar::setState(const QString& color, const QString& text)
 {
-    m_dot->setStyleSheet(QStringLiteral("background:%1;border-radius:6px;").arg(color));
-    m_stateLabel->setText(text);
+    // 状态点只在颜色真的变化时重设样式：重复 setStyleSheet 会让 Qt 重新解析并重绘整棵子树。
+    const QString dotStyle = QStringLiteral("background:%1;border-radius:6px;").arg(color);
+    if (m_dot->styleSheet() != dotStyle) {
+        m_dot->setStyleSheet(dotStyle);
+    }
+    if (m_stateLabel->text() != text) {
+        m_stateLabel->setText(text);
+    }
+}
+
+void WpsRecFloatingBar::setAnnotationActive(bool active)
+{
+    const QSignalBlocker blocker(m_annotationButton);
+    m_annotationButton->setChecked(active);
+}
+
+void WpsRecFloatingBar::rebuildBackground()
+{
+    // 半透明顶层窗口每次重绘都要重新合成；把圆角底缓存成一张小 pixmap，
+    // 悬停/点击按钮时只做一次位图拷贝，不再跑抗锯齿路径。
+    m_background = QPixmap(size());
+    m_background.fill(Qt::transparent);
+    QPainter painter(&m_background);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setPen(QPen(QColor(255, 255, 255, 40), 1));
+    painter.setBrush(QColor(28, 28, 30, 235));
+    painter.drawRoundedRect(m_background.rect().adjusted(1, 1, -1, -1), 12, 12);
 }
 
 void WpsRecFloatingBar::paintEvent(QPaintEvent*)
 {
+    if (m_background.isNull() || m_background.size() != size()) {
+        rebuildBackground();
+    }
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(QColor(255, 255, 255, 40), 1));
-    painter.setBrush(QColor(28, 28, 30, 235));
-    painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 12, 12);
+    painter.drawPixmap(0, 0, m_background);
 }
 
 void WpsRecFloatingBar::mousePressEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton) {
         m_dragging = true;
-        m_dragOffset = event->globalPosition().toPoint() - frameGeometry().topLeft();
+        m_pressGlobal = event->globalPosition().toPoint();
+        m_dragOffset = m_pressGlobal - frameGeometry().topLeft();
         event->accept();
         return;
     }
     QWidget::mousePressEvent(event);
 }
 
+QPoint WpsRecFloatingBar::clampDragPosition(const QPoint& desired,
+                                            const QPoint& cursorGlobal) const
+{
+    QScreen* screen = QGuiApplication::screenAt(cursorGlobal);
+    if (screen == nullptr) {
+        screen = QGuiApplication::screenAt(frameGeometry().center());
+    }
+    if (screen == nullptr) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (screen == nullptr) {
+        return desired;
+    }
+
+    const QRect area = floatingBarWorkArea(screen->availableGeometry(),
+                                           queryTaskbar(screen));
+    const QRect clamped = clampFloatingBar(QRect(desired, size()), area, WpsRecTaskbarInfo{});
+    return clamped.isValid() ? clamped.topLeft() : desired;
+}
+
 void WpsRecFloatingBar::mouseMoveEvent(QMouseEvent* event)
 {
     if (m_dragging) {
-        move(event->globalPosition().toPoint() - m_dragOffset);
+        const QPoint global = event->globalPosition().toPoint();
+        // 超过阈值才进入拖动：单击、双击不会被误判成拖动。
+        if ((global - m_pressGlobal).manhattanLength() >= 4) {
+            // 手动 move 而不是 startSystemMove：系统原生拖动无法在移动过程中
+            // 把窗口夹回工作区，用户能把悬浮条拖到任务栏下面。
+            const QPoint target = clampDragPosition(global - m_dragOffset, global);
+            if (target != pos()) {
+                move(target);
+            }
+        }
         event->accept();
         return;
     }
@@ -158,6 +239,15 @@ void WpsRecFloatingBar::mouseMoveEvent(QMouseEvent* event)
 
 void WpsRecFloatingBar::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (m_dragging) {
+        // 拖动过程中监听的是鼠标全局坐标；松开时再夹一次，覆盖最后一次移动
+        // 没有收到 mouseMove 的情况。
+        const QPoint global = event->globalPosition().toPoint();
+        const QPoint target = clampDragPosition(global - m_dragOffset, global);
+        if (target != pos()) {
+            move(target);
+        }
+    }
     m_dragging = false;
     QWidget::mouseReleaseEvent(event);
 }

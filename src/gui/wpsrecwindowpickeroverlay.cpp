@@ -181,7 +181,7 @@ void WpsRecWindowPickerOverlay::paintEvent(QPaintEvent*)
         QFont hintFont = font();
         hintFont.setPointSize(11);
         painter.setFont(hintFont);
-        const QString hint = tr("把鼠标移到要录制的窗口上，点击选中；Esc / 右键取消");
+        const QString hint = tr("将鼠标移至目标窗口并单击选中；按 Esc 或右键取消");
         const QFontMetrics metrics(hintFont);
         QRect hintRect = metrics.boundingRect(hint).adjusted(-16, -8, 16, 8);
         hintRect.moveCenter(QPoint(rect().center().x(), 40));

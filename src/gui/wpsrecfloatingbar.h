@@ -10,6 +10,7 @@
  * 这是有意的降级（不能因为画不出悬浮条就不让录）。
  */
 
+#include <QPixmap>
 #include <QWidget>
 
 class QLabel;
@@ -49,12 +50,21 @@ public:
      */
     void setState(const QString& color, const QString& text);
 
+    /** @brief 同步"标注"按钮的按下状态（不触发 toggled）。 */
+    void setAnnotationActive(bool active);
+
 signals:
     /** @brief 点了暂停/继续。 */
     void pauseToggled();
 
     /** @brief 点了停止。 */
     void stopRequested();
+
+    /** @brief 点了截图。 */
+    void screenshotRequested();
+
+    /** @brief 切换画笔标注。 */
+    void annotationToggled(bool enabled);
 
     /** @brief 双击了悬浮条（用于把主窗口叫回来）。 */
     void restoreRequested();
@@ -71,15 +81,30 @@ private:
     /** @brief 把自己排除出屏幕捕获；不支持时静默保留现状。 */
     void excludeFromCapture();
 
+    /** @brief 重建圆角背景缓存；尺寸变化时才需要。 */
+    void rebuildBackground();
+
+    /**
+     * @brief 把拖动目标位置夹进当前屏幕的工作区，避免压到任务栏。
+     * @param desired 期望的窗口左上角（屏幕坐标）。
+     * @param cursorGlobal 当前鼠标全局坐标，用来判断目标屏幕。
+     */
+    [[nodiscard]] QPoint clampDragPosition(const QPoint& desired,
+                                           const QPoint& cursorGlobal) const;
+
     QLabel* m_dot{nullptr};        /**< 状态点。 */
     QLabel* m_stateLabel{nullptr}; /**< 状态文案。 */
     QLabel* m_elapsedLabel{nullptr}; /**< 计时。 */
-    QPushButton* m_pauseButton{nullptr}; /**< 暂停 / 继续。 */
-    QPushButton* m_stopButton{nullptr};  /**< 停止。 */
+    QPushButton* m_screenshotButton{nullptr}; /**< 截图。 */
+    QPushButton* m_annotationButton{nullptr}; /**< 画笔标注开关。 */
+    QPushButton* m_pauseButton{nullptr};      /**< 暂停 / 继续。 */
+    QPushButton* m_stopButton{nullptr};       /**< 停止。 */
 
     bool m_paused{false};          /**< 当前是否暂停，决定暂停按钮的文案。 */
     bool m_dragging{false};        /**< 是否正在拖动窗口。 */
     QPoint m_dragOffset;           /**< 按下点相对窗口左上角的偏移。 */
+    QPoint m_pressGlobal;          /**< 按下时的全局坐标，用于拖动阈值。 */
+    QPixmap m_background;          /**< 圆角背景缓存，避免每次重绘都走抗锯齿路径。 */
 };
 
 } // namespace wpsrec::gui

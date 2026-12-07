@@ -32,6 +32,7 @@
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -63,7 +64,7 @@ public:
     explicit WpsRecSessionController(runtime::WpsRecRuntime& runtime, QObject* parent = nullptr);
 
     /**
-     * @brief 析构：仍在录就同步收尾，避免关窗丢素材。
+     * @brief 析构：仍在录就同步保存，避免关窗丢素材。
      */
     ~WpsRecSessionController() override;
 
@@ -103,8 +104,8 @@ public:
     void discardPrepared();
 
     /**
-     * @brief 请求停止；真正的收尾在后台线程，完成时发 finished / failed。
-     * @note 已经停止或在停止中调用它不会重复收尾。
+     * @brief 请求停止；真正的保存在后台线程，完成时发 finished / failed。
+     * @note 已经停止或在停止中调用它不会重复保存。
      */
     void stop();
 
@@ -125,7 +126,7 @@ public:
     [[nodiscard]] QString resume();
 
     /**
-     * @brief 关窗路径上的同步收尾：停计时、等后台线程、把会话停掉。
+     * @brief 关窗路径上的同步保存：停计时、等后台线程、把会话停掉。
      * @note 这里不关心失败原因——关窗时用户要的是"文件尽量完整"，不是错误码。
      */
     void shutdown();
@@ -140,7 +141,7 @@ signals:
     /** @brief 帧数 / 丢弃帧 / 实际帧率 / 已写字节，约 200 ms 一次。 */
     void metricsChanged(quint64 frames, quint64 droppedFrames, double fps, quint64 bytes);
 
-    /** @brief 收尾成功，产物在 outputPath。 */
+    /** @brief 保存成功，产物在 outputPath。 */
     void finished(const QString& outputPath);
 
     /** @brief 录制中失败；message 可直接展示。 */
@@ -160,8 +161,8 @@ private:
     void handleFinished(const QString& outputPath, const QString& error);
 
     /**
-     * @brief 失败路径的收尾结束：join、放锁、报一次 failed。
-     * @param[in] message 展示给用户的原因；空表示收尾本身也没交出原因，用兜底文案。
+     * @brief 失败路径的保存结束：join、放锁、报一次 failed。
+     * @param[in] message 展示给用户的原因；空表示保存本身也没交出原因，用兜底文案。
      */
     void handleFailure(const QString& message);
 
@@ -171,21 +172,31 @@ private:
      * @brief 把一条记录写进 `session.json`。
      * @param[in] state 要写进记录的状态。
      * @note 状态必须由调用方给：`handleState` 拿到的是**回调发生时**的状态，而
-     *       `m_session->state()` 读的是**此刻**的状态。收尾很快时内核发完 `Finalizing`
+     *       `m_session->state()` 读的是**此刻**的状态。保存很快时内核发完 `Finalizing`
      *       紧接着就 `Completed`，UI 处理 `Finalizing` 那一刻会话早已是 `Completed`——
      *       这时去读成员，记录就会写成 `completed`，与界面、与回调都对不上。
      */
     void publishRecord(port::WpsRecSessionState state);
 
-    /** @brief 放掉会话与观察者；调用前必须保证收尾线程已 join。 */
+    /** @brief 放掉会话与观察者；调用前必须保证保存线程已 join。 */
     void releaseSession();
 
     runtime::WpsRecRuntime& m_runtime;                          /**< 后端来源，不拥有。 */
     std::unique_ptr<port::IWpsRecRecordingSession> m_session;   /**< 当前会话，空表示空闲。 */
     bool m_prepared{false};                                     /**< 已 prepare、还没 start。 */
     std::unique_ptr<Observer> m_observer;                       /**< 观察者，必须活过会话。 */
-    std::thread m_stopThread;                                   /**< 后台收尾线程。 */
+    std::thread m_stopThread;                                   /**< 后台保存线程。 */
     QTimer m_pollTimer;                                         /**< 200 ms 统计与 session.json 刷新。 */
+    /**
+     * @brief 录制墙钟。
+     *
+     * UI 上的"已录制"不能只读 `stats.elapsed`：后者是"已经编码到哪儿"，
+     * 编码线程被 4K 合成拖慢时它会停住，用户看到计时卡死。墙钟按真实时间走，
+     * 暂停区间扣掉，再与 stats 取较大值保证单调。
+     */
+    QElapsedTimer m_wallClock;
+    qint64 m_pausedMs{0};                                       /**< 之前暂停累计的毫秒数。 */
+    qint64 m_pauseBeganMs{-1};                                  /**< 本次暂停开始的墙钟毫秒；-1 表示未暂停。 */
     ipc::WpsRecSessionLock m_sessionLock;                       /**< 录制独占锁，只在录制期间持有。 */
     std::uint64_t m_generation{0};                              /**< 当前世代号，只在 UI 线程读写。 */
     std::filesystem::path m_outputPath;                         /**< 目标路径（start 后可用）。 */

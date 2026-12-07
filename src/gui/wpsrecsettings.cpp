@@ -6,6 +6,22 @@
 
 namespace wpsrec::gui {
 
+namespace {
+
+/**
+ * @brief 把 0~255 的通道值收进 `std::uint8_t`。
+ * @param[in] channel Qt 给的整数通道值。
+ * @return 收进 `[0, 255]` 之后的字节。
+ * @note `QColor` 允许超出 0~255 的通道值（HDR 风格），直接窄化会截断成任意字节；
+ *       这里按惯例夹住，跟半径、时长的处理同一种态度：任何输入都产出合法配置。
+ */
+std::uint8_t clampChannel(int channel) noexcept
+{
+    return static_cast<std::uint8_t>(std::clamp(channel, 0, 255));
+}
+
+} // namespace
+
 int qualityLevelForCrf(int quality)
 {
     const auto found = std::find(g_qualityLevels.begin(), g_qualityLevels.end(), quality);
@@ -56,6 +72,12 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
         static_cast<std::uint32_t>(std::clamp(clickHighlightRadius, 2, 400));
     config.video.clickHighlightDurationMs =
         static_cast<std::uint32_t>(std::clamp(clickHighlightDurationMs, 50, 5000));
+    config.video.clickHighlightRed = clampChannel(clickHighlightColor.red());
+    config.video.clickHighlightGreen = clampChannel(clickHighlightColor.green());
+    config.video.clickHighlightBlue = clampChannel(clickHighlightColor.blue());
+    config.video.clickHighlightShadowRed = clampChannel(clickHighlightShadowColor.red());
+    config.video.clickHighlightShadowGreen = clampChannel(clickHighlightShadowColor.green());
+    config.video.clickHighlightShadowBlue = clampChannel(clickHighlightShadowColor.blue());
 
     // 区域：只有没被窗口压住、且尺寸有效时才写。勾了区域却拖出一个 0 宽高的框时按
     // "没有区域"处理，采集层回落到 deviceId 所指显示器的整屏——值对象在任何输入下都要
@@ -73,18 +95,16 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     const int fps = frameRate > 0 ? frameRate : g_defaultFrameRate;
     config.video.format.frameRate = media::WpsRecRational{fps, 1};
 
-    // 分辨率：面板上没有这个下拉（目标由窗口/区域/显示器决定），这里写 0/0 表示
-    // "用采集到的原生尺寸"。写死成别的数会让会话层插一个缩放处理器，把用户框的区域
-    // 再缩一遍——那正是别人看代码时最容易误判的一处。
-    config.video.format.width = 0;
-    config.video.format.height = 0;
-
     // 分辨率：0/0 = 采集原始尺寸。两者都必须为正且为偶数（4:2:0 要求），否则按原始处理——
     // 值对象在任何输入下都要自洽，不能拼出一个 validate() 会拒的配置。
     const bool scaled = resolutionWidth > 0 && resolutionHeight > 0
         && resolutionWidth % 2 == 0 && resolutionHeight % 2 == 0;
     config.video.format.width = scaled ? resolutionWidth : 0;
     config.video.format.height = scaled ? resolutionHeight : 0;
+    config.video.queueMemoryLimitBytes =
+        queueMemoryLimitMb > 0
+            ? static_cast<std::uint64_t>(queueMemoryLimitMb) * 1024ull * 1024ull
+            : 0ull;
 
     config.video.encoder.quality = quality > 0 ? quality : 0;
     config.video.encoder.bitrateKbps =
@@ -97,9 +117,25 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     // 关掉就是整条轨道关掉：会话对 audio.enabled 的口径是"不静默退化"，留一个
     // 看起来该有声的默认只会产出无声文件。
     config.audio.enabled = audioMode != WpsRecAudioMode::None;
+    // 混音时 `audio` 是第一路（麦克风），第二路系统回环在 audioMixWith 里；
+    // 方向不能对调：validate() 只认"一路输入 + 一路回环"。
     config.audio.loopback = audioMode == WpsRecAudioMode::System;
     config.audio.deviceId = audioDeviceId.toStdString();
     config.audio.volume = std::clamp(volume, 0.0, 2.0);
+
+    if (audioMode == WpsRecAudioMode::Mix) {
+        config::WpsRecAudioTrackConfig second{};
+        second.enabled = true;
+        second.loopback = true;
+        second.deviceId = audioDeviceId2.toStdString();
+        // 第二路的增益跟第一路同源：面板只有一个滑条，两路分开放会让"我调小了怎么
+        // 声音还这么大"变成默认体验。
+        second.volume = config.audio.volume;
+        // format 留默认（48 kHz / 立体声 / s16）：混音器本来就把输出钉成这个格式，
+        // 而 validate() 要求两路 format.valid()，默认值正好是合法的。
+        second.codecId = config.audio.codecId; // 下面按容器落定时会统一覆盖
+        config.audioMixWith = second;
+    }
 
     // ── 输出 ──────────────────────────────────────────────────────────
     config.output.directory = std::filesystem::path(directory.toStdWString());

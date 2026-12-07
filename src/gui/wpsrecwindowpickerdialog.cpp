@@ -23,7 +23,7 @@ WpsRecWindowPickerDialog::WpsRecWindowPickerDialog(QWidget* parent)
 
     auto* root = new QVBoxLayout(this);
     auto* hint = new QLabel(
-        tr("从列表里选一个窗口；也可以点「点击选择…」后把鼠标移到目标窗口上点一下。"), this);
+        tr("请从列表中选择窗口；也可点击「点击选择…」后将鼠标移至目标窗口并单击。"), this);
     hint->setWordWrap(true);
     root->addWidget(hint);
 
@@ -36,7 +36,7 @@ WpsRecWindowPickerDialog::WpsRecWindowPickerDialog(QWidget* parent)
     m_hideCurrentCheck = new QCheckBox(tr("隐藏本程序窗口"), this);
     m_hideCurrentCheck->setObjectName(QStringLiteral("windowPickerHideCurrentCheck"));
     m_hideCurrentCheck->setToolTip(
-        tr("勾选后先隐藏本程序窗口，方便选到它后面的窗口；列表和「点击选择…」都生效"));
+        tr("勾选后先隐藏本程序窗口，以便选择其后的窗口；对列表和「点击选择…」均生效"));
     root->addWidget(m_hideCurrentCheck);
 
     auto* bottom = new QHBoxLayout();
@@ -45,7 +45,7 @@ WpsRecWindowPickerDialog::WpsRecWindowPickerDialog(QWidget* parent)
     refresh->setIcon(icon(WpsRecIcon::Refresh));
     auto* clickPick = new QPushButton(tr("点击选择…"), this);
     clickPick->setObjectName(QStringLiteral("windowPickerClickPickButton"));
-    clickPick->setToolTip(tr("把鼠标移到要录的窗口上，点一下选中；Esc 取消"));
+    clickPick->setToolTip(tr("将鼠标移至目标窗口并单击选中；按 Esc 取消"));
     clickPick->setIcon(icon(WpsRecIcon::Crop));
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     buttons->setObjectName(QStringLiteral("windowPickerButtons"));
@@ -119,7 +119,7 @@ void WpsRecWindowPickerDialog::reload()
     }
 
     if (m_list->count() == 0) {
-        auto* empty = new QListWidgetItem(tr("没有可选择的窗口"), m_list);
+        auto* empty = new QListWidgetItem(tr("暂无可选择的窗口"), m_list);
         empty->setFlags(Qt::NoItemFlags);
     }
     m_ok->setEnabled(false);

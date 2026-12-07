@@ -3,12 +3,12 @@
  * @brief GUI 入口：窗口单实例 → 装配后端 → 收拾上次的残局 → 开窗。
  *
  * 这里不拼任何录制流程。窗口拿到的只有一个"能造会话"的工厂；
- * 采集、编码、封装、收尾全在实现层，与 CLI 用的是同一套。
+ * 采集、编码、封装、保存全在实现层，与 CLI 用的是同一套。
  *
  * 两把锁分工明确（见 ipc/wpsreclisessionlock.h）：
  *   * `Local\wpsrecorder.gui`     —— 本进程从启动持有到退出，只挡第二个窗口；
  *   * `Local\wpsrecorder.session` —— 录制独占，由 `WpsRecSessionController` 在 start/stop
- *     之间持有。入口只在"启动时给残留 .part 收尾"这一小段借用一下。
+ *     之间持有。入口只在"启动时把残留 .part 补写完整"这一小段借用一下。
  */
 
 #include "gui/wpsrecmainwindow.h"
@@ -28,7 +28,7 @@
 namespace {
 
 /**
- * @brief 启动时给上次留下的 `.part` 收尾，并把结果告诉用户。
+ * @brief 启动时把上次留下的 `.part` 补写完整，并把结果告诉用户。
  * @param[in] directory 输出目录。
  * @param[in] muxers    封装器工厂。
  * @note 策略固定 `Keep`：程序无法判断"两份同名文件"里哪份是用户要的，冲突只报告、
@@ -46,7 +46,7 @@ void recoverLeftovers(const QString& directory, wpsrec::port::IWpsRecMuxerFactor
         return;
     }
 
-    QString text = QObject::tr("上次有录制没有正常结束：\n\n已修复 %1 个\n"
+    QString text = QObject::tr("检测到上次录制未正常结束：\n\n已修复 %1 个\n"
                                "与已有文件冲突、两份都保留 %2 个\n修复失败 %3 个")
                        .arg(report.recovered)
                        .arg(report.conflicts)
@@ -55,7 +55,7 @@ void recoverLeftovers(const QString& directory, wpsrec::port::IWpsRecMuxerFactor
         // 这条命令能跑，正是因为本窗口空闲时不再占着录制锁。
         // 目录必须带上：`--recover` 的 `--dir` 默认是当前工作目录，写漏了用户敲的就是
         // 另一个目录，只会看到 recovered=0，那些 .part 还留在默认输出目录里。
-        text += QObject::tr("\n\n冲突项可以用命令行处理，例如：\n%1")
+        text += QObject::tr("\n\n冲突项可通过命令行处理，例如：\n%1")
                     .arg(wpsrec::gui::recoveryCommandHint(directory));
     }
     QMessageBox::information(nullptr, QObject::tr("wpsrecorder"), text);
@@ -96,6 +96,18 @@ int main(int argc, char* argv[])
     // 窗口标题本身已经写着 wpsrecorder，结果就是"wpsrecorder — 屏幕录制 - wpsrecorder"。
     QApplication::setOrganizationName(QStringLiteral("wpsrec"));
 
+    // 输入类控件统一给足高度与内边距：默认尺寸在高 DPI 下连一行中文都显示不全，
+    // 用户根本没法确认自己填了什么。下拉弹层再单独放宽，长设备名/长容器名才能看全。
+    app.setStyleSheet(QStringLiteral(
+        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { min-height: 28px; }"
+        "QLineEdit { padding: 2px 6px; }"
+        "QComboBox { min-width: 120px; padding: 1px 6px; }"
+        "QComboBox QAbstractItemView { min-width: 280px; }"
+        // 不要在 QSpinBox 上设 padding：样式表会重算子控件矩形，编辑框会盖住上下箭头，
+        // 点击箭头落进输入框，表现为"点加号没反应、点减号位置乱跳"。
+        "QSpinBox, QDoubleSpinBox { min-width: 96px; }"
+        "QPushButton { min-height: 28px; }"));
+
     // 窗口单实例。它和"录制独占"是两件事：这里只回答"是不是已经开了一个窗口"。
     wpsrec::ipc::WpsRecSessionLock windowLock;
     switch (windowLock.acquire(wpsrec::ipc::kGuiMutexName)) {
@@ -103,8 +115,8 @@ int main(int argc, char* argv[])
         break;
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Busy:
         QMessageBox::information(nullptr, QObject::tr("wpsrecorder"),
-                                 QObject::tr("wpsrecorder 已经打开了。\n"
-                                             "请切换到已运行的那个窗口。"));
+                                 QObject::tr("wpsrecorder 已在运行。\n"
+                                             "请切换到已运行的窗口。"));
         return 0;
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Failed:
         // 建不出互斥体和"已经有一个窗口"是两回事，提示必须分开。
@@ -148,7 +160,7 @@ int main(int argc, char* argv[])
         // 不装作没事：扫描一个不存在的目录恒为 0，用户要等到点"开始"才知道写不进去。
         QMessageBox::warning(nullptr, QObject::tr("wpsrecorder"),
                              QObject::tr("无法创建保存目录：%1\n"
-                                         "可以在窗口里换一个可写的目录。")
+                                         "请在窗口中选择可写目录。")
                                  .arg(QDir::toNativeSeparators(directory)));
     } else {
         recoverIfIdle(directory, *runtime->muxers);

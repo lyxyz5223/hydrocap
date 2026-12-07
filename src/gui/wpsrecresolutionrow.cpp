@@ -36,7 +36,7 @@ WpsRecResolutionRow::WpsRecResolutionRow(QWidget* parent)
     m_widthSpin->setRange(160, 7680);
     m_widthSpin->setSingleStep(2);
     m_widthSpin->setSuffix(tr(" px"));
-    m_widthSpin->setToolTip(tr("自定义宽度（会向下取偶，4:2:0 要求）"));
+    m_widthSpin->setToolTip(tr("自定义宽度（按偶数向下取整，4:2:0 格式要求）"));
 
     auto* times = new QLabel(QStringLiteral("×"), this);
     times->setObjectName(QStringLiteral("resolutionTimesLabel"));
@@ -47,7 +47,7 @@ WpsRecResolutionRow::WpsRecResolutionRow(QWidget* parent)
     m_heightSpin->setRange(120, 4320);
     m_heightSpin->setSingleStep(2);
     m_heightSpin->setSuffix(tr(" px"));
-    m_heightSpin->setToolTip(tr("自定义高度（会向下取偶，4:2:0 要求）"));
+    m_heightSpin->setToolTip(tr("自定义高度（按偶数向下取整，4:2:0 格式要求）"));
 
     row->addWidget(m_presetCombo, 1);
     row->addWidget(m_widthSpin);

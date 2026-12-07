@@ -118,6 +118,13 @@ private:
     class AudioFrameSink;
     /** @brief 缩放处理器的下游：把缩好的帧送回 encodeVideoFrame。 */
     class ScaledFrameSink;
+    /**
+     * @brief 缩放处理器与附加处理器（摄像头画中画）之间的转接。
+     * @note 只在"既要缩放又要叠内容"时存在：缩放输出进这里，这里调 overlay，
+     *       overlay 的输出再进 ScaledFrameSink。没有缩放时 overlay 直接接 ScaledFrameSink，
+     *       少一层没有意义的转发。
+     */
+    class OverlayFrameSink;
     /** @brief 混音器的下游：把混好的帧送回 encodeAudioFrame。 */
     class MixedAudioSink;
     /** @brief 编码器 → 会话的入口：改写流索引并交给写盘线程。 */
@@ -443,6 +450,14 @@ private:
      *       unique_ptr 的异常清理路径要完整类型才能实例化。
      */
     std::unique_ptr<port::IWpsRecVideoFrameSink> m_scaledSink;
+    /**
+     * @brief 附加视频处理器（运行时从 config.videoOverlay 取），可为空。
+     * @note 用 shared_ptr：GUI 侧还持有同一个对象，用来在 start/stop 之间控制摄像头，
+     *       会话只在录制期间延长它的生命周期。它不改变输出格式，只改像素内容。
+     */
+    std::shared_ptr<port::IWpsRecVideoProcessor> m_overlay;
+    /** @brief overlay 的下游（只在缩放与 overlay 同时存在时创建）。 */
+    std::unique_ptr<port::IWpsRecVideoFrameSink> m_overlaySink;
     std::unique_ptr<port::IWpsRecAudioEncoder> m_audioEncoder; /**< 音频编码器。 */
     std::unique_ptr<port::IWpsRecMuxer> m_muxer;             /**< 封装器。 */
     std::unique_ptr<WpsRecPacketWriter> m_writer; /**< 唯一触碰封装器的写盘线程。 */

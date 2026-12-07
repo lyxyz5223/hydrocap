@@ -59,6 +59,13 @@ const char* iconName(WpsRecIcon which) noexcept
     case WpsRecIcon::List: return "list";
     case WpsRecIcon::Folder: return "folder";
     case WpsRecIcon::Camera: return "camera";
+    case WpsRecIcon::Pen: return "pen";
+    case WpsRecIcon::Highlighter: return "highlighter";
+    case WpsRecIcon::Rectangle: return "rectangle";
+    case WpsRecIcon::Arrow: return "arrow";
+    case WpsRecIcon::Eraser: return "eraser";
+    case WpsRecIcon::Undo: return "undo";
+    case WpsRecIcon::Grip: return "grip";
     case WpsRecIcon::Refresh: return "refresh";
     case WpsRecIcon::Expand: return "expand";
     case WpsRecIcon::Minimize: return "minimize";

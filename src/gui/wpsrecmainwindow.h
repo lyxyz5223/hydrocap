@@ -15,16 +15,22 @@
  *   * 区域框选返回的是物理像素矩形，直接写进配置。
  */
 
+#include "gui/wpsreccamera.h"
+#include "gui/wpsrecannotation.h"
+#include "gui/wpsrecprocessorchain.h"
 #include "gui/wpsrecsettingsstore.h"
+#include "gui/wpsrecpipwindow.h"
 #include "capture/wpsrecclickhighlight.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
+#include <QColor>
 #include <QImage>
 #include <QMainWindow>
 #include <QRect>
 #include <QString>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <QVector>
 
@@ -47,6 +53,8 @@ class QSplitter;
 class QShowEvent;
 class QSystemTrayIcon;
 class QToolButton;
+template <typename T>
+class QFutureWatcher;
 
 namespace wpsrec::capture {
 class WpsRecMouseHook;
@@ -105,7 +113,7 @@ public:
 
 protected:
     /**
-     * @brief 关窗：正在录就先问一句，确认后同步收尾再退出。
+     * @brief 关窗：正在录就先问一句，确认后同步保存再退出。
      * @param[in,out] event 关闭事件。
      */
     void closeEvent(QCloseEvent* event) override;
@@ -197,8 +205,29 @@ private:
     /** @brief 稍后自动刷新一次预览（合并连续的尺寸/目标变化）。 */
     void schedulePreviewRefresh();
 
-    /** @brief 抓一帧存成 PNG。 */
+    /** @brief 异步抓一帧存成 PNG；录制中直接取录制链路上的最近一帧。 */
     void takeScreenshot();
+
+    /** @brief 后台截图完成：回到界面线程更新提示。 */
+    void onScreenshotFinished();
+
+    /** @brief 后台截图的产物：保存路径或错误文案。 */
+    struct ScreenshotOutcome {
+        QString path;
+        QString error;
+    };
+
+    /** @brief 开/关画笔标注：显示覆盖层与工具条，并把笔画接进录制帧。 */
+    void toggleAnnotation(bool enabled);
+
+    /** @brief 让覆盖层与工具条贴住当前录制目标；窗口模式下还会跟着窗口走。 */
+    void placeAnnotationWindows();
+
+    /** @brief 保持“录制工具栏 > 绘制工具栏 > 标注画布”的窗口层次。 */
+    void raiseOverlayStack();
+
+    /** @brief 把主窗口保存的画笔设置同步到覆盖层与工具条。 */
+    void syncAnnotationToolbar();
 
     void startRecording();
     void stopRecording();
@@ -237,14 +266,34 @@ private:
      */
     void syncFloatingBar(port::WpsRecSessionState state);
 
-    /** @brief 真正开始录制（倒计时结束后走到这里）。 */
+    /**
+     * @brief 在后台线程准备设备、编码器与封装器，完成后回到 UI 线程继续。
+     * @note prepare 可能打开摄像头/硬件编码器，耗时没有可靠上界；放在 UI 线程里会把
+     *       窗口卡成"未响应"。后台只跑准备，开始录制仍在 UI 线程完成。
+     */
+    void startPreparing();
+
+    /** @brief 后台 prepare 完成：失败复位，成功进入倒计时或立即开始。 */
+    void onPrepareFinished();
+
+    /** @brief prepare 成功后的公共收尾：清零计时、收窗口、倒计时/立即开始。 */
+    void continueAfterPrepare();
+
+    /** @brief 真正开始录制（倒计时结束后走到这里，调用前必须已经 prepare 成功）。 */
     void beginRecording();
 
     /** @brief 按"开始时"设置把主窗口最小化/隐藏/排除出捕获。 */
     void enterRecordingWindowState();
 
-    /** @brief 收尾结束后恢复窗口（取消最小化、清 WDA、从托盘叫回）。 */
+    /** @brief 保存结束后恢复窗口（取消最小化、清 WDA、从托盘叫回）。 */
     void restoreWindowAfterRecording();
+
+    /**
+     * @brief 点"停止"当下就把主窗口放回用户面前，不等保存结束。
+     * @note 不清 `WDA_EXCLUDEFROMCAPTURE`：采集线程可能还没 join 完，此刻让窗口可被
+     *       捕获，保存前最后几帧会把刚冒出来的主窗口录进画面里。
+     */
+    void bringWindowBackForSaving();
 
     /** @brief 倒计时叠加层要对准的矩形（逻辑坐标）。 */
     [[nodiscard]] QRect countdownTargetRect() const;
@@ -297,6 +346,21 @@ private:
     /** @brief 当前选择对应的视频轨道配置（预览与截图都用它）。 */
     [[nodiscard]] config::WpsRecVideoTrackConfig currentVideoTrack() const;
 
+    /** @brief 创建画中画合成器对象但不打开设备；prepare 前用它把处理器放进配置。 */
+    void ensureCameraOverlay();
+
+    /** @brief 按当前设置启动画中画合成器；不可用时只提示，不阻断录制。 */
+    [[nodiscard]] bool startCameraOverlay();
+
+    /** 按当前设置建立/销毁屏幕上的画中画预览窗口。 */
+    void syncPipWindow();
+
+    /** 预览窗口被拖动/缩放后，把归一化位置写回画中画参数并持久化。 */
+    void onPipGeometryEdited();
+
+    /** @brief 停止并释放摄像头；重复调用安全。 */
+    void stopCameraOverlay();
+
     /** @brief 更新分辨率提示（只读：采集端不支持缩放）。 */
     void updateResolutionHint();
 
@@ -316,16 +380,23 @@ private:
     QComboBox* m_fpsCombo{nullptr};          /**< 帧率。 */
     QComboBox* m_qualityCombo{nullptr};      /**< 画质档 / 自定义码率。 */
     QSpinBox* m_bitrateSpin{nullptr};        /**< 自定义码率。 */
-    QComboBox* m_audioModeCombo{nullptr};    /**< 音源：无 / 麦克风 / 系统声音。 */
-    QComboBox* m_audioDeviceCombo{nullptr};  /**< 音源设备。 */
+    /** 待编码队列内存上限（MB），0 = 不限制；主窗口没有控件，值来自设置对话框。 */
+    int m_queueMemoryLimitMb{0};
+    QComboBox* m_audioModeCombo{nullptr};    /**< 音源：无 / 麦克风 / 系统声音 / 两者混音。 */
+    QComboBox* m_audioDeviceCombo{nullptr};  /**< 音源设备；混音时是麦克风那一路。 */
+    QComboBox* m_audioDevice2Combo{nullptr}; /**< 混音第二路（系统回环）设备；非混音时隐藏。 */
     QSlider* m_volumeSlider{nullptr};        /**< 增益 0~200%。 */
     QLabel* m_volumeLabel{nullptr};          /**< 增益读数。 */
     QCheckBox* m_cursorCheck{nullptr};       /**< 画面里是否画光标。 */
     QComboBox* m_backendCombo{nullptr};      /**< 抓取方式：自动 / GDI / DXGI。 */
     QComboBox* m_encoderCombo{nullptr};      /**< 编码方式：自动 / 软件 / 硬件。 */
     QCheckBox* m_clickHighlightCheck{nullptr}; /**< 是否把点击画成光圈。 */
-    QSpinBox* m_clickRadiusSpin{nullptr};    /**< 光圈直径（像素）。 */
+    QSpinBox* m_clickRadiusSpin{nullptr};    /**< 光圈外圈半径（像素）。 */
     QSpinBox* m_clickDurationSpin{nullptr};  /**< 光圈持续时长（毫秒）。 */
+    QPushButton* m_clickColorButton{nullptr};       /**< 光圈主色色块。 */
+    QPushButton* m_clickShadowColorButton{nullptr}; /**< 光圈阴影色色块。 */
+    QColor m_clickColor;                            /**< 主色（环本身）。 */
+    QColor m_clickShadowColor;                      /**< 阴影色（衬在环背后）。 */
     QComboBox* m_countdownCombo{nullptr};    /**< 倒计时秒数。 */
     QComboBox* m_containerCombo{nullptr};    /**< 容器 mp4 / mkv。 */
     QLineEdit* m_templateEdit{nullptr};      /**< 文件名模板。 */
@@ -338,6 +409,10 @@ private:
     QPushButton* m_startButton{nullptr};     /**< 开始 / 停止（录制中变成停止）。 */
     QPushButton* m_pauseButton{nullptr};     /**< 暂停 / 继续；只在录制/暂停时显示。 */
     QPushButton* m_screenshotButton{nullptr}; /**< 截图。 */
+    QFutureWatcher<ScreenshotOutcome>* m_screenshotWatcher{nullptr};
+    bool m_screenshotInFlight{false};
+    QFutureWatcher<QString>* m_prepareWatcher{nullptr};
+    bool m_prepareInFlight{false};
     QSplitter* m_contentSplitter{nullptr};  /**< 高级模式：左预览 / 右参数。 */
     QScrollArea* m_paramsScroll{nullptr};    /**< 参数面板滚动区；高级模式行多时不挤。 */
     QPushButton* m_openFolderButton{nullptr}; /**< 打开保存目录；不依赖是否已有成品。 */
@@ -361,7 +436,9 @@ private:
     QLabel* m_resultLabel{nullptr};          /**< 成品路径。 */
     QLabel* m_hintLabel{nullptr};            /**< 即时提示（截图结果、预览失败等）。 */
 
-    QTimer m_countdownTimer;                 /**< 倒计时节拍。 */
+    QTimer m_countdownTimer;                 /**< 倒计时刷新节拍。 */
+    QElapsedTimer m_countdownClock;          /**< 倒计时起点；按真实经过时间算剩余秒数。 */
+    int m_countdownTotal{0};                 /**< 本次倒计时总秒数。 */
     int m_countdownLeft{0};                  /**< 还剩几秒。 */
     quintptr m_countdownWindowHook{0};       /**< 窗口位置 WinEvent 钩子。 */
     quintptr m_countdownWatchedWindow{0};    /**< 当前钩子盯着的窗口句柄。 */
@@ -387,16 +464,58 @@ private:
     bool m_loadingTargets{false};
 
     QString m_lastOutput;                    /**< 最近一次成功的产物路径。 */
-    QString m_lastMetricsText;               /**< 最近一组统计文案，收尾结束后要恢复它。 */
+    QString m_lastMetricsText;               /**< 最近一组统计文案，保存结束后要恢复它。 */
     bool m_hiddenByRecording{false};         /**< 窗口是因为录制而隐藏的，结束时该还原。 */
-    bool m_excludedFromCapture{false};       /**< "不最小化"模式下给窗口加了 WDA，收尾要清掉。 */
+    /**
+     * @brief 本次录制是否已经执行过"收起窗口 + 显示悬浮条"。
+     * @note 倒计时开始前就收窗口，beginRecording() 不能再收一次：重复调用会把用户
+     *       刚拖动过的悬浮条重新摆回目标区域，也会让 minimize-to-tray 多走一次 hide()。
+     */
+    bool m_recordingWindowStateEntered{false};
+    bool m_excludedFromCapture{false};       /**< "不最小化"模式下给窗口加了 WDA，保存要清掉。 */
     WpsRecMinimizeMode m_minimizeMode{WpsRecMinimizeMode::Tray}; /**< 开始时窗口去向。 */
     bool m_advancedMode{false};              /**< 当前是否高级模式；默认简洁。 */
+    bool m_floatingBarHighBand{false};       /**< 实验：悬浮条使用更高的 window band。 */
+
+    /**
+     * @brief 摄像头画中画合成器，第一次启用时创建。
+     * @note 存 shared_ptr：`makeConfig()` 会把它放进配置，会话在录制期间也持有一份。
+     *       窗口始终持有同一个对象，用来在开始/停止时开关设备。
+     */
+    std::shared_ptr<WpsRecCameraOverlay> m_camera;
+    bool m_cameraEnabled{false};          /**< 是否启用画中画。 */
+    QString m_cameraDeviceId;             /**< 摄像头设备 id；空为默认。 */
+    WpsRecCameraOptions m_cameraOptions{}; /**< 位置/大小/镜像。 */
+    double m_cameraMargin{0.02};           /**< 边距比例，设置里可改但主窗口没有控件。 */
+
+    /** 录制时浮在屏幕上的画中画预览；\cameraPreview\ 打开时才有。 */
+    WpsRecPipWindow* m_pipWindow{nullptr};
+
+    /** 预览窗口的穿透状态（穿透后只能从设置里关掉）。 */
+    bool m_cameraClickThrough{false};
+
+    /** 是否在屏幕上显示画中画预览（设置项）。 */
+    bool m_cameraPreview{false};
+
+    /** @brief 画笔标注覆盖层；第一次打开标注时才创建。 */
+    std::shared_ptr<WpsRecAnnotationOverlay> m_annotation;
+    /** @brief 标注工具条；与覆盖层同生命周期，独立顶层窗口，层次低于录制悬浮条。 */
+    WpsRecAnnotationToolbar* m_annotationToolbar{nullptr};
+    /** @brief 窗口录制时每 200ms 把标注层贴回窗口客户区。 */
+    QTimer* m_annotationFollowTimer{nullptr};
+    WpsRecAnnotationTool m_annotationTool{WpsRecAnnotationTool::Pen};
+    QColor m_annotationColor{255, 82, 82};
+    int m_annotationWidth{6};
+    bool m_annotationActive{false};
+    /** @brief 把画中画、标注、截帧取样串成一个处理器交给会话；每次开始录制重建。 */
+    mutable std::shared_ptr<WpsRecVideoProcessorChain> m_processorChain;
+    /** @brief 录制链路上的最近一帧，截图用它而不是再开一个采集源。 */
+    mutable std::shared_ptr<WpsRecFrameTap> m_frameTap;
 
     /**
      * @brief 已确认停止（点过"停止"）或录制已失败、但 finished / failed 还没到。
      *
-     * 这期间控制器正在后台线程里收尾（join 采集线程、flush、换封装），录制锁还没放，
+     * 这期间控制器正在后台线程里保存（join 采集线程、flush、换封装），录制锁还没放，
      * `start()` 会直接拒绝。所以它同时决定"开始"能不能点、关窗要不要再问一句。
      */
     bool m_teardownPending{false};

@@ -8,8 +8,10 @@
 #include <QDateTime>
 #include <QDir>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -61,12 +63,68 @@ private:
     std::optional<media::WpsRecVideoFrame> m_frame; /**< 首帧，只记一次。 */
 };
 
+/** @brief 把 BT.601 limited range 的 YUV 分量夹到 0..255。 */
+std::uint8_t clampByte(int value)
+{
+    return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
+}
+
+/**
+ * @brief 把 NV12 / I420 转成 RGB888。
+ * @note 录制设置了缩放时，屏幕上取样到的已经是 YUV420P；截图不能再走"打包格式直拷"。
+ */
+QImage yuv420ToImage(const media::WpsRecVideoFrame& frame)
+{
+    const media::WpsRecVideoFormat& format = frame.format();
+    const auto planes = frame.planes();
+    const int width = format.width;
+    const int height = format.height;
+    if (width <= 0 || height <= 0 || planes.size() < 2) {
+        return {};
+    }
+
+    const bool nv12 = format.pixelFormat == media::WpsRecPixelFormat::Nv12;
+    const std::uint8_t* yPlane = planes[0].data;
+    const std::uint8_t* uPlane = planes[1].data;
+    const std::uint8_t* vPlane = nv12 ? nullptr : planes[2].data;
+    if (yPlane == nullptr || uPlane == nullptr || (!nv12 && vPlane == nullptr)) {
+        return {};
+    }
+    if (planes[0].stride < width || planes[1].stride < (nv12 ? width : (width + 1) / 2)
+        || (!nv12 && planes[2].stride < (width + 1) / 2)) {
+        return {};
+    }
+
+    QImage image(width, height, QImage::Format_RGB888);
+    if (image.isNull()) {
+        return {};
+    }
+    for (int row = 0; row < height; ++row) {
+        auto* dst = image.scanLine(row);
+        const std::uint8_t* yRow = yPlane + static_cast<std::ptrdiff_t>(row) * planes[0].stride;
+        const int chromaRow = row / 2;
+        const std::uint8_t* uRow = uPlane + static_cast<std::ptrdiff_t>(chromaRow) * planes[1].stride;
+        const std::uint8_t* vRow = nv12
+            ? uRow
+            : vPlane + static_cast<std::ptrdiff_t>(chromaRow) * planes[2].stride;
+        for (int col = 0; col < width; ++col) {
+            const int c = static_cast<int>(yRow[col]) - 16;
+            const int u = static_cast<int>(nv12 ? uRow[(col / 2) * 2] : uRow[col / 2]) - 128;
+            const int v = static_cast<int>(nv12 ? vRow[(col / 2) * 2 + 1] : vRow[col / 2]) - 128;
+            dst[col * 3 + 0] = clampByte((298 * c + 409 * v + 128) >> 8);
+            dst[col * 3 + 1] = clampByte((298 * c - 100 * u - 208 * v + 128) >> 8);
+            dst[col * 3 + 2] = clampByte((298 * c + 516 * u + 128) >> 8);
+        }
+    }
+    return image;
+}
+
 /**
  * @brief 把一帧拷成 QImage。
  * @param[in] frame 采集帧。
  * @return 图像；像素格式不认识时为空。
- * @note 只支持打包格式：GDI 抓屏给的是 BGRA，其它格式要么是别的后端的产物，要么需要
- *       色彩空间转换——那种情况在这里返回空，让调用方报"不支持"，而不是画出一张花屏。
+ * @note 打包格式逐行直拷；YUV420 需要做色彩空间转换。不认识的格式返回空，让调用方报
+ *       "不支持"，而不是画出一张花屏。
  */
 QImage toImage(const media::WpsRecVideoFrame& frame)
 {
@@ -74,6 +132,11 @@ QImage toImage(const media::WpsRecVideoFrame& frame)
     const auto planes = frame.planes();
     if (planes.empty() || planes.front().data == nullptr) {
         return {};
+    }
+
+    if (format.pixelFormat == media::WpsRecPixelFormat::Nv12
+        || format.pixelFormat == media::WpsRecPixelFormat::Yuv420p) {
+        return yuv420ToImage(frame);
     }
 
     QImage::Format imageFormat = QImage::Format_Invalid;
@@ -145,11 +208,16 @@ WpsRecGrabbedFrame grabSingleFrame(runtime::WpsRecRuntime& runtime,
         return {QImage{}, QStringLiteral("等了 %1 ms 没有收到画面").arg(timeoutMs)};
     }
 
-    const QImage image = toImage(*frame);
+    return frameToImage(*frame);
+}
+
+WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame)
+{
+    const QImage image = toImage(frame);
     if (image.isNull()) {
         return {QImage{}, QStringLiteral("采集端返回的像素格式暂不支持预览（%1）")
                              .arg(QString::fromUtf8(
-                                 media::toString(frame->format().pixelFormat).data()))};
+                                 media::toString(frame.format().pixelFormat).data()))};
     }
     return {image, QString{}};
 }

@@ -88,7 +88,7 @@ protected:
 
         if (!m_state.dragging) {
             painter.setPen(Qt::white);
-            const QString hint = tr("拖动鼠标框出录制区域，Esc 取消");
+            const QString hint = tr("拖动鼠标框选录制区域；按 Esc 取消");
             QRect hintRect = rect().adjusted(0, 0, 0, -60);
             painter.drawText(hintRect, Qt::AlignHCenter | Qt::AlignBottom, hint);
         }
@@ -193,7 +193,7 @@ QRect selectCaptureRegion(QWidget* parent)
         loop.exec();
     }
 
-    // 收尾：撤掉所有遮罩。用 close() 而不是 delete，走 WA_DeleteOnClose 的延迟删除，
+    // 清理：撤掉所有遮罩。用 close() 而不是 delete，走 WA_DeleteOnClose 的延迟删除，
     // 避免在事件循环刚退出的栈上析构正在投递事件的窗口。
     for (WpsRecRegionOverlay* overlay : overlays) {
         if (overlay != nullptr) {

@@ -14,6 +14,7 @@
  */
 
 #include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/media/wpsrecvideoframe.h"
 
 #include <QImage>
 #include <QString>
@@ -46,6 +47,14 @@ struct WpsRecGrabbedFrame {
 [[nodiscard]] WpsRecGrabbedFrame grabSingleFrame(runtime::WpsRecRuntime& runtime,
                                                  const config::WpsRecVideoTrackConfig& video,
                                                  int timeoutMs = 3000);
+
+/**
+ * @brief 把一帧已经采集到的画面转成 QImage。
+ * @param[in] frame 采集帧（像素内存归帧自己所有，转换期间保持有效）。
+ * @return 图像；像素格式不支持时 error 非空。
+ * @note 录制中的截图走这条路径：不新建采集源，直接转换录制链路上的最近一帧。
+ */
+[[nodiscard]] WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame);
 
 /**
  * @brief 把图像存成 PNG。
