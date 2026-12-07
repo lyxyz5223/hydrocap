@@ -41,6 +41,7 @@ extern "C" {
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace wpsrec::codec {
@@ -286,11 +287,66 @@ AVPixelFormat preferredInputFormat(std::string_view backend) noexcept
 }
 
 /**
+ * @brief 软件后端额外开到几条编码线程。
+ * @param[in] backend 后端名。
+ * @param[in] format  输入格式。
+ * @return 要设进 thread_count 的值；0 表示不干预。
+ * @note libopenh264 虽然能接受 thread_count，但**根本不用**：它的 capabilities 是
+ *       0x108002（只有 DR1 + DELAY，没有 AV_CODEC_CAP_FRAME_THREADS 0x1000、
+ *       也没有 AV_CODEC_CAP_SLICE_THREADS 0x2000），open 之后 active_thread_type
+ *       恒为 0。一次进程只测一个值的做法下（必须这样测，见下）：
+ *         1 线程 21.11 ms / 2 线程 22.00 / 4 线程 21.31 / 6 线程 22.17 / 12 线程 23.82
+ *       设得越多只是越慢，所以 openh264 直接不设，让它保持默认。
+ *
+ *       libx264 / libx265 是真正支持帧级线程的（capabilities 含 0x1000），设了有用；
+ *       硬件后端一律不碰——qsv/nvenc/amf 的并行由驱动决定，改 thread_count 可能被
+ *       理解成"要几条编码会话"，轻则报错重则掉驱动。
+ *
+ *       ⚠️ 测量方法上的坑：同一个进程里，**第 1 个编码器实例比后面每一个都快约 70%**
+ *       （实测 23.50 ms → 39.91/41.63/39.92/40.32...，且与是否重建帧缓冲无关，
+ *       轮间休息 5 秒也无法恢复）。所以在单进程里连续比较多个配置，后面测的全是
+ *       被拖慢的值。比较任何编码器参数都必须"一次进程只测一个值"。
+ */
+int softwareEncoderThreads(std::string_view backend, const media::WpsRecVideoFormat& format) noexcept
+{
+    // libopenh264 收了 thread_count 也不会用，设了纯属误导；
+    // 其它后端（含硬件）一律不干预。
+    if (backend != "libx264" && backend != "libx265") {
+        return 0;
+    }
+    // 小画面一帧本来就几毫秒，线程同步开销占比反而更高，不值得开。
+    const std::int64_t pixels = static_cast<std::int64_t>(format.width) * format.height;
+    if (pixels < 1'000'000) {
+        return 0;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int half = static_cast<int>(hw == 0U ? 4U : hw / 2U);
+    return std::clamp(half, 2, 6);
+}
+
+/**
+ * @brief 允许用 WPSREC_ENCODER_THREADS 环境变量强制指定编码线程数。
+ * @return 环境变量给出的值；未设置或非法时返回 0。
+ * @note 只为现场调参保留：不同机器上"几条线程最合适"差别很大（核数、内存带宽、
+ *       是否与硬件编码共用 GPU 都会影响），出问题时要能不改代码就试一个值。
+ */
+int softwareEncoderThreadsOverride() noexcept
+{
+    const char* const raw = std::getenv("WPSREC_ENCODER_THREADS");
+    if (raw == nullptr || *raw == '\0') {
+        return 0;
+    }
+    const int value = std::atoi(raw);
+    return value > 0 ? std::min(value, 16) : 0;
+}
+
+/**
  * @brief 按配置调整一个已分配但未打开的编码器上下文。
  * @param[in,out] context 编码器上下文。
  * @param[in]     format  输入格式。
  * @param[in]     config  调用方的编码参数。
  * @param[in]     pixFmt  该后端接受的像素格式。
+ * @param[in]     backend 后端名（决定要不要开编码线程，见 softwareEncoderThreads）。
  * @note 只设置后端肯定认识的核心字段；可选参数一律先 av_opt_find 探测再设——
  *       "预设档/CRF" 是 x264 一类的私有选项，openh264 与硬件编码器上并不存在，
  *       直接 av_opt_set 会返回 AVERROR_OPTION_NOT_FOUND 把 open 弄失败。
@@ -298,7 +354,8 @@ AVPixelFormat preferredInputFormat(std::string_view backend) noexcept
 void applySettings(AVCodecContext& context,
                    const media::WpsRecVideoFormat& format,
                    const port::WpsRecEncoderConfig& config,
-                   AVPixelFormat pixFmt)
+                   AVPixelFormat pixFmt,
+                   std::string_view backend)
 {
     context.width = format.width;
     context.height = format.height;
@@ -322,6 +379,16 @@ void applySettings(AVCodecContext& context,
     //   * 屏幕内容以静止/滚动为主，B 帧省下的码率有限，换来的复杂度不划算；
     //   * 预览、暂停续录都希望"喂进去就吐出来"，不想攒半秒。
     context.max_b_frames = 0;
+
+    // 软件后端默认是单线程（见 softwareEncoderThreads 的说明），大画面必须显式开线程，
+    // 否则编码本身就吃掉整个帧预算。硬件后端返回 0，这里就整段跳过。
+    const int encoderThreads = softwareEncoderThreadsOverride() > 0
+                                   ? softwareEncoderThreadsOverride()
+                                   : softwareEncoderThreads(backend, format);
+    if (encoderThreads > 0) {
+        context.thread_count = encoderThreads;
+        // 用默认的 thread_type（frame+slice 都允许），让后端自己挑它能做的那种。
+    }
 
     if (config.quality > 0) {
         // 质量模式优先用后端自己的 CRF；没有这个选项就退回 FFmpeg 的全局量化参数。
@@ -364,7 +431,7 @@ AVCodecContext* tryOpenBackend(std::string_view backend,
         return nullptr;
     }
 
-    applySettings(*context, format, config, preferredInputFormat(backend));
+    applySettings(*context, format, config, preferredInputFormat(backend), backend);
     const int ret = avcodec_open2(context, codec, nullptr);
     if (ret < 0) {
         error = std::string(backend) + ": " + avErrorText(ret);
@@ -444,6 +511,11 @@ bool smokeEncodeWorks(AVCodecContext* context, std::string& error)
     }
 
     bool ok = true;
+    // 必须给一个具体的 pts：av_frame_alloc 留下的是 AV_NOPTS_VALUE，而 h264_mf 会把
+    // "帧没有时间戳"当成错误往回抛（实测 send_frame 返回 -542398533，报成
+    // "Generic error in an external library"），于是能打开、参数也协商得好好的后端
+    // 被误判成不可用。探测只插一帧，随便给个 0 即可。
+    frame->pts = 0;
     const int sent = avcodec_send_frame(context, frame);
     if (sent < 0) {
         error = "probe frame rejected: " + avErrorText(sent);
@@ -755,6 +827,9 @@ WpsRecStatus WpsRecLibavVideoEncoder::open(const media::WpsRecVideoFormat& forma
     m_open = true;
     m_lastPtsTicks = -1;
     // 一个帧间隔在编码时间基下占多少 tick，用于给缺失的 pts 兜底（见 emitPacket）。
+    // `1e6 * den / num` 是整数除法：帧率超过 240 时结果为 0，被 max 夹成 1 —— 缺 pts 的
+    // 包每包只前进 1 ms，时间轴会被拉快好几倍。GUI 与 CLI 目前只开放到 60 fps，
+    // 所以这条边界只记在案，不额外扩宽（真到那一步要先复核封装与分段拼接的时间轴）。
     m_frameIntervalTicks =
         std::max<std::int64_t>(1, static_cast<std::int64_t>(g_encoderTimebase.den)
                                       * format.frameRate.den / format.frameRate.num);
@@ -769,11 +844,22 @@ WpsRecStatus WpsRecLibavVideoEncoder::open(const media::WpsRecVideoFormat& forma
         const auto* bytes = reinterpret_cast<const std::byte*>(m_context->extradata);
         m_parameters.extraData.assign(bytes, bytes + m_context->extradata_size);
     }
+    // 排障探针：编码器**协商后**的真实输入尺寸与像素格式。请求尺寸与协商尺寸不一致时
+    // （后端把宽高对齐到自己的宏块/stride 边界），每帧都要在编码器内部多做一次拉伸或
+    // 拷贝，这部分耗时不会出现在 convertFrame 里，只能靠这里看出来。仅 WPSREC_PROFILE=1。
+    if (traceBackends) {
+        std::fprintf(stderr, "[encoder] %s 请求 %dx%d -> 协商 %dx%d %s | 转换缓冲 linesize %d\n",
+                     m_backendName.c_str(), format.width, format.height, m_context->width,
+                     m_context->height, av_get_pix_fmt_name(m_context->pix_fmt),
+                     m_convertFrames[0] != nullptr ? m_convertFrames[0]->linesize[0] : 0);
+    }
     return WpsRecStatus{};
 }
 
 WpsRecStatus WpsRecLibavVideoEncoder::convertFrame(const media::WpsRecVideoFrame& frame)
 {
+    // 排障探针开关提到最前面：复用分支（下面）也要记耗时，不能等走到转换才定义。
+    const bool profiling = std::getenv("WPSREC_PROFILE") != nullptr;
     const std::span<const media::WpsRecPlaneView> planes = frame.planes();
     if (planes.size() != frame.format().planeCount()) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "plane count does not match format"};
@@ -789,6 +875,76 @@ WpsRecStatus WpsRecLibavVideoEncoder::convertFrame(const media::WpsRecVideoFrame
     if (target == nullptr) {
         return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder is not open"};
     }
+
+    // ---- 这一帧的像素与上一帧是不是同一份 ----
+    //
+    // 会话层补帧（wpsrecrecordingsession.cpp 的 padVideoCadence）会把**同一个**缓冲区
+    // 换个 pts 再喂一次；抓屏后端跟不上帧率时这种"重复帧"实测占掉四成以上。对它们再做
+    // 一遍 BGRA->NV12 是纯粹的浪费：3072x1728 单线程 sws 要 13.5 ms，而 60fps 的整份预算
+    // 只有 16.7 ms。
+    //
+    // 判据只认**指针同一**，不做 memcmp：
+    //   * 指针同一 => 内容必然相同（下面这段持有强引用，见头文件里的说明）；
+    //   * 指针不同时内容仍可能相同（静止桌面换了一块缓冲），但那种情况必须 memcmp 才知道，
+    //     而 3072x1728 的 BGRA 光比较就要 2.2 ms —— 拿 2.2 ms 去赌 13.5 ms，在画面真正
+    //     静止时划算、在只是"这一帧恰好没变"时白花。抓屏改走 GPU 转换后（0.5 ms CPU）
+    //     这个赌注更没有意义，所以这里不引入 memcmp。
+    const bool sameSource =
+        m_lastConvertIndex >= 0 && m_lastSourceBuffer != nullptr
+        && m_lastSourceBuffer.get() == frame.buffer().get()
+        && m_lastSourceFormat == frame.format() && m_lastSourcePlaneCount == planes.size()
+        && std::equal(planes.begin(), planes.end(), m_lastSourcePlane.begin(),
+                      [](const media::WpsRecPlaneView& view, const std::uint8_t* data) {
+                          return view.data == data;
+                      })
+        && std::equal(planes.begin(), planes.end(), m_lastSourceStride.begin(),
+                      [](const media::WpsRecPlaneView& view, std::ptrdiff_t stride) {
+                          return view.stride == stride;
+                      });
+
+    if (sameSource) {
+        // 上一份转换结果还在 m_convertFrames[m_lastConvertIndex] 里，把它搬到本轮这块，
+        // 而不是重新转换。必须搬、不能直接把旧那块送进编码器：pts 要换成这一帧的，
+        // 而修改一个已经交给编码器的 AVFrame 的字段是未定义行为。
+        //
+        // 下标相同说明上一帧已转换但没能送进编码器（send 失败），结果就在本轮这块里，
+        // 连搬都不用搬——`memcpy(dst, dst, n)` 本身也是未定义行为。
+        bool reuseReady = true;
+        if (m_lastConvertIndex != m_convertCursor) {
+            const auto copyStart = std::chrono::steady_clock::now();
+            // 目标这一块可能还被编码器 held 着；make_writable 失败说明它真被别人占了，
+            // 那就老老实实重转一遍（重转会自己再 make_writable 一次，仍失败就报错）。
+            reuseReady = av_frame_make_writable(target) >= 0;
+            if (reuseReady) {
+                av_image_copy(target->data, target->linesize,
+                              m_convertFrames[m_lastConvertIndex]->data,
+                              m_convertFrames[m_lastConvertIndex]->linesize, m_context->pix_fmt,
+                              target->width, target->height);
+                if (profiling) {
+                    m_reuseNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - copyStart)
+                                     .count();
+                }
+            }
+        }
+        if (reuseReady) {
+            if (profiling) {
+                ++m_reuseCount;
+            }
+            m_lastConvertIndex = m_convertCursor;
+            target->pts = media::toTicks(frame.pts(), g_encoderTimebase);
+            if (m_forceKeyframe) {
+                target->pict_type = AV_PICTURE_TYPE_I;
+                target->flags |= AV_FRAME_FLAG_KEY;
+                m_forceKeyframe = false;
+            } else {
+                target->pict_type = AV_PICTURE_TYPE_NONE;
+                target->flags &= ~AV_FRAME_FLAG_KEY;
+            }
+            return WpsRecStatus{};
+        }
+    }
+
     const int ret = av_frame_make_writable(target);
     if (ret < 0) {
         return makeError(WpsRecErrorCode::Internal, "cannot make conversion frame writable", ret);
@@ -808,21 +964,93 @@ WpsRecStatus WpsRecLibavVideoEncoder::convertFrame(const media::WpsRecVideoFrame
     const bool sameLayout =
         sourceFormat == m_context->pix_fmt && frame.format().width == target->width
         && frame.format().height == target->height;
+    // 排障探针：首帧把输入布局和实际走的路径打出来。
+    //   sameLayout=true  —— 按平面直接搬，没有 sws；
+    //   sameLayout=false —— 每帧都要过一次 sws_getCachedContext + sws_scale。
+    // linesize 与 width 不等说明调用方的平面带 stride 填充，读回时按整行拷贝，带宽更高。
+    // 仅 WPSREC_PROFILE=1，且只打一次。
+    if (!m_layoutTraced && std::getenv("WPSREC_PROFILE") != nullptr) {
+        m_layoutTraced = true;
+        std::fprintf(stderr,
+                     "[encoder] 首帧输入 %dx%d %s linesize[0]=%d / 编码器 %dx%d %s "
+                     "| %s\n",
+                     frame.format().width, frame.format().height,
+                     av_get_pix_fmt_name(sourceFormat),
+                     planes.empty() ? 0 : static_cast<int>(planes[0].stride), target->width,
+                     target->height, av_get_pix_fmt_name(m_context->pix_fmt),
+                     sameLayout ? "同布局直接搬（不缩放）" : "走 sws 缩放");
+    }
+    // 排障探针：把转换这一步单独计时。同一段 sws 在 3072 与 3088 上实测差 4 倍，
+    // 只有把它从"编码耗时"里拆出来才能判断差异在转换还是在 avcodec 内部。
+    // 两条路径分别累计：转换（sws）与直搬（av_image_copy）的耗时性质完全不同。
     if (sameLayout) {
+        const auto copyStart = std::chrono::steady_clock::now();
         av_image_copy(target->data, target->linesize, sourceData, sourceStride,
                       m_context->pix_fmt, target->width, target->height);
+        if (profiling) {
+            m_copyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - copyStart)
+                            .count();
+            ++m_copyCount;
+        }
     } else {
-        m_sws = sws_getCachedContext(m_sws, frame.format().width, frame.format().height,
-                                     sourceFormat, target->width, target->height,
-                                     m_context->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (m_sws == nullptr) {
-            return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create scaling context"};
+        // 第一选择：尺寸不变、只换像素格式（硬件编码器要 NV12，采集层给 BGRA）。
+        // 这是 3072x1920 录制的真实形态，单线程 sws 要 16.3 ms，正好吃掉 60fps 的全部预算；
+        // 切成水平带并行能降到 5 ms 左右，且结果与单线程逐字节相同（见 wpsrecbandscaler.h）。
+        // 缩放（宽高变了）不能这么切：子上下文的垂直相位会重启，接缝处与整幅结果不一致。
+        const bool bandable =
+            frame.format().width == target->width && frame.format().height == target->height
+            && WpsRecBandScaler::supports(frame.format().width, frame.format().height,
+                                          target->height);
+        // 分带是否已经把目标帧写好了。没写成（不可切、或建不出上下文/运行失败）就走下面的单线程。
+        bool banded = false;
+        if (bandable) {
+            const auto bandStart = std::chrono::steady_clock::now();
+            // 带数：留一半核给采集线程与编码器自身。实测 8 带后收益饱和（约 4.9 ms），
+            // 再多只是跟别人抢内存带宽。
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int threads = std::clamp(static_cast<int>(hw == 0U ? 4U : hw / 2U), 2, 8);
+            banded = m_bandScaler.configure(frame.format().width, frame.format().height,
+                                            static_cast<int>(sourceFormat),
+                                            static_cast<int>(m_context->pix_fmt), threads)
+                     && m_bandScaler.run(sourceData, sourceStride, target->data,
+                                         target->linesize);
+            if (banded && profiling) {
+                m_bandNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - bandStart)
+                                .count();
+                ++m_bandCount;
+            }
+            // 配置或运行失败（罕见：显存/内存不足导致建不出上下文）就退回单线程，不报错。
         }
 
-        const int scaled = sws_scale(m_sws, sourceData, sourceStride, 0, frame.format().height,
-                                     target->data, target->linesize);
-        if (scaled <= 0) {
-            return WpsRecStatus{WpsRecErrorCode::EncodeFailed, "scaling produced no rows"};
+        if (!banded) {
+            const auto swsStart = std::chrono::steady_clock::now();
+            m_sws = sws_getCachedContext(m_sws, frame.format().width, frame.format().height,
+                                         sourceFormat, target->width, target->height,
+                                         m_context->pix_fmt, SWS_BILINEAR, nullptr, nullptr,
+                                         nullptr);
+            const auto contextReady = std::chrono::steady_clock::now();
+            if (m_sws == nullptr) {
+                return WpsRecStatus{WpsRecErrorCode::Internal, "cannot create scaling context"};
+            }
+
+            const int scaled = sws_scale(m_sws, sourceData, sourceStride, 0,
+                                         frame.format().height, target->data, target->linesize);
+            if (profiling) {
+                const auto finished = std::chrono::steady_clock::now();
+                // 重建（sws_getCachedContext 非命中）与真正转换分开记：前者偶发、后者每帧都有。
+                m_swsBuildNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    contextReady - swsStart)
+                                    .count();
+                m_swsScaleNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    finished - contextReady)
+                                    .count();
+                ++m_swsCount;
+            }
+            if (scaled <= 0) {
+                return WpsRecStatus{WpsRecErrorCode::EncodeFailed, "scaling produced no rows"};
+            }
         }
     }
 
@@ -835,6 +1063,21 @@ WpsRecStatus WpsRecLibavVideoEncoder::convertFrame(const media::WpsRecVideoFrame
         target->pict_type = AV_PICTURE_TYPE_NONE;
         target->flags &= ~AV_FRAME_FLAG_KEY;
     }
+
+    // 记下这一帧的身份，供下一帧判断"是不是同一份像素"（见函数开头）。
+    // 持有 shared_ptr 是判据成立的前提：它让抓屏的缓冲池永远无法把同一块内存
+    // 在后续帧里重新发出来（池的复用条件是 use_count()==1，见 wpsrecwgcgrabber 的
+    // acquireBuffer）。少了这一句，静止桌面上的帧会被认成"内容变了"而重转一遍，
+    // 代价只是慢；但反过来的误判（把新内容当成旧内容）会让画面卡在旧帧上，所以
+    // 宁可偏向"认不出来"。
+    m_lastSourceBuffer = frame.buffer();
+    m_lastSourceFormat = frame.format();
+    m_lastSourcePlaneCount = planes.size();
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        m_lastSourcePlane[i] = planes[i].data;
+        m_lastSourceStride[i] = planes[i].stride;
+    }
+    m_lastConvertIndex = m_convertCursor;
     return WpsRecStatus{};
 }
 
@@ -889,13 +1132,23 @@ WpsRecStatus WpsRecLibavVideoEncoder::emitPacket(const AVPacket& packet,
 
 WpsRecStatus WpsRecLibavVideoEncoder::drainPackets(port::IWpsRecPacketSink& sink)
 {
+    const bool profiling = std::getenv("WPSREC_PROFILE") != nullptr;
+    const auto drainStart = std::chrono::steady_clock::now();
     while (true) {
         const int ret = avcodec_receive_packet(m_context, m_packet);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+            if (profiling) {
+                m_drainNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - drainStart)
+                                 .count();
+            }
             return WpsRecStatus{};
         }
         if (ret < 0) {
             return makeError(WpsRecErrorCode::EncodeFailed, "avcodec_receive_packet failed", ret);
+        }
+        if (profiling) {
+            ++m_drainPacketCount;
         }
 
         const WpsRecStatus status = emitPacket(*m_packet, sink);
@@ -938,6 +1191,7 @@ WpsRecStatus WpsRecLibavVideoEncoder::encode(const media::WpsRecVideoFrame& fram
 
     // 送出本轮写好的那块。送出成功后才轮转：失败时这块仍归我们，下一帧可以重写它。
     AVFrame* const converted = m_convertFrames[m_convertCursor];
+    const auto sendStart = std::chrono::steady_clock::now();
     int ret = avcodec_send_frame(m_context, converted);
     if (ret == AVERROR(EAGAIN)) {
         status = drainPackets(sink);
@@ -946,6 +1200,10 @@ WpsRecStatus WpsRecLibavVideoEncoder::encode(const media::WpsRecVideoFrame& fram
         }
         ret = avcodec_send_frame(m_context, converted);
     }
+    m_sendNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - sendStart)
+                    .count();
+    ++m_sendCount;
     if (ret < 0) {
         return makeError(WpsRecErrorCode::EncodeFailed, "avcodec_send_frame failed", ret);
     }
@@ -972,6 +1230,47 @@ WpsRecStatus WpsRecLibavVideoEncoder::flush(port::IWpsRecPacketSink& sink)
     WpsRecStatus status = drainPackets(sink);
     if (!status.ok()) {
         return status;
+    }
+
+    if (std::getenv("WPSREC_PROFILE") != nullptr && m_sendCount > 0) {
+        const std::int64_t packets = m_drainPacketCount;
+        std::fprintf(stderr,
+                     "[encoder] send 汇总：%lld 帧 平均 %.2f ms | 队列(%dx%d) 平均 %.2f ms | "
+                     "取包 %lld 个 / 平均出包延迟 %.2f ms\n",
+                     m_sendCount,
+                     static_cast<double>(m_sendNs) / 1.0e6 / static_cast<double>(m_sendCount), m_context->width,
+                     m_context->height, static_cast<double>(m_drainNs) / 1.0e6 / static_cast<double>(m_sendCount),
+                     static_cast<long long>(packets),
+                     packets > 0 ? static_cast<double>(m_drainNs) / 1.0e6 / static_cast<double>(packets) : 0.0);
+        // 转换步骤的分项：sws 重建、sws 转换、直搬各占多少。三者的优化手段完全不同，
+        // 不拆开就分不清"编码慢"到底是转换慢、还是 avcodec 内部慢。
+        if (m_swsCount > 0) {
+            std::fprintf(stderr,
+                         "[encoder] 转换汇总(sws)：%lld 帧 | 重建 累计 %.1f ms（平均 %.2f ms）| "
+                         "转换 平均 %.2f ms\n",
+                         m_swsCount, static_cast<double>(m_swsBuildNs) / 1.0e6,
+                         static_cast<double>(m_swsBuildNs) / 1.0e6 / static_cast<double>(m_swsCount),
+                         static_cast<double>(m_swsScaleNs) / 1.0e6 / static_cast<double>(m_swsCount));
+        }
+        if (m_copyCount > 0) {
+            std::fprintf(stderr, "[encoder] 转换汇总(直搬)：%lld 帧 | 平均 %.2f ms\n", m_copyCount,
+                         static_cast<double>(m_copyNs) / 1.0e6 / static_cast<double>(m_copyCount));
+        }
+        // 分带并行单独报：它是 converting 走 sws 那条路的替代品，两者互斥。
+        // 若这里为 0 而 sws 有值，说明分带没接管（尺寸在变或分带建不出来）。
+        if (m_bandCount > 0) {
+            std::fprintf(stderr, "[encoder] 转换汇总(分带)：%lld 帧 | 平均 %.2f ms | %d 带\n",
+                         m_bandCount,
+                         static_cast<double>(m_bandNs) / 1.0e6 / static_cast<double>(m_bandCount),
+                         m_bandScaler.bandCount());
+        }
+        // 复用上一份转换结果的帧：省掉的那次转换就是这一栏的能量。
+        // 录屏时重复帧很多（静止画面、补帧），这一项越大，总 CPU 越低。
+        if (m_reuseCount > 0) {
+            std::fprintf(stderr, "[encoder] 转换汇总(复用)：%lld 帧 | 搬运 平均 %.2f ms\n",
+                         m_reuseCount,
+                         static_cast<double>(m_reuseNs) / 1.0e6 / static_cast<double>(m_reuseCount));
+        }
     }
 
     const int ret = avcodec_send_frame(m_context, nullptr);
@@ -1003,6 +1302,14 @@ void WpsRecLibavVideoEncoder::close() noexcept
     m_inputFormat = media::WpsRecVideoFormat{};
     m_parameters = media::WpsRecCodecParameters{};
     m_backendName.clear();
+    // 复用的身份记录必须一起清：编码器重开之后 m_convertFrames 是新的一块，
+    // 旧的 m_lastConvertIndex 指向的内存已经释放，留着它就会读到野指针。
+    m_lastSourceBuffer.reset();
+    m_lastSourcePlaneCount = 0;
+    m_lastSourceFormat = media::WpsRecVideoFormat{};
+    m_lastSourcePlane.fill(nullptr);
+    m_lastSourceStride.fill(0);
+    m_lastConvertIndex = -1;
 }
 
 void WpsRecLibavVideoEncoder::releaseNative() noexcept

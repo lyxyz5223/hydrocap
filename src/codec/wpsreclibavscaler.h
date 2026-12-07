@@ -14,10 +14,13 @@
  */
 
 #include "wpsrec/core/wpsrecstatus.h"
+#include "wpsrec/media/wpsrecframebuffer.h"
 #include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecmediaprocessor.h"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -82,12 +85,56 @@ public:
     [[nodiscard]] std::int32_t targetWidth() const noexcept { return m_targetWidth; }
     [[nodiscard]] std::int32_t targetHeight() const noexcept { return m_targetHeight; }
 
+    /**
+     * @brief 开关"同一块源缓冲就复用上次结果"的捷径。
+     *
+     * 默认开着，给采集层补帧用：会话层 `padVideoCadence` 会把**同一块** buffer 换个
+     * pts 再送一遍，重算一遍是白费。但这条捷径的前提是"缓冲指针相同 ⇒ 内容相同"，
+     * 对**反复复用同一块缓冲、每次往里灌新画面**的调用方就不成立——画中画就是这样
+     * （`WpsRecCameraOverlay` 为了省分配，长期复用同一个 `m_imageBuffer`），
+     * 一旦复用就会一直拿到第一帧的缩放结果，画面上表现为"摄像头画面冻住"。
+     * 这类调用方必须关掉它。
+     *
+     * @param[in] enabled 是否启用复用。
+     */
+    void setSourceReuseEnabled(bool enabled) noexcept { m_sourceReuse = enabled; }
+
+    /** @brief 是否启用"同一块源缓冲复用上次结果"。 */
+    [[nodiscard]] bool sourceReuseEnabled() const noexcept { return m_sourceReuse; }
+
 private:
     std::int32_t m_targetWidth{0};   /**< 目标宽。 */
     std::int32_t m_targetHeight{0};  /**< 目标高。 */
     /** 目标像素格式；空表示跟随输入。 */
     std::optional<media::WpsRecPixelFormat> m_targetPixelFormat{};
     SwsContext* m_sws{nullptr};      /**< sws 上下文，按第一次输入格式建。 */
+
+    /**
+     * @brief 上一帧输入的"身份"，用于识别"这一帧的内容与上一帧完全相同"。
+     *
+     * 判据是**来源缓冲的指针同一**，而不是比较像素：采集层补帧（会话层的
+     * `padVideoCadence` 用当前帧的 buffer 换一个 pts 再送一遍）与抓屏后端
+     * 复用同一块缓冲（WGC 的 `acquireBuffer` 池）都会踩到这种情况，而
+     * 比较像素本身就要把 21 MB 读一遍（实测 2.87 ms）。
+     *
+     * 持有 `shared_ptr` 而不是裸指针是必须的：抓屏后端的复用条件是
+     * `use_count() == 1`，这里多持一份之后池就无法把同一块内存再发出来，
+     * 于是"同一个指针"就一定是"同一份没被改写的内容"。只存裸指针的话，
+     * 池完全可能把同一地址写成新画面再交出来，那时就会把旧帧当新帧编一遍
+     * ——画面卡在旧内容上，而且没有任何报错。
+     */
+    std::shared_ptr<const media::WpsRecFrameBuffer> m_lastSourceBuffer;
+    std::array<const std::uint8_t*, media::g_maxVideoPlanes> m_lastSourcePlane{};
+    std::array<std::ptrdiff_t, media::g_maxVideoPlanes> m_lastSourceStride{};
+    std::size_t m_lastSourcePlaneCount{0};
+    /** 是否允许"同一块源缓冲 ⇒ 复用上次结果"（见 setSourceReuseEnabled）。 */
+    bool m_sourceReuse{true};
+    media::WpsRecVideoFormat m_lastSourceFormat{};
+    /** 上一帧的缩放结果；与 `m_lastSource*` 同一次命中即直接再交出去。 */
+    std::shared_ptr<media::WpsRecFrameBuffer> m_lastOutput;
+    /** 上一帧结果的平面视图（含偏移与 stride），复用时要原样带出去。 */
+    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> m_lastOutputPlanes{};
+    std::size_t m_lastOutputPlaneCount{0};
 };
 
 } // namespace wpsrec::codec

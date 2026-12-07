@@ -19,9 +19,14 @@
  *   * 永远不开 B 帧：录制端要的是"喂进去就吐出来"，且 B 帧会让包内 pts 不再单调。
  */
 
+#include "codec/wpsrecbandscaler.h"
 #include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -216,6 +221,20 @@ private:
     int m_convertCursor{0};             /**< 下一次写入 m_convertFrames 的哪一块。 */
     AVPacket* m_packet{nullptr};        /**< 复用的输出包。 */
     SwsContext* m_sws{nullptr};         /**< 色彩空间转换上下文，按需重建。 */
+    /**
+     * @brief 同尺寸换格式时的分带并行转换（见 wpsrecbandscaler.h）。
+     * @note 只接管"宽高不变、只换像素格式"的情况——硬件编码器要 NV12 而采集层给 BGRA，
+     *       正好是这一种。3072x1920 单线程 sws 要 16.3 ms，占满 60fps 的全部预算；
+     *       切成 8 条带并行后约 4.9 ms。缩放（宽高变化）仍走 m_sws，因为分带会让
+     *       子上下文的垂直相位重启，接缝处与整幅结果不一致。
+     */
+    WpsRecBandScaler m_bandScaler;
+    /**
+     * @brief 分带并行转换的耗时探针（仅 WPSREC_PROFILE=1 累加）。
+     * @note 与 m_swsScaleNs 分开记：两者是互斥的两条路径，混在一起就看不出分带是否真的生效。
+     */
+    std::int64_t m_bandNs{0};           /**< 分带并行转换累计纳秒。 */
+    std::int64_t m_bandCount{0};        /**< 走分带并行的帧数。 */
 
     media::WpsRecCodecParameters m_parameters{}; /**< open 成功后填好的参数集。 */
     media::WpsRecVideoFormat m_inputFormat{};    /**< 允许 feed 进来的帧格式。 */
@@ -227,6 +246,42 @@ private:
     bool m_open{false};                          /**< 是否已打开。 */
     bool m_forceKeyframe{false};                 /**< 下一帧是否强制关键帧（每台编码器的首帧）。 */
     bool m_drained{false};                       /**< 是否已 flush；冲刷后不再接受新帧。 */
+    bool m_layoutTraced{false};                  /**< 排障探针：首帧布局是否已打印。 */
+    // 排障探针：送帧与取包各自的耗时（仅 WPSREC_PROFILE=1 累加）。
+    // "编码耗时"是两者的和，但瓶颈完全不同——送帧慢是编码器内部等 GPU/队列，
+    // 取包慢是包拷贝与封装堵塞。不分开就分不清该优化哪一头。
+    std::int64_t m_sendNs{0};                    /**< avcodec_send_frame 累计纳秒。 */
+    std::int64_t m_sendCount{0};                 /**< 送帧次数。 */
+    std::int64_t m_drainNs{0};                   /**< avcodec_receive_packet 累计纳秒（含 emitPacket）。 */
+    std::int64_t m_drainPacketCount{0};          /**< 取到的包数。 */
+    // 排障探针：转换步骤（convertFrame）的分项耗时，仅 WPSREC_PROFILE=1 累加。
+    std::int64_t m_swsBuildNs{0};                /**< sws_getCachedContext 累计纳秒（含重建）。 */
+    std::int64_t m_swsScaleNs{0};                /**< sws_scale 累计纳秒。 */
+    std::int64_t m_swsCount{0};                  /**< 走 sws 的帧数。 */
+    std::int64_t m_copyNs{0};                    /**< av_image_copy 累计纳秒。 */
+    std::int64_t m_copyCount{0};                 /**< 直搬的帧数。 */
+    /** @brief 命中"与上一帧内容相同"而直接复用转换结果的帧数。 */
+    std::int64_t m_reuseCount{0};
+    /** @brief 复用路径上把上一份转换结果搬进本帧的累计纳秒（比重新转换便宜两个数量级）。 */
+    std::int64_t m_reuseNs{0};
+
+    /**
+     * @brief 上一帧输入的底内存，用来判定"这一帧与上一帧内容相同"。
+     *
+     * 为什么持有强引用：判据是**指针相同**。抓屏后端有帧缓冲池（WGC 复用 8 块），
+     * 若只存裸指针，池把同一块内存在后面某一帧重新发出来时会被误判成"内容没变"，
+     * 于是把上一帧的画面又编一遍——画面卡在旧内容上，而且没有任何一处报错。
+     * 拿着 shared_ptr 时 `use_count() > 1`，池的复用条件（`use_count() == 1`）
+     * 必然不成立，同一个指针就只可能是同一份内容。
+     */
+    std::shared_ptr<const media::WpsRecFrameBuffer> m_lastSourceBuffer;
+    /** @brief 上一帧的平面首地址与跨度，与 m_lastSourceBuffer 一起构成"内容身份"。 */
+    std::array<const std::uint8_t*, media::g_maxVideoPlanes> m_lastSourcePlane{};
+    std::array<std::ptrdiff_t, media::g_maxVideoPlanes> m_lastSourceStride{};
+    std::size_t m_lastSourcePlaneCount{0};
+    media::WpsRecVideoFormat m_lastSourceFormat{};
+    /** @brief 上一份转换结果写在哪块目标帧里（m_convertFrames 的下标）。 */
+    int m_lastConvertIndex{-1};
 };
 
 } // namespace wpsrec::codec
