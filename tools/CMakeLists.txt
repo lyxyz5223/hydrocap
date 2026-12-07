@@ -27,3 +27,16 @@ if (TARGET wpsrec_session AND TARGET wpsrec_codec AND TARGET wpsrec_mux)
     # 必须在测试发现阶段之前把 DLL 放到 exe 旁边，否则测试启动它时会缺 av*.dll。
     wpsrec_copy_ffmpeg_runtime(wpsrec_record_probe)
 endif()
+
+# 同一个进程里连续开停的探针：用户报的「反复操作累积下降」只能这样测。
+if (TARGET wpsrec_session AND TARGET wpsrec_codec AND TARGET wpsrec_mux)
+    add_executable(wpsrec_cycle_probe cycle_probe/main.cpp)
+    target_link_libraries(wpsrec_cycle_probe PRIVATE
+        wpsrec::session
+        wpsrec::capture
+        wpsrec::codec
+        wpsrec::mux
+        wpsrec::ffmpeg)
+    wpsrec_set_warnings(wpsrec_cycle_probe)
+    wpsrec_copy_ffmpeg_runtime(wpsrec_cycle_probe)
+endif()
