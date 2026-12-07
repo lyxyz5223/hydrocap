@@ -8,6 +8,8 @@
 #include "ipc/wpsreclisessionfile.h"
 #include "ipc/wpsreclisessionlock.h"
 #include "runtime/wpsrecruntime.h"
+#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/port/iwpsrectranscoder.h"
 
 #include <windows.h>
 
@@ -189,11 +191,11 @@ void recoverPartFiles(const std::filesystem::path& directory, port::IWpsRecMuxer
         recoverStaleParts(directory, muxers, WpsRecRecoveryPolicy::Keep, &std::cerr);
     if (report.recovered > 0 || report.failed > 0 || report.conflicts > 0
         || report.leftovers > 0) {
-        std::cerr << "[recover] 已收尾 " << report.recovered << "，失败 " << report.failed
-                  << "，冲突 " << report.conflicts << "，遗留 " << report.leftovers << '\n';
+        std::cerr << "[recover] 已处理 " << report.recovered << "，失败 " << report.failed
+                  << "，冲突 " << report.conflicts << "，未处理 " << report.leftovers << '\n';
     }
     if (report.conflicts > 0) {
-        std::cerr << "[recover] 冲突项的两份文件都保留着；要处理请运行 --recover --dir \""
+        std::cerr << "[recover] 冲突项的两份文件均已保留；如需处理，请运行 --recover --dir \""
                   << toUtf8(directory)
                   << "\" 并指定 --rename / --overwrite / --discard\n";
     }
@@ -240,6 +242,64 @@ std::wstring buildWorkerCommandLine(const std::string& pipeName)
     return line;
 }
 
+/**
+ * @brief 剪辑期间的进度观察者。
+ * @note 进度只在 `--verbose` 下打，且用 `\r` 覆盖同一行：剪辑是单进程顺序活，
+ *       不需要像录制那样留一份可回看的日志，刷屏反而把真正的错误顶出屏幕。
+ */
+class WpsRecSilentProgress final : public port::IWpsRecProgressObserver {
+public:
+    /**
+     * @brief 构造。
+     * @param[in] verbose true 表示往 stderr 打进度。
+     */
+    explicit WpsRecSilentProgress(bool verbose) : m_verbose(verbose) {}
+
+    void onProgress(double fraction) override
+    {
+        if (!m_verbose) {
+            return;
+        }
+        // 每 10% 一次：再细对终端没意义，还会拖慢转码循环。
+        const int percent = static_cast<int>(fraction * 100.0);
+        if (percent == m_lastPercent) {
+            return;
+        }
+        m_lastPercent = percent;
+        std::fprintf(stderr, "\r[progress] %3d%%", percent);
+        if (percent >= 100) {
+            std::fputc('\n', stderr);
+        }
+    }
+
+    [[nodiscard]] bool cancelled() const override
+    {
+        // Ctrl+C 交给 g_interrupted：转码是在调用方线程里跑的，捕获到就作废半成品。
+        return g_interrupted.load(std::memory_order_relaxed);
+    }
+
+private:
+    bool m_verbose{false};    /**< 是否打印进度。 */
+    int m_lastPercent{-1};    /**< 上次打印的百分比，用于去重。 */
+};
+
+/**
+ * @brief 剪辑的公共前置：建运行时、取转码器/拼接器。
+ * @param[out] runtime 运行时的持有者。
+ * @return 失败时返回错误状态。
+ * @note 剪辑不拿录制锁：转码器只读已有文件、写新文件，与正在进行的录制没有交集。
+ *       `--recover` 必须拿锁是因为它会挪动 `.part`，剪辑不会。
+ */
+WpsRecStatus prepareEdit(std::unique_ptr<runtime::WpsRecRuntime>& runtime)
+{
+    auto created = createRuntime();
+    if (!created.ok()) {
+        return created.status();
+    }
+    runtime = std::move(created).value();
+    return {};
+}
+
 } // namespace
 
 int runRecord(const WpsRecCliRequest& request)
@@ -252,10 +312,10 @@ int runRecord(const WpsRecCliRequest& request)
     case ipc::WpsRecSessionLock::Outcome::Acquired:
         break;
     case ipc::WpsRecSessionLock::Outcome::Busy:
-        std::cerr << "已有录制在进行，不能再开始一个\n";
+        std::cerr << "已有录制正在进行，无法开始新的录制\n";
         return exitValue(WpsRecExitCode::StateConflict);
     case ipc::WpsRecSessionLock::Outcome::Failed:
-        std::cerr << "无法建立录制锁（错误码 " << lock.lastError() << "），录制没有开始\n";
+        std::cerr << "无法建立录制锁（错误码 " << lock.lastError() << "），录制未开始\n";
         return exitValue(WpsRecExitCode::Failure);
     }
 
@@ -349,11 +409,11 @@ int runStart(const WpsRecCliRequest& request)
     WpsRecSessionRecord existing;
     if (readSessionRecord(sessionFilePath(), existing)) {
         if (isProcessAlive(existing.pid)) {
-            std::cerr << "已有录制在进行（pid " << existing.pid << "，输出 "
+            std::cerr << "已有录制正在进行（pid " << existing.pid << "，输出 "
                       << toUtf8(existing.output) << "）\n";
             return exitValue(WpsRecExitCode::StateConflict);
         }
-        std::cerr << "[start] 清理上次未正常结束的状态（pid " << existing.pid << "）\n";
+        std::cerr << "[start] 清理上次未正常结束的录制状态（pid " << existing.pid << "）\n";
         removeSessionRecord(sessionFilePath());
     }
 
@@ -433,10 +493,10 @@ int runStart(const WpsRecCliRequest& request)
         if (!reason.empty()) {
             std::cerr << reason << '\n';
         } else if (exited) {
-            std::cerr << "后台录制进程没有在 15 秒内就绪（退出码 " << exitCode << "）\n";
+            std::cerr << "后台录制进程未在 15 秒内就绪（退出码 " << exitCode << "）\n";
         } else {
-            std::cerr << "后台录制进程 15 秒内没有应答，已终止；若它已经开始录，"
-                         "残留的 .part 可用 --recover 收尾\n";
+            std::cerr << "后台录制进程在 15 秒内无响应，已终止；若其已开始录制，"
+                         "残留的 .part 文件可通过 --recover 处理\n";
         }
         // 已经退出的进程才谈得上"透传它的退出码"；被我们终止的那条路径没有原始码可用。
         return exited ? normalizeWorkerExitCode(exitCode)
@@ -460,15 +520,15 @@ int runStop()
         return exitValue(WpsRecExitCode::StateConflict);
     }
     if (!isProcessAlive(record.pid)) {
-        std::cerr << "当前没有录制（上次的状态文件已陈旧，已清理）\n";
+        std::cerr << "当前没有录制（上次的状态文件已过期，已清理）\n";
         removeSessionRecord(sessionFilePath());
         return exitValue(WpsRecExitCode::StateConflict);
     }
     if (record.foreground) {
         // 前台录制没有控制通道：可能是 `--record`，也可能是 GUI（两者都写 foreground=true）。
         // 这里不能"顺手杀掉"：那是用户正在录的那一份，杀掉等于替用户决定丢弃。
-        std::cerr << "当前是前台录制（--record 或 GUI，pid " << record.pid
-                  << "）：--record 在它的窗口按 Ctrl+C 结束，GUI 点“停止”\n";
+        std::cerr << "当前为前台录制（--record 或 GUI，pid " << record.pid
+                  << "）：--record 请在窗口内按 Ctrl+C 结束，GUI 请点击「停止」\n";
         return exitValue(WpsRecExitCode::StateConflict);
     }
 
@@ -490,12 +550,12 @@ int runStop()
     // worker 应答之后还要走完 removeSessionRecord 与退出，给它一点时间，避免
     // "stop 返回后立刻 start" 撞上一个还没退干净的进程。
     if (!waitForProcessExit(record.pid, 15000)) {
-        std::cerr << "录制进程没有在 15 秒内退出\n";
+        std::cerr << "录制进程未在 15 秒内退出\n";
     }
     removeSessionRecord(sessionFilePath());
 
     if (!ok) {
-        std::cerr << (message.empty() ? std::string{"收尾失败"} : message) << '\n';
+        std::cerr << (message.empty() ? std::string{"处理失败"} : message) << '\n';
         return static_cast<int>(code);
     }
     if (hasOutput) {
@@ -531,7 +591,7 @@ int runStatus()
     snapshot.memoryMb = sampleProcess(record.pid).workingSetMb();
     snapshot.output = record.output;
     std::cerr << (record.foreground
-                      ? "[status] 前台录制（--record / GUI）没有控制通道，已降级为进程级读数\n"
+                      ? "[status] 前台录制（--record / GUI）无控制通道，已降级为进程级读数\n"
                       : "[status] 控制通道不可用，已降级为进程级读数\n");
     std::cout << buildStatusJson(snapshot) << '\n';
     return exitValue(WpsRecExitCode::Ok);
@@ -546,11 +606,11 @@ int runRecover(const WpsRecCliRequest& request)
     case ipc::WpsRecSessionLock::Outcome::Acquired:
         break;
     case ipc::WpsRecSessionLock::Outcome::Busy:
-        std::cerr << "已有录制在进行，不能给残留文件收尾（先 --stop）\n";
+        std::cerr << "已有录制正在进行，无法处理残留文件（请先执行 --stop）\n";
         return exitValue(WpsRecExitCode::StateConflict);
     case ipc::WpsRecSessionLock::Outcome::Failed:
         std::cerr << "无法建立录制锁（错误码 " << lock.lastError()
-                  << "），没有给残留文件收尾\n";
+                  << "），未处理残留文件\n";
         return exitValue(WpsRecExitCode::Failure);
     }
 
@@ -576,10 +636,150 @@ int runRecover(const WpsRecCliRequest& request)
     }
     if (report.conflicts > 0) {
         std::cerr << "[recover] 有 " << report.conflicts
-                  << " 个冲突未处理，两份都保留了。指定 --rename / --overwrite / --discard "
-                     "才会动手\n";
+                  << " 个冲突未处理，两份文件均已保留。请指定 --rename / --overwrite / --discard "
+                     "后继续\n";
         return exitValue(WpsRecExitCode::StateConflict);
     }
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runTrim(const WpsRecCliRequest& request)
+{
+    std::unique_ptr<runtime::WpsRecRuntime> runtime;
+    if (const WpsRecStatus prepared = prepareEdit(runtime); !prepared.ok()) {
+        std::cerr << prepared.message() << '\n';
+        return exitValue(exitCodeFor(prepared));
+    }
+
+    auto transcoder = runtime->postProcess->createTranscoder();
+    if (!transcoder.ok()) {
+        std::cerr << transcoder.status().message() << '\n';
+        return exitValue(exitCodeFor(transcoder.status()));
+    }
+
+    port::WpsRecTranscodeRequest edit;
+    edit.input = request.inputs.front();
+    edit.output = request.editOutput;
+    edit.trimBegin = request.trimBegin;
+    edit.trimEnd = request.trimEnd;
+    edit.container = request.editContainer;
+    // 裁剪默认只要"换个入点出点"，画面本身不该被重压一遍：流拷贝既快又不掉质量。
+    // 入点不落在关键帧上时由转码器自己降级成重编码，这里不预判。
+    edit.copyStreams = true;
+
+    g_interrupted.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
+    WpsRecSilentProgress observer{request.verbose};
+    const WpsRecStatus status = transcoder.value()->run(edit, observer);
+    SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
+
+    if (!status.ok()) {
+        std::cerr << status.message() << '\n';
+        return exitValue(exitCodeFor(status));
+    }
+
+    std::cout << toUtf8(request.editOutput) << '\n';
+    std::cerr << "[trim] " << toUtf8(request.inputs.front()) << " → "
+              << toUtf8(request.editOutput) << '\n';
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runSplit(const WpsRecCliRequest& request)
+{
+    std::unique_ptr<runtime::WpsRecRuntime> runtime;
+    if (const WpsRecStatus prepared = prepareEdit(runtime); !prepared.ok()) {
+        std::cerr << prepared.message() << '\n';
+        return exitValue(exitCodeFor(prepared));
+    }
+
+    auto transcoder = runtime->postProcess->createTranscoder();
+    if (!transcoder.ok()) {
+        std::cerr << transcoder.status().message() << '\n';
+        return exitValue(exitCodeFor(transcoder.status()));
+    }
+
+    const std::filesystem::path& input = request.inputs.front();
+    // 拆分沿用输入的扩展名：切一段出来还是同一种文件，没必要让它换容器。
+    const std::filesystem::path extension = input.extension();
+    const std::string container = config::containerFromExtension(extension.string());
+    if (container.empty()) {
+        std::cerr << "输入文件的扩展名无法用于拆分：\"" << extension.string() << "\"（支持 "
+                  << config::availableContainerList() << "）\n";
+        return exitValue(WpsRecExitCode::Usage);
+    }
+
+    // 刀口两端各补一个边界：0 起点 + 末尾的 0（表示到结尾）。这样"切 N 段"就是
+    // N+1 个点两两成段，循环里不必为第一段和最后一段写特例。
+    std::vector<media::WpsRecMediaTime> boundaries;
+    boundaries.reserve(request.splitPoints.size() + 2);
+    boundaries.push_back(media::WpsRecMediaTime{0});
+    boundaries.insert(boundaries.end(), request.splitPoints.begin(), request.splitPoints.end());
+    boundaries.push_back(media::WpsRecMediaTime{0});
+
+    std::error_code ignored;
+    if (!request.splitDirectory.empty()) {
+        std::filesystem::create_directories(request.splitDirectory, ignored);
+    }
+
+    g_interrupted.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
+
+    const std::string stem = input.stem().string();
+    WpsRecSilentProgress observer{request.verbose};
+    for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
+        port::WpsRecTranscodeRequest edit;
+        edit.input = input;
+        edit.output = request.splitDirectory
+                      / (stem + "_part" + std::to_string(index + 1)
+                         + toUtf8(extension));
+        edit.trimBegin = boundaries[index];
+        edit.trimEnd = boundaries[index + 1];
+        edit.container = container;
+        edit.copyStreams = true;
+
+        std::cerr << "[split] " << toUtf8(edit.output) << " ("
+                  << boundaries[index].count() / 1'000'000 << " ms ~ "
+                  << boundaries[index + 1].count() / 1'000'000 << " ms)\n";
+        const WpsRecStatus status = transcoder.value()->run(edit, observer);
+        if (!status.ok()) {
+            SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
+            std::cerr << status.message() << '\n';
+            // 已经切出来的段落留在盘上不删：它们各自是完整可播的文件，删掉只是把
+            // 一次白干变成一次白干外加丢了已经做好的部分。
+            return exitValue(exitCodeFor(status));
+        }
+        std::cout << toUtf8(edit.output) << '\n';
+    }
+
+    SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
+    return exitValue(WpsRecExitCode::Ok);
+}
+
+int runJoin(const WpsRecCliRequest& request)
+{
+    std::unique_ptr<runtime::WpsRecRuntime> runtime;
+    if (const WpsRecStatus prepared = prepareEdit(runtime); !prepared.ok()) {
+        std::cerr << prepared.message() << '\n';
+        return exitValue(exitCodeFor(prepared));
+    }
+
+    auto joiner = runtime->postProcess->createJoiner();
+    if (!joiner.ok()) {
+        std::cerr << joiner.status().message() << '\n';
+        return exitValue(exitCodeFor(joiner.status()));
+    }
+
+    // 拼接是纯重封装：不重编码，所以参数不一致时只能报错。降级成重编码在这里不做——
+    // 那会把"为什么慢"和"为什么画质变了"藏进一个用户没要求的操作里。
+    const auto joined = joiner.value()->join(request.inputs, request.editOutput);
+    if (!joined.ok()) {
+        std::cerr << joined.status().message() << '\n';
+        return exitValue(exitCodeFor(joined.status()));
+    }
+
+    std::cout << toUtf8(request.editOutput) << '\n';
+    std::cerr << "[join] " << request.inputs.size() << " 段 → "
+              << toUtf8(request.editOutput) << '\n';
     return exitValue(WpsRecExitCode::Ok);
 }
 

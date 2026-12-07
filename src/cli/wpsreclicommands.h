@@ -2,7 +2,7 @@
 
 /**
  * @file wpsreclicommands.h
- * @brief 六个子命令的实现。main 只负责解析与分派，成败都在这里。
+ * @brief 九个子命令的实现。main 只负责解析与分派，成败都在这里。
  *
  * 约定（需求 §5.7.1）：结果写 stdout，日志与错误写 stderr。这条在下面的实现里是硬规矩：
  * stdout 只出现成品路径或那一行 JSON，任何"顺手打个提示"都走 stderr，否则脚本
@@ -49,5 +49,29 @@ namespace wpsrec::cli {
  *       leftovers / discarded / backups` 六个计数。
  */
 [[nodiscard]] int runRecover(const WpsRecCliRequest& request);
+
+/**
+ * @brief `--trim`：保留 `--begin` ~ `--end` 一段，写成 `--output`。
+ * @param[in] request 解析结果（command == Trim）。
+ * @return 0 成功；4 读写失败；5 目标已存在；130 被中断。
+ * @note 默认走流拷贝（不重编码），只有入点不落在关键帧上时才自动降级重编码——
+ *       降级这件事由转码器内部决定，这里不重复判断。
+ */
+[[nodiscard]] int runTrim(const WpsRecCliRequest& request);
+
+/**
+ * @brief `--split`：在若干 `--at` 时间点切成若干段，落到 `--out-dir`。
+ * @param[in] request 解析结果（command == Split）。
+ * @return 0 全部切完；4 中途失败；5 有目标已存在；130 被中断。
+ * @note 每切出一段就往 stdout 打一行路径，顺序即播放顺序。
+ */
+[[nodiscard]] int runSplit(const WpsRecCliRequest& request);
+
+/**
+ * @brief `--join`：把多个 `--input` 按顺序拼成 `--output`。
+ * @param[in] request 解析结果（command == Join）。
+ * @return 0 成功；4 不支持或写入失败；5 目标已存在；3 分段参数不一致（需先统一）。
+ */
+[[nodiscard]] int runJoin(const WpsRecCliRequest& request);
 
 } // namespace wpsrec::cli

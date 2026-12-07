@@ -76,6 +76,80 @@ bool parseSize(std::string_view text, std::int32_t& width, std::int32_t& height)
 }
 
 /**
+ * @brief 把 `[[HH:]MM:]SS[.mmm]` 解析成纳秒。
+ * @param[in]  text  待解析文本。
+ * @param[out] value 解析结果。
+ * @return true 表示格式合法。
+ * @note 三种写法都要认：`90`（纯秒，脚本里最省事）、`1:30`、`0:01:30.500`（跟录制
+ *       工具、播放器显示的时间码一致，照着屏幕上的位置抄就行）。纯数字按秒理解而不是
+ *       按分钟——`--at 30` 想表达的显然是第 30 秒，不是第 30 分钟。
+ */
+bool parseTime(std::string_view text, media::WpsRecMediaTime& value)
+{
+    if (text.empty()) {
+        return false;
+    }
+    // 负数一律拒：parseUnsigned 走 std::from_chars，它自己会接受前导减号。
+    // 时间码没有负的一侧，放行只会让转码器拿到一个往回跳的入点。
+    if (text.front() == '-') {
+        return false;
+    }
+
+    // 小数秒单独切出来：时、分、秒三段只允许整数，省掉"哪一段带小数点"的分支。
+    std::string_view whole = text;
+    std::int64_t milliseconds = 0;
+    if (const std::size_t dot = text.find('.'); dot != std::string_view::npos) {
+        const std::string_view fraction = text.substr(dot + 1);
+        whole = text.substr(0, dot);
+        // 只到毫秒：精度再高也没有意义，帧间隔本来就在 16 ms 以上。
+        if (fraction.empty() || fraction.size() > 3) {
+            return false;
+        }
+        long long digits = 0;
+        if (!parseUnsigned(fraction, digits)) {
+            return false;
+        }
+        // `.5` 是 500 ms、`.05` 是 50 ms：按位数补零，不能直接把数字当毫秒。
+        for (std::size_t index = fraction.size(); index < 3; ++index) {
+            digits *= 10;
+        }
+        milliseconds = digits;
+    }
+
+    std::int64_t totalSeconds = 0;
+    int parts = 0;
+    std::size_t start = 0;
+    // `.5` 这种写法前半段是空的，等价于 0 秒——上面已经确认过确实带了小数部分，
+    // 所以这里放行空串是安全的，不会让 `--begin ""` 混进来。
+    if (whole.empty()) {
+        value = media::WpsRecMediaTime{milliseconds * 1'000'000};
+        return true;
+    }
+    while (true) {
+        const std::size_t colon = whole.find(':', start);
+        const std::string_view part =
+            colon == std::string_view::npos ? whole.substr(start) : whole.substr(start, colon - start);
+        long long number = 0;
+        if (!parseUnsigned(part, number)) {
+            return false;
+        }
+        totalSeconds = totalSeconds * 60 + number;
+        ++parts;
+        // HH:MM:SS 是上限；再多一段一定是把时间格式记错了。
+        if (parts > 3) {
+            return false;
+        }
+        if (colon == std::string_view::npos) {
+            break;
+        }
+        start = colon + 1;
+    }
+
+    value = media::WpsRecMediaTime{totalSeconds * 1'000'000'000 + milliseconds * 1'000'000};
+    return true;
+}
+
+/**
  * @brief 取容器名。
  * @param[in] extension 带点的扩展名（不区分大小写）。
  * @return 容器名；不支持时为空。
@@ -103,7 +177,7 @@ WpsRecStatus applyOutputPath(const std::filesystem::path& path, config::WpsRecOu
         // 支持哪些格式只能有一个出处（容器表），不在报错文案里写死一份清单。
         return WpsRecStatus{WpsRecErrorCode::NotSupported,
                             "不支持的容器扩展名：\"" + path.extension().string() + "\"（支持 "
-                                + config::availableContainerList() + "，写成对应的扩展名）"};
+                                + config::availableContainerList() + "，请使用对应的扩展名）"};
     }
     if (path.stem().empty()) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
@@ -213,6 +287,13 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
     bool sawRecoveryPolicy = false;
     bool sawRecoveryDirectory = false;
 
+    // 剪辑组。`--output` 的语义随子命令变，所以只记原文、末尾再分发。
+    bool sawInput = false;
+    bool sawBegin = false;
+    bool sawEnd = false;
+    bool sawSplitDirectory = false;
+    std::string outputPathText;
+
     // 需求 §5.7.2 的默认值：CLI 的默认必须可预测，不跟随 GUI 的"开箱有声"。
     applyResolution(request.config, 1920, 1080);
     request.config.video.format.frameRate = media::WpsRecRational{30, 1};
@@ -262,10 +343,11 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
         };
 
         if (token == "--version" || token == "--record" || token == "--start" || token == "--stop"
-            || token == "--status" || token == "--recover") {
+            || token == "--status" || token == "--recover" || token == "--trim"
+            || token == "--split" || token == "--join") {
             if (sawCommand) {
                 return usageError("只能指定一个子命令（--version / --record / --start / --stop "
-                                  "/ --status / --recover）");
+                                  "/ --status / --recover / --trim / --split / --join）");
             }
             sawCommand = true;
             if (const WpsRecStatus rejected = rejectInlineValue(); !rejected.ok()) {
@@ -281,6 +363,12 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
                 request.command = WpsRecCliCommand::Stop;
             } else if (token == "--status") {
                 request.command = WpsRecCliCommand::Status;
+            } else if (token == "--trim") {
+                request.command = WpsRecCliCommand::Trim;
+            } else if (token == "--split") {
+                request.command = WpsRecCliCommand::Split;
+            } else if (token == "--join") {
+                request.command = WpsRecCliCommand::Join;
             } else {
                 request.command = WpsRecCliCommand::Recover;
             }
@@ -351,17 +439,86 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             continue;
         }
 
+        // `--output` 的落点取决于子命令：录制写进输出配置（拆成目录+模板+容器），
+        // 剪辑就是一个目标文件。子命令可能写在它后面，所以这里只记原文，末尾再分发。
         if (token == "--output") {
             std::string value;
             if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
                 return usageError(taken.message());
             }
             sawOutput = true;
-            if (const WpsRecStatus applied = applyOutputPath(std::filesystem::path{value},
-                                                             request.config.output);
-                !applied.ok()) {
-                return applied;
+            outputPathText = value;
+            continue;
+        }
+
+        // ── 剪辑组的参数 ────────────────────────────────────────────────────
+        if (token == "--input") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
             }
+            if (value.empty()) {
+                return usageError("--input 不能为空");
+            }
+            sawInput = true;
+            // 可重复给：Join 的多段就是靠它列出来的，顺序即拼接顺序。
+            request.inputs.emplace_back(std::filesystem::path{value});
+            continue;
+        }
+
+        if (token == "--begin") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawBegin = true;
+            if (!parseTime(value, request.trimBegin)) {
+                return usageError("--begin 取值非法：\"" + value
+                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
+            }
+            continue;
+        }
+
+        if (token == "--end") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            sawEnd = true;
+            if (!parseTime(value, request.trimEnd)) {
+                return usageError("--end 取值非法：\"" + value
+                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
+            }
+            continue;
+        }
+
+        if (token == "--at") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            media::WpsRecMediaTime point{0};
+            if (!parseTime(value, point)) {
+                return usageError("--at 取值非法：\"" + value
+                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
+            }
+            if (point.count() <= 0) {
+                return usageError("--at 必须大于 0：0 位置不存在可切分内容");
+            }
+            request.splitPoints.push_back(point);
+            continue;
+        }
+
+        if (token == "--out-dir") {
+            std::string value;
+            if (const WpsRecStatus taken = takeValue(value); !taken.ok()) {
+                return usageError(taken.message());
+            }
+            if (value.empty()) {
+                return usageError("--out-dir 不能为空");
+            }
+            sawSplitDirectory = true;
+            request.splitDirectory = std::filesystem::path{value};
             continue;
         }
 
@@ -454,7 +611,7 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             }
             config::WpsRecCaptureBackend backend{};
             if (!config::parseCaptureBackend(value, backend)) {
-                return usageError("--backend 取值非法：\"" + value + "\"（auto / gdi / dxgi）");
+                return usageError("--backend 取值非法：\"" + value + "\"（auto / wgc / dxgi / gdi）");
             }
             request.config.video.captureBackend = backend;
             sawBackend = true;
@@ -508,19 +665,149 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
     }
 
     if (!sawCommand) {
-        return usageError("缺少子命令（--version / --record / --start / --stop / --status）");
+        return usageError("缺少子命令（--version / --record / --start / --stop / --status / "
+                          "--recover / --trim / --split / --join）");
     }
 
     // 录制参数只对 Record / Start 有意义。其余子命令带了就报错，而不是安静忽略：
     // `--stop --output b.mp4` 这种写法说明调用方以为输出路径能改，实际停的是另一个文件。
     const bool records = request.command == WpsRecCliCommand::Record
                          || request.command == WpsRecCliCommand::Start;
+    const bool edits = isEditCommand(request.command);
     if (!records) {
-        if (sawOutput || sawResolution || sawFps || sawBitrate || sawAudio || sawDuration
-            || sawAudioFormat || sawBackend || sawEncoder) {
+        // 录制参数只对录制子命令有意义。剪辑组共用 `--output`（目标文件本身），
+        // 所以它单独放行，其余一并无条件拒。
+        if (sawResolution || sawFps || sawBitrate || sawAudio || sawDuration || sawAudioFormat
+            || sawBackend || sawEncoder) {
             return usageError(std::string{"--"} + commandName(request.command)
-                              + " 不接受录制参数（--output / --res / --fps / --bitrate / "
-                                "--audio / --audio-format / --backend / --encoder / --duration）");
+                              + " 不接受录制参数（--res / --fps / --bitrate / --audio / "
+                                "--audio-format / --backend / --encoder / --duration）");
+        }
+        if (sawOutput && !edits) {
+            return usageError(std::string{"--"} + commandName(request.command)
+                              + " 不接受录制参数（--output）");
+        }
+    }
+
+    // 剪辑参数与录制参数互不通用：`--record --input a.mp4` 看起来像"录进这个文件"，
+    // 实际 --record 只会新建文件，把用户指的现成文件晾在一边。
+    if (!edits) {
+        if (sawInput || sawBegin || sawEnd || sawSplitDirectory || !request.splitPoints.empty()) {
+            return usageError(std::string{"--"} + commandName(request.command)
+                              + " 不接受剪辑参数（--input / --begin / --end / --at / --out-dir）");
+        }
+    }
+
+    // ── 剪辑组的收尾校验与分发 ─────────────────────────────────────────────
+    //
+    // 中心原则：能在这里拒掉的，就不要留到转码器里才报。转码器的错误只剩一句
+    // "transcode target already exists"，用户看不出是哪个参数写错了。
+    if (edits) {
+        // 恢复策略与剪辑无关，理由同上：`--trim --rename` 看着像"裁剪时顺手改名"。
+        if (sawRecoveryPolicy) {
+            return usageError("恢复策略（--keep / --rename / --overwrite / --discard）只能与 "
+                              "--recover 一起使用");
+        }
+        if (sawRecoveryDirectory) {
+            return usageError("--dir 只能与 --recover 一起使用");
+        }
+        if (request.worker) {
+            return usageError("--worker 只能与 --start 一起使用");
+        }
+
+        // `--output` 在剪辑组里是目标文件本身（不拆成目录+模板）。
+        if (sawOutput) {
+            if (outputPathText.empty()) {
+                return usageError("--output 不能为空");
+            }
+            request.editOutput = std::filesystem::path{outputPathText};
+            request.editContainer = containerFromExtension(request.editOutput.extension().string());
+            if (request.editContainer.empty()) {
+                return usageError("不支持的容器扩展名：\""
+                                  + request.editOutput.extension().string() + "\"（支持 "
+                                  + config::availableContainerList() + "，请使用对应的扩展名）");
+            }
+            if (request.editOutput.stem().empty()) {
+                return usageError("--output 缺少文件名：" + request.editOutput.string());
+            }
+        }
+
+        for (const std::filesystem::path& input : request.inputs) {
+            // 只查"给没给"、"是不是重复"，不查存在性：检查文件的活儿在执行期做一次就够，
+            // 这里做等于在解析器里塞 IO，单测就得准备临时文件了。
+            if (input.empty()) {
+                return usageError("--input 不能为空");
+            }
+        }
+
+        if (request.command == WpsRecCliCommand::Trim) {
+            if (request.inputs.size() != 1) {
+                return usageError("--trim 需要且只接受一个 --input <文件>");
+            }
+            if (!sawOutput) {
+                return usageError("--trim 需要 --output <文件>");
+            }
+            if (request.trimEnd.count() > 0 && request.trimEnd <= request.trimBegin) {
+                return usageError("--end 必须晚于 --begin（得到空片段）");
+            }
+            if (sawSplitDirectory) {
+                return usageError("--out-dir 只与 --split 一起使用");
+            }
+            if (!request.splitPoints.empty()) {
+                return usageError("--at 只与 --split 一起使用");
+            }
+        } else if (request.command == WpsRecCliCommand::Split) {
+            if (request.inputs.size() != 1) {
+                return usageError("--split 需要且只接受一个 --input <文件>");
+            }
+            if (!sawSplitDirectory) {
+                return usageError("--split 需要 --out-dir <目录>");
+            }
+            if (request.splitPoints.empty()) {
+                return usageError("--split 需要至少一个 --at <时间点>");
+            }
+            if (sawOutput) {
+                // 拆分会产出多个文件，单个 --output 只能覆盖其中一段，剩下的去哪没说。
+                return usageError("--split 不接受 --output：请使用 --out-dir <目录>");
+            }
+            if (sawBegin || sawEnd) {
+                return usageError("--split 不接受 --begin / --end：如需裁剪首尾，请先执行 --trim");
+            }
+
+            // 刀口必须升序且不重复。自己排一下，不要求用户按顺序敲：命令行里的顺序
+            // 本来就不该有语义，`--at 60 --at 30` 与 `--at 30 --at 60` 是同一组刀口。
+            std::sort(request.splitPoints.begin(), request.splitPoints.end());
+            for (std::size_t index = 1; index < request.splitPoints.size(); ++index) {
+                if (request.splitPoints[index] == request.splitPoints[index - 1]) {
+                    return usageError("--at 存在重复的时间点（会产生零长度片段）");
+                }
+            }
+        } else { // Join
+            if (request.inputs.size() < 2) {
+                return usageError("--join 需要至少两个 --input（顺序即拼接顺序）");
+            }
+            if (!sawOutput) {
+                return usageError("--join 需要 --output <文件>");
+            }
+            if (sawBegin || sawEnd) {
+                return usageError("--join 不接受 --begin / --end：如需裁剪首尾，请对产物执行 --trim");
+            }
+            if (sawSplitDirectory || !request.splitPoints.empty()) {
+                return usageError("--join 不接受 --out-dir / --at");
+            }
+        }
+        return request;
+    }
+
+    // `--output` 在录制组里还是老规矩：拆成目录 + 文件名模板 + 容器。
+    if (records && sawOutput) {
+        if (outputPathText.empty()) {
+            return usageError("--output 不能为空");
+        }
+        if (const WpsRecStatus applied = applyOutputPath(std::filesystem::path{outputPathText},
+                                                         request.config.output);
+            !applied.ok()) {
+            return applied;
         }
     }
 
@@ -591,7 +878,7 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             }
             if (!request.config.video.enabled && !request.config.audio.enabled) {
                 return usageError("容器 " + request.config.output.container
-                                  + " 无视频流，且音频已关闭，这样录不出任何内容");
+                                  + " 无视频流，且音频已关闭，此配置不会产生任何内容");
             }
 
             if (request.config.audio.enabled) {
@@ -600,7 +887,7 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
                     *profile, request.config.audio.codecId, rejected);
                 if (resolved.empty()) {
                     return usageError("容器 " + request.config.output.container
-                                      + " 不支持任何音频编码，请用 --audio none 关闭音频");
+                                      + " 不支持任何音频编码，请使用 --audio none 关闭音频");
                 }
                 if (!rejected.empty()) {
                     request.appliedNotices.push_back("容器 " + request.config.output.container
@@ -623,7 +910,7 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
                                                                request.config.video.codecId)) {
                     return usageError("容器 " + request.config.output.container
                                       + " 不支持视频编码 " + request.config.video.codecId
-                                      + "，请改用该容器支持的编码或换容器");
+                                      + "，请改用该容器支持的编码或更换容器");
                 }
             }
         }

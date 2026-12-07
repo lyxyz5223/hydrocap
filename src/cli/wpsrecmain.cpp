@@ -85,6 +85,9 @@ int wmain(int argc, wchar_t** argv)
     case wpsrec::cli::WpsRecCliCommand::Stop: return wpsrec::cli::runStop();
     case wpsrec::cli::WpsRecCliCommand::Status: return wpsrec::cli::runStatus();
     case wpsrec::cli::WpsRecCliCommand::Recover: return wpsrec::cli::runRecover(request);
+    case wpsrec::cli::WpsRecCliCommand::Trim: return wpsrec::cli::runTrim(request);
+    case wpsrec::cli::WpsRecCliCommand::Split: return wpsrec::cli::runSplit(request);
+    case wpsrec::cli::WpsRecCliCommand::Join: return wpsrec::cli::runJoin(request);
     }
     return wpsrec::cli::exitValue(wpsrec::cli::WpsRecExitCode::Usage);
 }

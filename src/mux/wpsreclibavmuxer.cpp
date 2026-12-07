@@ -19,6 +19,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
+#include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
@@ -30,6 +31,7 @@ extern "C" {
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -116,6 +118,12 @@ WpsRecLibavMuxer::~WpsRecLibavMuxer()
 
 WpsRecStatus WpsRecLibavMuxer::open(const port::WpsRecMuxerConfig& config)
 {
+    // 默认日志级别是 INFO：matroska 每次因时间戳开新 cluster 都会打一行
+    // "Starting new cluster due to timestamp"，长时间录制会把控制台刷满。
+    // 全局只调一次，保留 warning/error，方便真正的封装失败仍能看到原因。
+    static std::once_flag logLevelOnce;
+    std::call_once(logLevelOnce, [] { av_log_set_level(AV_LOG_WARNING); });
+
     if (m_state != State::Closed) {
         return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "muxer already open"};
     }

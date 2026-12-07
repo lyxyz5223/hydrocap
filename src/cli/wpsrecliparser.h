@@ -15,6 +15,7 @@
 #include "ipc/wpsrecrecoverypolicy.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 #include "wpsrec/core/wpsrecresult.h"
+#include "wpsrec/media/wpsrectimebase.h"
 
 #include <chrono>
 #include <filesystem>
@@ -28,7 +29,11 @@ namespace wpsrec::cli {
 using ipc::WpsRecRecoveryPolicy;
 
 /**
- * @brief 子命令。六个之间互斥，必须恰好指定一个。
+ * @brief 子命令。九个之间互斥，必须恰好指定一个。
+ *
+ * 前六个是录制生命周期（需求 §5.7 的契约）；后三个是剪辑（FR-B5-3/4/5）：
+ * 裁剪首尾、按时间点拆分、多段合并。剪辑组不碰录制锁，录制进程在跑时也能剪
+ * 已有文件——这也是把它们做成独立子命令、而不是挂在 `--record` 上的原因。
  */
 enum class WpsRecCliCommand : int {
     Version, /**< 打印版本号后退出。 */
@@ -37,6 +42,9 @@ enum class WpsRecCliCommand : int {
     Stop,    /**< 停止后台录制。 */
     Status,  /**< 打印一行 JSON。 */
     Recover, /**< 给残留的 `.part` 收尾，策略由命令行决定。 */
+    Trim,    /**< 掐掉首尾，保留 `--begin` ~ `--end` 一段。 */
+    Split,   /**< 在若干时间点切成若干段。 */
+    Join,    /**< 把多段参数一致的文件拼成一条。 */
 };
 
 /**
@@ -53,8 +61,22 @@ enum class WpsRecCliCommand : int {
     case WpsRecCliCommand::Stop: return "stop";
     case WpsRecCliCommand::Status: return "status";
     case WpsRecCliCommand::Recover: return "recover";
+    case WpsRecCliCommand::Trim: return "trim";
+    case WpsRecCliCommand::Split: return "split";
+    case WpsRecCliCommand::Join: return "join";
     }
     return "unknown";
+}
+
+/**
+ * @brief 该子命令是否属于剪辑组。
+ * @param[in] command 子命令。
+ * @return true 表示 Trim / Split / Join。
+ */
+[[nodiscard]] constexpr bool isEditCommand(WpsRecCliCommand command) noexcept
+{
+    return command == WpsRecCliCommand::Trim || command == WpsRecCliCommand::Split
+           || command == WpsRecCliCommand::Join;
 }
 
 /**
@@ -104,6 +126,50 @@ struct WpsRecCliRequest {
 
     /** @brief `--recover` 的扫描目录（`--dir`），默认当前工作目录。 */
     std::filesystem::path recoveryDirectory{"."};
+
+    // ── 剪辑组的参数（Trim / Split / Join） ────────────────────────────────
+    //
+    // 它们与 `config` 分开放：剪辑不录制，把输入输出塞进录制配置只会让
+    // "这份 config 到底描述什么"变得含糊——录制配置里有 nameTemplate、区域、
+    // 音频设备，对剪辑一个都用不上。
+
+    /**
+     * @brief 剪辑的输入文件（`--input`）。
+     * @note Trim / Split 各要一个；Join 用 `--input` 可以重复给，那是分段列表。
+     */
+    std::vector<std::filesystem::path> inputs;
+
+    /** @brief 剪辑的输出文件（`--output`）；Join / Trim 必填。 */
+    std::filesystem::path editOutput;
+
+    /**
+     * @brief 剪辑输出的容器名（由 `editOutput` 的扩展名解析）。
+     * @note 解析时校验一次、执行时直接用，避免"CLI 认、转码器不认"两套判断。
+     */
+    std::string editContainer;
+
+    /**
+     * @brief 拆分的落点目录（`--out-dir`）；Split 必填。
+     * @note 拆分产出多个文件，名字由输入文件名推导（`<stem>_part1` 起），所以给目录
+     *       而不是给文件名：让用户自己拼 N 个名字只会拼错。
+     */
+    std::filesystem::path splitDirectory;
+
+    /** @brief 裁剪起点（`--begin`），默认 0。 */
+    media::WpsRecMediaTime trimBegin{0};
+
+    /**
+     * @brief 裁剪终点（`--end`），默认 0 表示到结尾。
+     * @note 与 port::WpsRecTranscodeRequest 的约定一致：0 是"不设终点"，不是"零长度"。
+     */
+    media::WpsRecMediaTime trimEnd{0};
+
+    /**
+     * @brief 拆分时间点（`--at`，可重复），升序。
+     * @note 每个点都是"从这里切开"，不是"这一段有多长"：`--at 30 --at 60` 得到
+     *       [0,30) / [30,60) / [60,结尾)。把它想成刀口位置，才不用在脑子里做加法。
+     */
+    std::vector<media::WpsRecMediaTime> splitPoints;
 };
 
 /**
