@@ -10,6 +10,7 @@
  */
 
 #include "gui/wpsrecsettingsstore.h"
+#include "gui/wpsrecwindowband.h"
 
 #include "wpsrec/config/wpsrecrecordingconfig.h"
 
@@ -31,6 +32,7 @@ using wpsrec::gui::defaultNameTemplate;
 using wpsrec::gui::defaultOutputDirectory;
 using wpsrec::gui::sanitizeSettings;
 using wpsrec::gui::WpsRecAudioMode;
+using wpsrec::gui::WpsRecCameraCorner;
 using wpsrec::gui::WpsRecMinimizeMode;
 using wpsrec::gui::WpsRecRecordingSettings;
 using wpsrec::gui::WpsRecSettingsStore;
@@ -71,21 +73,45 @@ WpsRecRecordingSettings customSettings()
     settings.frameRate = 60;
     settings.quality = 0; // 自定义码率
     settings.bitrateKbps = 9000;
+    settings.queueMemoryLimitMb = 512;
     settings.drawCursor = false;
-    settings.audioMode = WpsRecAudioMode::System;
-    settings.audioDeviceId = QStringLiteral("{0.0.0.00000000}.{loopback}");
+    // 混音是枚举里最大的那一档：它能不能原样落盘/读回，直接证明 sanitize 的上界没错位。
+    settings.audioMode = WpsRecAudioMode::Mix;
+    settings.audioDeviceId = QStringLiteral("{0.0.1.00000000}.{mic}");
+    settings.audioDeviceId2 = QStringLiteral("{0.0.0.00000000}.{speaker}");
     settings.volume = 1.5;
     settings.directory = QStringLiteral("D:/recordings");
     settings.nameTemplate = QStringLiteral("demo_{date}");
     settings.container = QStringLiteral("mkv");
     settings.countdownSeconds = 5;
     settings.countdownBackground = QColor(90, 40, 70);
+    // 光圈的两道颜色也要真落盘：它们是一对，任何一个没存下来，重启后光圈都会只剩单色，
+    // 在背景同色时整圈消失。
+    settings.clickHighlight = true;
+    settings.clickHighlightRadius = 48;
+    settings.clickHighlightDurationMs = 750;
+    settings.clickHighlightColor = QColor(10, 220, 30);
+    settings.clickHighlightShadowColor = QColor(70, 80, 90);
     settings.resolutionWidth = 1920;
     settings.resolutionHeight = 1080;
     settings.minimizeMode = WpsRecMinimizeMode::Taskbar;
     settings.advancedMode = true;
+    // 系统不支持 band 时 sanitize 会强制关掉，往返比对也应按最终值来。
+    settings.floatingBarHighBand = wpsrec::gui::isWindowBandSupported();
     // 显式选一个非默认值：RoundTrip 才能证明这个字段真的落盘/读回了。
     settings.encoderPreference = wpsrec::port::WpsRecEncoderPreference::Software;
+    settings.cameraEnabled = true;
+    settings.cameraDeviceId = QStringLiteral("camera-xyz");
+    settings.cameraCorner = WpsRecCameraCorner::TopLeft;
+    settings.cameraScale = 0.35;
+    settings.cameraMargin = 0.04;
+    settings.cameraMirror = false;
+    settings.cameraPreview = true;
+    settings.cameraClickThrough = true;
+    settings.cameraHasRect = true;
+    settings.cameraRectX = 0.125;
+    settings.cameraRectY = 0.25;
+    settings.cameraRectWidth = 0.4;
     return settings;
 }
 
@@ -98,20 +124,43 @@ void expectSame(const WpsRecRecordingSettings& actual, const WpsRecRecordingSett
     EXPECT_EQ(actual.frameRate, expected.frameRate) << "frameRate";
     EXPECT_EQ(actual.quality, expected.quality) << "quality";
     EXPECT_EQ(actual.bitrateKbps, expected.bitrateKbps) << "bitrateKbps";
+    EXPECT_EQ(actual.queueMemoryLimitMb, expected.queueMemoryLimitMb) << "queueMemoryLimitMb";
     EXPECT_EQ(actual.drawCursor, expected.drawCursor) << "drawCursor";
     EXPECT_EQ(actual.audioMode, expected.audioMode) << "audioMode";
     EXPECT_EQ(actual.audioDeviceId, expected.audioDeviceId) << "audioDeviceId";
+    EXPECT_EQ(actual.audioDeviceId2, expected.audioDeviceId2) << "audioDeviceId2";
     EXPECT_DOUBLE_EQ(actual.volume, expected.volume) << "volume";
     EXPECT_EQ(actual.directory, expected.directory) << "directory";
     EXPECT_EQ(actual.nameTemplate, expected.nameTemplate) << "nameTemplate";
     EXPECT_EQ(actual.container, expected.container) << "container";
     EXPECT_EQ(actual.countdownSeconds, expected.countdownSeconds) << "countdownSeconds";
     EXPECT_EQ(actual.countdownBackground, expected.countdownBackground) << "countdownBackground";
+    EXPECT_EQ(actual.clickHighlight, expected.clickHighlight) << "clickHighlight";
+    EXPECT_EQ(actual.clickHighlightRadius, expected.clickHighlightRadius) << "clickHighlightRadius";
+    EXPECT_EQ(actual.clickHighlightDurationMs, expected.clickHighlightDurationMs)
+        << "clickHighlightDurationMs";
+    EXPECT_EQ(actual.clickHighlightColor, expected.clickHighlightColor) << "clickHighlightColor";
+    EXPECT_EQ(actual.clickHighlightShadowColor, expected.clickHighlightShadowColor)
+        << "clickHighlightShadowColor";
     EXPECT_EQ(actual.encoderPreference, expected.encoderPreference) << "encoderPreference";
     EXPECT_EQ(actual.resolutionWidth, expected.resolutionWidth) << "resolutionWidth";
     EXPECT_EQ(actual.resolutionHeight, expected.resolutionHeight) << "resolutionHeight";
     EXPECT_EQ(actual.minimizeMode, expected.minimizeMode) << "minimizeMode";
     EXPECT_EQ(actual.advancedMode, expected.advancedMode) << "advancedMode";
+    EXPECT_EQ(actual.floatingBarHighBand, expected.floatingBarHighBand)
+        << "floatingBarHighBand";
+    EXPECT_EQ(actual.cameraEnabled, expected.cameraEnabled) << "cameraEnabled";
+    EXPECT_EQ(actual.cameraDeviceId, expected.cameraDeviceId) << "cameraDeviceId";
+    EXPECT_EQ(actual.cameraCorner, expected.cameraCorner) << "cameraCorner";
+    EXPECT_DOUBLE_EQ(actual.cameraScale, expected.cameraScale) << "cameraScale";
+    EXPECT_DOUBLE_EQ(actual.cameraMargin, expected.cameraMargin) << "cameraMargin";
+    EXPECT_EQ(actual.cameraMirror, expected.cameraMirror) << "cameraMirror";
+    EXPECT_EQ(actual.cameraPreview, expected.cameraPreview) << "cameraPreview";
+    EXPECT_EQ(actual.cameraClickThrough, expected.cameraClickThrough) << "cameraClickThrough";
+    EXPECT_EQ(actual.cameraHasRect, expected.cameraHasRect) << "cameraHasRect";
+    EXPECT_DOUBLE_EQ(actual.cameraRectX, expected.cameraRectX) << "cameraRectX";
+    EXPECT_DOUBLE_EQ(actual.cameraRectY, expected.cameraRectY) << "cameraRectY";
+    EXPECT_DOUBLE_EQ(actual.cameraRectWidth, expected.cameraRectWidth) << "cameraRectWidth";
 }
 
 // ── 读写 ──────────────────────────────────────────────────────────────
@@ -161,6 +210,7 @@ TEST(WpsRecSettingsStoreTest, MissingFileYieldsDefaults)
     EXPECT_EQ(settings.quality, 23);
     // 面板上码率输入框的初值，不是值对象的 0（0 表示"让编码器自选"）。
     EXPECT_EQ(settings.bitrateKbps, 6000);
+    EXPECT_EQ(settings.queueMemoryLimitMb, 0) << "默认不限制队列内存，帧数优先";
     EXPECT_EQ(settings.countdownSeconds, 0);
     EXPECT_EQ(settings.container, QStringLiteral("mp4"));
     EXPECT_EQ(settings.nameTemplate, defaultNameTemplate());
@@ -271,9 +321,12 @@ TEST(WpsRecSettingsStoreTest, HandEditedValuesAreSanitizedOnLoad)
         "frameRate=7\n"
         "quality=99\n"
         "bitrateKbps=1\n"
+        "queueMemoryLimitMb=99999\n"
         "volume=9.5\n"
         "countdownSeconds=7\n"
         "countdownBackground=not-a-color\n"
+        "clickHighlightColor=not-a-color\n"
+        "clickHighlightShadowColor=\n"
         "container=webm\n"
         "audioMode=42\n"
         "encoderPreference=42\n"
@@ -289,10 +342,15 @@ TEST(WpsRecSettingsStoreTest, HandEditedValuesAreSanitizedOnLoad)
     EXPECT_EQ(settings.frameRate, 30);   // 不认识就退回默认，不猜"最接近的合法值"
     EXPECT_EQ(settings.quality, 23);
     EXPECT_EQ(settings.bitrateKbps, 500); // 裁到控件下限
+    EXPECT_EQ(settings.queueMemoryLimitMb, 4096); // 裁到上限
     EXPECT_DOUBLE_EQ(settings.volume, 2.0);
     EXPECT_EQ(settings.countdownSeconds, 0);
     EXPECT_EQ(settings.countdownBackground, QColor(31, 36, 48))
         << "无效颜色退回默认背景色";
+    EXPECT_EQ(settings.clickHighlightColor, QColor(255, 255, 255))
+        << "手改坏的白色主色退回默认白，不能留成无效 QColor";
+    EXPECT_EQ(settings.clickHighlightShadowColor, QColor(0, 0, 0))
+        << "空值退回默认黑阴影";
     EXPECT_EQ(settings.container, QStringLiteral("mp4"));
     EXPECT_EQ(settings.audioMode, WpsRecAudioMode::None);
     EXPECT_EQ(settings.encoderPreference, wpsrec::port::WpsRecEncoderPreference::Auto)
@@ -327,6 +385,18 @@ TEST(WpsRecSettingsStoreTest, SanitizeKeepsEvenResolutionAndRejectsInvalidMinimi
     settings.resolutionHeight = 1080;
     settings.minimizeMode = static_cast<WpsRecMinimizeMode>(99);
     EXPECT_EQ(sanitizeSettings(settings).minimizeMode, WpsRecMinimizeMode::Tray);
+}
+
+TEST(WpsRecSettingsStoreTest, SanitizeAcceptsMixButNotValuesPastIt)
+{
+    WpsRecRecordingSettings settings;
+    settings.audioMode = WpsRecAudioMode::Mix;
+    // 混音是最大的一档：它必须能活过 sanitize，否则用户选了混音、重开变回"不录声音"。
+    EXPECT_EQ(sanitizeSettings(settings).audioMode, WpsRecAudioMode::Mix);
+
+    settings.audioMode = static_cast<WpsRecAudioMode>(4);
+    EXPECT_EQ(sanitizeSettings(settings).audioMode, WpsRecAudioMode::None)
+        << "越界值只能退回不录声音，不能夹到最近的一档";
 }
 
 TEST(WpsRecSettingsStoreTest, OddRegionIsMadeEvenAndKeepsNegativeOrigin)
@@ -456,6 +526,34 @@ TEST(WpsRecSettingsStoreTest, SanitizeKeepsRegionWhenThereIsNoWindow)
     const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
     EXPECT_TRUE(normalized.regionEnabled);
     EXPECT_EQ(normalized.region, QRect(10, 10, 640, 480));
+}
+
+TEST(WpsRecSettingsStoreTest, SanitizeClampsTheCameraOverlay)
+{
+    WpsRecRecordingSettings settings;
+    settings.cameraCorner = static_cast<WpsRecCameraCorner>(99);
+    settings.cameraRectX = 4.0;
+    settings.cameraRectY = -2.0;
+    settings.cameraRectWidth = 9.0;
+    settings.cameraScale = 4.0;
+    settings.cameraMargin = -1.0;
+    settings.cameraDeviceId = QStringLiteral("  camera-1  ");
+
+    const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
+    // 越界的角落落回右下（默认），比例/边距按合成器能接受的边界裁，id 去空格。
+    EXPECT_EQ(normalized.cameraCorner, WpsRecCameraCorner::BottomRight);
+    EXPECT_DOUBLE_EQ(normalized.cameraScale, 0.8);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectX, 1.0);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectY, 0.0);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectWidth, 0.8);
+    EXPECT_DOUBLE_EQ(normalized.cameraMargin, 0.0);
+    EXPECT_EQ(normalized.cameraDeviceId, QStringLiteral("camera-1"));
+
+    settings.cameraCorner = WpsRecCameraCorner::TopRight;
+    settings.cameraScale = 0.001;
+    const WpsRecRecordingSettings tiny = sanitizeSettings(settings);
+    EXPECT_EQ(tiny.cameraCorner, WpsRecCameraCorner::TopRight);
+    EXPECT_DOUBLE_EQ(tiny.cameraScale, 0.05);
 }
 
 } // namespace

@@ -77,6 +77,45 @@ TEST(FramePacerTest, SlightlyLateTickDoesNotSkip)
     EXPECT_EQ(pacer.frameIndex(), 1);
 }
 
+// 一次卡顿只该吃掉它越过的那些格子，吃掉的必须如实计入 skipped，节拍本身不能歪。
+// 用例守住的是"晚到多少就丢多少"：晚 1.2 格丢 1 帧、位号推到 2，之后的截止时间
+// 依旧落在整格上（n × 间隔），而不是被这次卡顿带到"永久晚 7ms"的位置。
+TEST(FramePacerTest, SkipAccountsForExactlyTheSlotsThatWereMissed)
+{
+    WpsRecFramePacer pacer;
+    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    const WpsRecMediaTime interval{g_thirtyFpsInterval};
+
+    // 第 0 帧抓到一半卡了 40ms（比一格多 7ms）：丢掉第 1 格。
+    EXPECT_EQ(pacer.advance(WpsRecMediaTime{40'000'000}), 1);
+    EXPECT_EQ(pacer.frameIndex(), 2);
+    EXPECT_EQ(pacer.nextDeadline(), interval * 2) << "节拍必须仍对齐在整格上";
+
+    // 之后每一帧都准点：不许再丢，位号与截止时间逐帧对齐。
+    for (std::int64_t index = 2; index < 12; ++index) {
+        EXPECT_EQ(pacer.advance(pacer.nextDeadline()), 0) << "准点出帧不该继续掉帧";
+        EXPECT_EQ(pacer.frameIndex(), index + 1);
+        EXPECT_EQ(pacer.nextDeadline(), interval * (index + 1)) << "不得残留相位偏移";
+    }
+}
+
+// 位号 3 的格子在 99'999'999ns 就该出帧，等到 106'666'665ns 才交，已经越过了它：
+// 3 格全算丢，落地到第 4 格。丢帧计数必须贴合"真正越过的格子数"，
+// 多算一格会让丢帧率虚高，少算一格会掩盖卡顿。
+TEST(FramePacerTest, FractionalLatenessIsNotRoundedUp)
+{
+    WpsRecFramePacer pacer;
+    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    const WpsRecMediaTime interval{g_thirtyFpsInterval};
+
+    const auto now = interval * 32 / 10; // 106'666'665ns
+    const std::int64_t skipped = pacer.advance(now);
+    EXPECT_EQ(skipped, 3);
+    EXPECT_EQ(pacer.frameIndex(), 4);
+    EXPECT_EQ(pacer.pts(), interval * 4) << "落地格的 pts 必须严格晚于收到帧的时刻";
+    EXPECT_GT(pacer.pts(), now);
+}
+
 TEST(FramePacerTest, InvalidFrameRateIsInert)
 {
     WpsRecFramePacer pacer;

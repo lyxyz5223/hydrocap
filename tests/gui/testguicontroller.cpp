@@ -9,7 +9,7 @@
  *   * 录制锁只在录制期间持有——空闲时也得让 `--recover` 能跑；
  *   * 录制期失败只报一次，原因优先取 onError，取不到就退回 stop() 的返回值。
  *
- * 控制器里还有一条"收尾线程存活期间不 reset m_session"的不变量，它是生命周期
+ * 控制器里还有一条"保存线程存活期间不 reset m_session"的不变量，它是生命周期
  * 约束而不是可观测行为，靠代码结构（先 join 再 reset）保证，这里不做时序竞态测试。
  */
 
@@ -160,7 +160,7 @@ TEST(WpsRecGuiController, StartFailureLeavesNoQueuedEvents)
     EXPECT_TRUE(harness.errors.empty()) << "开始失败只报一次，不能既返回字符串又发 failed";
     EXPECT_FALSE(harness.controller->isBusy());
 
-    // 锁必须已经放掉，否则用户修好目录后再点"开始"会一直报"上一次还没收尾"。
+    // 锁必须已经放掉，否则用户修好目录后再点"开始"会一直报"上一次录制还在保存，请稍候"。
     wpsrec::ipc::WpsRecSessionLock probe;
     EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired);
 }
@@ -188,7 +188,7 @@ TEST(WpsRecGuiController, StopFinalizesEmitsOnceAndReleasesLock)
     pumpEvents();
 
     harness.controller->stop();
-    ASSERT_TRUE(spinUntil([&] { return !harness.outputs.empty(); })) << "收尾没有完成";
+    ASSERT_TRUE(spinUntil([&] { return !harness.outputs.empty(); })) << "保存没有完成";
     pumpEvents();
 
     ASSERT_EQ(harness.outputs.size(), 1u);
@@ -270,7 +270,7 @@ TEST(WpsRecGuiController, MidRecordingFailureFallsBackToStopStatus)
         << "onError 缺席时不能退化成一句笼统的'录制过程中出错'";
 }
 
-// ── 7. 收尾很快时，记录取的是回调带来的状态，不是现读的会话状态 ──────────
+// ── 7. 保存很快时，记录取的是回调带来的状态，不是现读的会话状态 ──────────
 TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
 {
     Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
@@ -282,7 +282,7 @@ TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
     session->blockNextStop();
 
     harness.controller->stop();
-    ASSERT_TRUE(session->waitStopEntered()) << "控制器没有派出收尾线程";
+    ASSERT_TRUE(session->waitStopEntered()) << "控制器没有派出保存线程";
 
     // 前提：内核发完 Finalizing 就 transition(Completed)，此刻会话已经是 Completed，
     // 而 Finalizing 那条事件还压在 UI 队列里。记录若去读 state()，会写成 completed。
@@ -295,11 +295,11 @@ TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
                && record.state == "finalizing";
     });
     EXPECT_TRUE(published)
-        << "界面在收尾，记录却不是 finalizing——八成是写了 m_session->state() 的当前值";
+        << "界面在保存，记录却不是 finalizing——八成是写了 m_session->state() 的当前值";
 
     session->releaseStop();
     ASSERT_TRUE(spinUntil([&] { return !harness.outputs.empty(); }));
-    EXPECT_FALSE(sessionRecordExists()) << "收尾完成后记录要删掉";
+    EXPECT_FALSE(sessionRecordExists()) << "保存完成后记录要删掉";
 }
 
 // ── 8. 空闲的 GUI 关窗，不许删别人（CLI 前台录制）写的记录 ──────────────
@@ -351,7 +351,7 @@ TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
         << "失败后的 teardown 压在了 UI 线程上（正常停止是放后台的），实际卡了 "
         << waited.count() << " ms";
     EXPECT_TRUE(harness.errors.empty()) << "teardown 还没做完就报 failed：用户会先看到失败提示，"
-                                           "再撞上「上一次录制还没有收尾完成」";
+                                           "再撞上「上一次录制还在保存，请稍候」";
 
     session->releaseStop();
     ASSERT_TRUE(spinUntil([&] { return !harness.errors.empty(); })) << "teardown 结束后要报一次 failed";

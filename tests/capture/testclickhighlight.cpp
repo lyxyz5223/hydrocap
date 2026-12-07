@@ -99,38 +99,48 @@ TEST(WpsRecClickHighlight, RingIsPaintedInBgraOrder)
                                                    Frame::kWidth * 4, Frame::kWidth, Frame::kHeight)
                     .ok());
 
-    // 环分三段：外侧黑、中间红、内侧白。半径 10 时环厚 3.5，三段各约 1.17 像素。
-    const auto* outerEdge = frame.at(30 + 9, 24);
-    EXPECT_EQ(outerEdge[0], 0) << "外侧黑边：浅色背景上的对比";
-    EXPECT_EQ(outerEdge[1], 0);
-    EXPECT_EQ(outerEdge[2], 0);
+    // 环是主色（红）画的一圈，半径 10、环厚 3.5，所以距圆心 9 像素处落在环上。
+    const auto* ring = frame.at(30 + 9, 24);
+    EXPECT_EQ(ring[2], 255) << "主色的红分量该写满：BGRA 第三个字节是红";
+    EXPECT_EQ(ring[1], 0) << "绿色分量该被压向 0";
+    EXPECT_EQ(ring[0], 0) << "蓝色分量该被压向 0";
 
-    const auto* middle = frame.at(30 + 8, 24);
-    EXPECT_GT(middle[2], Frame::kBackground) << "中间保留配置色（红），BGRA 第三个字节是红";
-    EXPECT_LT(middle[0], Frame::kBackground) << "蓝色分量应该被压向 0";
+    // 阴影是同一圈环整体偏移到右下一点点，只露出主色没盖住的那一侧。默认偏移是环厚的
+    // 三分之一（此处 1 像素），所以影子只在朝右下那一侧露出来，读起来仍是一个圈。
+    const auto* shadow = frame.at(38, 32);
+    EXPECT_EQ(shadow[2], 0) << "阴影色（黑）该出现在主色环之外的右下侧";
+    EXPECT_EQ(shadow[1], 0);
+    EXPECT_EQ(shadow[0], 0);
 
-    const auto* innerEdge = frame.at(30 + 7, 24);
-    EXPECT_EQ(innerEdge[0], 255) << "内侧白边：深色背景上的对比";
-    EXPECT_EQ(innerEdge[1], 255);
-    EXPECT_EQ(innerEdge[2], 255);
+    // 主色压在阴影上面：影子若画在环之上，环就会变成一道黑弧。
+    const auto* overlapping = frame.at(37, 31);
+    EXPECT_EQ(overlapping[2], 255) << "主色与阴影重叠处必须取主色";
 
     // 圆心本身不画（画的是环不是实心圆），否则会糊住被点的那个控件。
     const auto* center = frame.at(30, 24);
     EXPECT_EQ(center[2], Frame::kBackground) << "圆心不该被涂";
 
     // alpha 通道保持原样：写成 0 会让预览里出现一个个黑洞。
-    EXPECT_EQ(outerEdge[3], Frame::kBackground);
+    EXPECT_EQ(ring[3], Frame::kBackground);
 }
 
-TEST(WpsRecClickHighlight, RingHasBlackAndWhiteBandsOnLightAndDarkScenes)
+TEST(WpsRecClickHighlight, RingAndItsShadowBothSurviveOnLightAndDarkScenes)
 {
-    // 纯色光圈在白底或黑底上会消失。黑/白包边保证两种极端背景下都至少有一侧可见。
+    // 单色光圈压在同色背景上会整圈消失（白圈压白文档、黑圈压终端）。这里用默认的那一对
+    // 颜色（主色白、阴影黑）在两种极端背景下各画一次：两个颜色都必须在场，
+    // 任何一种背景下都至少有一侧与背景拉得开对比——这正是双色设计要买到的东西。
     for (const std::uint8_t background : {std::uint8_t{20}, std::uint8_t{235}}) {
         Frame frame;
         std::fill(frame.pixels.begin(), frame.pixels.end(), background);
 
         auto style = styleForTest();
         style.radiusPx = 20;
+        style.red = 255;
+        style.green = 255;
+        style.blue = 255;
+        style.shadowRed = 0;
+        style.shadowGreen = 0;
+        style.shadowBlue = 0;
         std::vector<WpsRecClickMark> marks{{32, 24, 0}};
         ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(frame),
                                                        frame.pixels.data(), Frame::kWidth * 4,
@@ -139,16 +149,39 @@ TEST(WpsRecClickHighlight, RingHasBlackAndWhiteBandsOnLightAndDarkScenes)
 
         int darkest = 255;
         int brightest = 0;
-        for (int y = 24 - 21; y <= 24 + 21; ++y) {
-            for (int x = 32 - 21; x <= 32 + 21; ++x) {
+        for (int y = 24 - 23; y <= 24 + 23; ++y) {
+            for (int x = 32 - 23; x <= 32 + 23; ++x) {
                 const int red = frame.at(x, y)[2];
                 darkest = std::min(darkest, red);
                 brightest = std::max(brightest, red);
             }
         }
-        EXPECT_LT(darkest, 40) << "背景 " << int(background) << " 上应有黑边";
-        EXPECT_GT(brightest, 220) << "背景 " << int(background) << " 上应有白边";
+        EXPECT_LT(darkest, 40) << "背景 " << int(background) << " 上应能看到黑色阴影";
+        EXPECT_GT(brightest, 220) << "背景 " << int(background) << " 上应能看到白色主环";
     }
+}
+
+TEST(WpsRecClickHighlight, ShadowCanBeToldApartFromTheRing)
+{
+    // 换一对颜色，确认画面上真的有两个颜色，而不是"主色被阴影吃掉"：
+    // 主色纯绿、阴影纯蓝，两个通道各出现在自己那一侧。
+    Frame frame;
+    auto style = styleForTest();
+    style.green = 255;
+    style.red = 0;
+    style.blue = 0;
+    style.shadowRed = 0;
+    style.shadowGreen = 0;
+    style.shadowBlue = 255;
+
+    std::vector<WpsRecClickMark> marks{{30, 24, 0}};
+    ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(frame),
+                                                   frame.pixels.data(), Frame::kWidth * 4,
+                                                   Frame::kWidth, Frame::kHeight)
+                    .ok());
+
+    EXPECT_EQ(frame.at(30 + 9, 24)[1], 255) << "主色环该是纯绿";
+    EXPECT_EQ(frame.at(38, 32)[0], 255) << "阴影该是纯蓝：BGRA 第一个字节是蓝";
 }
 
 TEST(WpsRecClickHighlight, AlphaChannelIsUntouched)

@@ -157,6 +157,11 @@ TEST(CaptureBackendTest, ParseAcceptsKnownNames)
     // "dda" 是 Desktop Duplication 的另一种写法。
     EXPECT_TRUE(parseCaptureBackend("dda", backend));
     EXPECT_EQ(backend, WpsRecCaptureBackend::Dxgi);
+    EXPECT_TRUE(parseCaptureBackend("WGC", backend));
+    EXPECT_EQ(backend, WpsRecCaptureBackend::Wgc);
+    // "graphicscapture" 是 WGC 的全称写法。
+    EXPECT_TRUE(parseCaptureBackend("graphicscapture", backend));
+    EXPECT_EQ(backend, WpsRecCaptureBackend::Wgc);
     EXPECT_TRUE(parseCaptureBackend("", backend));
     EXPECT_EQ(backend, WpsRecCaptureBackend::Auto);
 }
@@ -165,13 +170,17 @@ TEST(CaptureBackendTest, ParseRejectsUnknownNames)
 {
     WpsRecCaptureBackend backend{WpsRecCaptureBackend::Auto};
     EXPECT_FALSE(parseCaptureBackend("vulkan", backend));
-    EXPECT_FALSE(parseCaptureBackend("wgc", backend));
+    // 近似但不认识的写法也要拒：不能因为前缀像就猜成某个后端。
+    EXPECT_FALSE(parseCaptureBackend("wgcc", backend));
+    EXPECT_FALSE(parseCaptureBackend("wgc ", backend));
 }
 
 TEST(CaptureBackendTest, NamesRoundTripWithParser)
 {
-    for (const WpsRecCaptureBackend expected :
-         {WpsRecCaptureBackend::Auto, WpsRecCaptureBackend::Gdi, WpsRecCaptureBackend::Dxgi}) {
+    for (const WpsRecCaptureBackend expected : {WpsRecCaptureBackend::Auto,
+                                               WpsRecCaptureBackend::Gdi,
+                                               WpsRecCaptureBackend::Dxgi,
+                                               WpsRecCaptureBackend::Wgc}) {
         WpsRecCaptureBackend parsed{};
         ASSERT_TRUE(parseCaptureBackend(captureBackendName(expected), parsed));
         EXPECT_EQ(parsed, expected) << captureBackendName(expected);

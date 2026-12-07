@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace wpsrec::test {
@@ -37,8 +38,10 @@ class WpsRecFakeGuiSession final : public port::IWpsRecRecordingSession {
 public:
     /** @brief 本次会话的剧本。 */
     enum class Mode {
-        Succeed,     /**< start 成功进入 Recording。 */
-        FailOnStart, /**< start 在 openPipeline 阶段失败。 */
+        Succeed,       /**< start 成功进入 Recording。 */
+        FailOnStart,   /**< start 在 openPipeline 阶段失败。 */
+        FailOnPrepare, /**< prepare 在装配阶段失败。 */
+        SlowPrepare,   /**< prepare 阻塞 300 ms，用来验证准备期间界面仍能处理事件。 */
     };
 
     /**
@@ -58,6 +61,13 @@ public:
     WpsRecStatus prepare() override
     {
         ++m_prepareCalls;
+        if (m_mode == Mode::FailOnPrepare) {
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                "fake: 编码器不可用（prepare 阶段失败）"};
+        }
+        if (m_mode == Mode::SlowPrepare) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
         m_state.store(port::WpsRecSessionState::Preparing, std::memory_order_release);
         return {};
     }
@@ -110,7 +120,7 @@ public:
         const port::WpsRecSessionState current = m_state.load(std::memory_order_acquire);
         if (current == port::WpsRecSessionState::Completed
             || current == port::WpsRecSessionState::Idle) {
-            // 与真内核的 default 分支一致：没有活动会话时不重跑一遍收尾，直接报状态错误。
+            // 与真内核的 default 分支一致：没有活动会话时不重跑一遍保存，直接报状态错误。
             // 关窗路径（shutdown）会对着已经收完的会话再调一次 stop()，靠的就是这一条。
             return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
                                 "fake: stop() requires an active session"};
@@ -138,7 +148,7 @@ public:
         notify(port::WpsRecSessionState::Completed);
 
         // 按在"已经 Completed、但还没返回结果"这里：此刻 UI 一条事件都还没处理，
-        // 而会话状态已经是 Completed。这正是"收尾很快"的真实时序。
+        // 而会话状态已经是 Completed。这正是"保存很快"的真实时序。
         if (m_stopHold != StopHold::AtFinalizing) {
             waitAtStopGate();
         }
@@ -175,17 +185,17 @@ public:
     [[nodiscard]] int startCalls() const noexcept { return m_startCalls; }
 
     /**
-     * @brief 收尾可以被按住的位置。
+     * @brief 保存可以被按住的位置。
      */
     enum class StopHold {
-        AfterCompleted, /**< 已经 Completed、`stop()` 还没返回（"收尾很快"的真实瞬间）。 */
+        AfterCompleted, /**< 已经 Completed、`stop()` 还没返回（"保存很快"的真实瞬间）。 */
         AtFinalizing,   /**< 刚发完 Finalizing，内核还在 flush/finalize（要几百毫秒到数秒）。 */
     };
 
     /**
      * @brief 让下一次 stop() 在指定位置停住，直到 releaseStop()。
      * @param[in] where 停在哪里；默认 `AfterCompleted`。
-     * @note 用来观察两个瞬间：①"已经 Completed、记录必须写 finalizing"；②"收尾进行中"。
+     * @note 用来观察两个瞬间：①"已经 Completed、记录必须写 finalizing"；②"保存进行中"。
      *       失败态的 stop()（teardown 等价物）同样会被按住，用来验它跑在哪个线程上。
      */
     void blockNextStop(StopHold where = StopHold::AfterCompleted) noexcept
@@ -199,7 +209,7 @@ public:
     /**
      * @brief 等 stop() 走到被按住的那一点。
      * @param[in] timeoutMs 上限。
-     * @return 是否等到了。超时多半是控制器压根没派收尾线程。
+     * @return 是否等到了。超时多半是控制器压根没派保存线程。
      */
     [[nodiscard]] bool waitStopEntered(int timeoutMs = 5000)
     {
@@ -208,7 +218,7 @@ public:
                                  [this] { return m_stopEntered; });
     }
 
-    /** @brief 放行被 blockNextStop() 按住的收尾。 */
+    /** @brief 放行被 blockNextStop() 按住的保存。 */
     void releaseStop()
     {
         {
@@ -237,7 +247,7 @@ public:
 
 private:
     /**
-     * @brief 收尾闸门：默认直接通过，`blockNextStop()` 之后按住。
+     * @brief 保存闸门：默认直接通过，`blockNextStop()` 之后按住。
      * @note 上限 1 秒。按住期间如果 stop() 被压在 UI 线程上，用例表现为"超时后继续"
      *       （断言变红），而不是把整个测试挂死。
      */
@@ -276,7 +286,7 @@ private:
     port::WpsRecSessionStats m_stats{};
     std::filesystem::path m_outputPath{L"fake-output.mp4"};
     std::mutex m_stopGate;             /**< 保护下面三个标志。 */
-    std::condition_variable m_stopCv;  /**< 收尾暂停/放行与"已进入收尾"的通知。 */
+    std::condition_variable m_stopCv;  /**< 保存暂停/放行与"已进入保存"的通知。 */
     bool m_stopGateOpen{true};         /**< 默认不拦；blockNextStop() 关一次。 */
     bool m_stopEntered{false};         /**< stop() 是否已经走到被按住的那一点。 */
     StopHold m_stopHold{StopHold::AfterCompleted}; /**< 这次按在哪里。 */
@@ -308,9 +318,12 @@ public:
     /** @brief 被创建过几次会话。 */
     [[nodiscard]] int created() const noexcept { return m_created; }
 
+    /** @brief 之后的会话改用另一种剧本；用来在同一个 harness 里制造 prepare 失败。 */
+    void setMode(WpsRecFakeGuiSession::Mode mode) noexcept { m_mode = mode; }
+
     /**
      * @brief 最近造出来的那个会话。
-     * @return 裸指针；**只在控制器还持有它时有效**（收尾完成之前）。
+     * @return 裸指针；**只在控制器还持有它时有效**（保存完成之前）。
      */
     [[nodiscard]] WpsRecFakeGuiSession* last() const noexcept { return m_last; }
 

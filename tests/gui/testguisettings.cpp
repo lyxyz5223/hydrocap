@@ -45,6 +45,17 @@ WpsRecRecordingSettings baselineSettings()
 
 // ── 音频 ────────────────────────────────────────────────────────────
 
+TEST(WpsRecGuiSettings, QueueMemoryLimitZeroKeepsFramesFirst)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.queueMemoryLimitMb = 0;
+    EXPECT_EQ(settings.toConfig().video.queueMemoryLimitBytes, 0u)
+        << "0 表示不按字节限队，只按帧数";
+
+    settings.queueMemoryLimitMb = 512;
+    EXPECT_EQ(settings.toConfig().video.queueMemoryLimitBytes, 512ull * 1024ull * 1024ull);
+}
+
 TEST(WpsRecGuiSettings, AudioNoneTurnsTheWholeTrackOff)
 {
     const auto config = baselineSettings().toConfig();
@@ -90,6 +101,73 @@ TEST(WpsRecGuiSettings, VolumeIsClampedToTheSupportedRange)
 
     settings.volume = -1.0;
     EXPECT_DOUBLE_EQ(settings.toConfig().audio.volume, 0.0);
+}
+
+TEST(WpsRecGuiSettings, MixModePutsTheMicrophoneFirstAndTheLoopbackSecond)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::Mix;
+    settings.audioDeviceId = QStringLiteral("{0.0.1.00000000}.{mic}");
+    settings.audioDeviceId2 = QStringLiteral("{0.0.0.00000000}.{speaker}");
+
+    const auto config = settings.toConfig();
+
+    // 混音 = 两路相加成一条轨：第一路麦克风（不走回环），第二路系统回环。
+    // 方向反了 validate() 会拒（"混音的两路必须一路麦克风、一路系统声音"），
+    // 但那时已经是点"开始"的错，用户看不出是哪个下拉选错了。
+    EXPECT_TRUE(config.audio.enabled);
+    EXPECT_FALSE(config.audio.loopback) << "混音的第一路必须是麦克风";
+    EXPECT_EQ(config.audio.deviceId, std::string("{0.0.1.00000000}.{mic}"));
+
+    ASSERT_TRUE(config.isMixedAudio()) << "混音必须真的写出 audioMixWith";
+    EXPECT_TRUE(config.audioMixWith->enabled);
+    EXPECT_TRUE(config.audioMixWith->loopback) << "第二路必须是系统回环";
+    EXPECT_EQ(config.audioMixWith->deviceId, std::string("{0.0.0.00000000}.{speaker}"));
+    // 第二路的 format 留默认值也必须合法，否则 validate() 直接拒。
+    EXPECT_TRUE(config.audioMixWith->format.valid());
+    std::string reason;
+    EXPECT_TRUE(wpsrec::config::validate(config, &reason)) << reason;
+}
+
+TEST(WpsRecGuiSettings, MixModeLeavesTheSecondDeviceEmptyForTheDefaultOutput)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::Mix;
+    // 不选第二路设备：空 id 由会话层解析成"默认系统输出"。
+    settings.audioDeviceId2.clear();
+
+    const auto config = settings.toConfig();
+
+    ASSERT_TRUE(config.isMixedAudio());
+    EXPECT_TRUE(config.audioMixWith->deviceId.empty());
+}
+
+TEST(WpsRecGuiSettings, MixModeUsesTheSameGainForBothTracks)
+{
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.audioMode = WpsRecAudioMode::Mix;
+    // 面板只有一个增益滑条：两路用同一个值，免得"调小了一路还是很响"。
+    settings.volume = 3.0;
+
+    const auto config = settings.toConfig();
+
+    ASSERT_TRUE(config.isMixedAudio());
+    EXPECT_DOUBLE_EQ(config.audio.volume, 2.0);
+    EXPECT_DOUBLE_EQ(config.audioMixWith->volume, 2.0) << "第二路也得裁到 [0,2]";
+}
+
+TEST(WpsRecGuiSettings, NonMixModesDoNotCarryAMixTrack)
+{
+    for (const auto mode : {WpsRecAudioMode::None, WpsRecAudioMode::Microphone,
+                            WpsRecAudioMode::System}) {
+        WpsRecRecordingSettings settings = baselineSettings();
+        settings.audioMode = mode;
+        // 切回单路后残留的第二路取值不能漏进配置。
+        settings.audioDeviceId2 = QStringLiteral("{0.0.0.00000000}.{speaker}");
+
+        EXPECT_FALSE(settings.toConfig().isMixedAudio())
+            << "非混音模式不该带 audioMixWith，模式序号 " << static_cast<int>(mode);
+    }
 }
 
 // ── 区域 ────────────────────────────────────────────────────────────
@@ -297,8 +375,44 @@ TEST(WpsRecGuiSettings, ClickHighlightIsBoundedByThePanelRange)
     EXPECT_EQ(config.video.clickHighlightDurationMs, 50u) << "0 之类会让光圈画不出来，裁到下限";
 }
 
-TEST(WpsRecGuiSettings, ClickHighlightOffIsNotValidatedAway)
+TEST(WpsRecGuiSettings, ClickHighlightColorsReachTheConfigAsChannels)
 {
+    // 两种颜色各自落到自己的三个通道上，且互不串位：主色是环，阴影色是衬在环背后的
+    // 那一层，swap 了以后在深色背景上整圈会看不见（两层都用同一个颜色）。
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.clickHighlight = true;
+    settings.clickHighlightColor = QColor(12, 200, 34);
+    settings.clickHighlightShadowColor = QColor(56, 78, 90);
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.clickHighlightRed, 12u);
+    EXPECT_EQ(config.video.clickHighlightGreen, 200u);
+    EXPECT_EQ(config.video.clickHighlightBlue, 34u);
+    EXPECT_EQ(config.video.clickHighlightShadowRed, 56u);
+    EXPECT_EQ(config.video.clickHighlightShadowGreen, 78u);
+    EXPECT_EQ(config.video.clickHighlightShadowBlue, 90u);
+}
+
+TEST(WpsRecGuiSettings, ClickHighlightColorChannelsAreClampedNotWrapped)
+{
+    // QColor 允许越界通道值（setRed(300) 会存成 300，渲染时才截），一路带到 BGRA 写入
+    // 就会回绕成 300-256=44——这里必须夹住。用的是无效 QColor 之外的构造路径，
+    // 因为 setRed 接受任意 int。
+    WpsRecRecordingSettings settings = baselineSettings();
+    settings.clickHighlight = true;
+    QColor high{0, 0, 0};
+    high.setRed(300);
+    high.setGreen(-20);
+    high.setBlue(255);
+    settings.clickHighlightColor = high;
+
+    const auto config = settings.toConfig();
+    EXPECT_EQ(config.video.clickHighlightRed, 255u) << "上溢夹到 255，不能回绕";
+    EXPECT_EQ(config.video.clickHighlightGreen, 0u) << "下溢夹到 0";
+    EXPECT_EQ(config.video.clickHighlightBlue, 255u);
+}
+
+TEST(WpsRecGuiSettings, ClickHighlightOffIsNotValidatedAway){
     // 关着的时候半径时长填 0 也不该拦住录制：validate() 只在真的打开时看这两个数。
     WpsRecRecordingSettings settings = baselineSettings();
     settings.clickHighlight = false;

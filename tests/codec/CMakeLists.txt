@@ -9,6 +9,7 @@ add_executable(wpsrec_codec_tests
     testlibavaudioencoder.cpp
     testlibavscaler.cpp
     testlibavaudiomixer.cpp
+    testbandscaler.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/videoencodercontract.cpp
     ${CMAKE_SOURCE_DIR}/tests/contract/audioencodercontract.cpp)
 

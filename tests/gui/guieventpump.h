@@ -33,7 +33,7 @@ inline void pumpEvents(int rounds = 6)
  * @param[in] done      条件。
  * @param[in] timeoutMs 上限。
  * @return 条件是否成立。
- * @note 用于等异步结果：收尾在后台线程跑，`poll()` 靠 200 ms 的 QTimer 刷新。
+ * @note 用于等异步结果：保存在后台线程跑，`poll()` 靠 200 ms 的 QTimer 刷新。
  */
 template <typename Predicate>
 bool spinUntil(Predicate done, int timeoutMs = 5000)

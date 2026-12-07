@@ -10,6 +10,7 @@ set(WPSREC_CAPTURE_TEST_SOURCES
     testframepacer.cpp
     testmousehook.cpp
     testwasapiaudiosource.cpp
+    testwgcgrabber.cpp
     testwindowcapture.cpp
 )
 

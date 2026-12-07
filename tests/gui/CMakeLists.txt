@@ -9,6 +9,8 @@ endif()
 
 add_executable(wpsrec_gui_tests
     testguicontroller.cpp
+    testguiannotation.cpp
+    testguicamera.cpp
     testguimainwindow.cpp
     testguiplayerpage.cpp
     testguiresolutionrow.cpp
@@ -16,6 +18,8 @@ add_executable(wpsrec_gui_tests
     testguisettings.cpp
     testguisettingsdialog.cpp
     testguisettingsstore.cpp
+    testguisubtitle.cpp
+    testguitaskbar.cpp
     testguicountdownoverlay.cpp
     testguiframegrab.cpp
     testguiicons.cpp

@@ -376,5 +376,196 @@ TEST(CliParserTest, RecoveryDirectoryRequiresValue)
     expectRejected(parse({"--recover", "--dir="}), WpsRecErrorCode::InvalidArgument);
 }
 
+// ── 剪辑组（--trim / --split / --join） ────────────────────────────────────
+//
+// 这一组的重点不是"能解析"，而是"参数写错时在解析期就拒"：转码器的错误只剩一句
+// libav 原文，用户看不出是哪个参数的问题。
+
+TEST(CliParserTest, TrimAcceptsBeginEndAndOutput)
+{
+    const auto parsed = parse({"--trim", "--input", "a.mp4", "--begin", "1:30", "--end",
+                               "0:02:00.500", "--output", "b.mp4"});
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    const WpsRecCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, WpsRecCliCommand::Trim);
+    ASSERT_EQ(request.inputs.size(), 1u);
+    EXPECT_EQ(request.inputs.front(), std::filesystem::path{"a.mp4"});
+    EXPECT_EQ(request.editOutput, std::filesystem::path{"b.mp4"});
+    // 输出容器由扩展名决定，执行期直接用，避免两处判断。
+    EXPECT_EQ(request.editContainer, "mp4");
+    // 1:30 = 90 s；0:02:00.5 = 120.5 s。
+    EXPECT_EQ(request.trimBegin.count(), 90LL * 1'000'000'000);
+    EXPECT_EQ(request.trimEnd.count(), 120'500'000'000LL);
+}
+
+TEST(CliParserTest, TimeAcceptsPlainSecondsMinutesAndFractions)
+{
+    // 三种写法都认：纯秒（脚本省事）、M:SS、H:MM:SS.mmm。
+    for (const auto& [text, expectedNs] :
+         std::vector<std::pair<std::string, long long>>{{"90", 90'000'000'000LL},
+                                                       {"1:30", 90'000'000'000LL},
+                                                       {"0:01:30.5", 90'500'000'000LL},
+                                                       {"0.25", 250'000'000LL},
+                                                       {".5", 500'000'000LL}}) {
+        const auto parsed = parse({"--trim", "--input", "a.mp4", "--begin", text, "--output",
+                                   "b.mp4"});
+        ASSERT_TRUE(parsed.ok()) << text << "：" << parsed.status().message();
+        EXPECT_EQ(parsed.value().trimBegin.count(), expectedNs) << text;
+    }
+}
+
+TEST(CliParserTest, MalformedTimeIsRejected)
+{
+    for (const char* text : {"", "abc", "1:2:3:4", "1.2345", "1:", ":30", "-5"}) {
+        const auto parsed =
+            parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
+        ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
+        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+    }
+}
+
+TEST(CliParserTest, TrimRejectsEmptySpan)
+{
+    // --end 早于或等于 --begin 得到的是空片段，不该写出一个零长文件。
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--begin", "5", "--end", "5", "--output",
+                          "b.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--begin", "5", "--end", "3", "--output",
+                          "b.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, TrimWithoutEndMeansToTheTail)
+{
+    // --end 缺省是 0，转码器把它解释成"到结尾"，不是"零长度"。
+    const auto parsed = parse({"--trim", "--input", "a.mp4", "--begin", "5", "--output", "b.mp4"});
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    EXPECT_EQ(parsed.value().trimEnd.count(), 0);
+}
+
+TEST(CliParserTest, TrimRequiresExactlyOneInputAndAnOutput)
+{
+    expectRejected(parse({"--trim", "--output", "b.mp4"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--input", "c.mp4", "--output", "b.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, TrimRejectsUnsupportedOutputExtension)
+{
+    // 扩展名决定容器，不认的扩展名必须现在拒，不能等到转码器里才失败。
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.txt"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "noext"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, SplitSortsPointsAndKeepsDirectory)
+{
+    const auto parsed = parse({"--split", "--input", "a.mp4", "--at", "6", "--at", "2",
+                               "--out-dir", "E:\\parts"});
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    const WpsRecCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, WpsRecCliCommand::Split);
+    EXPECT_EQ(request.splitDirectory, std::filesystem::path{"E:\\parts"});
+    // 刀口顺序不该取决于命令行里的书写顺序。
+    ASSERT_EQ(request.splitPoints.size(), 2u);
+    EXPECT_EQ(request.splitPoints[0].count(), 2LL * 1'000'000'000);
+    EXPECT_EQ(request.splitPoints[1].count(), 6LL * 1'000'000'000);
+}
+
+TEST(CliParserTest, SplitRequiresPointsDirectoryAndSingleInput)
+{
+    expectRejected(parse({"--split", "--input", "a.mp4", "--out-dir", "d"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--split", "--out-dir", "d", "--at", "2"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(
+        parse({"--split", "--input", "a.mp4", "--input", "b.mp4", "--at", "2", "--out-dir", "d"}),
+        WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, SplitRejectsDuplicateAndZeroPoints)
+{
+    // 重复刀口会切出一个零长片段；0 位置没有可切的东西。
+    expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--at", "2", "--out-dir",
+                          "d"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--split", "--input", "a.mp4", "--at", "0", "--out-dir", "d"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, SplitRejectsOutputAndTrimOptions)
+{
+    // 拆产出多个文件，单个 --output 只能说明其中一段的去处。
+    expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--out-dir", "d",
+                          "--output", "b.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--out-dir", "d",
+                          "--begin", "1"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, JoinKeepsInputOrder)
+{
+    const auto parsed =
+        parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4"});
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    const WpsRecCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, WpsRecCliCommand::Join);
+    ASSERT_EQ(request.inputs.size(), 2u);
+    // 顺序即拼接顺序，不能被排序或去重。
+    EXPECT_EQ(request.inputs[0], std::filesystem::path{"a.mp4"});
+    EXPECT_EQ(request.inputs[1], std::filesystem::path{"b.mp4"});
+    EXPECT_EQ(request.editOutput, std::filesystem::path{"c.mp4"});
+}
+
+TEST(CliParserTest, JoinNeedsTwoInputsAndAnOutput)
+{
+    expectRejected(parse({"--join", "--input", "a.mp4", "--output", "c.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, JoinRejectsTrimAndSplitOptions)
+{
+    expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
+                          "--begin", "1"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
+                          "--at", "2"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, EditOptionsBelongToEditCommandsOnly)
+{
+    // `--record --input a.mp4` 看起来像"录进这个文件"，实际 --record 只会新建文件。
+    expectRejected(parse({"--record", "--duration", "3", "--input", "a.mp4"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--status", "--at", "2"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--begin", "1"}), WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, EditCommandsRejectRecordingAndRecoveryOptions)
+{
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.mp4", "--fps", "30"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.mp4", "--rename"}),
+                   WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
+                          "--duration", "3"}),
+                   WpsRecErrorCode::InvalidArgument);
+}
+
+TEST(CliParserTest, EachEditCommandIsItsOwnCommand)
+{
+    // 三个剪辑子命令之间也互斥，和录制组一样。
+    expectRejected(parse({"--trim", "--split"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--join", "--trim"}), WpsRecErrorCode::InvalidArgument);
+}
+
 } // namespace
 } // namespace wpsrec::cli

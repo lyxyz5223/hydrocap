@@ -1,14 +1,33 @@
 #include "gui/wpsrecsettingsdialog.h"
+#include "gui/wpsrecwindowband.h"
 
 #include "runtime/wpsrecruntime.h"
 
 #include <gtest/gtest.h>
 
+#include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMouseEvent>
 #include <QSpinBox>
+#include <QStyle>
+#include <QStyleOptionSpinBox>
 
 namespace wpsrec::gui {
 namespace {
+
+/** @brief 在 spin 的指定位置送一次左键按下/抬起。 */
+void clickSpinBox(QSpinBox* spin, const QPoint& position)
+{
+    QMouseEvent press(QEvent::MouseButtonPress, position, spin->mapToGlobal(position),
+                      Qt::LeftButton, Qt::LeftButton, {});
+    QApplication::sendEvent(spin, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, position, spin->mapToGlobal(position),
+                        Qt::LeftButton, Qt::NoButton, {});
+    QApplication::sendEvent(spin, &release);
+}
 
 TEST(WpsRecSettingsDialogTest, LoadsEveryFieldIntoTheControls)
 {
@@ -63,6 +82,136 @@ TEST(WpsRecSettingsDialogTest, EditsAreCollectedBack)
     EXPECT_EQ(edited.frameRate, 60);
     EXPECT_EQ(edited.minimizeMode, WpsRecMinimizeMode::None);
     EXPECT_EQ(edited.clickHighlightRadius, 80);
+}
+
+TEST(WpsRecSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)
+{
+    runtime::WpsRecRuntime runtime;
+    WpsRecRecordingSettings initial;
+    initial.audioMode = WpsRecAudioMode::Mix;
+    initial.audioDeviceId = QStringLiteral("{0.0.1.00000000}.{mic}");
+    initial.audioDeviceId2 = QStringLiteral("{0.0.0.00000000}.{speaker}");
+
+    WpsRecSettingsDialog dialog(runtime, initial);
+
+    auto* mode = dialog.findChild<QComboBox*>(QStringLiteral("settingsAudioModeCombo"));
+    auto* device2 = dialog.findChild<QComboBox*>(QStringLiteral("settingsAudioDevice2Combo"));
+    ASSERT_NE(mode, nullptr);
+    ASSERT_NE(device2, nullptr);
+
+    // 混音这一档必须真的在下拉里，否则用户永远选不到（这就是最初报的那个问题）。
+    ASSERT_GE(mode->findData(static_cast<int>(WpsRecAudioMode::Mix)), 0);
+    EXPECT_EQ(mode->currentData().toInt(), static_cast<int>(WpsRecAudioMode::Mix));
+    EXPECT_FALSE(device2->isHidden()) << "混音模式下要露出系统声设备";
+    EXPECT_TRUE(device2->isEnabled());
+
+    // 设备表是空的（没接真设备），第二路只能停在"默认系统输出"；但取值不能被抹掉，
+    // 否则用户每开一次设置框就把选好的设备弄丢了。
+    const WpsRecRecordingSettings collected = dialog.settings();
+    EXPECT_EQ(collected.audioMode, WpsRecAudioMode::Mix);
+
+    // 切回麦克风：第二路收起，残留的取值不进配置。
+    mode->setCurrentIndex(mode->findData(static_cast<int>(WpsRecAudioMode::Microphone)));
+    EXPECT_TRUE(device2->isHidden()) << "单路时不该显示系统声设备";
+    EXPECT_FALSE(dialog.settings().toConfig().isMixedAudio());
+}
+
+TEST(WpsRecSettingsDialogTest, ControlsAreWideEnoughToReadTheirContent)
+{
+    runtime::WpsRecRuntime runtime;
+    WpsRecRecordingSettings initial;
+    initial.directory = QStringLiteral("C:\\very\\long\\recordings\\directory\\that\\must\\stay\\readable");
+
+    WpsRecSettingsDialog dialog(runtime, initial);
+    dialog.show();
+
+    EXPECT_GE(dialog.minimumWidth(), 760);
+    auto* directory = dialog.findChild<QLineEdit*>(QStringLiteral("settingsDirectoryEdit"));
+    auto* fps = dialog.findChild<QComboBox*>(QStringLiteral("settingsFpsCombo"));
+    auto* bitrate = dialog.findChild<QSpinBox*>(QStringLiteral("settingsBitrateSpin"));
+    ASSERT_NE(directory, nullptr);
+    ASSERT_NE(fps, nullptr);
+    ASSERT_NE(bitrate, nullptr);
+    EXPECT_GE(directory->minimumWidth(), 460);
+    EXPECT_GE(directory->height(), 28);
+    EXPECT_GE(fps->minimumWidth(), 240);
+    EXPECT_GE(bitrate->minimumWidth(), 96);
+}
+
+TEST(WpsRecSettingsDialogTest, MillisecondSpinBoxIsEditableAndItsArrowsWork)
+{
+    // 用真实入口里那份全局样式表，才能复现"样式表把编辑框撑到箭头上"的布局。
+    qApp->setStyleSheet(QStringLiteral(
+        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { min-height: 28px; }"
+        "QLineEdit { padding: 2px 6px; }"
+        "QComboBox { min-width: 120px; padding: 1px 6px; }"
+        "QSpinBox, QDoubleSpinBox { min-width: 96px; }"
+        "QPushButton { min-height: 28px; }"));
+
+    runtime::WpsRecRuntime runtime;
+    WpsRecSettingsDialog dialog(runtime, WpsRecRecordingSettings{});
+    dialog.show();
+
+    auto* highlight = dialog.findChild<QCheckBox*>(QStringLiteral("settingsClickHighlightCheck"));
+    auto* spin = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickDurationSpin"));
+    ASSERT_NE(highlight, nullptr);
+    ASSERT_NE(spin, nullptr);
+    highlight->setChecked(true); // 光圈没开时这个数字框是禁用的，点击不会生效。
+    QLineEdit* editor = spin->findChild<QLineEdit*>();
+    ASSERT_NE(editor, nullptr);
+    EXPECT_FALSE(editor->isReadOnly()) << "数字框必须允许直接键入";
+    EXPECT_EQ(spin->singleStep(), 50) << "单位是 ms，步进不该是 1";
+    EXPECT_GT(editor->height(), 0);
+
+    // 全局样式表曾经给 QSpinBox 加 padding，编辑框会盖住上下箭头：点箭头落进编辑框，
+    // 点减号左右半边表现还不一致。这里用子控件矩形把"编辑框不和按钮重叠"钉住。
+    QStyleOptionSpinBox option;
+    option.initFrom(spin);
+    option.buttonSymbols = spin->buttonSymbols();
+    option.frame = true;
+    option.stepEnabled = QAbstractSpinBox::StepUpEnabled | QAbstractSpinBox::StepDownEnabled;
+    const QRect up = spin->style()->subControlRect(QStyle::CC_SpinBox, &option,
+                                                   QStyle::SC_SpinBoxUp, spin);
+    const QRect down = spin->style()->subControlRect(QStyle::CC_SpinBox, &option,
+                                                     QStyle::SC_SpinBoxDown, spin);
+    EXPECT_FALSE(up.isEmpty());
+    EXPECT_FALSE(down.isEmpty());
+    EXPECT_FALSE(editor->geometry().intersects(up)) << "编辑框盖住了上箭头";
+    EXPECT_FALSE(editor->geometry().intersects(down)) << "编辑框盖住了下箭头";
+
+    spin->setValue(100);
+    clickSpinBox(spin, up.center());
+    EXPECT_EQ(spin->value(), 150);
+    clickSpinBox(spin, down.center());
+    EXPECT_EQ(spin->value(), 100);
+
+    // 直接键入也要生效，而不是只能靠箭头。
+    spin->setFocus();
+    editor->selectAll();
+    editor->insert(QStringLiteral("250"));
+    spin->interpretText();
+    EXPECT_EQ(spin->value(), 250);
+
+    qApp->setStyleSheet(QString());
+}
+
+TEST(WpsRecSettingsDialogTest, HighBandOptionIsDisabledWhenTheSystemLacksSupport)
+{
+    runtime::WpsRecRuntime runtime;
+    WpsRecRecordingSettings initial;
+    initial.floatingBarHighBand = true;
+
+    WpsRecSettingsDialog dialog(runtime, initial);
+    auto* check = dialog.findChild<QCheckBox*>(QStringLiteral("settingsHighBandCheck"));
+    ASSERT_NE(check, nullptr);
+
+    const bool supported = isWindowBandSupported();
+    EXPECT_EQ(check->isEnabled(), supported);
+    EXPECT_EQ(check->isChecked(), supported) << "系统不支持时不能显示成已勾选";
+    EXPECT_EQ(dialog.settings().floatingBarHighBand, supported);
+    if (!supported) {
+        EXPECT_TRUE(check->text().contains(QStringLiteral("系统不支持")));
+    }
 }
 
 } // namespace
