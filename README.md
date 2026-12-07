@@ -4,7 +4,7 @@ C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）
 + 音频设备枚举（麦克风与系统回放端点，含友好名、默认标记、原生格式）+ 容器封装（libavformat）
 + 重封装（remux 流拷贝）+ 视频/AAC 编码（libavcodec）+ 会话编排（音画同文件，能 start/stop
 出可播文件，音频作主时钟把两路首包对齐，录制写 `<目标名>.part` 并在停止时换封装成目标容器，
-强杀后已写内容仍可播）+ CLI 入口（六个子命令、退出码、单行 JSON、后台录制的 worker + 命名管道 +
+强杀后已写内容仍可播）+ CLI 入口（九个子命令、退出码、单行 JSON、后台录制的 worker + 命名管道 +
 `session.json`、启动时给无冲突的残留 `.part` 收尾、`--recover` 按策略处理冲突）+ GUI 入口
 （`wpsrecorder.exe`：简洁/高级两种主界面、设置窗口、参数面板、采集源预览、录制模式（整屏/区域/窗口）+
 「选择」按钮、
@@ -14,15 +14,22 @@ C++20 / CMake 工程。当前进度：**接口层 + 屏幕采集（GDI 视频）
 隐藏到托盘 / 不最小化（用 WDA 排除出捕获）"；参数落盘、重启回填；窗口单实例、启动时收尾残留 `.part`、
 录制期间写 `session.json` 供 `--status` 读取；录制锁只在使用期间持有，空闲时 CLI 照常可用；悬浮条与倒计时都是
 没有 Qt 父窗口、也没有 Win32 owner 的顶层窗口，最小化/隐藏主窗口时不会跟着消失；悬浮条显示在录制区域水平居中的上方，
-并用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获；窗口录制按 `PrintWindow` 抓**客户区**（不含标题栏/边框/主题色边），
+并用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获；窗口录制优先走 Windows Graphics Capture 抓**客户区**（不含标题栏/边框/主题色边），
+WGC 不可用时才回落 `PrintWindow`；全屏录制按 WGC → DXGI → GDI 自动降级（`--backend` 可强制），
 窗口缩放时把内容等比缩到固定帧，被遮挡也能录；开始菜单/游戏全屏/最小化导致 DDA 短暂失效时保留上一帧并自动重建，
 不中断录制；点击高亮按
-`WH_MOUSE_LL` 记点击、逐帧合成光圈（外黑、中配置色、内白三段环，深浅背景都可见））已落地**。
-`ctest` 509 条全绿，其中 GUI 116 条在 `tests/gui`（控制器 12 + 主窗口 31 + 参数映射 23 + 坐标换算 8 +
-参数持久化 17 + 播放器 9 + 预览抓帧 2 + 分辨率行/倒计时浮层/图标/设置窗口 10 + 窗口选择/点选 4），采集层新增窗口录制 12、
-点击高亮 11、鼠标钩子 6（见 `docs/02` §9.1）。
-仍未做：`--audio mix` 混音、剪辑页（转码器与分段拼接器
-都还没有实现），原因见 `docs/02` §7.4。
+`WH_MOUSE_LL` 记点击、逐帧合成光圈（主色环 + 一道同形偏移的衬托色阴影，主色与背景撞色时靠阴影拉开
+对比，两道颜色与半径、时长都可调））已落地**。
+`ctest` 574 条全绿，其中 GUI 133 条在 `tests/gui`（控制器 12 + 主窗口 34 + 参数映射 29 + 坐标换算 8 +
+参数持久化 19 + 播放器/剪辑页 14 + 预览抓帧 2 + 分辨率行/倒计时浮层/图标/设置窗口 11 + 窗口选择/点选 4），采集层新增窗口录制 13、
+WGC 抓屏 13、点击高亮 13、鼠标钩子 6（见 `docs/02` §9.1）。
+整屏 60 fps 录制时，裁剪、缩放与 BGRA→NV12 都在 GPU 上完成（WGC 走 `ID3D11VideoProcessor`），CPU 只付读回一帧 NV12 的代价：1080p 实测整机 CPU 约 1.5%（18 核），与 OBS 同一量级；开点击光圈时 GPU 只缩放、仍交 BGRA（圆圈按 BGRA 逐像素混合），缩放比例由 `draw()` 换算。
+剪辑：GUI 播放器页（录制结束后自动打开）带一个可收起的裁剪面板——入点/出点微调框 + "取当前播放位置"两个按钮 + "导出片段"，线程里跑流拷贝、100 ms 轮询进度且可取消，默认产物是 `<原名>_trim.<原扩展名>`，已存在则明确拒绝；左侧录制列表可随时换文件。
+CLI 另有 `--trim`（裁剪首尾）、`--split`（按时间点拆分）、`--join`（多段合并），转码器与分段
+拼接器都在 `src/mux`（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`），能流拷贝就流拷贝、
+入点不在关键帧上自动降级重编码。
+仍未做：GUI 的拆分/合并入口（切点列表与多选合并都没做），原因见 `docs/02` §7.4。
+分发：`scripts\package.ps1` 一条命令产出免安装 zip 与 NSIS 安装包，见本文 §10。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
 调用方拿到一个接口，看头文件注释就知道怎么用，**不需要读任何实现**。
@@ -76,7 +83,7 @@ wpsrecorder/
 │  │  ├─ wpsrecliexitcode.h         退出码的唯一来源：错误码 → 0/1/2/3/4/5/130
 │  │  ├─ wpsreclistatusjson.*       `--status` 的一行紧凑 JSON（字段顺序固定，可追加）
 │  │  ├─ wpsrecliworker.*           后台录制者：会话 + 状态刷新 + 管道应答
-│  │  ├─ wpsreclicommands.*         六个子命令的实现与前置检查
+│  │  ├─ wpsreclicommands.*         九个子命令的实现与前置检查（录制 6 + 剪辑 3）
 │  │  └─ wpsrecmain.cpp             `wmain` → UTF-8 argv → 分派（`src/` 下文件名必须带前缀）
 │  ├─ gui/                     图形入口（S7 完成，需求 B4 的四项；编成 wpsrec_gui 静态库 + 薄 exe）
 │  │  ├─ wpsrecguimain.cpp          窗口单实例 → 装配后端 → 拿录制锁收尾残留 `.part` → 开窗
@@ -114,7 +121,8 @@ wpsrecorder/
 │  ├─ session/                 会话层测试：行为与停止序列（替身）、写盘线程、输出路径、
 │  │                           端到端产物（假源 + 真编码器 + 真封装器）、
 │  │                           强杀后 `.part` 可播（testrecoverpart，真子进程）
-│  ├─ cli/                     CLI 测试：testcliparser（25）、testclistatusjson（9）、
+│  ├─ cli/                     CLI 测试：testcliparser（44，含时间码三种写法与剪辑三子命令）、
+│  │                           testclistatusjson（9）、
 │  │                           testclirecovery（11，假封装器工厂；"源删不掉"那条用
 │  │                           tools/file_lock 起一个独立进程占住文件）、
 │  │                           testclisessionfile（8，前台记录/损坏文件/pid 溢出/INT64_MIN 边界）、
@@ -124,7 +132,13 @@ wpsrecorder/
 │  ├─ contract/                videoencodercontract / muxercontract（可复用契约）
 │  └─ fake/                    fakeclock / fakesources / fakeencoders / fakemuxer /
 │                              fakesinks / fakesession / fakeeventlog（三线程共用的事件日志）
-└─ scripts/build.bat           一键配置 + 构建 + 跑测试
+├─ scripts/build.bat           一键配置 + 构建 + 跑测试
+├─ scripts/package.ps1         打包：Release 构建 → 组装 → zip → NSIS 安装包 → 双验证
+├─ scripts/wpsrecorder.nsi     NSIS 脚本（按用户安装、不弹 UAC、带版本资源）
+├─ scripts/make_assets.py      生成安装包竖幅位图与图标（Pillow）
+└─ pack/                       分发包产物目录（见 §10）
+   ├─ work/                    唯一的中间物目录：build/ stage/ assets/ verify/
+   └─ *.zip / *.exe / *.log    产物（都在 .gitignore 里）
 ```
 
 > 文件命名规则：**全小写连写 + `wpsrec` 前缀**（接口文件为 `iwpsrec`）。
@@ -140,9 +154,13 @@ wpsrecorder/
 | `docs/03-接口与模块设计.md` | 端口与值类型的细化设计、依赖规则、命名与注释规范 |
 | `docs/04-采集模块实现.md` | 采集模块的分层与契约、为什么不用 Qt 抓屏、测试策略、真实抓屏实测数据 |
 | `docs/05-封装模块实现.md` | 封装模块的状态机与错误码、movflags 与时间基的坑、空轨道行为、回读测试策略 |
-| `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1/C2**、第二轮修订 M1–M6；音频侧（AAC）：后端顺序、攒帧与时间戳（§7） |
+| `docs/06-编码模块实现.md` | 编码模块的后端探测（为什么不能写死 libx264）、时间基与 B 帧取舍、flush 语义、真码流回读、**已知风险 C1（C2 已修）**、第二轮修订 M1–M6、**第三轮修订 §11：60fps 满帧（分带并行转换 + 探测帧缺 pts 把 `h264_mf` 误判为不可用）**；音频侧（AAC）：后端顺序、攒帧与时间戳（§7） |
 | `docs/07-会话模块实现.md` | 装配顺序与理由、**停止序列（encode→flush→close→finalize→发布产物）**、暂停为什么不 flush、失败即放弃（`.part` 例外保留）、**唯一写盘线程**、音画同零点（音频作主时钟）、**`.part` 收尾与强杀恢复（AC-22）** |
 | `docs/08-代码评审记录.md` | 全链路多轮评审：问题清单、子代理核实结论、修复与变异验证 |
+
+`docs/CMakeLists.txt` 把这些 Markdown 挂进构建树：`cmake --build build --target wpsrec_docs`
+会把它们原样复制到 `build/docs/`（**不进 `ALL`**，文档不是构建产物）。交付物要求 `docs/` 是仓库
+的一部分，评审与打包从构建树取的时候就不用回源码目录翻了。
 
 交付形态：GUI `wpsrecorder.exe` + CLI `wpsrecorder_cli.exe`，两者共用 `include/wpsrec/` 这一套接口。
 
@@ -249,6 +267,11 @@ cmake --build build --parallel
 cd build && ctest --output-on-failure
 ```
 
+**测试必须串行跑**（就是上面这条，不要加 `-j`）：`tests/gui` 的主窗口那 34 条用同一个
+`QApplication` 加可编排的假会话工厂，并行时进程间抢 Qt 的平台插件与临时配置目录，会出现随机失败
+（症状是控件还没建好就断言，或事件没投递到）。串行约 100 s，代价可以接受；失败一次重跑排查的
+时间远不止这些。
+
 `third_party/googletest-1.15.2/` 是约定的本地副本位置（已在 `.gitignore` 里，不入库）。
 它存在时 `scripts/build.bat` 会自动带上 `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST`，不再访问
 GitHub；本机走代理访问 github.com 是 502，所以这一步是必需的。手工配置时同理：
@@ -337,7 +360,27 @@ wpsrecorder_cli.exe --recover --dir out         :: 给残留 .part 收尾（冲�
 wpsrecorder_cli.exe --recover --dir out --rename   :: 冲突时收尾成 <名>.<时间戳>.mp4
 wpsrecorder_cli.exe --recover --dir out --overwrite :: 冲突时先把旧成品备份成 <名>.<时间戳>.bak.mp4
 wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
+wpsrecorder_cli.exe --trim --input a.mp4 --begin 1:30 --end 2:00 --output b.mp4
+wpsrecorder_cli.exe --split --input a.mp4 --at 2:00 --at 4:00 --out-dir parts
+wpsrecorder_cli.exe --join --input parts/a_part1.mp4 --input parts/a_part2.mp4 --output c.mp4
 ```
+
+### 剪辑（`--trim` / `--split` / `--join`）
+
+时间写法三种都认：纯秒 `90`、`1:30`、`0:01:30.500`（毫秒精度，跟屏幕上看到的时间码一致）。
+
+- `--trim`：`--input` 恰好一个、`--output` 一个。`--begin` 缺省从 0 开始，`--end` 缺省到结尾
+  （`--end` 写成 0 也是"到结尾"，不是零长片段）。`--end` 早于等于 `--begin` 直接在解析期报错。
+- `--split`：`--input` 一个、`--out-dir` 一个、`--at` 至少一个。刀口是"切在哪里"而不是"每段多长"：
+  `--at 2:00 --at 4:00` 得到 `[0,2:00) [2:00,4:00) [4:00,结尾)` 三段，落在 `<out-dir>` 下，
+  文件名为 `<原名>_part1.mp4`、`_part2` …。刀口顺序不影响结果（内部排序），重复或 0 位置会被拒。
+- `--join`：`--input` 至少两个、`--output` 一个。**顺序就是拼接顺序**。拼接只做流拷贝：参数
+  （流数、编码、分辨率、采样率、声道数）不一致会报错而不是偷偷重编码——悄悄换一种算法会让
+  "为什么变慢了、画质为什么变了"藏进用户没要求的操作里。容器由 `--output` 扩展名决定。
+
+三条命令都不拿录制锁：它们只读已有文件、写新文件，录制进行中也能剪。产物已存在时**不覆盖**
+（退出码 5），要先自己移走或改名——转码器与拼接器都是这个约定，CLI 不额外加开关替用户决定。
+`--split` 中途失败时，已切出的段会保留（它们各自都是完整可播文件）。
 
 `--encoder auto|software|hardware`（默认 `auto`）：`auto` 按目标负载选——30fps 软件优先
 （开始快），60fps 硬件优先（每帧预算更紧）。`software` / `hardware` 是显式选择：这一类里
@@ -351,7 +394,7 @@ wpsrecorder_cli.exe --recover --dir out --discard   :: 冲突时删掉 .part
 | --- | --- |
 | 0 | 成功 |
 | 1 | 未归类的失败（内部错误；`--start` 拿到的 worker 退出码不在下表内时也归到这里） |
-| 2 | 参数错误（含 `--res` 非偶数、`--audio mix` 未实现） |
+| 2 | 参数错误（含 `--res` 非偶数、`--audio` 取值不在 `none/mic/system/mix` 之内） |
 | 3 | 设备不可用 / 被占用 |
 | 4 | 输出失败（不支持该容器、编码或写盘失败） |
 | 5 | 状态冲突（已有录制在进行、无录制时 `--stop`、或 `--recover` 遇到未处理的冲突） |
@@ -384,7 +427,7 @@ GUI 录制期间读到的也是这一份记录，同样是降级读数。
 
 主界面默认是**简洁模式**：窗口本身是一个小工具（480×360），顶栏只有标题和两个图标（切高级/设置）；
 「录制设置」里只放录制模式（整屏/区域/窗口）、分辨率、倒计时、视频格式；底部是开始（录制中变成停止）/暂停、
-录制历史和状态/计时。预览、截图、成品路径、刷新目标和菜单栏都不显示；「打开文件夹」保留为右侧的图标按钮，
+截图、录制历史和状态/计时。预览、成品路径、刷新目标和菜单栏都不显示；「打开文件夹」保留为右侧的图标按钮，
 「录制历史」始终可见。暂停按钮只在录制/暂停时出现。
 「录制模式」下拉只改状态，**不会主动弹选择器**；点「选择」才按当前模式去框区域或选窗口，整屏模式下该
 按钮禁用。窗口模式会打开一个窗口列表，列表里的「点击选择…」进入全屏点选：鼠标移到哪个窗口，就用黄色
@@ -392,17 +435,40 @@ GUI 录制期间读到的也是这一份记录，同样是降级读数。
 「隐藏本程序窗口」，勾选后立即隐藏主窗口（列表和点选都生效），方便选到它后面的窗口。区域/窗口模式还没选就点开始
 会被提示先选择，不会偷偷按整屏录。点右上「高级模式」
 才展开帧率、画质/码率、音源、光标、抓取/编码方式、点击高亮、输出模板等参数，并显示预览和菜单栏。
+「队列内存上限」默认 0（不限制），只按帧数最多保留 12 帧；填了 MB 数后按字节丢最旧帧，
+4K 录制可据此把采集队列压在指定范围内，代价是编码变慢时可能多丢帧。
+音源有四档：不录声音 / 麦克风 / 系统声音 / **麦克风 + 系统声音**。最后一档两路同时采、在会话里相加成
+**一条**音轨（不是两条，MP4 双音轨兼容性差），混音后固定 48 kHz 立体声，两路共用面板上的那个增益滑条；
+选了混音才会多出「系统声设备」一行，用来指定第二路的回放端点（默认设备留空即可），第一路固定是麦克风。
 高级模式是"左侧大预览 + 右侧可滚动设置"；预览随窗口/预览框尺寸重绘，切目标或改分辨率时自动刷新。
 「设置」打开独立的三页窗口（录制 / 音视频 / 输出），两处改的是同一份配置。倒计时除了状态条，
 还会在**要录的区域中央**浮一个大号秒数（鼠标穿透、不会录进成片；只有窗口模式用进程外 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 监听目标窗口，拖动/缩放事件一到就重算位置，整屏/区域在开始时定位一次，主窗口最小化时也不消失）。
 倒计时期间目标与参数会锁住，避免浮层位置和最终录到的区域对不上。悬浮条显示时按录制区域水平居中、放在区域内部上方。「录制历史」按钮打开播放器，
 历史列表在视频左侧；双击列表项播放，列表不会关闭；播放/暂停、静音、全屏是图标按钮，全屏纯黑底、不留白边。开始录制时可选隐藏到托盘（默认）、最小化到任务栏，
-或保持窗口但用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获。
+或保持窗口但用 `WDA_EXCLUDEFROMCAPTURE` 排除出捕获。设置成隐藏/最小化时，**按下开始、进入倒计时之前**就先把
+主窗口收走（不再等倒计时归零），取消倒计时会立刻把窗口放回来。
+
+悬浮条上除了暂停/停止，还有「截图」和画笔图标：截图与主界面截图按钮走同一条抓帧路径，录制中也能用；画笔图标打开一块独立的全屏标注层和一条可拖动的绘制工具栏，支持画笔/高亮/矩形/箭头/橡皮、颜色与粗细调整、撤销/清空。标注层、绘制工具栏、录制悬浮条是三个独立窗口，层次固定为“录制工具 > 绘制工具 > 标注层”，因此绘制时录制控制始终可点；标注层被 `WDA_EXCLUDEFROMCAPTURE` 排除、不会录进“画中画里套画中画”，笔画由视频处理器烧进成片，所以窗口/区域录制都生效。画到一半关闭画笔再打开，已画的内容会保留；只有开始新一轮录制时才清空。
+
+高级设置里新增「摄像头画中画」：选设备、四角位置、大小百分比、左右镜像。
+
+悬浮条默认放在屏幕工作区内，会避开任务栏；任务栏自动隐藏时，从对应边预留其滑出高度。悬浮条可以拖动，但拖动位置会被限制在当前屏幕的工作区内，不能压到任务栏上。高级设置里另有默认关闭的实验选项「使用更高的窗口层级」：Windows 8 及以上会尝试未公开的 window band 接口，把悬浮条压到任务栏之上；系统版本不满足或接口调用失败时，选项显示为“系统不支持”或自动回落到工作区避让。
+
+录制时还能把画中画摆到屏幕上看：勾上「录制时在屏幕上显示画中画」，录制开始后屏幕上会浮出一个
+可拖动、可滚轮缩放的小窗口，它摆在哪、多大，录制进去的画中画就跟着变（拖动结果会被记住，下次
+录制沿用）。窗口右键可开「鼠标穿透」——打开后它不接收鼠标、也不挡下面的操作，适合在这个位置上
+继续点内容；穿透状态无法再从窗口上操作，回到高级设置的「画中画窗口鼠标穿透」取消即可。合成时按摄像头自身宽高比算框，
+区域/窗口尺寸变化只会让框等比缩放，**不会把画面拉变形**。摄像头在准备阶段打不开时会停止本次录制并弹窗提示；
+如果录制过程中设备掉线，则只提示，不打断正在进行的录制。
+
+播放器顶部多了「字幕」：可以手编/导入/导出 SRT 并烧成硬字幕（`subtitles` 滤镜），可以用 whisper 模型把音轨
+识别成 SRT，也可以把一段文字用系统语音合成后混进原声。这三项调用外部 `ffmpeg.exe`（顺序查找环境变量
+`WPSREC_FFMPEG_EXE`、程序同目录、PATH）；找不到 ffmpeg、没提供 whisper 模型时会明确提示，不会产生半截文件。
 
 参数面板的取值会自动保存：点「开始录制」时存一次，关窗时再存一次。配置文件在
 `%LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini`（标准 INI，可手改）。重启后目标显示器、区域、
-分辨率、帧率、画质/码率、音源与增益、光标开关、倒计时、容器、文件名模板、保存目录、简洁/高级模式、
-开始时窗口去向都会回填；手改坏的值（下拉框里没有的选项、越界数字、空目录、奇数分辨率）在读入时被
+分辨率、帧率、画质/码率、队列内存上限、音源（含混音的两路设备）与增益、光标开关、倒计时、容器、文件名模板、保存目录、简洁/高级模式、
+摄像头画中画（开关/设备/位置/大小/镜像）、悬浮条高窗口层级实验开关、开始时窗口去向都会回填；手改坏的值（下拉框里没有的选项、越界数字、空目录、奇数分辨率）在读入时被
 规整回默认值，不会让界面留空白栏。
 启动时扫描残留 `.part` 用的也是这份配置里的目录，不是固定的默认目录。
 
@@ -418,20 +484,18 @@ GUI 录制期间读到的也是这一份记录，同样是降级读数。
 | --- | --- |
 | GUI 正在录，`wpsrecorder_cli --status` | 读到同一条 `session.json`，报 `recording` + 内存/CPU；帧数与时长是降级读数（0） |
 | GUI 正在录，`--start` / `--record` / `--recover` | 退出码 5（录制锁在 GUI 手里），不抢占 |
+| GUI 或 CLI 正在录，`--trim` / `--split` / `--join` | 照常能跑。剪辑不拿录制锁，只读已有文件、写新文件；正在写的那个 `.part` 别当输入就行 |
 | **GUI 空闲**（窗口开着但没录），CLI 的 `--record` / `--start` / `--recover` | 都能跑。GUI 只在录制期间持有 `Local\wpsrecorder.session`，空闲时不占锁 |
 | CLI 正在录，打开 GUI | 窗口能打开（窗口锁是另一把 `Local\wpsrecorder.gui`）；点「开始录制」会提示"已有录制在进行" |
 | 再开一个 `wpsrecorder.exe` | 提示"已经打开了"，退出码 0 |
 | 上次被强杀留下 `.part` | 启动时先拿录制锁、再收尾无冲突的那部分并弹窗报告；锁被占就跳过（正在写的不是残骸）。冲突项两份都留，提示用 `--recover` 处理 |
 
-GUI 的能力边界（都是**内核没有对应能力**，不是界面偷懒）：
+GUI 的能力边界（**只剩界面层没做，内核侧都已就绪**）：
 
 | 项 | 现状 | 为什么 |
 | --- | --- | --- |
-| 窗口采集 | 只能选显示器与区域 | `WpsRecVideoTrackConfig` 只有 `deviceId`（显示器），采集层没有 HWND 路径 |
-| 分辨率缩放 | 只显示"原生 W×H"，不给下拉 | 采集端按原始像素抓屏，不做缩放；要小尺寸只能用区域框选 |
-| 点击高亮 | 参数面板里没有这一项 | 采集层没有"画点击光圈"的参数与绘制代码 |
-| `mix` 音源 | 只给"不录声音/麦克风/系统声音" | 会话层对 `mix` 明确回 NotSupported |
-| 剪辑页 | 未做 | `IWpsRecTranscoder` 与 `IWpsRecSegmentJoiner` 只有接口，`src/` 下没有任何实现，`WpsRecRuntime` 里也没有后期处理工厂 |
+| 剪辑操作 | 裁剪有 GUI 面板；拆分/合并只有 CLI（`--split` / `--join`） | 后端（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`）与 `WpsRecRuntime::postProcess` 都已就绪，缺的只是拆分用的切点列表与合并用的多选界面。页面设计见 `docs/02` §7.3 |
+| 打包分发 | 有免安装 zip 与 NSIS 安装包（`scripts\package.ps1`） | 见本文 §10 |
 
 播放器页用 Qt Multimedia（`QMediaPlayer` + `QVideoWidget`）；图标用 Qt Svg 渲染随工程分发的
 SVG。`WPSREC_BUILD_GUI=ON` 时 `find_package` 会一并要求 `Multimedia` / `MultimediaWidgets` /
@@ -445,3 +509,90 @@ SVG。`WPSREC_BUILD_GUI=ON` 时 `find_package` 会一并要求 `Multimedia` / `M
 | `find_package(GTest)` 成功但链接一堆 undefined | 找到的是 Miniconda 里 MSVC 版的 `gtest.lib`，MinGW 链不了 | 用 `-DWPSREC_FETCH_GTEST=ON`；CMake 也会提前拦截并报错 |
 | MSVC 报大量 C4430/C2059 语法错 | 源文件按 GBK 代码页解析，中文注释里的字节被当成续行符 | 已在 `wpsrec_api` 上挂 `/utf-8` |
 | `vcvars64.bat` 后 `WindowsSdkDir` 为空，链接期报找不到 `rc.exe` | 环境无法读注册表（`reg.exe` 被安全策略拦截）来定位 SDK | 手动补 `INCLUDE` / `LIB` / `PATH`，或在正常桌面环境下重开终端 |
+
+## 10. 打包与分发
+
+`pack\` 只放**产物**和**一个**中间物目录，脚本在 `scripts\`：
+
+```
+pack\
+├─ work\                      唯一的中间物目录（可整删，删了重跑脚本会重建）
+│   ├─ build\                 Release 构建树
+│   ├─ stage\app\             组装暂存：两个 exe + Qt/FFmpeg/VC 运行库
+│   ├─ assets\                安装包位图与图标（由 scripts\make_assets.py 生成）
+│   └─ verify\{zip,smoke,install}\  三处验证目录
+├─ wpsrecorder-<版本>-win64.zip
+├─ wpsrecorder-<版本>-setup.exe
+├─ MANIFEST.txt
+└─ package.log
+scripts\
+├─ package.ps1                一条命令跑完六步
+├─ wpsrecorder.nsi            NSIS 安装包脚本
+└─ make_assets.py             生成 welcome.bmp 与 wpsrecorder.ico（需要 Pillow）
+```
+
+一条命令出两种分发形态：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+常用参数：`-Version 0.1.0`（不给就从 `wpsrecorder_cli.exe --version` 里读）、`-SkipBuild`（复用 `pack\work\build`）、
+`-Reconfigure`、`-QtRoot` / `-FfmpegRoot` / `-CMake` / `-VsPath` / `-NsisPath`（工具装在别处时指定）。
+
+六个步骤：
+
+| 步骤 | 做什么 | 为什么这么做 |
+| --- | --- | --- |
+| 0/6 工具链 | 定位 VS 2022 / CMake / Ninja / Qt / FFmpeg / NSIS；用 `Microsoft.VisualStudio.DevShell.dll` 进 VS 环境 | 不用 `call vcvars64.bat`（路径带空格，cmd 引号转义太脆）；缺哪个依赖就当场报错并给出补救建议 |
+| 1/6 配置 | `pack\work\build`，`Release` + Ninja，`WPSREC_BUILD_TESTS=OFF`、`WPSREC_BUILD_TOOLS=OFF`、`WPSREC_BUILD_GUI=ON`、`WPSREC_WITH_FFMPEG=ON` | **必须另建一棵 Release 树**：原来的 `build\` 是 Debug，链接 `ucrtbased.dll` / `vcruntime140d.dll`，分发出去在别人机器上直接起不来；也不能用 `_b.bat Release` 就地重配，那会毁掉正在用的 Debug 测试树 |
+| 2/6 构建 | 只点名 `wpsrecorder` 与 `wpsrecorder_cli` 两个目标 | 测试与探针工具不进分发包 |
+| 3/6 组装 | `pack\work\stage\app`：两个 exe + `windeployqt` 的 Qt 运行库与插件 + FFmpeg 五个 DLL（`avcodec-62` / `avformat-62` / `avutil-60` / `swscale-9` / `swresample-6`）+ `ffprobe.exe` + 从 `%SystemRoot%\System32` 拷的 VC 运行库本体 + `README.txt` | `windeployqt --compiler-runtime` 给的是 `vc_redist.x64.exe` 安装器（要用户点下一步），换成运行库本体才叫"双击就能跑"；windeployqt 带进来的 `avcodec-60` 等 60/58 版 DLL 是 Qt Multimedia 自己要用的，不能删 |
+| 4/6 免安装包 | `pack\wpsrecorder-<版本>-win64.zip`，顶层是 `wpsrecorder/` 目录 | 解压到桌面不会把 52 个文件撒一地；zip 条目名用 `/` 分隔（手工建条目，`CreateFromDirectory` 在 .NET Framework 下会写反斜杠，别的系统上解出来是没有目录的一堆文件） |
+| 5/6 安装包 | `pack\wpsrecorder-<版本>-setup.exe`（NSIS 3，`scripts\wpsrecorder.nsi`） | 按用户安装，`RequestExecutionLevel user` → **不弹 UAC**；安装目录在"选择安装位置"页可改（默认 `%LOCALAPPDATA%\Programs\wpsrecorder`）；"选择组件"页可取消勾选桌面/开始菜单快捷方式；注册表卸载项、"设置 > 应用"里能看到名称/版本/体积；卸载只删自己装的那些文件 |
+| 6/6 验证 | 解压 → `cli --version` → 真录 3 s；静默装到 `pack\work\verify\install\app` → 跑 `cli --version` 与 GUI（进程存活 5 s）→ 静默卸载 → 确认 exe 已删 | 打包脚本自己报告"验证通过 / 失败的原因"，而不是打完就看运气 |
+
+产物（本机实测，Release、52 个文件、191 MB 未压缩）：
+
+| 文件 | 大小 | 说明 |
+| --- | --- | --- |
+| `pack\wpsrecorder-0.1.0-win64.zip` | 81.0 MB | 解压即用，`wpsrecorder\` 顶层目录 |
+| `pack\wpsrecorder-0.1.0-setup.exe` | 57.2 MB | solid LZMA，带版本资源；`setup /S /D=<目录>` 可静默安装 |
+| `pack\MANIFEST.txt` | — | 构建配置、逐文件大小与 SHA256、验证结论 |
+| `pack\package.log` | — | 每一步的耗时与输出 |
+
+三个会咬人的细节：
+
+1. **两个脚本必须是 UTF-8 with BOM**。`scripts\package.ps1` 被 Windows PowerShell 5.1 按系统代码页（本机 936）读，
+   没有 BOM 中文注释会让解析器就地报 `Missing closing ')'`；`scripts\wpsrecorder.nsi` 没有 BOM 时 `makensis` 报
+   `Bad text encoding`。很多编辑器和补丁工具会顺手把 BOM 去掉——打包脚本现在会在编译前自己补上 `.nsi` 的 BOM。
+2. 静默安装的 `/D=` **必须是最后一个参数且不能带引号**，所以验证目录用了 `pack\work\verify\install\app`（没有空格）。
+3. `pack\work\`、`*.zip`、`*.exe`、`*.log`、`MANIFEST.txt` 都在 `pack\.gitignore` 里；仓库只提交 `scripts\` 下的三个脚本与 `pack\.gitignore`。
+   中间物全在 `pack\work\` 一个目录下（子目录随意加），删掉它不影响任何源码。
+
+### 10.1 安装界面的两处硬骨头
+
+安装包的外观不是"套个主题"就能好的，本机（150% 缩放）上实测卡过两次：
+
+| 症状 | 根因 | 做法 |
+| --- | --- | --- |
+| 整张窗口发虚、边缘毛 | NSIS 3.08 默认不声明 DPI 感知，150% 缩放下整个窗口被位图拉伸 1.5 倍 | `ManifestDPIAware true` + `ManifestDPIAwareness PerMonitorV2`；界面按 `GetDpiForSystem()` 算字号，不再让系统拉伸 |
+| 汉字之间被撑开半格，像"安 装 屏 幕 录 制" | 对话框模板字体是 `MS Shell Dlg`，中文上落到不含汉字字形的西文字体，GDI 逐字回退 | 覆盖 `LangString ^Font`（MUI 的页眉标题用它）+ 每页显示时给 `mui.WelcomePage` / `DirectoryPage` / `FinishPage` / `Header.SubText` 发 `WM_SETFONT`，字体换成 `Microsoft YaHei UI` |
+
+配套细节：欢迎页只留"欢迎安装 wpsrecorder 0.1.0"+"点击「下一步」继续"，完成页只写"安装完成"与安装路径——不写功能介绍；
+页眉横幅去掉了（它在 150% 下被压成 215×63，纵横比 2.63 → 3.4，圆点变椭圆、副标题贴边被切），空出来的位置由标题 + 副标题 +
+右上角程序图标承担；目录框默认把光标放在路径末尾、左边滚出视野，每页显示时补一次 `EM_SETSEL 0 0` 让盘符露出来。
+
+"要不要快捷方式"用的是 MUI 的**组件页**（`MUI_PAGE_COMPONENTS` + 两个普通 `Section`），不是自绘 `nsDialogs` 页面：
+自绘那版控件确实建出来了、坐标也在可视区内（`EnumChildWindows` 能看到 `Button [798,528 450x18] 创建桌面快捷方式`），
+但整页就是不重绘、只剩白底——不值得为它跟 NSIS 的绘制顺序较劲；组件页还自带"取消勾选 = 不装"的语义与原生控件。
+组件页把右侧"组件描述"面板关掉（`MUI_COMPONENTSPAGE_NODESC`），否则那块只会显示一行提示语、把列表挤窄。
+
+`pack\work\assets\` 里两张图由脚本生成，不要手改（缺了 `package.ps1` 会自动调它生成）：
+
+```powershell
+python scripts\make_assets.py   # 需要 Pillow；字体取 Windows 自带的 msyh.ttc / msyhbd.ttc
+```
+
+- `welcome.bmp`（328×628，即 164×314 的 2 倍）—— 欢迎页与完成页左侧的竖幅；2 倍是为了在 150% 缩放下仍然是原生像素，不糊。
+- `wpsrecorder.ico`（16/24/32/48/64/128/256）—— 安装包窗口图标、快捷方式图标。

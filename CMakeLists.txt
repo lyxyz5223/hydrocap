@@ -135,3 +135,7 @@ if (WPSREC_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+# docs/ 进构建树：目标 `wpsrec_docs` 只把 Markdown 复制到 build/docs，不参与编译、不进 ALL。
+# 交付物要求 docs/ 是仓库的一部分，评审与打包都从构建树直接取，省得对着源码目录找。
+add_subdirectory(docs)
