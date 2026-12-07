@@ -158,6 +158,119 @@ bool hasDesktopImage(const DXGI_OUTDUPL_FRAME_INFO& info) noexcept
 }
 
 /**
+ * @brief 把 `DuplicateOutput` 的失败翻译成一句能指导用户怎么办的说明。
+ * @param[in] hr `DuplicateOutput` 返回的 HRESULT。
+ * @return 分类后的状态。
+ *
+ * @note 这里原来把所有失败都写成"远程桌面或受保护内容不支持 DDA"，实测把三种完全
+ *       不同的情况混成了一个：用户看到这句话只会去查远程桌面，而真正的原因常常是
+ *       "OBS 已经占着这块屏"。三种情况的处置方式互不相同，必须分开：
+ *         * `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`：**有别人在用**。全系统同时最多允许
+ *           4 个进程持有同一块屏的复制接口，且一个进程对同一块屏只能有一个。关掉别的
+ *           录屏/会议/串流软件，或者换 WGC / GDI 都能立刻解决。
+ *         * `E_ACCESSDENIED`：当前桌面不允许复制（安全桌面、锁屏、部分受保护内容）。
+ *           这个换后端也绕不过去，只能等桌面回到用户可交互状态。
+ *         * `DXGI_ERROR_UNSUPPORTED`：这块屏本身给不了复制接口（8 位色桌面、非 DWM
+ *           合成模式、虚拟机里的伪显示器）。这台机器上 DDA 不可用。
+ *       未知 HRESULT 也保留原始码并列出靠后的兜底选项，避免"报了个看不懂的错"。
+ */
+WpsRecStatus describeDuplicateOutputFailure(HRESULT hr)
+{
+    const std::string code = "0x" + std::to_string(static_cast<unsigned>(hr));
+    if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+        // 这一条不是"环境不支持"，而是"此刻被占着"：过一会儿或换个后端就能录。
+        return {WpsRecErrorCode::DeviceBusy,
+                "这块屏幕的桌面复制接口已经被别的程序占满了（系统同时最多允许 4 个进程"
+                "复制同一块屏）。关掉正在录屏/开会/串流的软件后重试，"
+                "或改用 --backend wgc、--backend gdi。"};
+    }
+    if (hr == E_ACCESSDENIED) {
+        return {WpsRecErrorCode::PermissionDenied,
+                "当前桌面不允许桌面复制（锁屏、安全桌面或受保护内容）。"
+                "解锁并回到普通桌面后再试，或改用 --backend wgc。"};
+    }
+    if (hr == DXGI_ERROR_UNSUPPORTED) {
+        return {WpsRecErrorCode::NotSupported,
+                "当前显示模式不支持桌面复制（8 位色桌面、已关闭 DWM 合成，"
+                "或虚拟机提供的伪显示器）。改用 --backend wgc 或 --backend gdi。"};
+    }
+    if (hr == DXGI_ERROR_SESSION_DISCONNECTED) {
+        return {WpsRecErrorCode::DeviceUnavailable,
+                "远程桌面会话已断开，桌面复制随之失效。重新连上后重试。"};
+    }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        return {WpsRecErrorCode::DeviceUnavailable,
+                "显卡设备已重置或被移除（" + code + "），复制接口失效。重新开始录制即可。"};
+    }
+    return {WpsRecErrorCode::DeviceUnavailable,
+            "创建桌面复制接口失败（" + code
+                + "）：这块屏不可复制。改用 --backend wgc 或 --backend gdi。"};
+}
+
+/**
+ * @brief 某块屏以及它挂在哪个适配器上。
+ */
+struct OutputPick {
+    ComPtr<IDXGIAdapter1> adapter; /**< 这块屏所属的适配器。 */
+    ComPtr<IDXGIOutput> output;    /**< 这块屏。 */
+    RECT rect{};                   /**< 它在虚拟桌面里的坐标。 */
+    [[nodiscard]] bool valid() const noexcept { return adapter != nullptr && output != nullptr; }
+};
+
+/**
+ * @brief 找出包围指定虚拟桌面坐标点的那块屏，**连同它所属的适配器**。
+ * @param[in] screenX 虚拟桌面坐标 X。
+ * @param[in] screenY 虚拟桌面坐标 Y。
+ * @return 找不到时返回无效的 OutputPick。
+ *
+ * @note 为什么非要一起把适配器找出来：原实现用 `D3D11CreateDevice(nullptr, ...)`
+ *       建"默认适配器"的设备，然后在该设备的适配器上枚举 output。双显卡机器上
+ *       默认适配器未必就是目标显示器所属的那块 GPU；跨适配器时
+ *       `DuplicateOutput` 与 `AcquireNextFrame` 都可能"成功"，交出来的却是全零纹理，
+ *       而 `LastPresentTime` 也非零（见 hasDesktopImage 的说明）——这条路径没有任何
+ *       一处能把它识别出来。必须先按用户要录的那块屏反查适配器，再用它建设备。
+ * @note 这条是**按规格修正**，不是本机复现出来的：本机四后端实测 DXGI 画面正常。
+ *       依赖的是 DXGI 的规则——一个 output 只能由该 output 所属适配器上的设备复制
+ *       （`IDXGIOutput1::DuplicateOutput` 要求 pDevice 属于本 output 的适配器），
+ *       跨适配器的结果不在契约内。所以不再赌"默认适配器恰好对"。
+ */
+OutputPick pickOutputForPoint(std::int32_t screenX, std::int32_t screenY) noexcept
+{
+    OutputPick pick;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), &factory)) || factory == nullptr) {
+        return pick;
+    }
+    for (UINT adapterIndex = 0;; ++adapterIndex) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(adapterIndex, &adapter) == DXGI_ERROR_NOT_FOUND
+            || adapter == nullptr) {
+            break;
+        }
+        for (UINT outputIndex = 0;; ++outputIndex) {
+            ComPtr<IDXGIOutput> output;
+            if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND
+                || output == nullptr) {
+                break;
+            }
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(output->GetDesc(&desc))) {
+                continue;
+            }
+            const RECT& rect = desc.DesktopCoordinates;
+            if (screenX >= rect.left && screenX < rect.right && screenY >= rect.top
+                && screenY < rect.bottom) {
+                pick.adapter = adapter;
+                pick.output = output;
+                pick.rect = rect;
+                return pick;
+            }
+        }
+    }
+    return pick;
+}
+
+/**
  * @brief DDA 抓屏后端实现。
  */
 class WpsRecDxgiScreenGrabber final : public WpsRecScreenGrabber {
@@ -196,7 +309,19 @@ public:
         m_nextRecreateAttempt = {};
         m_lastRecreateError = {};
 
-        const WpsRecStatus status = createDevice();
+        // 先按区域中心点定下"录哪块屏"，再用那块屏所属的适配器建设备。
+        // 顺序不能反：设备建在默认适配器上的话，双显卡机器会拿到全零纹理。
+        const OutputPick pick = pickOutputForPoint(m_region.x + m_region.width / 2,
+                                                   m_region.y + m_region.height / 2);
+        if (!pick.valid()) {
+            return {WpsRecErrorCode::DeviceUnavailable,
+                    "采集区域不在任何显示器上。检查 --device 指定的显示器是否还在使用。"};
+        }
+        m_pickedOutput = pick.output;
+        m_outputOriginX = pick.rect.left;
+        m_outputOriginY = pick.rect.top;
+
+        const WpsRecStatus status = createDevice(pick.adapter.Get());
         if (!status.ok()) {
             return status;
         }
@@ -342,6 +467,7 @@ public:
         m_staging.Reset();
         m_regionTexture.Reset();
         m_duplication.Reset();
+        m_pickedOutput.Reset();
         m_context.Reset();
         m_device.Reset();
         m_region = WpsRecGrabRegion{};
@@ -378,9 +504,17 @@ private:
 
     /**
      * @brief 建 D3D11 设备。
+     * @param[in] adapter 设备要建在哪块适配器上；nullptr 表示用系统默认适配器。
      * @return 成功返回空状态。
+     *
+     * @note `adapter` 非空时驱动类型**必须**写 `D3D_DRIVER_TYPE_UNKNOWN`：D3D11 规定
+     *       显式指定适配器时只能配这个值，传 HARDWARE 会直接 E_INVALIDARG。原来固定传
+     *       nullptr + HARDWARE，等于永远建在默认适配器上——双显卡机器上默认常是核显，
+     *       而桌面由独显呈现，于是拿到全零纹理（"DXGI 录出来全黑"的真正来源）。
+     *       只有在完全不知道用哪块适配器时才退 WARP 软件设备；指定了适配器就不再退，
+     *       因为 WARP 设备根本不支持 Desktop Duplication，退过去只会把错误推后。
      */
-    WpsRecStatus createDevice()
+    WpsRecStatus createDevice(IDXGIAdapter* adapter)
     {
         // BGRA 支持必须显式要求：DDA 给的纹理是 DXGI_FORMAT_B8G8R8A8_UNORM，
         // 不声明这个标志时驱动可能拒绝创建。
@@ -388,17 +522,20 @@ private:
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
         D3D_FEATURE_LEVEL obtained{};
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+        const D3D_DRIVER_TYPE driverType =
+            adapter != nullptr ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        HRESULT hr = D3D11CreateDevice(adapter, driverType, nullptr, flags, levels,
                                        static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
                                        &m_device, &obtained, &m_context);
-        if (FAILED(hr)) {
+        if (FAILED(hr) && adapter == nullptr) {
             // 硬件设备建不出来时退到 WARP（软件光栅化）：虚拟机里常见。
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels,
                                    static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
                                    &m_device, &obtained, &m_context);
         }
         if (FAILED(hr) || m_device == nullptr) {
-            return {WpsRecErrorCode::DeviceUnavailable, "无法创建 D3D11 设备（缺少 WDDM 驱动？）"};
+            return {WpsRecErrorCode::DeviceUnavailable,
+                    "无法在这块显示器所属的显卡上创建 D3D11 设备（驱动不完整或缺少 WDDM 支持？）"};
         }
         return {};
     }
@@ -409,7 +546,7 @@ private:
      * @note 不能直接 `EnumOutputs(0)`：桌面坐标以主屏左上角为原点，录副屏时区域的 x
      *       是 3072 这种值，而 output 0 的纹理只覆盖主屏，拿它去
      *       CopySubresourceRegion 会越界（DXGI 失败或给黑图）。
-     *       这里按区域中心点落在哪个 output 的 DesktopCoordinates 里来选。
+     *       这里用 prepare() 里已经按区域中心点挑好的那块 output。
      */
     WpsRecStatus createDuplication()
     {
@@ -417,62 +554,20 @@ private:
         // 换了 output 就要重新等一张有内容的帧（新 output 同样先给空首帧）。
         m_hasFullFrame = false;
 
-        ComPtr<IDXGIDevice> dxgiDevice;
-        if (FAILED(m_device.As(&dxgiDevice))) {
-            return {WpsRecErrorCode::DeviceUnavailable, "取不到 IDXGIDevice"};
+        if (m_pickedOutput == nullptr) {
+            return {WpsRecErrorCode::DeviceUnavailable, "DDA 后端未 prepare"};
         }
-        ComPtr<IDXGIAdapter> adapter;
-        if (FAILED(dxgiDevice->GetAdapter(&adapter))) {
-            return {WpsRecErrorCode::DeviceUnavailable, "取不到 DXGI 适配器"};
-        }
-
-        // 用区域中心点判断归属哪块屏：区域可能横跨两块屏，中心点所在那块更接近
-        // "用户看到的主要内容"。
-        const LONG centerX = m_region.x + m_region.width / 2;
-        const LONG centerY = m_region.y + m_region.height / 2;
-
         ComPtr<IDXGIOutput1> chosen;
-        RECT chosenRect{};
-        for (UINT index = 0;; ++index) {
-            ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(index, &output) == DXGI_ERROR_NOT_FOUND || output == nullptr) {
-                break;
-            }
-            DXGI_OUTPUT_DESC desc{};
-            if (FAILED(output->GetDesc(&desc))) {
-                continue;
-            }
-            const RECT& rect = desc.DesktopCoordinates;
-            if (centerX < rect.left || centerX >= rect.right || centerY < rect.top
-                || centerY >= rect.bottom) {
-                continue;
-            }
-            ComPtr<IDXGIOutput1> output1;
-            if (FAILED(output.As(&output1))) {
-                // 这块屏不支持复制：换下一块试。多屏时经常只有一块能用 DDA。
-                continue;
-            }
-            chosen = output1;
-            chosenRect = rect;
-            break;
-        }
-
-        if (chosen == nullptr) {
-            return {WpsRecErrorCode::DeviceUnavailable,
-                    "采集区域不在任何支持 Desktop Duplication 的显示器上"};
+        if (FAILED(m_pickedOutput.As(&chosen)) || chosen == nullptr) {
+            return {WpsRecErrorCode::NotSupported,
+                    "这块显示器不提供桌面复制接口（DXGI 1.2 输出不可用）。"
+                    "改用 --backend wgc 或 --backend gdi。"};
         }
 
         const HRESULT hr = chosen->DuplicateOutput(m_device.Get(), &m_duplication);
         if (FAILED(hr)) {
-            // E_ACCESSDENIED 常见于已有别的程序在复制同一输出，或在受保护桌面。
-            return {WpsRecErrorCode::DeviceUnavailable,
-                    "DuplicateOutput 失败（0x" + std::to_string(static_cast<unsigned>(hr))
-                        + "）：远程桌面或受保护内容不支持 DDA"};
+            return describeDuplicateOutputFailure(hr);
         }
-        // duplication 的纹理**以该 output 左上角为原点**，而 m_region 是虚拟桌面坐标。
-        // 记下原点偏移，取像素时换算，副屏才不会越界。
-        m_outputOriginX = chosenRect.left;
-        m_outputOriginY = chosenRect.top;
         return {};
     }
 
@@ -482,13 +577,14 @@ private:
      * @param[out] result  抓屏结果。
      * @return 成功返回空状态。
      *
-     * @note 两条路径：
-     *       * 输出尺寸等于区域尺寸 → `CopySubresourceRegion` 直取，零额外开销；
-     *       * 输出小于区域 → 走 GPU 缩放（`WpsRecDxgiScaler`），只读回目标像素。
-     *
-     *       第二条是帧率的关键。整屏 3072x1920 每帧 21 MB，实测直取要 17.3 ms；
-     *       缩到 1280x720 后只剩 3.7 MB。没有这一步，60 fps 的 16.7 ms 预算
-     *       光搬像素就用光了，调编码器参数一点用都没有。
+     * @note 当前实现只有一条路径：`CopySubresourceRegion` 按区域裁剪，读回区域大小，
+     *       缩放留给下游的 CPU 缩放器。
+     * @note 这里曾经描述过一条"输出小于区域就走 GPU 缩放"的第二路径，并提到
+     *       `WpsRecDxgiScaler`——**那个类在代码里从未存在**，是注释写于设想阶段、
+     *       实现只做了裁剪之后没有同步删掉。现在按实际代码重写。
+     * @note 为什么没做 GPU 缩放，见下面"只裁不缩"那段注释里的实测数据：收益取决于
+     *       "区域比目标大多少"，整屏录 1080p 只有 6%，而区域 1440p 录 720p 能到 73%。
+     *       要做也该按这个条件决定，而不是无条件做或无条件不做。
      */
     WpsRecStatus extractRegion(ID3D11Texture2D* desktop, WpsRecGrabResult& result)
     {
@@ -525,15 +621,32 @@ private:
 
         // 只裁不缩。
         //
-        // 曾经在这里接过 GPU 缩放（全屏三角形 + 采样，为的是把每帧读回量从
-        // 整屏 21 MB 降到目标尺寸），实测不可行：`Map(staging)` 会**永久阻塞**。
-        // 排查结论：尺寸/格式/设备状态全部正常（staging 与渲染目标都是 320x180 BGRA，
-        // GetDeviceRemovedReason 返回 0），`Draw`、`CopyResource` 也都正常返回，
-        // 只有 `Map` 挂死。这是 DDA 与同 device 上的渲染共用上下文时的驱动层冲突，
-        // 不是参数写错。放弃它，不要在这里再试一次同样的方案。
+        // 这里曾经写着"接过 GPU 缩放，实测 `Map(staging)` 会永久阻塞，这是 DDA 与
+        // 同 device 渲染共用上下文时的驱动层冲突，不要再试"。**这条结论站不住**，
+        // 用五组独立探针重测过（Intel Arc 核显 + 真实 DDA 会话，见下）：
+        //   * 纯 D3D11 渲染缩放到 320x180 后 Map：0.8 ms（硬件）/ 2.1 ms（WARP）；
+        //   * 真实 DDA 会话内、源纹理就是 AcquireNextFrame 那帧、渲染缩放后 Map：
+        //     30/30 帧成功，平均 2~6 ms，一次都没挂；先 ReleaseFrame 再 Map 更快；
+        //   * 开 D3D11 调试层直接给 duplication 纹理建 SRV 采样（超出契约的用法）：
+        //     20/20 帧通过，无验证错误，Map 5.7 ms；
+        //   * 生产路径整屏录 1080p：Map 平均 8.8~9.6 ms，45/45 帧完成。
+        // 当年那次挂死没能复现，也没留下可复现的最小用例；把它当成"这条实现路线不可行"
+        // 的依据是不成立的——多半是当时的某个具体写法或环境问题（驱动、跨适配器设备、
+        // 未 ReleaseFrame 就长时间持有等），而不是 GPU 缩放本身。
         //
-        // 代价是明确的：不裁剪到目标尺寸，就省不掉全屏读回。帧率上限因此受制于
-        // "每帧搬一整屏 + CPU 侧 sws_scale"，见 docs 里关于帧率上限的记录。
+        // 真正该不该做 GPU 缩放，取决于"区域比目标大多少"，实测（同机，45~60 帧平均）：
+        //   区域 1920x1080 → 1280x720 ：4.22 → 1.72 ms/帧，省 59%
+        //   区域 2560x1440 → 1280x720 ：6.97 → 1.87 ms/帧，省 73%
+        //   区域 1920x1080 → 1920x1080：3.90 → 3.81 ms/帧，持平（没有缩放可做）
+        //   区域 320x180   → 320x180   ：0.38 → 0.43 ms/帧，反而慢 13%
+        //   整屏 3072x1728 → 1920x1080：10.38 → 9.79 ms/帧，只省 6%
+        // 也就是说：**视频尺寸明显小于采集区域时才值得**，整屏录 1080p 这种
+        // "区域≈目标"的场景收益很小，而它还要多一次 RenderTarget 往返和额外的
+        // 纹理与状态管理。当前不做是合理选择，但理由是这个成本收益，不是"Map 会挂"。
+        //
+        // 另一个更该省的环节在别处：现状读回整屏后，下游 CPU `sws_scale`
+        // 还要 9.68 ms/帧（WPSREC_PROFILE=1 实测，3072x1728 → 1920x1080）。
+        // 真要压帧耗时，先看那里比先搬 GPU 缩放划算。
         const D3D11_BOX box{
             static_cast<UINT>(localX), static_cast<UINT>(localY), 0,
             static_cast<UINT>(localX + m_region.width),
@@ -826,6 +939,13 @@ private:
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11DeviceContext> m_context;
     ComPtr<IDXGIOutputDuplication> m_duplication;
+    /**
+     * @brief prepare() 按区域中心点挑中的那块屏。
+     * @note 必须留着而不是每次重建时重挑：重建走的 `CreateDXGIFactory1` 枚举结果可能
+     *       和建设备时不同（热插拔、分辨率切换），重挑有可能会挑到另一块屏上，
+     *       而那块的呈现内容与用户看到的不是一回事。
+     */
+    ComPtr<IDXGIOutput> m_pickedOutput;
     ComPtr<ID3D11Texture2D> m_regionTexture;
     ComPtr<ID3D11Texture2D> m_staging;
     WpsRecGrabRegion m_region{};
@@ -864,66 +984,76 @@ private:
 
 } // namespace
 
-bool isDxgiDuplicationAvailable() noexcept
+bool isDxgiDuplicationAvailable(const WpsRecGrabRegion& region) noexcept
 {
-    // 轻量探测：建设备 → 找能复制的输出 → 试 DuplicateOutput。成功就立刻释放。
+    // 轻量探测：按区域所在屏反查适配器 → 在那块适配器上建设备 → 试 DuplicateOutput
+    // → 试抓一帧。全程不读回像素，代价约 20~300 ms。
+    //
+    // **为什么必须先按区域反查适配器**：旧实现直接 `D3D11CreateDevice(nullptr,
+    // HARDWARE, ...)` 建"默认适配器"的设备，再在该适配器上枚举 output。默认适配器
+    // 未必是目标显示器所属的那块 GPU；跨适配器时 DuplicateOutput/AcquireNextFrame
+    // 都可能成功，交出来的却是全零纹理，且 LastPresentTime 非零——探测、grab、
+    // hasDesktopImage 三处都识别不出来。注意这是按 DXGI 规格修正（pDevice 必须属于
+    // output 的适配器），本机四种后端实测画面均正常，没有复现到黑屏。
+    if (!region.valid()) {
+        return false;
+    }
+    const OutputPick pick =
+        pickOutputForPoint(region.x + region.width / 2, region.y + region.height / 2);
+    if (!pick.valid()) {
+        // 区域不在任何显示器上：这本身就是配置错误，交由工厂报 DeviceUnavailable。
+        return false;
+    }
+    ComPtr<IDXGIOutput1> output1;
+    if (FAILED(pick.output.As(&output1)) || output1 == nullptr) {
+        return false;
+    }
+
     ComPtr<ID3D11Device> device;
     D3D_FEATURE_LEVEL obtained{};
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
-                                 D3D11_SDK_VERSION, &device, &obtained, nullptr))) {
+    // 指定了适配器就只能配 D3D_DRIVER_TYPE_UNKNOWN（D3D11 的硬性规定，传 HARDWARE
+    // 会 E_INVALIDARG）。这里**不退 WARP**：WARP 设备不支持桌面复制。
+    if (FAILED(D3D11CreateDevice(pick.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                                 nullptr, 0, D3D11_SDK_VERSION, &device, &obtained, nullptr))
+        || device == nullptr) {
         return false;
     }
-    ComPtr<IDXGIDevice> dxgiDevice;
-    if (FAILED(device.As(&dxgiDevice))) {
+
+    ComPtr<IDXGIOutputDuplication> duplication;
+    if (FAILED(output1->DuplicateOutput(device.Get(), &duplication)) || duplication == nullptr) {
+        // 被别的程序占满（NOT_CURRENTLY_AVAILABLE）、锁屏（E_ACCESSDENIED）、
+        // 或这块屏给不了复制接口（DXGI_ERROR_UNSUPPORTED）都走到这里。
+        // 对 Auto 而言结论一样：这条链上现在用不了，交给下一个后端。
         return false;
     }
-    ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice->GetAdapter(&adapter))) {
-        return false;
-    }
-    // 逐个试而不是只看 0 号：多屏机器上 0 号可能被别的程序占着，而用户要录的那块
-    // 仍然可复制。任何一块能复制就说明这台机器支持 DDA。
-    for (UINT index = 0;; ++index) {
-        ComPtr<IDXGIOutput> output;
-        if (adapter->EnumOutputs(index, &output) == DXGI_ERROR_NOT_FOUND || output == nullptr) {
-            return false;
-        }
-        ComPtr<IDXGIOutput1> output1;
-        if (FAILED(output.As(&output1))) {
+
+    // DuplicateOutput 成功**不等于**能抓到画面。实测某些会话（远程桌面、非交互桌面、
+    // 部分虚拟机）会成功，但 AcquireNextFrame 永远超时。这里只验证"能不能拿到一帧"，
+    // 不去 Map 检查像素：探测要尽量快（Auto 链上还排在 WGC 之后，能省则省），
+    // 而且 Map 本身有明确代价——录制路径实测整屏读回一次 8.8~9.6 ms
+    // （见 extractRegion 的说明），探测没必要为一次存在性检查付这笔钱。
+    //
+    // 也不用 `LastPresentTime` 当判据：静止桌面下它同样为 0，那样会把本来可用的 DDA
+    // 误判成不可用。真正的"拿不到内容"由抓取侧 grab() 的首帧窗口处理。
+    //
+    // 注意探测能覆盖的范围：跨适配器拿到的全零帧在这里**查不出来**（能拿到帧、
+    // LastPresentTime 也非零）。那一层由 pickOutputForPoint 从源头避免——探测和
+    // 录制路径用的是同一套"按屏反查适配器"逻辑，所以不会出现"探测按默认适配器、
+    // 录制按目标适配器"的口径分裂。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    bool gotFrame = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> resource;
+        if (FAILED(duplication->AcquireNextFrame(50, &info, &resource))) {
             continue;
         }
-        ComPtr<IDXGIOutputDuplication> duplication;
-        if (FAILED(output1->DuplicateOutput(device.Get(), &duplication))) {
-            continue;
-        }
-        // DuplicateOutput 成功**不等于**能抓到画面。
-        //
-        // 实测：某些会话（远程桌面、非交互桌面、部分虚拟机）DuplicateOutput 返回成功，
-        // 但 AcquireNextFrame 永远超时或只给全零纹理。此时"探测通过、抓屏全黑"，
-        // 用户看到的是"预览黑屏、录出来是黑视频"，且没有任何错误。
-        //
-        // 这里只验证"能不能拿到一帧"，不去 Map 检查像素内容：
-        //   * 探测阶段的 Map 有实测卡死的风险（与录制路径同一个坑，见 extractRegion
-        //     的说明），而这里多做一次全屏读回也不合适；
-        //   * "拿到帧但没有桌面呈现"（LastPresentTime == 0）由抓取侧的 grab() 处理：
-        //     它会 ReleaseFrame 后继续等。探测阶段不拿这个判据，否则静止桌面
-        //     会被误判成"DDA 不可用"，把本来可用的 DXGI 强行降级成 GDI。
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-        while (std::chrono::steady_clock::now() < deadline) {
-            DXGI_OUTDUPL_FRAME_INFO info{};
-            ComPtr<IDXGIResource> resource;
-            if (FAILED(duplication->AcquireNextFrame(50, &info, &resource))) {
-                continue;
-            }
-            (void)duplication->ReleaseFrame();
-            return true;
-        }
-        // 这块屏在这个窗口内一帧都拿不到：可能只是这一块被独占/远程桌面限制，
-        // 换下一块继续试；只有 EnumOutputs 返回 NOT_FOUND 才说明所有输出都试完了。
-        continue;
+        (void)duplication->ReleaseFrame();
+        gotFrame = true;
+        break;
     }
+    return gotFrame;
 }
 
 std::unique_ptr<WpsRecScreenGrabber> createDxgiScreenGrabber()

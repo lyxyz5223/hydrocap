@@ -38,6 +38,8 @@ struct WpsRecDesktopSourceOptions {
     std::string sourceId{"gdi:desktop"};              /**< 稳定标识，日志与配置回填用。 */
     WpsRecGrabRegion region{};                        /**< 目标区域，必须有效。 */
     media::WpsRecRational frameRate{30, 1};           /**< 目标帧率，必须有效。 */
+    /** 待编码队列的像素内存上限（字节）；0 表示不限制，只按帧数。 */
+    std::uint64_t maxQueueBytes{0};
 };
 
 /**
@@ -120,6 +122,16 @@ public:
 
     WpsRecDesktopVideoSource(const WpsRecDesktopVideoSource&) = delete;
     WpsRecDesktopVideoSource& operator=(const WpsRecDesktopVideoSource&) = delete;
+
+    /**
+     * @brief 打开后端并确定真实格式，但不开始采集。
+     * @return 后端准备失败时原样返回其错误码。
+     * @post 成功后 `format()` 反映的是**实际**会交付的宽高与像素格式。
+     * @note 为什么必须有它：会话层要在建编码器之前知道格式，而 WGC 这类后端能直出
+     *       NV12（省掉一次 21 MB 的 CPU 颜色转换），到底给不给 NV12 取决于后端能力
+     *       与光圈开关。这些只有问过后端才知道，构造时定不下来。
+     */
+    WpsRecStatus prepare() override;
 
     /**
      * @brief 开始采集，帧将异步推给 sink。
@@ -280,10 +292,19 @@ private:
     struct PendingFrame {
         std::shared_ptr<media::WpsRecFrameBuffer> buffer; /**< 像素。 */
         media::WpsRecMediaTime pts{0};                    /**< 时间戳。 */
-        std::ptrdiff_t stride{0};                         /**< 行跨度。 */
+        std::ptrdiff_t stride{0};                         /**< 第一平面的行跨度。 */
+        std::ptrdiff_t stride2{0};                        /**< 第二平面的行跨度（NV12 的 UV）。 */
+        media::WpsRecPixelFormat pixelFormat{media::WpsRecPixelFormat::Bgra}; /**< 像素格式。 */
     };
     std::deque<PendingFrame> m_queue;               /**< 有界队列。 */
-    std::size_t m_queueLimit{12};                    /**< 队列上限，超出丢最旧。 */
+    std::size_t m_queueLimit{12};                    /**< 队列帧数上限，超出丢最旧。 */
+    std::size_t m_queueBytes{0};                     /**< 队列里像素缓冲的总字节数。 */
+    /**
+     * @brief 队列像素缓冲的上限，0 表示不限制。
+     * @note 只按帧数限队会在 4K 下失控：一帧 BGRA 4K 约 33 MB，12 帧就是 396 MB。
+     *       用户在设置里填了上限就按字节限队；默认不填，仍然帧数优先。
+     */
+    std::size_t m_queueByteLimit{0};
     std::atomic<bool> m_encodeStop{false};          /**< 编码线程退出信号。 */
     std::atomic<std::int64_t> m_droppedByQueue{0};  /**< 队列满丢弃的帧数。 */
 

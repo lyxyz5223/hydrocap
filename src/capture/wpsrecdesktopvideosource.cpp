@@ -55,6 +55,65 @@ private:
 };
 
 /**
+ * @brief 高精度可等待定时器，专供采集线程的节拍睡眠。
+ *
+ * @note 为什么不直接用 `std::this_thread::sleep_for`：MSVC 把它落到 `Sleep()` 上，
+ *       而 `Sleep()` 的粒度跟着系统定时器走。实测即使 `timeBeginPeriod(1)` 已经
+ *       生效，`sleep_for(4ms)` 仍会睡到下一个 15.6 ms 刻度——**每轮多花 11 ms，
+ *       60 fps 直接掉到 36 fps，而抓屏本身只要 12 ms**。这是"CPU 不高、帧率也上
+ *       不去"的真正原因（`[profile] 等节拍` 一行就是量它的）。
+ *
+ *       `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)`
+ *       是 Win10 1803 起提供的高精度定时器，不依赖全局定时器分辨率，实测
+ *       请求 4 ms 只会多睡 0.1~0.3 ms。老系统上创建失败就退回普通定时器，
+ *       再失败就退回 `sleep_for`——最坏情况与旧行为相同，不会更差。
+ */
+class WpsRecHighResolutionTimer {
+public:
+    WpsRecHighResolutionTimer()
+    {
+        m_timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_ALL_ACCESS);
+        if (m_timer == nullptr) {
+            // 1803 之前没有这个标志；普通可等待定时器至少不会被 sleep_for 的
+            // 15.6 ms 刻度拖住。
+            m_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+    }
+
+    ~WpsRecHighResolutionTimer()
+    {
+        if (m_timer != nullptr) {
+            (void)CloseHandle(m_timer);
+        }
+    }
+
+    WpsRecHighResolutionTimer(const WpsRecHighResolutionTimer&) = delete;
+    WpsRecHighResolutionTimer& operator=(const WpsRecHighResolutionTimer&) = delete;
+
+    /** @brief 睡眠指定纳秒数；定时器不可用时返回 false，让调用方退回 sleep_for。 */
+    [[nodiscard]] bool wait(std::int64_t nanos)
+    {
+        if (m_timer == nullptr || nanos <= 0) {
+            return false;
+        }
+        // 相对截止时间用负数表示，单位 100 ns。至少 1 个刻度，0 会让
+        // SetWaitableTimer 当成"立刻到期"（也能工作，但语义上不清晰）。
+        const std::int64_t ticks = nanos / 100 > 0 ? nanos / 100 : 1;
+        LARGE_INTEGER due{};
+        due.QuadPart = -ticks;
+        if (SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE) == FALSE) {
+            return false;
+        }
+        return WaitForSingleObject(m_timer, INFINITE) == WAIT_OBJECT_0;
+    }
+
+private:
+    HANDLE m_timer{nullptr};
+};
+
+/**
  * @brief 分阶段计时的开关与累加器。
  *
  * 只在设置环境变量 `WPSREC_PROFILE=1` 时启用；默认路径上除一次 bool continue
@@ -83,6 +142,8 @@ struct ProfileCounters {
     std::atomic<std::int64_t> skipped{0};       /**< pacer 跳过帧数。 */
     std::atomic<std::int64_t> dropped{0};       /**< 队列满丢弃帧数。 */
     std::atomic<std::int64_t> loopNs{0};        /**< 采集循环总时长。 */
+    std::atomic<std::int64_t> waitNs{0};        /**< 等节拍累计耗时（循环里"干等"的部分）。 */
+    std::atomic<std::int64_t> waitSlices{0};    /**< sleep_for 实际被调用的次数。 */
 };
 
 ProfileCounters g_profile;
@@ -105,6 +166,10 @@ void printProfile() noexcept
                      static_cast<long long>(g_profile.queueFullWait.load()),
                      static_cast<long long>(g_profile.skipped.load()),
                      static_cast<long long>(g_profile.dropped.load()));
+    // 等节拍单独报一行：它常常才是"抓都在跑、帧率却上不去"的真正去处。
+    std::fprintf(stderr, "[profile] 等节拍 累计 %.2f s | 分片睡眠 %lld 次\n",
+                 g_profile.waitNs.load() / 1.0e9,
+                 static_cast<long long>(g_profile.waitSlices.load()));
 }
 
 /** @brief 采集循环作用域计时：提前 return 也能记下总时长。 */
@@ -156,6 +221,9 @@ WpsRecDesktopVideoSource::WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenG
     // 外部给了表就用外部的：两张表并存时，钩子写一张、渲染读另一张，光圈永远画不出来。
     m_externalHotspot = wiring.hotspot;
 
+    // 0 表示不按字节限队，只按帧数；用户在设置里填了上限才生效。
+    m_queueByteLimit = static_cast<std::size_t>(m_options.maxQueueBytes);
+
     m_format.width = m_options.region.width;
     m_format.height = m_options.region.height;
     m_format.pixelFormat = media::WpsRecPixelFormat::Bgra;
@@ -173,6 +241,49 @@ WpsRecDesktopVideoSource::~WpsRecDesktopVideoSource()
 {
     // 析构必须把线程收掉：否则线程会碰已销毁的成员
     stop();
+}
+
+WpsRecStatus WpsRecDesktopVideoSource::prepare()
+{
+    if (m_grabber == nullptr) {
+        return {WpsRecErrorCode::InvalidArgument, "采集源没有可用的抓屏后端"};
+    }
+    if (!m_options.region.valid()) {
+        return {WpsRecErrorCode::InvalidArgument, "采集区域宽高必须为正"};
+    }
+
+    // 先按"能不能直出 NV12"定策，再让后端准备。顺序不能反：后端一旦按某种格式
+    // 建了纹理与转换器，中途换格式就得把整套 D3D 资源丢掉重来。
+    //
+    // 为什么优先要 NV12：BGRA 一帧 3072x1728 是 21 MB，读回并做 CPU 颜色转换要
+    // 11~13 ms（实测单线程 sws），此时 60fps 的帧预算只有 16.7 ms；NV12 一帧是
+    // 3 MB，且转换在 GPU 里由 `ID3D11VideoProcessor` 完成，CPU 侧只剩一次读回。
+    // 光圈开着时不要 NV12：圆圈是按 BGRA 逐像素混出来的（见抓屏后端的说明）。
+    const bool wantNv12 = m_grabber->supportsPixelFormat(media::WpsRecPixelFormat::Nv12);
+    m_grabRegion.targetPixelFormat =
+        wantNv12 ? media::WpsRecPixelFormat::Nv12 : media::WpsRecPixelFormat::Bgra;
+
+    const WpsRecStatus prepared = m_grabber->prepare(m_grabRegion);
+    if (!prepared.ok()) {
+        return prepared;
+    }
+
+    // 后端可能降级（比如本机没有可用的 GPU 转换器）：以它实际交付的为准，而不是
+    // 以我们请求的为准。这里若还按 NV12 报给会话层，编码器就会按 NV12 打开，
+    // 而每帧来的都是 BGRA——那是最难查的一类花屏。
+    if (m_grabRegion.targetPixelFormat == media::WpsRecPixelFormat::Nv12
+        && !m_grabber->supportsPixelFormat(media::WpsRecPixelFormat::Nv12)) {
+        m_grabRegion.targetPixelFormat = media::WpsRecPixelFormat::Bgra;
+    }
+
+    std::int32_t outWidth = 0;
+    std::int32_t outHeight = 0;
+    m_grabRegion.resolvedOutputSize(outWidth, outHeight);
+    m_format.width = outWidth;
+    m_format.height = outHeight;
+    m_format.pixelFormat = m_grabRegion.targetPixelFormat;
+    m_format.frameRate = m_options.frameRate;
+    return {};
 }
 
 WpsRecStatus WpsRecDesktopVideoSource::start(port::IWpsRecVideoFrameSink& sink)
@@ -283,6 +394,7 @@ WpsRecStatus WpsRecDesktopVideoSource::start(port::IWpsRecVideoFrameSink& sink)
     {
         const std::lock_guard<std::mutex> lock(m_queueMutex);
         m_queue.clear();
+        m_queueBytes = 0;
     }
     m_encodeStop.store(false, std::memory_order_release);
     m_encodeThread = std::thread([this] { encodeLoop(); });
@@ -393,7 +505,17 @@ void WpsRecDesktopVideoSource::waitFor(media::WpsRecMediaTime delta)
         m_wait(delta);
         return;
     }
-    std::this_thread::sleep_for(delta > g_waitSlice ? g_waitSlice : delta);
+    // 定时器按线程持有：采集线程是唯一调用者，省掉跨线程同步，也不会因为
+    // 别的线程同时睡眠而抢同一个句柄。
+    thread_local WpsRecHighResolutionTimer timer;
+    if (profileEnabled()) {
+        g_profile.waitSlices.fetch_add(1);
+    }
+    const std::int64_t nanos =
+        delta > g_waitSlice ? g_waitSlice.count() : delta.count();
+    if (!timer.wait(nanos)) {
+        std::this_thread::sleep_for(delta > g_waitSlice ? g_waitSlice : delta);
+    }
 }
 
 void WpsRecDesktopVideoSource::runLoop()
@@ -433,6 +555,8 @@ void WpsRecDesktopVideoSource::runLoop()
         const auto deadline = pacer.nextDeadline();
 
         // 等到该出帧的时刻。分片睡眠（见 waitFor）保证 stop() 不会被一整帧拖住。
+        const auto waitStart = profiling ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
         for (;;) {
             if (m_stopRequested.load(std::memory_order_acquire)) {
                 m_running.store(false, std::memory_order_release);
@@ -443,6 +567,10 @@ void WpsRecDesktopVideoSource::runLoop()
                 break;
             }
             waitFor(deadline - now);
+        }
+        if (profiling) {
+            g_profile.waitNs.fetch_add(
+                elapsedNs(waitStart, std::chrono::steady_clock::now()));
         }
 
         const auto emitStart = std::chrono::steady_clock::now();
@@ -499,15 +627,31 @@ void WpsRecDesktopVideoSource::encodeLoop()
                 return;
             }
             pending = std::move(m_queue.front());
+            if (pending.buffer != nullptr) {
+                m_queueBytes -= pending.buffer->size();
+            }
             m_queue.pop_front();
         }
         // 腾出位置了，叫醒可能正等着入队的采集线程。
         m_queueCv.notify_all();
 
+        // 按**这一帧实际的**像素格式装配平面。NV12 是两平面：Y 整幅 + UV 半高，
+        // UV 紧接在 Y 之后（`grab()` 的契约保证紧凑排列）。沿用 m_format 里的格式
+        // 而不是每帧重算：会话层已经按 prepare() 报的格式开好编码器了，这里必须一致，
+        // 否则编码器会以 "frame format does not match" 拒帧。
         std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-        planes[0] = media::WpsRecPlaneView{pending.buffer->data(), pending.stride};
-        const media::WpsRecVideoFrame frame(m_format, pending.pts, pending.buffer, planes, 1,
-                                            m_interval);
+        std::size_t planeCount = 1;
+        if (pending.pixelFormat == media::WpsRecPixelFormat::Nv12) {
+            const std::size_t lumaBytes = static_cast<std::size_t>(m_format.width)
+                                        * static_cast<std::size_t>(m_format.height);
+            planes[0] = media::WpsRecPlaneView{pending.buffer->data(), pending.stride};
+            planes[1] = media::WpsRecPlaneView{pending.buffer->data() + lumaBytes, pending.stride2};
+            planeCount = 2;
+        } else {
+            planes[0] = media::WpsRecPlaneView{pending.buffer->data(), pending.stride};
+        }
+        const media::WpsRecVideoFrame frame(m_format, pending.pts, pending.buffer, planes,
+                                            planeCount, m_interval);
         const bool profiling = profileEnabled();
         const auto encodeStart = std::chrono::steady_clock::now();
         const WpsRecStatus status = m_sink->onVideoFrame(frame);
@@ -579,11 +723,21 @@ WpsRecStatus WpsRecDesktopVideoSource::emitOneFrame(media::WpsRecMediaTime pts)
         }
         // 等过之后仍然满：丢**最旧**的一帧。丢最新的会让画面卡在旧内容上，
         // 丢最旧的相当于"少录一帧"，与 pacer 跳帧的观感一致。
-        while (m_queue.size() >= m_queueLimit) {
+        // 除了帧数，还要按像素总字节限队：4K 一帧 33 MB，只限 12 帧会让队列膨胀到
+        // 近 400 MB，标注一慢就顶满。字节上限见 kQueueByteLimit。
+        const std::size_t frameBytes = result.buffer != nullptr ? result.buffer->size() : 0;
+        while (!m_queue.empty()
+               && (m_queue.size() >= m_queueLimit
+                   || (m_queueByteLimit > 0 && m_queueBytes + frameBytes > m_queueByteLimit))) {
+            if (m_queue.front().buffer != nullptr) {
+                m_queueBytes -= m_queue.front().buffer->size();
+            }
             m_queue.pop_front();
             m_droppedByQueue.fetch_add(1, std::memory_order_relaxed);
         }
-        m_queue.push_back(PendingFrame{result.buffer, pts, result.stride});
+        m_queue.push_back(
+            PendingFrame{result.buffer, pts, result.stride, result.stride2, result.pixelFormat});
+        m_queueBytes += frameBytes;
     }
     m_queueCv.notify_one();
     return {};

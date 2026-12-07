@@ -2,7 +2,7 @@
 
 /**
  * @file wpsrecrecordingconfig.h
- * @brief 录制配置：纯值对象，可拷贝、可序列化，不含任何第三方类型。
+ * @brief 录制配置：值对象，可拷贝；除一个运行期处理器句柄外都可序列化。
  * @note 采集/编码/封装模块读它，但**不修改**它——配置只在构造会话时传入一次。
  */
 
@@ -10,6 +10,7 @@
 #include "wpsrec/media/wpsrectimebase.h"
 #include "wpsrec/media/wpsrecvideoformat.h"
 #include "wpsrec/port/iwpsrecencoder.h"
+#include "wpsrec/port/iwpsrecmediaprocessor.h"
 
 #include <array>
 #include <cctype>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,26 +28,34 @@ namespace wpsrec::config {
 
 /**
  * @brief 屏幕抓取方式。
- * @note 两种后端并存，不是替换关系：DXGI Desktop Duplication 更快，但在远程桌面、
- *       无 WDDM 的虚拟机、受保护的视频内容上会失败；GDI 慢但几乎处处可用。
- *       默认 Auto：优先 DXGI，不可用时回落 GDI。
+ * @note 三种后端并存，不是替换关系：
+ *         * **WGC**（Windows Graphics Capture）：系统级的窗口/显示器捕获。画面由 DWM
+ *           合成后交给调用方，因此"这块屏由哪个 GPU 呈现"这种双显卡问题不存在——
+ *           正是 DXGI Desktop Duplication 在核显+独显机器上录出全黑画面的成因。
+ *         * **DXGI**（Desktop Duplication）：直接拿桌面纹理，理论上最省，但同一时刻
+ *           全系统最多只允许 4 个进程持有同一块屏的复制接口，被别的录屏/OBS/会议软件
+ *           占满时直接失败；双显卡、远程桌面、受保护内容上也常拿到空纹理。
+ *         * **GDI**：BitBlt 抓屏，慢但几乎处处可用，作为最后兜底。
+ *       默认 Auto：优先 WGC，不可用时回落 DXGI，再回落 GDI。
  */
 enum class WpsRecCaptureBackend {
-    Auto, /**< 优先 DXGI，失败回落 GDI。 */
+    Auto, /**< 优先 WGC，失败回落 DXGI，再回落 GDI。 */
     Gdi,  /**< 强制 GDI。 */
     Dxgi, /**< 强制 DXGI；环境不支持时**报错**而不是静默回落。 */
+    Wgc,  /**< 强制 Windows Graphics Capture；系统不支持时**报错**而不是静默回落。 */
 };
 
 /**
  * @brief 抓取方式的可读名字。
  * @param[in] backend 枚举值。
- * @return "auto" / "gdi" / "dxgi"。
+ * @return "auto" / "gdi" / "dxgi" / "wgc"。
  */
 [[nodiscard]] constexpr const char* captureBackendName(WpsRecCaptureBackend backend) noexcept
 {
     switch (backend) {
     case WpsRecCaptureBackend::Gdi: return "gdi";
     case WpsRecCaptureBackend::Dxgi: return "dxgi";
+    case WpsRecCaptureBackend::Wgc: return "wgc";
     case WpsRecCaptureBackend::Auto: break;
     }
     return "auto";
@@ -53,7 +63,7 @@ enum class WpsRecCaptureBackend {
 
 /**
  * @brief 从文本解析抓取方式。
- * @param[in] text "auto" / "gdi" / "dxgi"，大小写不敏感。
+ * @param[in] text "auto" / "gdi" / "dxgi" / "wgc"，大小写不敏感。
  * @param[out] backend 解析结果。
  * @return true 表示解析成功。
  */
@@ -76,6 +86,11 @@ enum class WpsRecCaptureBackend {
         backend = WpsRecCaptureBackend::Dxgi;
         return true;
     }
+    // "graphicscapture" 是这个名字的全称写法，方便命令行里自解释。
+    if (lowered == "wgc" || lowered == "graphicscapture") {
+        backend = WpsRecCaptureBackend::Wgc;
+        return true;
+    }
     return false;
 }
 
@@ -91,6 +106,12 @@ struct WpsRecVideoTrackConfig {
     std::int32_t regionWidth{0};         /**< 区域宽，regionEnabled 时必须为正。 */
     std::int32_t regionHeight{0};        /**< 区域高，regionEnabled 时必须为正。 */
     media::WpsRecVideoFormat format{};   /**< 期望格式；采集端可协商替换。宽高见 scaleToNativeSize()。 */
+    /**
+     * @brief 待编码帧队列的像素内存上限（字节）；0 表示不限制，只按帧数（最多 12 帧）。
+     * @note 4K BGRA 一帧约 33 MB，不限字节时队列最多约 396 MB。设置上限后按字节
+     *       丢最旧帧，内存有界但可能多丢帧；默认 0，优先保证帧数。
+     */
+    std::uint64_t queueMemoryLimitBytes{0};
     port::WpsRecEncoderConfig encoder{}; /**< 视频编码参数。 */
     /**
      * @brief 目标视频编码标识，如 `"h264"` / `"hevc"`；空表示由实现自选。
@@ -99,10 +120,12 @@ struct WpsRecVideoTrackConfig {
      */
     std::string codecId;
     /**
-     * @brief 抓取方式：Auto（默认）/ Gdi / Dxgi。
-     * @note 两种后端并存。Auto 时优先 DXGI，不可用回落 GDI；显式选 Dxgi 而环境
-     *       不支持时 start() 报 DeviceUnavailable，**不静默回落**——用户点明了要 DXGI，
-     *       偷偷换成 GDI 只会让"为什么这么卡"变成一个查不出原因的问题。
+     * @brief 抓取方式：Auto（默认）/ Wgc / Dxgi / Gdi。
+     * @note 三种后端并存。Auto 的优先顺序是 **WGC → DXGI → GDI**：WGC 由 DWM 合成后
+     *       交帧，绕开了 DXGI 的双显卡黑屏与"同时只允许 4 个进程复制同一块屏"两条硬
+     *       限制；DXGI 与 GDI 依次兜底。显式选 Wgc / Dxgi 而环境不支持时 start() 报
+     *       DeviceUnavailable，**不静默回落**——用户点明了要哪个后端，偷偷换成别的
+     *       只会让"为什么画面不对/这么卡"变成一个查不出原因的问题。
      */
     WpsRecCaptureBackend captureBackend{WpsRecCaptureBackend::Auto};
     bool drawCursor{true};               /**< 画面里是否包含鼠标指针。 */
@@ -118,9 +141,18 @@ struct WpsRecVideoTrackConfig {
     bool clickHighlight{false};                 /**< 是否把点击画成光圈录进画面。 */
     std::uint32_t clickHighlightRadius{36};     /**< 光圈外圈半径（像素）。 */
     std::uint32_t clickHighlightDurationMs{500}; /**< 光圈从出现到消失的时长。 */
-    std::uint8_t clickHighlightRed{255};        /**< 光圈颜色。 */
-    std::uint8_t clickHighlightGreen{255};      /**< 光圈颜色。 */
-    std::uint8_t clickHighlightBlue{255};       /**< 光圈颜色。 */
+    std::uint8_t clickHighlightRed{255};        /**< 光圈主色：环本身。 */
+    std::uint8_t clickHighlightGreen{255};      /**< 光圈主色。 */
+    std::uint8_t clickHighlightBlue{255};       /**< 光圈主色。 */
+    /*
+     * 主色之外的第二色，衬在环背后偏右下的位置。单色环压在同色背景上会整圈消失
+     * （白圈压白文档、黑圈压终端窗口），多这一层之后总有一侧与背景拉得开对比；
+     * 而它只偏移环厚的一小截，读起来仍是一个圈，不会像黑白双层包边那样变成三个同心环。
+     * 默认黑色：绝大多数录制背景是浅色的，暗影在浅底上有对比，在深底上则由主色负责。
+     */
+    std::uint8_t clickHighlightShadowRed{0};    /**< 光圈阴影色。 */
+    std::uint8_t clickHighlightShadowGreen{0};  /**< 光圈阴影色。 */
+    std::uint8_t clickHighlightShadowBlue{0};   /**< 光圈阴影色。 */
 };
 
 /**
@@ -208,6 +240,16 @@ struct WpsRecRecordingConfig {
      *       改这个字段不会改变产物的时间基，也不会改变包内时间戳的单位。
      */
     media::WpsRecTimebase timebase{1, 1000};
+
+    /**
+     * @brief 附加在编码之前的视频处理器（如摄像头画中画）。
+     * @note 这是**运行期对象**，不参与持久化/序列化：CLI 不设置它，GUI 把自己构造的
+     *       合成器放进来，会话在 prepare() 时接管并在每一帧进入编码器前调用。
+     * @note 为空表示不做任何附加合成。尺寸缩放仍由 `video.format` 决定，两者互不替代：
+     *       缩放处理器先把画面缩到目标尺寸，overlay 再在目标尺寸上叠内容——所以摄像头
+     *       框永远按最终画面的比例计算，区域/窗口改变尺寸时不会被拉伸。
+     */
+    std::shared_ptr<port::IWpsRecVideoProcessor> videoOverlay;
 };
 
 /**

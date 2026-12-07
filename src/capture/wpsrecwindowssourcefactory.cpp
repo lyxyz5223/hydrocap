@@ -5,6 +5,7 @@
 #include "capture/wpsrecgdiscreengrabber.h"
 #include "capture/wpsrecscreengrabber.h"
 #include "capture/wpsrecwasapiaudiosource.h"
+#include "capture/wpsrecwgcgrabber.h"
 #include "capture/wpsrecwindowgrabber.h"
 
 #include <windows.h>
@@ -75,6 +76,9 @@ void applyClickHighlight(const config::WpsRecVideoTrackConfig& track, WpsRecGrab
     region.clickHighlight.red = track.clickHighlightRed;
     region.clickHighlight.green = track.clickHighlightGreen;
     region.clickHighlight.blue = track.clickHighlightBlue;
+    region.clickHighlight.shadowRed = track.clickHighlightShadowRed;
+    region.clickHighlight.shadowGreen = track.clickHighlightShadowGreen;
+    region.clickHighlight.shadowBlue = track.clickHighlightShadowBlue;
 }
 
 /**
@@ -327,8 +331,49 @@ public:
             WpsRecDesktopSourceOptions options;
             options.region = region;
             options.sourceId = "window:" + config.windowId;
+            options.maxQueueBytes = config.queueMemoryLimitBytes;
             if (config.format.frameRate.valid()) {
                 options.frameRate = config.format.frameRate;
+            }
+
+            // ── 窗口也优先走 WGC ─────────────────────────────────────────────
+            // 旧路径用 `PrintWindow(PW_RENDERFULLCONTENT)`，它的毛病是抓不到显卡直出的
+            // 内容：浏览器、视频播放器、D3D 游戏这些窗口会录成一片空白或黑块，因为那些
+            // 像素根本不在窗口的 GDI 后备里。WGC 拿的是 DWM 合成结果，这类窗口一并覆盖。
+            //
+            // WGC 的捕获项是**整扇窗口**（含标题栏与边框），而这里要的是客户区：区域
+            // 从客户区原点起算，后端按"窗口矩形原点 → 区域"裁剪，裁出来的正好是客户区。
+            // 窗口被移动时采集源按帧重取区域，后端的 grab() 也会重算局部坐标。
+            const bool wgcWanted = config.captureBackend == config::WpsRecCaptureBackend::Auto
+                || config.captureBackend == config::WpsRecCaptureBackend::Wgc;
+            if (wgcWanted && isWgcAvailable()
+                && (config.drawCursor || isWgcCursorExclusionSupported())) {
+                WpsRecWgcTarget target;
+                target.window = window;
+                auto wgcGrabber = createWgcScreenGrabber(target);
+                if (wgcGrabber != nullptr) {
+                    return std::unique_ptr<port::IWpsRecVideoSource>(new WpsRecDesktopVideoSource(
+                        std::move(wgcGrabber), m_clock, std::move(options), {},
+                        m_clickHooks.onStart, makeStopForwarder(m_clickHooks.onStop),
+                        WpsRecSourceClickWiring{m_clickHooks.hotspot}));
+                }
+                if (config.captureBackend == config::WpsRecCaptureBackend::Wgc) {
+                    return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                        "创建 Windows Graphics Capture 后端失败"};
+                }
+            }
+            if (config.captureBackend == config::WpsRecCaptureBackend::Wgc) {
+                // 强制 WGC 却用不了：说清楚是哪一条没满足。
+                if (!isWgcAvailable()) {
+                    return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                                        "已指定 Windows Graphics Capture，但当前系统不支持"
+                                        "（需要 Windows 10 1903 及以上，且捕获功能未被策略关闭）。"
+                                        "改用 --backend auto 或 --backend gdi"};
+                }
+                return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                                    "已指定 Windows Graphics Capture，但当前系统关不掉内置光标"
+                                    "（需要 Windows 10 2004 及以上）。改用 --backend auto，"
+                                    "或打开\"录制鼠标指针\""};
             }
 
             auto grabber = createWindowScreenGrabber(window);
@@ -357,22 +402,81 @@ public:
 
         WpsRecDesktopSourceOptions options;
         options.region = region;
+        options.maxQueueBytes = config.queueMemoryLimitBytes;
         if (config.format.frameRate.valid()) {
             options.frameRate = config.format.frameRate;
         }
 
         // ── 选抓屏后端 ────────────────────────────────────────────────────────
-        // 两种后端并存，由配置显式控制（Auto / Gdi / Dxgi）：
-        //   * Auto：DXGI 可用就用，否则静默回落 GDI —— 绝大多数用户的选择；
-        //   * Gdi ：强制 GDI，兼容性优先；
-        //   * Dxgi：强制 DXGI。环境不支持时**报错**，不回落：用户点明了要 DXGI，
-        //           偷偷换成 GDI 只会让"为什么还是这么卡"变成查不出原因的问题。
+        // 三个后端并存，由配置显式控制（Auto / Wgc / Dxgi / Gdi）：
+        //   * Auto：WGC 可用就用，其次 DXGI，都不行静默回落 GDI —— 绝大多数用户的选择；
+        //   * Wgc ：强制 WGC，环境不支持时报错；
+        //   * Dxgi：强制 DXGI，环境不支持时报错；
+        //   * Gdi ：强制 GDI，兼容性优先。
+        // "强制"档不回落：用户点明了要哪个后端，偷偷换成别的只会让"为什么还是这么卡"
+        // 变成查不出原因的问题。
+        //
+        // 为什么 Auto 把 WGC 排在 DXGI 前面（与 OBS 的显示捕获相反）：
+        //   * DXGI 的可用性在当前这种机器上**探测不出来**。它是"DuplicateOutput 成功、
+        //     AcquireNextFrame 也成功，但纹理全黑"，而 `LastPresentTime` 同样非零，
+        //     所有现成判据都识别不了；探测阶段又不能靠读像素判断（全黑桌面本身是合法
+        //     画面，且读回一次要 8.8~9.6 ms，不值得在探测里付）。只能等录完才发现是
+        //     一条全黑的片子。
+        //   * DXGI 还有一条硬限制：同一块屏同时最多 4 个进程能复制。OBS、会议软件开着
+        //     就抢不到。
+        //   * 本实现在 DXGI 上一条相对优势都没用上（脏矩形、指针形状、同屏 GPU 拷贝都
+        //     没走），而 WGC 拿的就是 DWM 合成好的画面，成本更低、覆盖面更广。
+        // 反过来 DDA 在 WGC 不可用时仍有价值：Win10 1809 没有非 picker 的捕获入口。
         const config::WpsRecCaptureBackend backend = config.captureBackend;
         std::unique_ptr<WpsRecScreenGrabber> grabber;
         std::string prefix = "gdi";
+
+        // WGC：系统支持 + 区域不跨屏 + （要求不画光标时）系统能关掉内置光标。
+        const bool wgcWanted = backend == config::WpsRecCaptureBackend::Auto
+            || backend == config::WpsRecCaptureBackend::Wgc;
+        const bool wgcUsable = wgcWanted && isWgcAvailable()
+            && isWgcRegionSupported(region)
+            && (config.drawCursor || isWgcCursorExclusionSupported());
+        if (wgcUsable) {
+            WpsRecWgcTarget target;
+            target.monitor = monitorForWgcRegion(region);
+            grabber = createWgcScreenGrabber(target);
+            if (grabber == nullptr) {
+                return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+                                    "创建 Windows Graphics Capture 后端失败"};
+            }
+            prefix = "wgc";
+            options.sourceId = prefix + ":"
+                + (config.deviceId.empty() ? std::string{"primary"} : config.deviceId);
+            // 区域比整块屏小：WGC 先抓整屏再裁，这里把目标尺寸一并交给它没有意义
+            // （本后端不做抓取阶段缩放），由编码侧照常缩放。
+            return std::unique_ptr<port::IWpsRecVideoSource>(new WpsRecDesktopVideoSource(
+                std::move(grabber), m_clock, std::move(options), {}, m_clickHooks.onStart,
+                makeStopForwarder(m_clickHooks.onStop),
+                WpsRecSourceClickWiring{m_clickHooks.hotspot}));
+        }
+        if (backend == config::WpsRecCaptureBackend::Wgc) {
+            // 强制 WGC 却用不了：说清楚是哪一条没满足，别让用户去猜。
+            if (!isWgcAvailable()) {
+                return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                                    "已指定 Windows Graphics Capture，但当前系统不支持"
+                                    "（需要 Windows 10 1903 及以上，且捕获功能未被策略关闭）。"
+                                    "改用 --backend auto 或 --backend dxgi"};
+            }
+            if (!isWgcRegionSupported(region)) {
+                return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                    "已指定 Windows Graphics Capture，但采集区域跨了多块显示器"
+                                    "（WGC 只能整屏捕获后裁剪）。缩小区域，或改用 --backend dxgi"};
+            }
+            return WpsRecStatus{WpsRecErrorCode::NotSupported,
+                                "已指定 Windows Graphics Capture，但当前系统关不掉内置光标"
+                                "（需要 Windows 10 2004 及以上）。改用 --backend auto 或"
+                                " --backend dxgi，或打开\"录制鼠标指针\""};
+        }
+
         // 可用性只在一处判断，避免"强制"与"Auto"两条路各写一遍探测。
         const bool dxgiUsable =
-            backend != config::WpsRecCaptureBackend::Gdi && isDxgiDuplicationAvailable();
+            backend != config::WpsRecCaptureBackend::Gdi && isDxgiDuplicationAvailable(region);
         if (dxgiUsable) {
             grabber = createDxgiScreenGrabber();
             prefix = "ddi";
@@ -384,7 +488,7 @@ public:
                                 "（远程桌面、无 WDDM 驱动或受保护内容）。"
                                 "改用 --backend auto 或 --backend gdi"};
         } else {
-            // Auto 模式下 DXGI 不可用：回落 GDI 是正常路径，不是错误。
+            // Auto 模式下 WGC 与 DXGI 都不可用：回落 GDI 是正常路径，不是错误。
             grabber = createGdiScreenGrabber();
         }
         options.sourceId = prefix + ":"

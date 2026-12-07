@@ -43,14 +43,21 @@ struct WpsRecClickMark {
 
 /**
  * @brief 点击热点样式。
+ * @note 光圈是**双色**的：主色画环，另一色画它背后偏右下一点的阴影。只用一个颜色时，
+ *       环压在同色的背景上就没了（白色光圈压在白色文档上、黑色压在终端窗口上）；
+ *       多一层影子之后，"主色看不清"的那一半背景由阴影补上对比，而阴影只偏一点点，
+ *       不会像黑白双层包边那样把环撑成三圈。
  */
 struct WpsRecClickHighlightStyle {
     bool enabled{false};        /**< 是否画。关掉时渲染器直接返回，不做任何像素操作。 */
     std::uint32_t radiusPx{36}; /**< **外圈**半径（像素）；整体直径就是这个值。 */
     std::uint32_t durationMs{500}; /**< 从按下到完全消失的时间。 */
-    std::uint8_t red{255};      /**< 圆圈颜色。 */
-    std::uint8_t green{255};    /**< 圆圈颜色。 */
-    std::uint8_t blue{255};     /**< 圆圈颜色。 */
+    std::uint8_t red{255};      /**< 主色（环本身）。 */
+    std::uint8_t green{255};    /**< 主色。 */
+    std::uint8_t blue{255};     /**< 主色。 */
+    std::uint8_t shadowRed{0};  /**< 阴影色：衬在环背后、偏右下，只解决问题不抢视线。 */
+    std::uint8_t shadowGreen{0}; /**< 阴影色。 */
+    std::uint8_t shadowBlue{0};  /**< 阴影色。 */
 
     /**
      * @brief 判断样式是否可用。
@@ -188,6 +195,9 @@ public:
      * @note 越界的点击直接跳过（录的是区域，点在区域外本来就不该出现在画面里）。
      *       圆圈按"每个像素到圆心的距离落在环带内"逐像素混合，不做抗锯齿：录屏内容里
      *       一个几十像素的圆，边缘那点锯齿看不出来，而逐像素判距离本身就是准的。
+     * @note `width/height` 与 `region` 的宽高**不一样**时，圆心与半径按比例换算：抓屏
+     *       后端可以在 GPU 上顺手缩到目标尺寸（省掉编码侧一次全画面颜色转换），那时
+     *       帧内存的是缩放后的像素，而标记点仍是虚拟桌面坐标。
      */
     [[nodiscard]] static WpsRecStatus draw(const WpsRecClickHighlightStyle& style,
                                            const std::vector<WpsRecClickMark>& marks,
@@ -204,16 +214,49 @@ public:
      * @param[in]  centerX  圆心列（可为负，会被裁掉）。
      * @param[in]  centerY  圆心行（可为负，会被裁掉）。
      * @param[in]  radius   外圈半径，必须为正。
-     * @param[in]  red      颜色。
-     * @param[in]  green    颜色。
-     * @param[in]  blue     颜色。
+     * @param[in]  ringRed  主色。
+     * @param[in]  ringGreen 主色。
+     * @param[in]  ringBlue 主色。
+     * @param[in]  shadowRed 阴影色。
+     * @param[in]  shadowGreen 阴影色。
+     * @param[in]  shadowBlue 阴影色。
      * @param[in]  alpha    不透明度 0~1。
      * @return 实际画到几个像素；0 表示整个圆都在画面外。
+     * @note 阴影画在环之前：环要压住阴影，否则影子会从环的缺口里透出来。
      */
     static std::int64_t drawRing(std::uint8_t* buffer, std::ptrdiff_t stride,
                                  std::int32_t width, std::int32_t height, std::int32_t centerX,
-                                 std::int32_t centerY, std::int32_t radius, std::uint8_t red,
-                                 std::uint8_t green, std::uint8_t blue, double alpha) noexcept;
+                                 std::int32_t centerY, std::int32_t radius, std::uint8_t ringRed,
+                                 std::uint8_t ringGreen, std::uint8_t ringBlue,
+                                 std::uint8_t shadowRed, std::uint8_t shadowGreen,
+                                 std::uint8_t shadowBlue, double alpha) noexcept;
+
+    /**
+     * @brief 把光圈画进 NV12 帧（WGC 直出 NV12 时用）。
+     *
+     * 为什么需要单独一份：录制帧是 NV12 时，抓屏后端已经把 BGRA 在 GPU 上转成了 NV12，
+     * 若为了画圈再转回 BGRA，一帧要多搬 23.6 MB（4K）——实测那正是 GUI 录制 12% CPU 的主因。
+     * 这里直接在 Y 平面按覆盖率混合亮度、在 UV 平面写色度，只碰圆环包围盒内的那点像素。
+     *
+     * @param[in]     style        样式；`enabled` 为 false 时立刻返回成功。
+     * @param[in]     marks        热点快照。
+     * @param[in]     nowMs        当前时刻（与 `WpsRecClickMark::timeMs` 同一时间轴）。
+     * @param[in]     region       这一帧对应的抓取区域。
+     * @param[in,out] luma         Y 平面起始地址。
+     * @param[in]     lumaStride   Y 平面每行字节数。
+     * @param[in,out] chroma       UV 平面起始地址（交织）。
+     * @param[in]     chromaStride UV 平面每行字节数。
+     * @param[in]     width        帧宽（像素，偶数）。
+     * @param[in]     height       帧高（像素，偶数）。
+     * @return 成功返回 Ok；参数矛盾时返回 InvalidArgument。
+     * @note 色度按 2×2 单元写，所以圆心与半径会先对齐到偶数像素。
+     */
+    [[nodiscard]] static WpsRecStatus drawOnNv12(const WpsRecClickHighlightStyle& style,
+                                                 const std::vector<WpsRecClickMark>& marks,
+                                                 std::int64_t nowMs, const WpsRecGrabRegion& region,
+                                                 std::uint8_t* luma, std::ptrdiff_t lumaStride,
+                                                 std::uint8_t* chroma, std::ptrdiff_t chromaStride,
+                                                 std::int32_t width, std::int32_t height);
 };
 
 } // namespace wpsrec::capture
