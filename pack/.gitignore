@@ -1,0 +1,6 @@
+# pack\ 只放打包产物与唯一的中间物目录 work\；脚本在 scripts\，不在这里。
+work/
+*.zip
+*.exe
+*.log
+MANIFEST.txt
