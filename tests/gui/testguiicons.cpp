@@ -29,5 +29,17 @@ TEST(WpsRecIconsTest, ColorChangesTheRenderedPixmap)
     EXPECT_NE(darkImage, redImage) << "两份颜色应渲染出不同像素";
 }
 
+TEST(WpsRecIconsTest, AppIconIsNotTheGenericOne)
+{
+    // 程序图标（窗口图标 / 任务栏）来自另一个 qrc；漏了 Q_INIT_RESOURCE 或者改了前缀，
+    // 这里就是空图标——窗口会退回系统默认图标，而工具栏图标看着一切正常，很难发现。
+    const QIcon app = appIcon();
+    ASSERT_FALSE(app.isNull()) << "assets/wpsrecappicon.png 没编进来";
+    const QImage image = app.pixmap(32, 32).toImage();
+    ASSERT_FALSE(image.isNull());
+    // 四角必须是透明的：图标是圆角方块，不是把整张画布填满的位图。
+    EXPECT_EQ(image.pixelColor(0, 0).alpha(), 0) << "图标四角应透明";
+}
+
 } // namespace
 } // namespace wpsrec::gui
