@@ -18,11 +18,17 @@ namespace {
  * @note `wpsrec_gui` 是静态库：qrc 生成的对象只有在被引用时才会被链接进来。
  *       在第一次取图标时显式初始化一次，避免"测试里图标全是空、exe 里正常"这种
  *       只在某个链接组合下出现的怪现象。
+ * @note 程序图标是另一个 qrc（`wpsrecappicon`，独立文件、独立前缀），所以必须逐个
+ *       初始化：`Q_INIT_RESOURCE(wpsrecicons)` 只认一个资源名，漏掉的那个会安静地
+ *       取不到——表现为 exe 的窗口图标是空的，而工具栏图标一切正常。
  */
 void ensureResources()
 {
     static std::once_flag once;
-    std::call_once(once, [] { Q_INIT_RESOURCE(wpsrecicons); });
+    std::call_once(once, [] {
+        Q_INIT_RESOURCE(wpsrecicons);
+        Q_INIT_RESOURCE(wpsrecappicon);
+    });
 }
 
 /**
@@ -40,6 +46,16 @@ QMutex& iconCacheMutex()
 {
     static QMutex mutex;
     return mutex;
+}
+
+/**
+ * @brief 程序图标在缓存里的键。
+ * @note 与普通图标的键（"名字#颜色"）不冲突：程序图标不吃颜色，而且前面那个 `#`
+ *       已经规定成"名字与颜色"的分隔符了，这里不能再借同一个形状。
+ */
+QString appIconKey()
+{
+    return QStringLiteral(":appicon");
 }
 
 } // namespace
@@ -118,6 +134,32 @@ QIcon icon(WpsRecIcon which, const QColor& color)
 
     const QMutexLocker locker(&iconCacheMutex());
     iconCache().insert(key, result);
+    return result;
+}
+
+QIcon appIcon()
+{
+    ensureResources();
+
+    {
+        const QMutexLocker locker(&iconCacheMutex());
+        const auto found = iconCache().constFind(appIconKey());
+        if (found != iconCache().constEnd()) {
+            return found.value();
+        }
+    }
+
+    QPixmap pixmap(QStringLiteral(":/appicon/wpsrecappicon.png"));
+    if (pixmap.isNull()) {
+        return {};
+    }
+
+    // 只放 256 这一张：QIcon 会按控件要的尺寸平滑缩小，16/24/32/48 全都从它来。
+    // 资源里若再塞七张位图，仓库变重、还得跟着重画，收益只有缩小时的那一点点锐度。
+    QIcon result(pixmap);
+
+    const QMutexLocker locker(&iconCacheMutex());
+    iconCache().insert(appIconKey(), result);
     return result;
 }
 

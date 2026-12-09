@@ -59,4 +59,17 @@ enum class WpsRecIcon {
 /** @brief 图标的稳定名字（资源缺失时排障用）。 */
 [[nodiscard]] const char* iconName(WpsRecIcon which) noexcept;
 
+/**
+ * @brief 程序图标的来源：窗口图标与任务栏、Alt-Tab、托盘菜单里的那一枚。
+ * @return 256×256 的图标；资源缺失时返回空图标（系统退回默认图标，不会崩）。
+ *
+ * @note 这里的图标与会话状态无关（托盘那枚会按状态换色，见 `makeRecordingIcon`），
+ *       只表示"这是 wpsrecorder"。
+ * @note 底层是 `assets/wpsrecappicon.png`，和编进 exe 的 `wpsrecappicon.ico` 出自
+ *       同一份脚本（`scripts/make_assets.py`）。给 Qt 的是 PNG 而不是 `.ico`：
+ *       PNG 解码在 QtGui 里是内建的，`.ico` 要额外的 imageformats 插件（`qico.dll`），
+ *       少部署一个插件就少一次"开发机上正常、干净机上图标是空"。
+ */
+[[nodiscard]] QIcon appIcon();
+
 } // namespace wpsrec::gui

@@ -11,6 +11,7 @@
  *     之间持有。入口只在"启动时把残留 .part 补写完整"这一小段借用一下。
  */
 
+#include "gui/wpsrecicons.h"
 #include "gui/wpsrecmainwindow.h"
 #include "gui/wpsrecsettingsstore.h"
 #include "ipc/wpsreclirecovery.h"
@@ -95,6 +96,10 @@ int main(int argc, char* argv[])
     // 不设 applicationDisplayName：Qt 在 Windows 上会把它缀到每个顶层窗口标题后面，
     // 窗口标题本身已经写着 wpsrecorder，结果就是"wpsrecorder — 屏幕录制 - wpsrecorder"。
     QApplication::setOrganizationName(QStringLiteral("wpsrec"));
+    // 程序图标：设成"应用程序级"的那一份，所有顶层窗口（主窗口、悬浮条、标注层、
+    // 倒计时叠层、对话框）自动继承，不必一个个 setWindowIcon。
+    // 与 exe 里的图标资源是同一张图（assets/wpsrecappicon.*，同一个脚本生成）。
+    QApplication::setWindowIcon(wpsrec::gui::appIcon());
 
     // 输入类控件统一给足高度与内边距：默认尺寸在高 DPI 下连一行中文都显示不全，
     // 用户根本没法确认自己填了什么。下拉弹层再单独放宽，长设备名/长容器名才能看全。
