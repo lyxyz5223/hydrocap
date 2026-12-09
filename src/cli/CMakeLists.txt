@@ -40,5 +40,13 @@ target_compile_definitions(wpsrecorder_cli PRIVATE
 # 需求 §5.7.1 把文件名定死了：`wpsrecorder_cli.exe`，不得改名。
 set_target_properties(wpsrecorder_cli PROPERTIES OUTPUT_NAME wpsrecorder_cli)
 
+if (WIN32)
+    # 控制台程序同样有窗口图标与"文件图标"：前者由 Windows 从 PE 资源里取（控制台窗口
+    # 左上角），后者是资源管理器里那一枚。不加的话两者都是系统默认的空白窗口图标。
+    # CLI 不链接 Qt，所以只有一个 .rc，没有 setWindowIcon 那一步。
+    target_sources(wpsrecorder_cli PRIVATE "${PROJECT_SOURCE_DIR}/assets/wpsrecappicon.rc")
+    target_include_directories(wpsrecorder_cli PRIVATE "${PROJECT_SOURCE_DIR}/assets")
+endif()
+
 # 产物旁边必须有 FFmpeg 的 DLL，否则双击/脚本直接跑会缺 av*.dll。
 wpsrec_copy_ffmpeg_runtime(wpsrecorder_cli)

@@ -117,6 +117,17 @@ qt_add_resources(wpsrec_gui "wpsrecicons"
         icons/volume.svg
         icons/volume_mute.svg
 )
+
+# 程序图标（窗口图标 / 任务栏 / Alt-Tab）单独一个 qrc：它不吃颜色、也不按需渲染，
+# 跟上面那批 SVG 一点不搭。源文件在 <仓库>/assets/，与编进 exe 的 wpsrecappicon.ico
+# 出自同一个脚本（scripts/make_assets.py），两边永远是同一张图。
+# 前缀单独取 "/appicon"，不与 "/icons" 混（那里全是 `<名字>.svg`）。
+qt_add_resources(wpsrec_gui "wpsrecappicon"
+    PREFIX "/appicon"
+    BASE "${PROJECT_SOURCE_DIR}/assets"
+    FILES
+        "${PROJECT_SOURCE_DIR}/assets/wpsrecappicon.png"
+)
 add_library(wpsrec::gui ALIAS wpsrec_gui)
 
 set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
@@ -156,6 +167,15 @@ set_target_properties(wpsrecorder PROPERTIES
 
 target_link_libraries(wpsrecorder PRIVATE wpsrec::gui)
 wpsrec_set_warnings(wpsrecorder)
+
+if (WIN32)
+    # exe 自己的图标（标题栏、任务栏、Alt-Tab、资源管理器里的文件图标）。
+    # 只有 Qt 的 setWindowIcon 是不够的：那管的是窗口图标，与"这个 exe 的文件图标"
+    # 是两套东西——双击前的资源管理器视图、任务栏固定的那枚，取的都是 PE 里的图标资源。
+    # assets/ 加进搜索路径，.rc 里就能写不带路径的 wpsrecappicon.ico（rc.exe 按 /I 找）。
+    target_sources(wpsrecorder PRIVATE "${PROJECT_SOURCE_DIR}/assets/wpsrecappicon.rc")
+    target_include_directories(wpsrecorder PRIVATE "${PROJECT_SOURCE_DIR}/assets")
+endif()
 
 # 录制要 FFmpeg 的 av*.dll，跟 CLI 一样拷到 exe 旁边。
 wpsrec_copy_ffmpeg_runtime(wpsrecorder)

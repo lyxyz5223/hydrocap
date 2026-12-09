@@ -77,6 +77,14 @@ endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+# Windows 上要给 exe 编图标资源（assets/wpsrecappicon.rc）。RC 是一种语言，
+# 必须在顶层启用：在子目录里 enable_language 只在"该目录先被处理"时才生效，
+# 而 gui/、cli/ 的进入顺序由开关决定，把语言启用绑在那个顺序上迟早会漏。
+# 非 Windows 平台没有 rc 编译器，这里不启用，那两个 .rc 也就不会被加进目标。
+if (WIN32)
+    enable_language(RC)
+endif()
+
 include(wpsrecoptions)
 include(wpsrecdependencies)
 
