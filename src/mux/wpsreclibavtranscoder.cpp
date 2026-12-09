@@ -20,6 +20,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <set>
 #include <chrono>
 #include <string>
@@ -70,6 +71,82 @@ bool packetPtsToNs(std::int64_t value, AVRational inBase, std::int64_t& outNs) n
     }
     outNs = av_rescale_q(value, inBase, AVRational{1, 1'000'000'000});
     return true;
+}
+
+/**
+ * @brief 两段的编码参数是否"能直接拼"。
+ * @param[in] a 前一段（第一段）的编码参数。
+ * @param[in] b 待比较段的编码参数。
+ * @return true 表示可以直接按顺序重排 packets。
+ *
+ * @note 只比 7 个标量（类型/编码 id/宽高/采样率/声道数）是**不够**的，实测这两种情况都
+ *       会静默产出错文件而不是报错：
+ *         * `extradata`（H.264 的 SPS/PPS、AAC 的 AudioSpecificConfig）不同：第二段的
+ *           包按第一段的参数集解码 → 花屏 / 解码器报 "non-existing PPS" / 音轨变静音。
+ *           分辨率相同的两段完全可能因为 x264 的 `repeat-headers`、profile/level 不同而
+ *           带不同的 SPS。
+ *         * `pix_fmt` 不同（NV12 vs YUV420P）：mp4 里没有 per-stream 的 pix_fmt 字段，
+ *           拼出来不会立刻报错，播放器按第一个 SPS 的颜色信息解第二段 → 色调错乱。
+ *         * 帧率不同：时间戳按各自 time_base 平移，播放速度就变了；再叠上 avg_frame_rate
+ *           取第一段的值，索引里写的帧率与实际帧数对不上。
+ *       所以这里把这三样也纳入比较，宁可误报（用户改用重编码）也不要静默产出坏文件。
+ */
+bool sameCodecParameters(const AVCodecParameters& a, const AVCodecParameters& b) noexcept
+{
+    if (a.codec_type != b.codec_type || a.codec_id != b.codec_id) {
+        return false;
+    }
+    // profile/level 一起比：H.264 的 High@4.1 与 Baseline@3.1 不能共用同一个参数集。
+    if (a.profile != b.profile || a.level != b.level) {
+        return false;
+    }
+    if (a.codec_type == AVMEDIA_TYPE_VIDEO) {
+        // ffmpeg 8 没有 `pix_fmt` 成员：像素格式与采样格式共用 `format` 这一个字段
+        // （见 codec_par.h 的注释：video 时是 AVPixelFormat，audio 时是 AVSampleFormat）。
+        if (a.width != b.width || a.height != b.height || a.format != b.format
+            || a.sample_aspect_ratio.num != b.sample_aspect_ratio.num
+            || a.sample_aspect_ratio.den != b.sample_aspect_ratio.den) {
+            return false;
+        }
+    } else if (a.codec_type == AVMEDIA_TYPE_AUDIO) {
+        if (a.sample_rate != b.sample_rate || a.ch_layout.nb_channels != b.ch_layout.nb_channels
+            || a.format != b.format) {
+            return false;
+        }
+    }
+    // extradata 是"解码器需要但不属于每一包"的带外数据，两段的字节必须完全一致。
+    // 长度不同直接不等；长度相同要逐字节比——只比长度会漏掉"同长度不同 SPS"。
+    if (a.extradata_size != b.extradata_size) {
+        return false;
+    }
+    if (a.extradata_size > 0 && a.extradata != nullptr && b.extradata != nullptr) {
+        if (std::memcmp(a.extradata, b.extradata, static_cast<std::size_t>(a.extradata_size)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief 两段的帧率是否相同（同时比 avg_frame_rate 与 r_frame_rate）。
+ * @return true 表示帧率一致；任一侧没有可信帧率时按"不一致"处理。
+ *
+ * @note 时间基不同无所谓——平移用的是 rescale，不是直接相加；但**帧率**不同意味着
+ *       每秒的帧数不一样，拼起来就是变速。取不到帧率（num/den 为 0）时保守判为不一致：
+ *       这种情况下 offset 的累计也会失真（segmentEndNs 靠 pts+duration 推），拼出来
+ *       的时长对不上，不如让调用方重编码。
+ */
+bool sameFrameRate(const AVStream& a, const AVStream& b) noexcept
+{
+    const auto equal = [](const AVRational& lhs, const AVRational& rhs) {
+        if (lhs.num <= 0 || lhs.den <= 0 || rhs.num <= 0 || rhs.den <= 0) {
+            return false;
+        }
+        // 交叉相乘比较，避开 double 的精度问题：30000/1001 与 30/1 不相等，这是对的。
+        return static_cast<std::int64_t>(lhs.num) * rhs.den
+            == static_cast<std::int64_t>(rhs.num) * lhs.den;
+    };
+    return equal(a.avg_frame_rate, b.avg_frame_rate) && equal(a.r_frame_rate, b.r_frame_rate);
 }
 
 /**
@@ -404,6 +481,10 @@ WpsRecStatus WpsRecLibavTranscoder::run(const port::WpsRecTranscodeRequest& requ
     }
 
     std::int64_t reportedNs = -1;
+    // 写出去多少个媒体包。收尾时要断言它不为 0：区间整个落在文件之后（或两帧之间）时，
+    // 复用器只会写出一个文件头，`av_write_trailer` 照样成功——早先这里直接返回成功，
+    // 用户拿到的是一个 535 字节、ffprobe 打不开的"成品"，退出码 0。
+    std::int64_t writtenPackets = 0;
     while (true) {
         if (observer.cancelled()) {
             // 取消：删掉半成品。FR-B5-7 要求"中断/失败删除临时文件，原文件不受影响"。
@@ -485,6 +566,7 @@ WpsRecStatus WpsRecLibavTranscoder::run(const port::WpsRecTranscodeRequest& requ
             return fail(writeErrorCode(ret),
                         "cannot write a transcoded packet: " + avErrorText(ret));
         }
+        ++writtenPackets;
 
         // 进度按"已写到的位置"报，最多每 100 ms 报一次：每个包都报会把观察者刷爆。
         // 基准用 actualBeginNs（实际起点）：包是两路交错的，用某一路的时刻算进度
@@ -500,6 +582,13 @@ WpsRecStatus WpsRecLibavTranscoder::run(const port::WpsRecTranscodeRequest& requ
     if (ret < 0) {
         return fail(writeErrorCode(ret),
                     "cannot write the transcode target trailer: " + avErrorText(ret));
+    }
+
+    if (writtenPackets == 0) {
+        // 没有包可写：多半是区间整体越界（--begin 超过文件时长），或落点之间没有媒体。
+        // 必须删掉只写了头的文件并报错——"成功导出一个打不开的空壳"是最坏的一种假成功。
+        return fail(WpsRecErrorCode::MuxFailed,
+                    "所选区间内没有可导出的帧：起点可能超出文件时长，或区间落在两帧之间");
     }
 
     reportProgress(observer, totalNs > 0 ? totalNs : 1, totalNs > 0 ? totalNs : 1);
@@ -705,6 +794,9 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
 
     // 先把每一路编码出来的包写出去；解码与编码共用这一个 lambda，避免两处各写一遍。
     std::string drainError;
+    // 与流拷贝路径同理：0 个包说明区间里根本没解出帧（起点超时长、或窗口短于一帧），
+    // 此时复用器只写出文件头，`av_write_trailer` 仍然成功——必须在收尾处拦下来。
+    std::int64_t writtenPackets = 0;
     const auto drainEncoder = [&](StreamState& state) -> bool {
         while (true) {
             const int got = avcodec_receive_packet(state.encoder, outPacket);
@@ -721,6 +813,8 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
             const int written = av_interleaved_write_frame(output, outPacket);
             if (written < 0) {
                 drainError = "write_frame: " + avErrorText(written);
+            } else {
+                ++writtenPackets;
             }
             av_packet_unref(outPacket);
             if (written < 0) {
@@ -835,6 +929,11 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
         return fail(WpsRecErrorCode::MuxFailed, "cannot write the re-encode target trailer");
     }
 
+    if (writtenPackets == 0) {
+        return fail(WpsRecErrorCode::MuxFailed,
+                    "所选区间内没有可导出的帧：起点可能超出文件时长，或区间落在两帧之间");
+    }
+
     reportProgress(observer, totalNs > 0 ? totalNs : 1, totalNs > 0 ? totalNs : 1);
     for (auto& state : states) {
         avcodec_free_context(&state.decoder);
@@ -849,7 +948,8 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
 }
 
 WpsRecResult<std::filesystem::path> WpsRecLibavSegmentJoiner::join(
-    const std::vector<std::filesystem::path>& segments, const std::filesystem::path& output)
+    const std::vector<std::filesystem::path>& segments, const std::filesystem::path& output,
+    port::IWpsRecProgressObserver& observer)
 {
     if (segments.empty()) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "no segments to join"};
@@ -953,11 +1053,31 @@ WpsRecResult<std::filesystem::path> WpsRecLibavSegmentJoiner::join(
         return fail(WpsRecErrorCode::Internal, "cannot allocate a packet for joining");
     }
 
+    // 取消检查点：合并动辄要拷几百 MB，调用方（关窗、Ctrl+C）必须能在段与段之间、
+    // 以及段内每处理一小批包之后拿到控制权；命中就删掉半成品并返回 cancelled。
+    const auto cancelled = [&]() { return observer.cancelled(); };
+    const auto cancelNow = [&]() {
+        av_packet_free(&packet);
+        closeOutput(out);
+        avformat_close_input(&first);
+        std::error_code ignored;
+        std::filesystem::remove(output, ignored);
+        return WpsRecResult<std::filesystem::path>{
+            WpsRecStatus{WpsRecErrorCode::Cancelled, "join cancelled by the caller"}};
+    };
+    if (cancelled()) {
+        return cancelNow();
+    }
+
     // 累计到当前段为止的时长：每段的包时间戳都要整体后移这么多，否则后一段会从 0 重新开始，
     // 播放器看到 pts 倒退，文件要么只播第一段、要么索引全乱。
     std::int64_t offsetNs = 0;
+    std::int64_t writtenPackets = 0;
 
     for (std::size_t segmentIndex = 0; segmentIndex < segments.size(); ++segmentIndex) {
+        if (cancelled()) {
+            return cancelNow();
+        }
         AVFormatContext* context = nullptr;
         if (segmentIndex == 0) {
             context = first; // 已经打开，复用
@@ -974,7 +1094,7 @@ WpsRecResult<std::filesystem::path> WpsRecLibavSegmentJoiner::join(
                             "cannot read the stream info of segment "
                                 + segments[segmentIndex].string());
             }
-            // 参数一致性：流数、编码类型、编码 id、分辨率、采样率都要相同。
+            // 参数一致性：编码参数（见 sameCodecParameters）与视频帧率都要相同。
             // 不一致时按接口约定报 InvalidArgument，由调用方改用重编码。
             if (context->nb_streams != first->nb_streams) {
                 avformat_close_input(&context);
@@ -983,18 +1103,23 @@ WpsRecResult<std::filesystem::path> WpsRecLibavSegmentJoiner::join(
                                 + segments[segmentIndex].string());
             }
             for (unsigned i = 0; i < context->nb_streams; ++i) {
-                const AVCodecParameters* a = context->streams[i]->codecpar;
-                const AVCodecParameters* b = first->streams[i]->codecpar;
-                const bool same = a->codec_type == b->codec_type && a->codec_id == b->codec_id
-                    && a->width == b->width && a->height == b->height
-                    && a->sample_rate == b->sample_rate && a->ch_layout.nb_channels
-                        == b->ch_layout.nb_channels;
-                if (!same) {
+                const AVStream* segmentStream = context->streams[i];
+                const AVStream* firstStream = first->streams[i];
+                if (!sameCodecParameters(*segmentStream->codecpar, *firstStream->codecpar)) {
                     avformat_close_input(&context);
                     return fail(WpsRecErrorCode::InvalidArgument,
                                 "segment codec parameters differ at stream "
                                     + std::to_string(i) + ": "
                                     + segments[segmentIndex].string());
+                }
+                // 帧率只对视频流有意义；音频的 avg_frame_rate 通常为空，拿它去比会把
+                // 一切合法音频段都判成不一致。
+                if (segmentStream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO
+                    && !sameFrameRate(*segmentStream, *firstStream)) {
+                    avformat_close_input(&context);
+                    return fail(WpsRecErrorCode::InvalidArgument,
+                                "segment frame rate differs at stream " + std::to_string(i)
+                                    + ": " + segments[segmentIndex].string());
                 }
             }
         }
@@ -1057,6 +1182,15 @@ WpsRecResult<std::filesystem::path> WpsRecLibavSegmentJoiner::join(
                     avformat_close_input(&context);
                 }
                 return fail(WpsRecErrorCode::MuxFailed, "cannot write a joined packet");
+            }
+            ++writtenPackets;
+            // 每 64 个包让出一次检查机会：观测到的 1080p 录制一包约 1~2 ms，
+            // 64 包 ≈ 0.1 s 的响应延迟，既不会让取消感知变迟钝，也不至于每包调一次虚函数。
+            if ((writtenPackets & 0x3F) == 0 && cancelled()) {
+                if (segmentIndex != 0) {
+                    avformat_close_input(&context);
+                }
+                return cancelNow();
             }
         }
 

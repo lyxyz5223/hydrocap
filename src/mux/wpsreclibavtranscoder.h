@@ -79,11 +79,14 @@ public:
      * @brief 按顺序拼接分段。
      * @param[in] segments 分段文件列表，顺序即播放顺序。
      * @param[in] output   输出文件路径；已存在时拒绝执行。
-     * @return 成功时携带输出路径；参数不一致返回 InvalidArgument。
+     * @param[in] observer 进度与取消回调；每段开始前与拷贝过程中检查取消。
+     * @return 成功时携带输出路径；参数不一致返回 InvalidArgument；被取消返回 cancelled
+     *         并删除半成品输出。
      */
     WpsRecResult<std::filesystem::path> join(
         const std::vector<std::filesystem::path>& segments,
-        const std::filesystem::path& output) override;
+        const std::filesystem::path& output,
+        port::IWpsRecProgressObserver& observer) override;
 };
 
 } // namespace wpsrec::mux

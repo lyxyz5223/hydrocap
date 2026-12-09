@@ -56,6 +56,12 @@ public:
 };
 
 /**
+ * @brief 不关心进度、永不取消的观察者。
+ * @note 给"只想跑完、不需要 UI 反馈"的调用方（测试、批量脚本）当实参用。
+ */
+class WpsRecNullProgressObserver final : public IWpsRecProgressObserver {};
+
+/**
  * @brief 转码器：读一个文件、按请求写出另一个文件。
  */
 class IWpsRecTranscoder {
@@ -83,7 +89,8 @@ protected:
  * @brief 分段拼接器：多段同参数文件无损合并。
  * @note 服务的是"把几段录好的文件拼成一条"的剪辑需求。
  *       暂停/续录**不**依赖它：D1 用单文件 + pts 平移，崩溃恢复用 D2 的 `<目标名>.part`
- *       + 收尾重封装——两条路都不产生多段，因此本接口目前没有工厂产出它。
+ *       + 收尾重封装——两条路都不产生多段。产品上由 `IWpsRecPostProcessFactory::createJoiner()`
+ *       产出（GUI 合并页与 CLI 的 `--join` 都用它）。
  */
 class IWpsRecSegmentJoiner {
 public:
@@ -96,11 +103,15 @@ public:
      * @brief 按顺序拼接分段。
      * @param[in] segments 分段文件列表，顺序即播放顺序。
      * @param[in] output   输出文件路径。
-     * @return 成功时携带输出路径；分段参数不一致返回 InvalidArgument（调用方应改为重编码）。
+     * @param[in] observer 进度与取消回调，全程有效；实现应在每段开始前和拷贝过程中检查
+     *                     `cancelled()`，命中后返回 cancelled 并删除半成品输出。
+     * @return 成功时携带输出路径；分段参数不一致返回 InvalidArgument（调用方应改为重编码）；
+     *         被取消返回 cancelled（此时不应留下半成品文件）。
      */
     virtual WpsRecResult<std::filesystem::path> join(
         const std::vector<std::filesystem::path>& segments,
-        const std::filesystem::path& output) = 0;
+        const std::filesystem::path& output,
+        IWpsRecProgressObserver& observer) = 0;
 
 protected:
     IWpsRecSegmentJoiner() = default;
