@@ -1,11 +1,17 @@
 ﻿; wpsrecorder 安装包脚本（NSIS 3.x / Unicode）
 ;
-; 由 pack\package.ps1 调用，编译时通过 /D 传入三个变量：
+; 由 scripts\package.ps1 调用，编译时通过 /D 传入：
 ;   APP_VERSION  版本号，用于显示名与注册表
-;   SOURCE_DIR   stage\app 的绝对路径（要打进安装包的文件集合）
+;   APP_KEY      注册表键与安装目录名（合包为 wpsrecorder，分包为 wpsrecorder / wpsrecorder-cli）
+;   APP_DISPLAY  显示名
+;   APP_EXE      主程序文件名（有 GUI 时是 wpsrecorder.exe，纯 CLI 时是 wpsrecorder_cli.exe）
+;   APP_ICON_EXE 卸载项 DisplayIcon 指向的文件
+;   APP_HAS_GUI  1 表示包含图形界面
+;   APP_HAS_CLI  1 表示包含命令行
+;   SOURCE_DIR   该包 stage 目录的绝对路径（要打进安装包的文件集合）
 ;   OUT_FILE     安装包输出路径
 ;
-; 安装位置选 %LOCALAPPDATA%\Programs\wpsrecorder（按用户安装），理由：
+; 安装位置选 %LOCALAPPDATA%\Programs\<APP_KEY>（按用户安装），理由：
 ;   - 不需要管理员权限，双击就能装完，装完直接能录；装到 Program Files 会弹 UAC，
 ;     而且录屏这类工具本来也不需要管理员权限。
 ;   - 卸载/升级只动当前用户，删目录就干净（VS Code 的用户级安装也是这个路子）。
@@ -28,10 +34,35 @@ Unicode true
     !define OUT_FILE "wpsrecorder-${APP_VERSION}-setup.exe"
 !endif
 
-!define APP_NAME        "wpsrecorder"
-!define APP_DISPLAY     "wpsrecorder 屏幕录制"
+!ifndef APP_KEY
+    !define APP_KEY "wpsrecorder"
+!endif
+!ifndef APP_HAS_GUI
+    !define APP_HAS_GUI 1
+!endif
+!ifndef APP_HAS_CLI
+    !define APP_HAS_CLI 1
+!endif
+!ifndef APP_DISPLAY
+    !if ${APP_HAS_GUI} == 1
+        !define APP_DISPLAY "wpsrecorder 屏幕录制"
+    !else
+        !define APP_DISPLAY "wpsrecorder 命令行"
+    !endif
+!endif
+!ifndef APP_EXE
+    !if ${APP_HAS_GUI} == 1
+        !define APP_EXE "wpsrecorder.exe"
+    !else
+        !define APP_EXE "wpsrecorder_cli.exe"
+    !endif
+!endif
+!ifndef APP_ICON_EXE
+    !define APP_ICON_EXE "${APP_EXE}"
+!endif
+
+!define APP_NAME        "${APP_KEY}"
 !define APP_PUBLISHER   "wpsrecorder"
-!define APP_EXE         "wpsrecorder.exe"
 !define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 ; 位图与图标由 pack\assets\make_assets.py 生成：welcome.bmp 按 2 倍像素画（164x314 的 2 倍），
@@ -72,12 +103,12 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "本机自用构建，未附带第三方许可文件"
 
-InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
+InstallDir "$LOCALAPPDATA\Programs\${APP_KEY}"
 InstallDirRegKey HKCU "Software\${APP_NAME}" "InstallDir"
 ShowInstDetails show
 
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME} ${APP_VERSION}"
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_DISPLAY} ${APP_VERSION}"
 !define MUI_WELCOMEPAGE_TEXT "点击「下一步」继续。"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "选择安装位置，也可以直接输入其他目录。"
 !define MUI_COMPONENTSPAGE_TEXT_TOP "取消勾选即可不安装对应项。"
@@ -85,9 +116,11 @@ ShowInstDetails show
 ; 提示语，反而把列表挤窄。
 !define MUI_COMPONENTSPAGE_NODESC
 !define MUI_FINISHPAGE_TITLE "安装完成"
-!define MUI_FINISHPAGE_TEXT "${APP_NAME} ${APP_VERSION} 已安装完成。"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_DISPLAY}"
+!define MUI_FINISHPAGE_TEXT "${APP_DISPLAY} ${APP_VERSION} 已安装完成。"
+!if ${APP_HAS_GUI} == 1
+    !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+    !define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_DISPLAY}"
+!endif
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\README.txt"
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "查看说明文件"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
@@ -96,11 +129,11 @@ ShowInstDetails show
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW PageUiFont
 !insertmacro MUI_PAGE_DIRECTORY
-; 快捷方式做成两个可勾选的组件：默认勾上，取消就只装程序本身。
-; 这一页由 MUI 自己管，比自绘 nsDialogs 页面稳（自绘那版控件确实建出来了、也在可视区里，
-; 但就是不重绘——不值得为它跟 NSIS 的绘制顺序较劲）。
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW PageUiFont
-!insertmacro MUI_PAGE_COMPONENTS
+; 只有带 GUI 的包才显示快捷方式组件页；纯 CLI 包没有桌面/开始菜单快捷方式。
+!if ${APP_HAS_GUI} == 1
+    !define MUI_PAGE_CUSTOMFUNCTION_SHOW PageUiFont
+    !insertmacro MUI_PAGE_COMPONENTS
+!endif
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW PageUiFont
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW PageUiFont
@@ -172,12 +205,14 @@ Function PageUiFont
         SendMessage $mui.DirectoryPage.Directory 0x00B1 0 0
     ${EndIf}
 
+    !if ${APP_HAS_GUI} == 1
     ${If} $mui.ComponentsPage.Text != 0
         SendMessage $mui.ComponentsPage.Text ${WM_SETFONT} $UiFont 1
         SendMessage $mui.ComponentsPage.SectionList ${WM_SETFONT} $UiFont 1
         SendMessage $mui.ComponentsPage.DescriptionTitle ${WM_SETFONT} $UiFont 1
         SendMessage $mui.ComponentsPage.Description ${WM_SETFONT} $UiFont 1
     ${EndIf}
+    !endif
 
     ${If} $mui.UnConfirmPage.Text != 0
         SendMessage $mui.UnConfirmPage.Text ${WM_SETFONT} $UiFont 1
@@ -214,7 +249,7 @@ Section "主程序" SecMain
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_DISPLAY} ${APP_VERSION}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
     WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
-    WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+    WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_ICON_EXE}"
     WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
     WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
@@ -228,6 +263,7 @@ Section "主程序" SecMain
     WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
 
+!if ${APP_HAS_GUI} == 1
 Section "桌面快捷方式" SecDesktop
     CreateShortCut "$DESKTOP\${APP_DISPLAY}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
@@ -238,12 +274,15 @@ Section "开始菜单快捷方式" SecStartMenu
     CreateShortCut "$SMPROGRAMS\${APP_DISPLAY}\${APP_DISPLAY}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
     CreateShortCut "$SMPROGRAMS\${APP_DISPLAY}\卸载 ${APP_DISPLAY}.lnk" "$INSTDIR\uninstall.exe"
 SectionEnd
+!endif
 
 Section "Uninstall"
+!if ${APP_HAS_GUI} == 1
     Delete "$DESKTOP\${APP_DISPLAY}.lnk"
     Delete "$SMPROGRAMS\${APP_DISPLAY}\${APP_DISPLAY}.lnk"
     Delete "$SMPROGRAMS\${APP_DISPLAY}\卸载 ${APP_DISPLAY}.lnk"
     RMDir "$SMPROGRAMS\${APP_DISPLAY}"
+!endif
 
     ; /r 删全部：程序目录里只有我们自己装进去的文件（windeployqt 的 DLL 也在其中）。
     RMDir /r "$INSTDIR"
