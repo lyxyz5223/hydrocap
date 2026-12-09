@@ -4,6 +4,7 @@
 #include "gui/wpsrecsubtitledialog.h"
 #include "wpsrec/port/iwpsrecfactories.h"
 
+#include <QAbstractItemView>
 #include <QAudio>
 #include <QAudioOutput>
 #include <QCloseEvent>
@@ -23,6 +24,7 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVideoWidget>
@@ -30,10 +32,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace wpsrec::gui {
@@ -78,7 +82,7 @@ QString formatSize(qint64 bytes)
  * @note `message()` 是 `std::string_view`（可能带 UTF-8 上下文串），这里按显式长度
  *       转成 QString——`QString::fromStdString()` 要走 `std::string`，白拷一次。
  */
-QString trimStatusText(const WpsRecStatus& status)
+QString editStatusText(const WpsRecStatus& status)
 {
     if (!status.message().empty()) {
         return QString::fromUtf8(status.message().data(),
@@ -87,6 +91,70 @@ QString trimStatusText(const WpsRecStatus& status)
     return QString::fromUtf8(toString(status.code()).data(),
                              static_cast<int>(toString(status.code()).size()));
 }
+
+/** @brief 与源文件同目录、同名的分段输出目录：`<目录>/<主名>_parts`。 */
+QString splitDirectoryFor(const QString& sourceFile)
+{
+    const QFileInfo source(sourceFile);
+    return source.absolutePath() + QLatin1Char('/') + source.completeBaseName()
+        + QStringLiteral("_parts");
+}
+
+/**
+ * @brief 源文件扩展名 → 转码器要的容器名。
+ * @param[in] extension 小写扩展名（不含点）。
+ * @return 容器名；不支持时为空串。
+ * @note 输出名原样沿用源扩展名，而转码器只按 `container` 选复用器、根本不看目标扩展名；
+ *       两边必须说同一件事，否则 `foo.avi` 里会装进 mp4 数据，做出一个名不副实的文件。
+ *       `.mov` 与 `.mp4` 同属 ISO BMFF，统一走 "mp4"（与 containerFormatName() 一致）。
+ */
+[[nodiscard]] std::string containerForExtension(const QString& extension)
+{
+    if (extension == QStringLiteral("mp4") || extension == QStringLiteral("mov")) {
+        return "mp4";
+    }
+    if (extension == QStringLiteral("mkv")) {
+        return "mkv";
+    }
+    if (extension == QStringLiteral("avi") || extension == QStringLiteral("flv")
+        || extension == QStringLiteral("wav")) {
+        return extension.toStdString();
+    }
+    return {};
+}
+
+/**
+ * @brief 把拆分从"每段各自汇报 0–1"折算成"整个任务 0–1"。
+ * @note 转码器只知道自己这一段；界面要知道 3 段里现在到第几段。外层观察者仍然负责
+ *       取消，本类只转发并在段与段之间记一个完成数。
+ */
+class WpsRecSplitProgress final : public port::IWpsRecProgressObserver {
+public:
+    WpsRecSplitProgress(port::IWpsRecProgressObserver& inner, int total)
+        : m_inner(inner)
+        , m_total(total > 0 ? total : 1)
+    {
+    }
+
+    void onProgress(double fraction) override
+    {
+        const double local = std::isfinite(fraction) ? std::clamp(fraction, 0.0, 1.0) : 0.0;
+        m_inner.onProgress((static_cast<double>(m_done) + local) / m_total);
+    }
+
+    [[nodiscard]] bool cancelled() const override { return m_inner.cancelled(); }
+
+    void segmentDone()
+    {
+        ++m_done;
+        onProgress(0.0);
+    }
+
+private:
+    port::IWpsRecProgressObserver& m_inner;
+    int m_total;
+    int m_done{0};
+};
 
 } // namespace
 
@@ -167,25 +235,38 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_fullscreenButton->setAccessibleName(tr("全屏"));
 
     // 「剪辑」是控件条上的一个开关，不是另开一页：录制结束自动弹到这一页，用户接着
-    // 就能掐头尾，不必先去找菜单。做成 checkable 让"展开与否"在按钮上看得见。
+    // 就能掐头尾 / 切段 / 拼段，不必先去找菜单。做成 checkable 让"展开与否"在按钮上看得见。
     m_editToggleButton = new QPushButton(tr("剪辑"), this);
     m_editToggleButton->setObjectName(QStringLiteral("playerEditToggleButton"));
     m_editToggleButton->setCheckable(true);
-    m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪片头与片尾"));
+    m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪 / 拆分 / 合并"));
     auto* subtitleButton = new QPushButton(tr("字幕"), this);
     subtitleButton->setObjectName(QStringLiteral("playerSubtitleButton"));
     subtitleButton->setToolTip(tr("编辑字幕、语音识别、生成配音"));
 
-    // 面板默认收起：平时只是看回放，整条剪辑条一直杵在那儿只会挤掉画面。
+    // ------------------------------------------------------------------
+    // 剪辑面板：三页共用一条“当前文件”，导出按钮在任务期间变成“取消导出”。
+    // ------------------------------------------------------------------
     m_editPanel = new QWidget(this);
     m_editPanel->setObjectName(QStringLiteral("playerEditPanel"));
-    auto* editLayout = new QHBoxLayout(m_editPanel);
-    editLayout->setContentsMargins(0, 0, 0, 0);
-    editLayout->setSpacing(6);
+    auto* panelLayout = new QVBoxLayout(m_editPanel);
+    panelLayout->setContentsMargins(0, 0, 0, 0);
+    panelLayout->setSpacing(4);
 
-    auto* beginLabel = new QLabel(tr("起点"), m_editPanel);
+    m_editTabs = new QTabWidget(m_editPanel);
+    m_editTabs->setObjectName(QStringLiteral("playerEditTabs"));
+    panelLayout->addWidget(m_editTabs);
+
+    // ---- 裁剪页 -------------------------------------------------------
+    auto* trimTab = new QWidget(m_editTabs);
+    trimTab->setObjectName(QStringLiteral("playerTrimTab"));
+    auto* trimLayout = new QHBoxLayout(trimTab);
+    trimLayout->setContentsMargins(4, 4, 4, 4);
+    trimLayout->setSpacing(6);
+
+    auto* beginLabel = new QLabel(tr("起点"), trimTab);
     beginLabel->setObjectName(QStringLiteral("playerTrimBeginLabel"));
-    m_trimBeginSpin = new QSpinBox(m_editPanel);
+    m_trimBeginSpin = new QSpinBox(trimTab);
     m_trimBeginSpin->setObjectName(QStringLiteral("playerTrimBeginSpin"));
     // 上限由播放器给出（见 onDurationChanged）：媒体还没解析出来时先钉在 0，
     // 免得用户在没有时长的情况下填一个越界的刀口。
@@ -196,13 +277,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_trimBeginSpin->setSingleStep(100);
     m_trimBeginSpin->setFocusPolicy(Qt::ClickFocus);
     m_trimBeginSpin->setValue(0);
-    m_trimUseBeginButton = new QPushButton(tr("使用当前位置"), m_editPanel);
+    m_trimUseBeginButton = new QPushButton(tr("使用当前位置"), trimTab);
     m_trimUseBeginButton->setObjectName(QStringLiteral("playerTrimUseBeginButton"));
     m_trimUseBeginButton->setToolTip(tr("将当前播放位置设为起点"));
 
-    auto* endLabel = new QLabel(tr("终点"), m_editPanel);
+    auto* endLabel = new QLabel(tr("终点"), trimTab);
     endLabel->setObjectName(QStringLiteral("playerTrimEndLabel"));
-    m_trimEndSpin = new QSpinBox(m_editPanel);
+    m_trimEndSpin = new QSpinBox(trimTab);
     m_trimEndSpin->setObjectName(QStringLiteral("playerTrimEndSpin"));
     m_trimEndSpin->setRange(0, 0);
     m_trimEndSpin->setMinimumWidth(120);
@@ -210,43 +291,166 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_trimEndSpin->setSingleStep(100);
     m_trimEndSpin->setFocusPolicy(Qt::ClickFocus);
     m_trimEndSpin->setValue(0);
-    m_trimUseEndButton = new QPushButton(tr("使用当前位置"), m_editPanel);
+    m_trimUseEndButton = new QPushButton(tr("使用当前位置"), trimTab);
     m_trimUseEndButton->setObjectName(QStringLiteral("playerTrimUseEndButton"));
     m_trimUseEndButton->setToolTip(tr("将当前播放位置设为终点"));
 
-    m_trimExportButton = new QPushButton(tr("导出片段"), m_editPanel);
+    m_trimExportButton = new QPushButton(tr("导出片段"), trimTab);
     m_trimExportButton->setObjectName(QStringLiteral("playerTrimExportButton"));
     m_trimExportButton->setToolTip(tr("将起止区间另存为新文件"));
 
     // 进度与结果就写在面板里：导出可能要几十秒，弹一个模态框会把用户从正在看的
     // 画面上拽开，而且关掉之后什么也没留下。
-    m_trimStatusLabel = new QLabel(m_editPanel);
+    m_trimStatusLabel = new QLabel(trimTab);
     m_trimStatusLabel->setObjectName(QStringLiteral("playerTrimStatusLabel"));
     m_trimStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
+    trimLayout->addWidget(beginLabel);
+    trimLayout->addWidget(m_trimBeginSpin);
+    trimLayout->addWidget(m_trimUseBeginButton);
+    trimLayout->addWidget(endLabel);
+    trimLayout->addWidget(m_trimEndSpin);
+    trimLayout->addWidget(m_trimUseEndButton);
+    trimLayout->addWidget(m_trimExportButton);
+    trimLayout->addWidget(m_trimStatusLabel, 1);
+    m_editTabs->addTab(trimTab, tr("裁剪"));
+
+    // ---- 拆分页 -------------------------------------------------------
+    auto* splitTab = new QWidget(m_editTabs);
+    splitTab->setObjectName(QStringLiteral("playerSplitTab"));
+    auto* splitLayout = new QVBoxLayout(splitTab);
+    splitLayout->setContentsMargins(4, 4, 4, 4);
+    splitLayout->setSpacing(4);
+
+    auto* splitRow = new QHBoxLayout();
+    splitRow->setSpacing(6);
+    auto* splitPointLabel = new QLabel(tr("切点"), splitTab);
+    splitPointLabel->setObjectName(QStringLiteral("playerSplitPointLabel"));
+    m_splitPointSpin = new QSpinBox(splitTab);
+    m_splitPointSpin->setObjectName(QStringLiteral("playerSplitPointSpin"));
+    // 与裁剪一样由时长决定上限；媒体没解析出来时先钉在 0，就靠手动键入。
+    m_splitPointSpin->setRange(0, 0);
+    m_splitPointSpin->setMinimumWidth(120);
+    m_splitPointSpin->setSuffix(QStringLiteral(" ms"));
+    m_splitPointSpin->setSingleStep(100);
+    m_splitPointSpin->setFocusPolicy(Qt::ClickFocus);
+    m_splitAddButton = new QPushButton(tr("添加切点"), splitTab);
+    m_splitAddButton->setObjectName(QStringLiteral("playerSplitAddButton"));
+    m_splitAddButton->setToolTip(tr("把切点加进下面的列表；切点表示“从这里切开”"));
+    m_splitUsePositionButton = new QPushButton(tr("取当前位置"), splitTab);
+    m_splitUsePositionButton->setObjectName(QStringLiteral("playerSplitUsePositionButton"));
+    m_splitUsePositionButton->setToolTip(tr("把当前播放位置填进切点框"));
+    m_splitRemoveButton = new QPushButton(tr("删除选中"), splitTab);
+    m_splitRemoveButton->setObjectName(QStringLiteral("playerSplitRemoveButton"));
+    m_splitClearButton = new QPushButton(tr("清空"), splitTab);
+    m_splitClearButton->setObjectName(QStringLiteral("playerSplitClearButton"));
+
+    splitRow->addWidget(splitPointLabel);
+    splitRow->addWidget(m_splitPointSpin);
+    splitRow->addWidget(m_splitAddButton);
+    splitRow->addWidget(m_splitUsePositionButton);
+    splitRow->addWidget(m_splitRemoveButton);
+    splitRow->addWidget(m_splitClearButton);
+    splitRow->addStretch(1);
+
+    m_splitList = new QListWidget(splitTab);
+    m_splitList->setObjectName(QStringLiteral("playerSplitList"));
+    m_splitList->setMaximumHeight(72);
+    m_splitList->setToolTip(tr("切点按时间升序排列；导出时相邻切点之间就是一段"));
+
+    auto* splitBottom = new QHBoxLayout();
+    splitBottom->setSpacing(6);
+    m_splitPreviewLabel = new QLabel(splitTab);
+    m_splitPreviewLabel->setObjectName(QStringLiteral("playerSplitPreviewLabel"));
+    m_splitPreviewLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_splitExportButton = new QPushButton(tr("导出分段"), splitTab);
+    m_splitExportButton->setObjectName(QStringLiteral("playerSplitExportButton"));
+    m_splitExportButton->setToolTip(tr("按切点把当前文件切成 N 段，写进同名 _parts 目录"));
+    m_splitStatusLabel = new QLabel(splitTab);
+    m_splitStatusLabel->setObjectName(QStringLiteral("playerSplitStatusLabel"));
+    m_splitStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    splitBottom->addWidget(m_splitPreviewLabel, 1);
+    splitBottom->addWidget(m_splitExportButton);
+    splitBottom->addWidget(m_splitStatusLabel, 1);
+
+    splitLayout->addLayout(splitRow);
+    splitLayout->addWidget(m_splitList);
+    splitLayout->addLayout(splitBottom);
+    m_editTabs->addTab(splitTab, tr("拆分"));
+
+    // ---- 合并页 -------------------------------------------------------
+    auto* joinTab = new QWidget(m_editTabs);
+    joinTab->setObjectName(QStringLiteral("playerJoinTab"));
+    auto* joinLayout = new QVBoxLayout(joinTab);
+    joinLayout->setContentsMargins(4, 4, 4, 4);
+    joinLayout->setSpacing(4);
+
+    m_joinList = new QListWidget(joinTab);
+    m_joinList->setObjectName(QStringLiteral("playerJoinList"));
+    m_joinList->setMaximumHeight(84);
+    m_joinList->setToolTip(tr("清单顺序就是拼接顺序；用“上移 / 下移”调整"));
+
+    auto* joinButtons = new QHBoxLayout();
+    joinButtons->setSpacing(6);
+    m_joinAddCurrentButton = new QPushButton(tr("添加当前文件"), joinTab);
+    m_joinAddCurrentButton->setObjectName(QStringLiteral("playerJoinAddCurrentButton"));
+    m_joinAddSelectedButton = new QPushButton(tr("添加选中的历史"), joinTab);
+    m_joinAddSelectedButton->setObjectName(QStringLiteral("playerJoinAddSelectedButton"));
+    m_joinAddSelectedButton->setToolTip(tr("左侧历史里按住 Ctrl 可以多选"));
+    m_joinRemoveButton = new QPushButton(tr("移除"), joinTab);
+    m_joinRemoveButton->setObjectName(QStringLiteral("playerJoinRemoveButton"));
+    m_joinUpButton = new QPushButton(tr("上移"), joinTab);
+    m_joinUpButton->setObjectName(QStringLiteral("playerJoinUpButton"));
+    m_joinDownButton = new QPushButton(tr("下移"), joinTab);
+    m_joinDownButton->setObjectName(QStringLiteral("playerJoinDownButton"));
+    joinButtons->addWidget(m_joinAddCurrentButton);
+    joinButtons->addWidget(m_joinAddSelectedButton);
+    joinButtons->addWidget(m_joinRemoveButton);
+    joinButtons->addWidget(m_joinUpButton);
+    joinButtons->addWidget(m_joinDownButton);
+    joinButtons->addStretch(1);
+
+    auto* joinBottom = new QHBoxLayout();
+    joinBottom->setSpacing(6);
+    auto* joinOutputLabel = new QLabel(tr("输出"), joinTab);
+    joinOutputLabel->setObjectName(QStringLiteral("playerJoinOutputLabel"));
+    m_joinOutputEdit = new QLineEdit(joinTab);
+    m_joinOutputEdit->setObjectName(QStringLiteral("playerJoinOutputEdit"));
+    m_joinOutputEdit->setPlaceholderText(tr("合并后另存为…"));
+    m_joinOutputEdit->setFocusPolicy(Qt::ClickFocus);
+    m_joinExportButton = new QPushButton(tr("合并"), joinTab);
+    m_joinExportButton->setObjectName(QStringLiteral("playerJoinExportButton"));
+    m_joinExportButton->setToolTip(tr("把清单里的分段按顺序拼成一条；只做流拷贝，参数必须一致"));
+    m_joinStatusLabel = new QLabel(joinTab);
+    m_joinStatusLabel->setObjectName(QStringLiteral("playerJoinStatusLabel"));
+    m_joinStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    joinBottom->addWidget(joinOutputLabel);
+    joinBottom->addWidget(m_joinOutputEdit, 2);
+    joinBottom->addWidget(m_joinExportButton);
+    joinBottom->addWidget(m_joinStatusLabel, 1);
+
+    joinLayout->addWidget(m_joinList);
+    joinLayout->addLayout(joinButtons);
+    joinLayout->addLayout(joinBottom);
+    m_editTabs->addTab(joinTab, tr("合并"));
+
+    m_editPanel->hide();
+
     // 时间框允许鼠标点进去编辑，但空格仍然要留给播放/暂停。编辑框是 QSpinBox 的内部
     // QLineEdit，按键先到它，所以两处都要过滤。
-    for (QSpinBox* spin : {m_trimBeginSpin, m_trimEndSpin}) {
+    for (QSpinBox* spin : {m_trimBeginSpin, m_trimEndSpin, m_splitPointSpin}) {
         spin->installEventFilter(this);
         if (QLineEdit* editor = spin->findChild<QLineEdit*>()) {
             editor->installEventFilter(this);
         }
     }
 
-    editLayout->addWidget(beginLabel);
-    editLayout->addWidget(m_trimBeginSpin);
-    editLayout->addWidget(m_trimUseBeginButton);
-    editLayout->addWidget(endLabel);
-    editLayout->addWidget(m_trimEndSpin);
-    editLayout->addWidget(m_trimUseEndButton);
-    editLayout->addWidget(m_trimExportButton);
-    editLayout->addWidget(m_trimStatusLabel, 1);
-    m_editPanel->hide();
-
     // 轮询而不是让转码器回调刷界面：`run()` 在 worker 线程上同步跑完，回调里碰任何
     // QWidget 都是跨线程调用；观察者只写原子量，刷新留在主线程做。
-    m_trimPollTimer = new QTimer(this);
-    m_trimPollTimer->setInterval(100);
+    m_editPollTimer = new QTimer(this);
+    m_editPollTimer->setInterval(100);
 
     // 空格要在任何位置都落到"播放/暂停"上，所以按钮与倍速框都不取焦点：按钮会让
     // 空格去点最后用鼠标按过的那个（静音、全屏都中招）；倍速框更直接——QComboBox 把
@@ -255,11 +459,14 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     // 滑块是 ignore()，会冒泡到本页。
     for (QPushButton* button :
          {m_playButton, m_muteButton, m_fullscreenButton, m_editToggleButton, m_trimUseBeginButton,
-          m_trimUseEndButton, m_trimExportButton}) {
+          m_trimUseEndButton, m_trimExportButton, m_splitAddButton, m_splitUsePositionButton,
+          m_splitRemoveButton, m_splitClearButton, m_splitExportButton, m_joinAddCurrentButton,
+          m_joinAddSelectedButton, m_joinRemoveButton, m_joinUpButton, m_joinDownButton,
+          m_joinExportButton}) {
         button->setFocusPolicy(Qt::NoFocus);
     }
     m_speedCombo->setFocusPolicy(Qt::NoFocus);
-    // 两个刀口框保留 ClickFocus：它们必须能用鼠标点进去键入毫秒数。空格会被
+    // 三个刀口框保留 ClickFocus：它们必须能用鼠标点进去键入毫秒数。空格会被
     // WpsRecPlayerPage::eventFilter 截住并转给播放/暂停，所以不会退化成"提交文本"。
     // 取舍：这样键盘就换不了倍速了（鼠标可以）。空格是主要操作，先保住它。
 
@@ -291,9 +498,11 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_playlist = new QListWidget(m_playlistPanel);
     m_playlist->setObjectName(QStringLiteral("playerPlaylist"));
     m_playlist->setAlternatingRowColors(true);
+    // 合并页可以直接取历史里的选中项，所以允许多选；双击播放不受影响。
+    m_playlist->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_playlist->setMinimumWidth(200);
     m_playlist->setMaximumWidth(280);
-    m_playlist->setToolTip(tr("双击条目开始播放；播放期间历史列表保持显示"));
+    m_playlist->setToolTip(tr("双击条目开始播放；合并时按住 Ctrl 可多选"));
     m_refreshPlaylistButton = new QPushButton(m_playlistPanel);
     m_refreshPlaylistButton->setObjectName(QStringLiteral("playerPlaylistRefreshButton"));
     m_refreshPlaylistButton->setIcon(icon(WpsRecIcon::Refresh));
@@ -354,8 +563,48 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
             &WpsRecPlayerPage::useCurrentPositionAsBegin);
     connect(m_trimUseEndButton, &QPushButton::clicked, this,
             &WpsRecPlayerPage::useCurrentPositionAsEnd);
-    connect(m_trimExportButton, &QPushButton::clicked, this, &WpsRecPlayerPage::startTrimExport);
-    connect(m_trimPollTimer, &QTimer::timeout, this, &WpsRecPlayerPage::onTrimPoll);
+    connect(m_trimExportButton, &QPushButton::clicked, this, [this] {
+        if (m_editJob == EditJob::Trim) {
+            cancelEditJob();
+        } else {
+            startTrimExport();
+        }
+    });
+    connect(m_splitAddButton, &QPushButton::clicked, this, &WpsRecPlayerPage::addSplitPoint);
+    connect(m_splitUsePositionButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::useCurrentPositionAsSplitPoint);
+    connect(m_splitRemoveButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::removeSelectedSplitPoint);
+    connect(m_splitClearButton, &QPushButton::clicked, this, &WpsRecPlayerPage::clearSplitPoints);
+    connect(m_splitExportButton, &QPushButton::clicked, this, [this] {
+        if (m_editJob == EditJob::Split) {
+            cancelEditJob();
+        } else {
+            startSplitExport();
+        }
+    });
+    connect(m_joinAddCurrentButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::addCurrentFileToJoin);
+    connect(m_joinAddSelectedButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::addSelectedRecordingsToJoin);
+    connect(m_joinRemoveButton, &QPushButton::clicked, this,
+            &WpsRecPlayerPage::removeSelectedJoinItem);
+    connect(m_joinUpButton, &QPushButton::clicked, this, [this] { moveJoinItem(-1); });
+    connect(m_joinDownButton, &QPushButton::clicked, this, [this] { moveJoinItem(1); });
+    connect(m_joinOutputEdit, &QLineEdit::textEdited, this, [this] {
+        // 用户手动改过输出名之后，换清单不要再把它覆盖回默认值。
+        m_joinOutputAuto = false;
+    });
+    connect(m_joinExportButton, &QPushButton::clicked, this, [this] {
+        if (m_editJob == EditJob::Join) {
+            cancelEditJob();
+        } else {
+            startJoinExport();
+        }
+    });
+    connect(m_editPollTimer, &QTimer::timeout, this, &WpsRecPlayerPage::onEditPoll);
+    connect(m_splitList, &QListWidget::itemSelectionChanged, this,
+            &WpsRecPlayerPage::updateSplitPreview);
 
     // 刀口改了顺手映到进度条上，用户拨一下就知道切哪儿；只动滑块、不 seek：
     // `setPosition()` 会打断正在放的声音，而这里只是想看一眼位置。反过来不成立——
@@ -420,8 +669,9 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
 WpsRecPlayerPage::~WpsRecPlayerPage()
 {
     // 这里不能只靠 closeEvent()/done()：被父窗口带着销毁时那两个都不会走，
-    // 而一个 joinable 的 std::thread 在析构时直接 std::terminate。
-    stopTrimThread();
+    // 而一个 joinable 的 std::thread 在析构时直接 std::terminate。子控件此刻还在
+    //（要到 ~QWidget 才随父销毁），所以和关窗共用同一条清理路径，不另开一份。
+    abortEditJob();
 }
 
 void WpsRecPlayerPage::setPostProcessFactory(port::IWpsRecPostProcessFactory* factory)
@@ -436,10 +686,11 @@ void WpsRecPlayerPage::setPostProcessFactory(port::IWpsRecPostProcessFactory* fa
         if (m_editToggleButton->isChecked()) {
             m_editToggleButton->setChecked(false);
         }
-        return;
+    } else {
+        m_editToggleButton->setEnabled(m_editJob == EditJob::None);
+        m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪 / 拆分 / 合并"));
     }
-    m_editToggleButton->setEnabled(true);
-    m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪片头与片尾"));
+    setEditControlsEnabled(m_editJob == EditJob::None);
 }
 
 void WpsRecPlayerPage::showEditPanel()
@@ -462,6 +713,7 @@ void WpsRecPlayerPage::onEditToggleClicked(bool checked)
     m_editPanel->setVisible(checked);
     if (checked) {
         applyTrimRange(m_player->duration());
+        updateSplitPreview();
     }
 }
 
@@ -483,6 +735,12 @@ void WpsRecPlayerPage::applyTrimRange(qint64 duration)
 
     m_trimBeginSpin->setMaximum(milliseconds);
     m_trimEndSpin->setMaximum(milliseconds);
+    if (m_splitPointSpin != nullptr) {
+        m_splitPointSpin->setMaximum(milliseconds);
+        if (m_splitPointSpin->value() > milliseconds) {
+            m_splitPointSpin->setValue(milliseconds);
+        }
+    }
 
     // 下面这两处 setValue() 是"跟着媒体时长对齐"，不是用户在指位置：期间把刀口 → 进度条
     // 那条同步掐掉，否则刚 load 完文件进度条就被拽到结尾，看着像已经播完了。
@@ -496,6 +754,18 @@ void WpsRecPlayerPage::applyTrimRange(qint64 duration)
         m_trimEndSpin->setValue(milliseconds);
     }
     m_syncingTrimRange = false;
+
+    // 时长解析出来之后，超界的切点已经没有意义了；留在列表里只会在导出时被一句
+    // "切点必须落在文件里"打回来。这里直接剔掉，并刷新"将拆成几段"。
+    if (m_splitList != nullptr) {
+        for (int row = m_splitList->count() - 1; row >= 0; --row) {
+            QListWidgetItem* item = m_splitList->item(row);
+            if (item != nullptr && item->data(Qt::UserRole).toLongLong() >= milliseconds) {
+                delete m_splitList->takeItem(row);
+            }
+        }
+    }
+    updateSplitPreview();
 }
 
 void WpsRecPlayerPage::useCurrentPositionAsBegin()
@@ -508,6 +778,395 @@ void WpsRecPlayerPage::useCurrentPositionAsEnd()
 {
     m_trimEndSpin->setValue(static_cast<int>(m_player->position()));
 }
+
+// ---------------------------------------------------------------------------
+// 拆分
+// ---------------------------------------------------------------------------
+
+void WpsRecPlayerPage::useCurrentPositionAsSplitPoint()
+{
+    m_splitPointSpin->setValue(static_cast<int>(m_player->position()));
+}
+
+void WpsRecPlayerPage::addSplitPoint()
+{
+    if (m_currentFile.isEmpty()) {
+        m_splitStatusLabel->setText(tr("请先选择文件"));
+        return;
+    }
+    const qint64 point = m_splitPointSpin->value();
+    if (point <= 0) {
+        m_splitStatusLabel->setText(tr("切点必须大于 0"));
+        return;
+    }
+    const qint64 duration = m_player->duration();
+    if (duration > 0 && point >= duration) {
+        m_splitStatusLabel->setText(tr("切点必须落在文件时长内"));
+        return;
+    }
+    for (int row = 0; row < m_splitList->count(); ++row) {
+        if (m_splitList->item(row)->data(Qt::UserRole).toLongLong() == point) {
+            m_splitStatusLabel->setText(tr("该切点已存在"));
+            return;
+        }
+    }
+
+    // 插到第一个比它大的切点前面：列表始终升序，用户先加 4 s 再加 2 s 也不会乱序，
+    // 导出的分段顺序与看到的一致。
+    int insertRow = m_splitList->count();
+    for (int row = 0; row < m_splitList->count(); ++row) {
+        if (m_splitList->item(row)->data(Qt::UserRole).toLongLong() > point) {
+            insertRow = row;
+            break;
+        }
+    }
+    // 先建好、再插到正确位置：带父控件构造会先追加到末尾，insertItem() 对"已经在
+    // 列表里"的条目不会移动，先加 4 s 再加 2 s 就会得到 [4 s, 2 s] 的顺序。
+    auto* item = new QListWidgetItem(tr("%1  ·  %2 ms").arg(formatClock(point)).arg(point));
+    item->setData(Qt::UserRole, point);
+    m_splitList->insertItem(insertRow, item);
+    m_splitList->setCurrentItem(item);
+    m_splitStatusLabel->clear();
+    updateSplitPreview();
+}
+
+void WpsRecPlayerPage::removeSelectedSplitPoint()
+{
+    if (QListWidgetItem* item = m_splitList->currentItem(); item != nullptr) {
+        delete m_splitList->takeItem(m_splitList->row(item));
+        updateSplitPreview();
+    }
+}
+
+void WpsRecPlayerPage::clearSplitPoints()
+{
+    m_splitList->clear();
+    updateSplitPreview();
+}
+
+QList<qint64> WpsRecPlayerPage::splitPoints() const
+{
+    QList<qint64> points;
+    if (m_splitList == nullptr) {
+        return points;
+    }
+    points.reserve(m_splitList->count());
+    for (int row = 0; row < m_splitList->count(); ++row) {
+        points.append(m_splitList->item(row)->data(Qt::UserRole).toLongLong());
+    }
+    return points;
+}
+
+void WpsRecPlayerPage::updateSplitPreview()
+{
+    if (m_splitPreviewLabel == nullptr) {
+        return;
+    }
+    const int parts = (m_splitList != nullptr ? m_splitList->count() : 0) + 1;
+    if (m_currentFile.isEmpty()) {
+        m_splitPreviewLabel->setText(tr("将拆成 %1 段").arg(parts));
+        return;
+    }
+    m_splitPreviewLabel->setText(
+        tr("将拆成 %1 段，输出到 %2")
+            .arg(parts)
+            .arg(QDir::toNativeSeparators(splitDirectoryFor(m_currentFile))));
+}
+
+void WpsRecPlayerPage::startSplitExport()
+{
+    if (m_editJob != EditJob::None) {
+        return;
+    }
+    if (m_postProcessFactory == nullptr) {
+        m_splitStatusLabel->setText(tr("当前没有可用的剪辑后端"));
+        return;
+    }
+    if (m_currentFile.isEmpty()) {
+        m_splitStatusLabel->setText(tr("请先选择文件"));
+        return;
+    }
+
+    const QList<qint64> points = splitPoints();
+    if (points.isEmpty()) {
+        m_splitStatusLabel->setText(tr("请至少添加一个切点"));
+        return;
+    }
+
+    const QFileInfo source(m_currentFile);
+    const QString suffix = source.suffix().toLower();
+    if (suffix != QStringLiteral("mp4") && suffix != QStringLiteral("mkv")) {
+        m_splitStatusLabel->setText(tr("拆分只支持 mp4 / mkv 文件"));
+        return;
+    }
+    const qint64 duration = m_player->duration();
+    if (duration > 0) {
+        for (const qint64 point : points) {
+            if (point >= duration) {
+                m_splitStatusLabel->setText(tr("切点必须落在文件时长内"));
+                return;
+            }
+        }
+    }
+
+    const QString directory = splitDirectoryFor(m_currentFile);
+    if (!QDir().mkpath(directory)) {
+        m_splitStatusLabel->setText(tr("无法创建输出目录：%1")
+                                        .arg(QDir::toNativeSeparators(directory)));
+        return;
+    }
+
+    // 刀口两端各补一个边界：0 起点 + 末尾的 0（表示到结尾）。这样"切 N 段"就是
+    // N+1 个点两两成段，循环里不必为第一段和最后一段写特例。
+    QList<qint64> boundaries;
+    boundaries.append(0);
+    for (const qint64 point : points) {
+        boundaries.append(point);
+    }
+    boundaries.append(0);
+
+    const QString stem = source.completeBaseName();
+    std::vector<port::WpsRecTranscodeRequest> requests;
+    requests.reserve(static_cast<std::size_t>(points.size() + 1));
+    for (int index = 0; index + 1 < static_cast<int>(boundaries.size()); ++index) {
+        const QString outputPath = directory + QLatin1Char('/') + stem
+            + QStringLiteral("_part%1.").arg(index + 1) + suffix;
+        if (QFileInfo::exists(outputPath)) {
+            m_splitStatusLabel->setText(
+                tr("目标文件已存在：%1").arg(QFileInfo(outputPath).fileName()));
+            return;
+        }
+        port::WpsRecTranscodeRequest request;
+        request.input = std::filesystem::path(m_currentFile.toStdWString());
+        request.output = std::filesystem::path(outputPath.toStdWString());
+        request.trimBegin = std::chrono::milliseconds(boundaries[index]);
+        request.trimEnd = std::chrono::milliseconds(boundaries[index + 1]);
+        request.container = (suffix == QStringLiteral("mkv")) ? std::string("mkv")
+                                                             : std::string("mp4");
+        // 拆分只是换刀口，画面本身不该被重压一遍；入点不在关键帧上时由转码器自己降级。
+        request.copyStreams = true;
+        requests.push_back(std::move(request));
+    }
+
+    WpsRecResult<std::unique_ptr<port::IWpsRecTranscoder>> created =
+        m_postProcessFactory->createTranscoder();
+    if (!created.ok()) {
+        m_splitStatusLabel->setText(tr("拆分失败：%1").arg(editStatusText(created.status())));
+        return;
+    }
+    // std::function 要求可拷贝，而转码器是 unique_ptr：转成 shared_ptr 之后再进捕获。
+    auto transcoder = std::shared_ptr<port::IWpsRecTranscoder>(std::move(created).value());
+
+    m_splitStatusLabel->setText(tr("拆分中 0%"));
+    const int total = static_cast<int>(requests.size());
+    startEditJob(EditJob::Split,
+                 [this, transcoder, requests = std::move(requests), total](
+                     port::IWpsRecProgressObserver& observer) {
+                     WpsRecSplitProgress progress(observer, total);
+                     for (const port::WpsRecTranscodeRequest& request : requests) {
+                         if (observer.cancelled()) {
+                             m_editResult = WpsRecStatus{WpsRecErrorCode::Cancelled, "cancelled"};
+                             return;
+                         }
+                         const WpsRecStatus status = transcoder->run(request, progress);
+                         if (!status.ok()) {
+                             m_editResult = status;
+                             return;
+                         }
+                         m_editOutputs.append(
+                             QString::fromStdWString(request.output.wstring()));
+                         progress.segmentDone();
+                     }
+                     m_editResult = WpsRecStatus();
+                 });
+}
+
+// ---------------------------------------------------------------------------
+// 合并
+// ---------------------------------------------------------------------------
+
+void WpsRecPlayerPage::addCurrentFileToJoin()
+{
+    if (m_currentFile.isEmpty()) {
+        m_joinStatusLabel->setText(tr("请先选择文件"));
+        return;
+    }
+    addToJoinList(m_currentFile);
+}
+
+void WpsRecPlayerPage::addSelectedRecordingsToJoin()
+{
+    const QList<QListWidgetItem*> selected = m_playlist->selectedItems();
+    if (selected.isEmpty()) {
+        m_joinStatusLabel->setText(tr("请先在左侧历史里选中文件（可按住 Ctrl 多选）"));
+        return;
+    }
+    for (QListWidgetItem* item : selected) {
+        addToJoinList(item->data(Qt::UserRole).toString());
+    }
+}
+
+void WpsRecPlayerPage::addToJoinList(const QString& filePath)
+{
+    const QFileInfo info(filePath);
+    if (!info.exists() || !info.isFile()) {
+        m_joinStatusLabel->setText(tr("文件不存在：%1")
+                                       .arg(QDir::toNativeSeparators(filePath)));
+        return;
+    }
+    for (int row = 0; row < m_joinList->count(); ++row) {
+        if (m_joinList->item(row)->data(Qt::UserRole).toString() == info.absoluteFilePath()) {
+            m_joinStatusLabel->setText(tr("该文件已在合并列表里"));
+            return;
+        }
+    }
+    auto* item = new QListWidgetItem(icon(WpsRecIcon::Video), info.fileName(), m_joinList);
+    item->setData(Qt::UserRole, info.absoluteFilePath());
+    item->setToolTip(QDir::toNativeSeparators(info.absoluteFilePath()));
+    m_joinList->setCurrentItem(item);
+    m_joinStatusLabel->clear();
+    updateJoinOutputDefault();
+}
+
+void WpsRecPlayerPage::removeSelectedJoinItem()
+{
+    if (QListWidgetItem* item = m_joinList->currentItem(); item != nullptr) {
+        delete m_joinList->takeItem(m_joinList->row(item));
+        updateJoinOutputDefault();
+    }
+}
+
+void WpsRecPlayerPage::moveJoinItem(int delta)
+{
+    const int row = m_joinList->currentRow();
+    const int target = row + delta;
+    if (row < 0 || target < 0 || target >= m_joinList->count()) {
+        return;
+    }
+    QListWidgetItem* item = m_joinList->takeItem(row);
+    m_joinList->insertItem(target, item);
+    m_joinList->setCurrentItem(item);
+}
+
+void WpsRecPlayerPage::updateJoinOutputDefault()
+{
+    if (m_joinOutputEdit == nullptr) {
+        return;
+    }
+    if (m_joinList->count() == 0) {
+        if (m_joinOutputAuto) {
+            m_joinOutputEdit->clear();
+        }
+        return;
+    }
+    if (!m_joinOutputAuto && !m_joinOutputEdit->text().trimmed().isEmpty()) {
+        return;
+    }
+    const QFileInfo first(m_joinList->item(0)->data(Qt::UserRole).toString());
+    m_joinOutputAuto = true;
+    m_joinOutputEdit->setText(first.absolutePath() + QLatin1Char('/') + first.completeBaseName()
+                              + QStringLiteral("_joined.") + first.suffix().toLower());
+}
+
+QStringList WpsRecPlayerPage::joinSegments() const
+{
+    QStringList segments;
+    for (int row = 0; row < m_joinList->count(); ++row) {
+        segments.append(m_joinList->item(row)->data(Qt::UserRole).toString());
+    }
+    return segments;
+}
+
+void WpsRecPlayerPage::startJoinExport()
+{
+    if (m_editJob != EditJob::None) {
+        return;
+    }
+    if (m_postProcessFactory == nullptr) {
+        m_joinStatusLabel->setText(tr("当前没有可用的剪辑后端"));
+        return;
+    }
+
+    const QStringList segments = joinSegments();
+    if (segments.size() < 2) {
+        m_joinStatusLabel->setText(tr("合并至少需要两段"));
+        return;
+    }
+    for (const QString& segment : segments) {
+        if (!QFileInfo::exists(segment)) {
+            m_joinStatusLabel->setText(tr("文件不存在：%1")
+                                           .arg(QDir::toNativeSeparators(segment)));
+            return;
+        }
+    }
+
+    QString output = m_joinOutputEdit->text().trimmed();
+    if (output.isEmpty()) {
+        m_joinStatusLabel->setText(tr("请填写合并后的输出文件"));
+        return;
+    }
+    if (QFileInfo(output).isRelative()) {
+        // 相对路径按第一段所在的目录解析：用户最可能就是在录制目录里工作。
+        output = QFileInfo(segments.front()).absolutePath() + QLatin1Char('/') + output;
+    }
+    const QString suffix = QFileInfo(output).suffix().toLower();
+    if (suffix != QStringLiteral("mp4") && suffix != QStringLiteral("mov")
+        && suffix != QStringLiteral("mkv")) {
+        m_joinStatusLabel->setText(tr("输出文件必须是 .mp4 / .mov / .mkv"));
+        return;
+    }
+    // 拼接器本身也不会覆盖，这里提前拦下并说清是哪个文件，免得在工作线程里才失败。
+    if (QFileInfo::exists(output)) {
+        m_joinStatusLabel->setText(tr("目标文件已存在，请换一个名字"));
+        return;
+    }
+
+    WpsRecResult<std::unique_ptr<port::IWpsRecSegmentJoiner>> created =
+        m_postProcessFactory->createJoiner();
+    if (!created.ok()) {
+        m_joinStatusLabel->setText(tr("合并失败：%1").arg(editStatusText(created.status())));
+        return;
+    }
+    auto joiner = std::shared_ptr<port::IWpsRecSegmentJoiner>(std::move(created).value());
+
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(static_cast<std::size_t>(segments.size()));
+    for (const QString& segment : segments) {
+        paths.emplace_back(segment.toStdWString());
+    }
+    const std::filesystem::path outputPath(output.toStdWString());
+
+    m_joinStatusLabel->setText(tr("合并中…"));
+    startEditJob(EditJob::Join,
+                 [this, joiner, paths = std::move(paths), outputPath](
+                     port::IWpsRecProgressObserver& observer) {
+                     if (observer.cancelled()) {
+                         m_editResult = WpsRecStatus{WpsRecErrorCode::Cancelled, "cancelled"};
+                         return;
+                     }
+                     const auto joined = joiner->join(paths, outputPath, observer);
+                     // 取消位优先于结果：用户点了取消之后，拼接器可能在下一个检查点之前先撞上
+                     // 别的错误（或赶在取消生效前就写完了）。这时按它返回的错误去写"合并失败：…"
+                     // 是错的——用户就是要它停。无论它返回成功还是错误，产物都删掉，
+                     // 保持"取消不留半成品"的约定（拼接器自己也会删，这里兜底一次）。
+                     if (observer.cancelled()) {
+                         std::error_code ignored;
+                         std::filesystem::remove(outputPath, ignored);
+                         m_editResult = WpsRecStatus{WpsRecErrorCode::Cancelled, "cancelled"};
+                         return;
+                     }
+                     if (!joined.ok()) {
+                         m_editResult = joined.status();
+                         return;
+                     }
+                     m_editOutputs.append(QString::fromStdWString(outputPath.wstring()));
+                     m_editResult = WpsRecStatus();
+                 });
+}
+
+// ---------------------------------------------------------------------------
+// 三个入口共用的工作线程
+// ---------------------------------------------------------------------------
 
 WpsRecPlayerPage::WpsRecTrimObserver::WpsRecTrimObserver(std::atomic<double>& progress,
                                                          std::atomic<bool>& cancel)
@@ -529,10 +1188,311 @@ bool WpsRecPlayerPage::WpsRecTrimObserver::cancelled() const
     return m_cancel.load();
 }
 
+void WpsRecPlayerPage::startEditJob(EditJob job,
+                                    std::function<void(port::IWpsRecProgressObserver&)> task)
+{
+    if (m_editJob != EditJob::None || !task) {
+        return;
+    }
+    m_editJob = job;
+    m_editTask = std::move(task);
+    m_editCancel.store(false);
+    m_editFinished.store(false);
+    m_editProgress.store(0.0);
+    m_editResult = WpsRecStatus();
+    m_editOutputs.clear();
+    // 先禁控件再起线程：线程可能在第一次轮询之前就跑完，界面状态必须已经是"忙"。
+    setEditControlsEnabled(false);
+
+    // 转码器是同步的，放主线程里会把窗口冻住几十秒，所以整段丢给工作线程；线程自己
+    // 只写原子量和 m_editResult/m_editOutputs，界面更新一律由 onEditPoll() 在主线程做。
+    // 线程体必须自带 catch：任务里任何一个不走 error_code 的抛出都会变成 std::terminate，
+    // 整个程序直接退出，连"关窗先把线程收干净"这条路都来不及走。
+    try {
+        m_editThread = std::thread([this] {
+            try {
+                WpsRecTrimObserver observer(m_editProgress, m_editCancel);
+                m_editTask(observer);
+            } catch (const std::exception& error) {
+                m_editResult = WpsRecStatus{WpsRecErrorCode::Internal, error.what()};
+            } catch (...) {
+                m_editResult = WpsRecStatus{WpsRecErrorCode::Internal, "worker exception"};
+            }
+            m_editFinished.store(true);
+        });
+    } catch (const std::system_error& error) {
+        // 线程起不来（句柄耗尽）：控件已经禁了、job 已经占了，必须原样退回空闲态，
+        // 否则按钮显示"取消导出"却没人消费取消位，只能关页面才能恢复。
+        const QString reason = tr("无法启动导出任务：%1").arg(QString::fromUtf8(error.what()));
+        m_editJob = EditJob::None;
+        m_editTask = nullptr;
+        setEditControlsEnabled(true);
+        // 不能借 setEditStatusText()：它按 m_editJob 选标签，这里已经清成 None，
+        // 得把消息写到刚才那一页的标签上（job 参数还在手边）。
+        switch (job) {
+        case EditJob::Trim:
+            m_trimStatusLabel->setText(reason);
+            break;
+        case EditJob::Split:
+            m_splitStatusLabel->setText(reason);
+            break;
+        case EditJob::Join:
+            m_joinStatusLabel->setText(reason);
+            break;
+        case EditJob::None:
+            break;
+        }
+        return;
+    }
+    m_editPollTimer->start();
+}
+
+void WpsRecPlayerPage::onEditPoll()
+{
+    if (m_editJob == EditJob::None) {
+        m_editPollTimer->stop();
+        return;
+    }
+    if (m_editFinished.load()) {
+        finishEditJob();
+        return;
+    }
+    if (m_editCancel.load()) {
+        // 取消已登记但任务还没在检查点上停下：这里必须保持"正在取消…"，不能再按
+        // 进度重写成"导出中 N%"/"合并中…"。后端的取消检查点按包/按段走，最长要等
+        // 完当前一整段的拷贝，界面在这段时间里若一直显示"合并中…"，用户看到的
+        // 就是"点了取消没反应"，只能反复点，最后以为按钮坏了。
+        return;
+    }
+    const int percent = static_cast<int>(m_editProgress.load());
+    switch (m_editJob) {
+    case EditJob::Trim:
+        m_trimStatusLabel->setText(tr("导出中 %1%").arg(percent));
+        break;
+    case EditJob::Split:
+        m_splitStatusLabel->setText(tr("拆分中 %1%").arg(percent));
+        break;
+    case EditJob::Join:
+        m_joinStatusLabel->setText(tr("合并中…"));
+        break;
+    case EditJob::None:
+        break;
+    }
+}
+
+void WpsRecPlayerPage::cancelEditJob()
+{
+    if (m_editJob == EditJob::None) {
+        return;
+    }
+    m_editCancel.store(true);
+    setEditStatusText(tr("正在取消…"));
+}
+
+void WpsRecPlayerPage::finishEditJob()
+{
+    stopEditThread();
+    const EditJob job = m_editJob;
+    m_editJob = EditJob::None;
+    m_editTask = nullptr;
+    // 先写结论、再放开控件：测试与用户都以"按钮恢复"为结束信号，若先放开控件，
+    // 会出现"按钮已经能点了、状态栏还停在 0%/合并中"的一帧。
+    if (job == EditJob::Trim) {
+        finishTrimResult();
+    } else if (job == EditJob::Split || job == EditJob::Join) {
+        finishSplitOrJoinResult(job);
+    }
+    // 失败任务也要放开，否则面板会一直灰着。
+    setEditControlsEnabled(true);
+}
+
+void WpsRecPlayerPage::finishTrimResult()
+{
+    const QString exported = m_editOutputs.isEmpty() ? QString() : m_editOutputs.front();
+    m_editOutputs.clear();
+
+    if (!m_editResult.ok()) {
+        if (m_editResult.code() == WpsRecErrorCode::Cancelled) {
+            m_trimStatusLabel->setText(tr("已取消导出"));
+        } else {
+            m_trimStatusLabel->setText(tr("导出失败：%1").arg(editStatusText(m_editResult)));
+        }
+        return;
+    }
+
+    m_trimStatusLabel->setText(
+        tr("已导出：%1").arg(QFileInfo(exported).fileName()));
+
+    // 新文件就地出现在左边的历史里并选中它——用户刚做完一件事，下一眼应该能看到成果。
+    // 只改选中，不碰 m_currentFile：那一位代表"正在播的"，播放并没有切到新文件上。
+    reloadPlaylist();
+    for (int row = 0; row < m_playlist->count(); ++row) {
+        QListWidgetItem* item = m_playlist->item(row);
+        if (item != nullptr && item->data(Qt::UserRole).toString() == exported) {
+            m_playlist->setCurrentItem(item);
+            m_playlist->scrollToItem(item);
+            break;
+        }
+    }
+}
+
+void WpsRecPlayerPage::finishSplitOrJoinResult(EditJob job)
+{
+    const bool split = job == EditJob::Split;
+
+    if (!m_editResult.ok()) {
+        const QString message = [&] {
+            if (m_editResult.code() == WpsRecErrorCode::Cancelled) {
+                return split ? tr("已取消（已完成的段落保留）") : tr("已取消合并");
+            }
+            // 拼接是纯重封装：两段的编码参数（分辨率、像素格式、帧率、SPS/PPS）必须一致，
+            // 否则拼出来的是花屏或变速文件。转码器为此报 InvalidArgument，但它的消息是
+            // 给日志看的英文（"segment frame rate differs at stream 0: …"），
+            // 直接甩给用户等于什么都没说。这里换成一句能指导下一步操作的话：
+            // 用户真正能做的只有"改用重新编码"，而那个入口在别处。
+            if (!split && m_editResult.code() == WpsRecErrorCode::InvalidArgument) {
+                return tr("合并失败：所选视频的编码参数不一致（分辨率、帧率或编码配置不同），"
+                          "无法直接拼接。请先统一转码后再合并。");
+            }
+            return split ? tr("拆分失败：%1").arg(editStatusText(m_editResult))
+                         : tr("合并失败：%1").arg(editStatusText(m_editResult));
+        }();
+        if (split) {
+            m_splitStatusLabel->setText(message);
+        } else {
+            m_joinStatusLabel->setText(message);
+        }
+        m_editOutputs.clear();
+        return;
+    }
+
+    if (split) {
+        const int parts = m_editOutputs.size();
+        const QString directory =
+            parts > 0 ? QFileInfo(m_editOutputs.front()).absolutePath() : QString();
+        m_splitStatusLabel->setText(
+            tr("已导出 %1 段：%2")
+                .arg(parts)
+                .arg(QDir::toNativeSeparators(directory)));
+        m_editOutputs.clear();
+        return;
+    }
+
+    const QString joined = m_editOutputs.isEmpty() ? QString() : m_editOutputs.front();
+    m_editOutputs.clear();
+    m_joinStatusLabel->setText(tr("已合并 %1 段：%2")
+                                   .arg(m_joinList->count())
+                                   .arg(QFileInfo(joined).fileName()));
+    // 输出落在录制目录里时让它出现在历史列表并选中；落在别处就没必要重扫。
+    const QFileInfo output(joined);
+    if (QDir::cleanPath(output.absolutePath()) == QDir::cleanPath(m_recordingsDirectory)) {
+        reloadPlaylist();
+        for (int row = 0; row < m_playlist->count(); ++row) {
+            QListWidgetItem* item = m_playlist->item(row);
+            if (item != nullptr && item->data(Qt::UserRole).toString() == joined) {
+                m_playlist->setCurrentItem(item);
+                m_playlist->scrollToItem(item);
+                break;
+            }
+        }
+    }
+}
+
+void WpsRecPlayerPage::setEditStatusText(const QString& text)
+{
+    switch (m_editJob) {
+    case EditJob::Trim:
+        m_trimStatusLabel->setText(text);
+        break;
+    case EditJob::Split:
+        m_splitStatusLabel->setText(text);
+        break;
+    case EditJob::Join:
+        m_joinStatusLabel->setText(text);
+        break;
+    case EditJob::None:
+        break;
+    }
+}
+
+void WpsRecPlayerPage::setEditControlsEnabled(bool enabled)
+{
+    const bool idle = enabled;
+    const bool hasBackend = m_postProcessFactory != nullptr;
+    m_editToggleButton->setEnabled(idle && hasBackend);
+
+    // 三页的输入一律在任务期间禁用；只有"正在跑的那一页"的导出按钮留在可用状态，
+    // 文案改成「取消导出」——这样取消入口就在用户刚才按下去的地方。
+    const auto configureExport = [this, idle, hasBackend](QPushButton* button, EditJob job,
+                                                          const QString& idleText) {
+        button->setEnabled((idle || m_editJob == job) && hasBackend);
+        button->setText((!idle && m_editJob == job) ? tr("取消导出") : idleText);
+    };
+    configureExport(m_trimExportButton, EditJob::Trim, tr("导出片段"));
+    configureExport(m_splitExportButton, EditJob::Split, tr("导出分段"));
+    configureExport(m_joinExportButton, EditJob::Join, tr("合并"));
+
+    m_trimBeginSpin->setEnabled(idle);
+    m_trimEndSpin->setEnabled(idle);
+    m_trimUseBeginButton->setEnabled(idle);
+    m_trimUseEndButton->setEnabled(idle);
+
+    m_splitPointSpin->setEnabled(idle);
+    m_splitAddButton->setEnabled(idle);
+    m_splitUsePositionButton->setEnabled(idle);
+    m_splitRemoveButton->setEnabled(idle);
+    m_splitClearButton->setEnabled(idle);
+    m_splitList->setEnabled(idle);
+
+    m_joinList->setEnabled(idle);
+    m_joinAddCurrentButton->setEnabled(idle);
+    m_joinAddSelectedButton->setEnabled(idle);
+    m_joinRemoveButton->setEnabled(idle);
+    m_joinUpButton->setEnabled(idle);
+    m_joinDownButton->setEnabled(idle);
+    m_joinOutputEdit->setEnabled(idle);
+}
+
+void WpsRecPlayerPage::stopEditThread()
+{
+    if (m_editPollTimer != nullptr) {
+        m_editPollTimer->stop();
+    }
+    if (m_editThread.joinable()) {
+        // 先让转码器看见取消，再 join：直接 join 的话，一个正在切十分钟素材的任务会把
+        // 关窗动作拖到它自己跑完。取消之后它会在下一个检查点返回 Cancelled。
+        m_editCancel.store(true);
+        m_editThread.join();
+    }
+    m_editFinished.store(false);
+}
+
+void WpsRecPlayerPage::abortEditJob()
+{
+    // 关窗路径只关心"线程收干净"，不关心结果：转储结论、刷新历史都没有意义，窗口已经
+    // 要没了。但 job 状态与控件必须复位——主窗口只在指针为空时 new 这一页，下一次打开
+    // 复用的还是同一个对象；不复位的话「剪辑」与三个导出按钮会一直灰着，状态栏也停在
+    // 上一次的「导出中 x%」，直到重启程序。
+    stopEditThread();
+    m_editJob = EditJob::None;
+    m_editTask = nullptr;
+    m_editResult = WpsRecStatus();
+    m_editOutputs.clear();
+    m_editProgress.store(0.0);
+    // 取消位也要归零：stopEditThread() 会把它置 true，留着的话下一次派活之前的任何
+    // 一次读取（比如 startEditJob 之前就查 cancelled 的拼接任务）都会看到假的取消。
+    m_editCancel.store(false);
+    // 不能借 setEditStatusText()：它按 m_editJob 选标签，这里已经清成 None，三个都得直接清。
+    m_trimStatusLabel->clear();
+    m_splitStatusLabel->clear();
+    m_joinStatusLabel->clear();
+    setEditControlsEnabled(true);
+}
+
 void WpsRecPlayerPage::startTrimExport()
 {
     // 重入保护：按钮在导出期间是灰的，但键盘/测试仍可能再触发一次点击。
-    if (m_trimExporting) {
+    if (m_editJob != EditJob::None) {
         return;
     }
     if (m_postProcessFactory == nullptr) {
@@ -555,6 +1515,13 @@ void WpsRecPlayerPage::startTrimExport()
     // 扩展名原样带过去：流拷贝要求容器与源一致，改扩展名只会做出一个名不副实的文件。
     const QString suffix = source.suffix().toLower();
     const QString extension = suffix.isEmpty() ? QStringLiteral("mp4") : suffix;
+    // 容器必须跟着扩展名走：转码器按 container 选复用器，不看输出文件名。提前拦下不支持
+    // 的后缀，比在工作线程里才失败、或者写出一个扩展名与内容不符的文件都好懂。
+    const std::string container = containerForExtension(extension);
+    if (container.empty()) {
+        m_trimStatusLabel->setText(tr("裁剪只支持 mp4 / mov / mkv / avi / flv / wav 文件"));
+        return;
+    }
     const QString outputPath = source.absolutePath() + QLatin1Char('/') + source.completeBaseName()
         + QStringLiteral("_trim.") + extension;
 
@@ -570,106 +1537,27 @@ void WpsRecPlayerPage::startTrimExport()
     request.output = std::filesystem::path(outputPath.toStdWString());
     request.trimBegin = std::chrono::milliseconds(begin);
     request.trimEnd = std::chrono::milliseconds(end);
-    request.container = (extension == QStringLiteral("mkv")) ? std::string("mkv") : std::string("mp4");
+    request.container = container;
     // 录制的剪辑绝大多数只是掐头尾，轨道本身不用重编码：流拷贝既快又不会二次损失画质。
     request.copyStreams = true;
 
     WpsRecResult<std::unique_ptr<port::IWpsRecTranscoder>> created =
         m_postProcessFactory->createTranscoder();
     if (!created.ok()) {
-        m_trimStatusLabel->setText(tr("导出失败：%1").arg(trimStatusText(created.status())));
+        m_trimStatusLabel->setText(tr("导出失败：%1").arg(editStatusText(created.status())));
         return;
     }
-    std::unique_ptr<port::IWpsRecTranscoder> transcoder = std::move(created).value();
+    auto transcoder = std::shared_ptr<port::IWpsRecTranscoder>(std::move(created).value());
 
-    m_trimCancel.store(false);
-    m_trimFinished.store(false);
-    m_trimProgress.store(0.0);
-    m_trimResult = WpsRecStatus();
-    m_trimOutputFile = outputPath;
-    m_trimExporting = true;
-    setTrimControlsEnabled(false);
     m_trimStatusLabel->setText(tr("导出中 0%"));
-
-    // 转码器是同步的，放主线程里会把窗口冻住几十秒，所以整段丢给工作线程；线程自己
-    // 只写原子量和 m_trimResult，界面更新一律由 onTrimPoll() 在主线程做。
-    m_trimThread = std::thread([this, request, transcoder = std::move(transcoder)]() mutable {
-        WpsRecTrimObserver observer(m_trimProgress, m_trimCancel);
-        m_trimResult = transcoder->run(request, observer);
-        transcoder.reset();
-        m_trimFinished.store(true);
-    });
-    m_trimPollTimer->start();
-}
-
-void WpsRecPlayerPage::onTrimPoll()
-{
-    if (!m_trimExporting) {
-        m_trimPollTimer->stop();
-        return;
-    }
-    if (m_trimFinished.load()) {
-        finishTrimExport();
-        return;
-    }
-    m_trimStatusLabel->setText(tr("导出中 %1%")
-                                   .arg(static_cast<int>(m_trimProgress.load())));
-}
-
-void WpsRecPlayerPage::finishTrimExport()
-{
-    stopTrimThread();
-    // 先放开控件再写结论：用户看到结果的同时就能改刀口再来一次。两个分支都要放开，
-    // 失败后面板留在原地等用户重试，不能一直是灰的。
-    setTrimControlsEnabled(true);
-
-    const QString exported = m_trimOutputFile;
-    m_trimOutputFile.clear();
-
-    if (!m_trimResult.ok()) {
-        m_trimStatusLabel->setText(tr("导出失败：%1").arg(trimStatusText(m_trimResult)));
-        return;
-    }
-
-    m_trimStatusLabel->setText(tr("已导出：%1").arg(QFileInfo(exported).fileName()));
-
-    // 新文件就地出现在左边的历史里并选中它——用户刚做完一件事，下一眼应该能看到成果。
-    // 只改选中，不碰 m_currentFile：那一位代表"正在播的"，播放并没有切到新文件上。
-    reloadPlaylist();
-    for (int row = 0; row < m_playlist->count(); ++row) {
-        QListWidgetItem* item = m_playlist->item(row);
-        if (item != nullptr && item->data(Qt::UserRole).toString() == exported) {
-            m_playlist->setCurrentItem(item);
-            m_playlist->scrollToItem(item);
-            break;
-        }
-    }
-}
-
-void WpsRecPlayerPage::setTrimControlsEnabled(bool enabled)
-{
-    m_trimExportButton->setEnabled(enabled);
-    m_trimBeginSpin->setEnabled(enabled);
-    m_trimEndSpin->setEnabled(enabled);
-    m_trimUseBeginButton->setEnabled(enabled);
-    m_trimUseEndButton->setEnabled(enabled);
-    // 导出中不许收起面板：收起只是把进度藏起来，用户会以为已经卡死了。
-    m_editToggleButton->setEnabled(enabled && m_postProcessFactory != nullptr);
-}
-
-void WpsRecPlayerPage::stopTrimThread()
-{
-    if (m_trimPollTimer != nullptr) {
-        m_trimPollTimer->stop();
-    }
-    if (m_trimThread.joinable()) {
-        // 先让转码器看见取消，再 join：直接 join 的话，一个正在切十分钟素材的任务会把
-        // 关窗动作拖到它自己跑完。取消之后它会在下一个检查点返回 Cancelled。
-        m_trimCancel.store(true);
-        m_trimThread.join();
-    }
-    m_trimExporting = false;
-    m_trimFinished.store(false);
+    startEditJob(EditJob::Trim,
+                 [this, request, transcoder](port::IWpsRecProgressObserver& observer) {
+                     m_editResult = transcoder->run(request, observer);
+                     if (m_editResult.ok()) {
+                         m_editOutputs.append(
+                             QString::fromStdWString(request.output.wstring()));
+                     }
+                 });
 }
 
 void WpsRecPlayerPage::openFile(const QString& filePath)
@@ -681,7 +1569,37 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
         return;
     }
 
-    m_currentFile = info.absoluteFilePath();
+    const QString absolutePath = info.absoluteFilePath();
+    // 同一份文件的再次打开（双击历史里正在播的那条、"打开录制…"又选了同一份）不是"换文件"：
+    // 不能拿它去取消正在跑的导出——那会给出"已切换文件，导出已取消"，而用户根本没换。
+    // 前提是播放器还挂着这份源：releasePlayback() 之后源被放掉了，此时必须重走一遍，
+    // 否则页面会停在"当前文件有值、播放器没源"的黑屏态。
+    if (absolutePath == m_currentFile && m_player->source().isLocalFile()
+        && QFileInfo(m_player->source().toLocalFile()).absoluteFilePath() == absolutePath) {
+        selectCurrentInPlaylist();
+        show();
+        raise();
+        activateWindow();
+        return;
+    }
+
+    // 切文件时旧任务还在跑的话，它的结论会写回这一页：状态栏变成上一个文件的"已导出"，
+    // 历史列表还会选中旧产物——用户会以为那是新文件的结果。先就地收掉，和关窗共用一条路。
+    EditJob cancelledJob = m_editJob;
+    if (cancelledJob != EditJob::None) {
+        if (m_editFinished.load()) {
+            // 任务已经跑完、只差一次轮询：这是**成功**，不能当取消丢掉。产物早落了盘，
+            // 走 abort 会让状态栏写"导出已取消"（事实错误），还会跳过刷新历史这一步；
+            // 而下面同目录换文件只调 selectCurrentInPlaylist()、不重扫列表，用户就找不到
+            // 刚导出的那个文件，只能手动点刷新。
+            finishEditJob();
+            cancelledJob = EditJob::None;
+        } else {
+            abortEditJob();
+        }
+    }
+
+    m_currentFile = absolutePath;
     // 文件不在当前列表目录里（例如从"打开录制…"选了别处的文件）时，列表跟着换目录；
     // 已在列表里则只改选中，不重扫、不丢滚动位置。
     if (m_recordingsDirectory != info.absolutePath()) {
@@ -710,10 +1628,36 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
         m_trimEndSpin->setValue(0);
     }
     m_syncingTrimRange = false;
+    // 切点是相对于上一个文件的时间点，换文件后留着只会切错地方。
+    if (m_splitList != nullptr) {
+        m_splitList->clear();
+    }
+    if (m_splitPointSpin != nullptr) {
+        m_splitPointSpin->setValue(0);
+    }
+    updateSplitPreview();
     // 上一份文件的导出结论留在这里没有意义，反而会被当成这一次的结果。
     if (m_trimStatusLabel != nullptr) {
         m_trimStatusLabel->clear();
     }
+    if (m_splitStatusLabel != nullptr) {
+        m_splitStatusLabel->clear();
+    }
+    // 取消的提示必须写在复位之后：上面的清空是给新文件腾地方，写早了下一行就被清掉。
+    switch (cancelledJob) {
+    case EditJob::Trim:
+        m_trimStatusLabel->setText(tr("已切换文件，导出已取消"));
+        break;
+    case EditJob::Split:
+        m_splitStatusLabel->setText(tr("已切换文件，导出已取消"));
+        break;
+    case EditJob::Join:
+        m_joinStatusLabel->setText(tr("已切换文件，导出已取消"));
+        break;
+    case EditJob::None:
+        break;
+    }
+    // 合并清单是跨文件挑选的，不随"当前播放哪一个"清空；只刷新默认输出名。
 
     m_pathLabel->setText(QDir::toNativeSeparators(info.absoluteFilePath()));
     m_player->setSource(QUrl::fromLocalFile(info.absoluteFilePath()));
@@ -730,6 +1674,7 @@ void WpsRecPlayerPage::setRecordingsDirectory(const QString& directory)
 {
     m_recordingsDirectory = directory;
     reloadPlaylist();
+    updateJoinOutputDefault();
 }
 
 void WpsRecPlayerPage::showRecordingList()
@@ -758,9 +1703,11 @@ void WpsRecPlayerPage::reloadPlaylist()
     m_playlist->clear();
 
     QDir dir(m_recordingsDirectory);
+    // `*.mov` 也要列：合并页允许把产物写成 .mov，产物落在录制目录里时这里重扫列表，
+    // 漏掉它用户看到的就是"合并成功、历史里却找不到"。
     const QStringList filters{QStringLiteral("*.mp4"), QStringLiteral("*.mkv"),
-                              QStringLiteral("*.avi"), QStringLiteral("*.flv"),
-                              QStringLiteral("*.wav")};
+                              QStringLiteral("*.mov"), QStringLiteral("*.avi"),
+                              QStringLiteral("*.flv"), QStringLiteral("*.wav")};
     const QFileInfoList files = dir.entryInfoList(filters, QDir::Files, QDir::Time);
     for (const QFileInfo& info : files) {
         const QString text = tr("%1  ·  %2  ·  %3")
@@ -818,12 +1765,20 @@ void WpsRecPlayerPage::done(int result)
 void WpsRecPlayerPage::releasePlayback()
 {
     // 先收导出线程再停播放：线程还在跑的时候窗口就没了的话，它写的是已销毁对象上的
-    // 原子量和状态，下一次轮询回调也是打给幽灵的。cancel + join 之后才动播放器。
-    stopTrimThread();
+    // 原子量和状态，下一次轮询回调也是打给幽灵的。这里用 abortEditJob() 而不是
+    // stopEditThread()：页面会被复用，光停线程会把"导出中"的禁用态永久留在控件上。
+    abortEditJob();
     // 先停再放源：只放源也能停，但显式停一次，语义不用靠 Qt 的实现细节去推。
     m_player->stop();
     // 源也一起放掉：关掉的窗口不该继续攥着这份媒体，下次 openFile() 会重新挂。
     m_player->setSource(QUrl());
+    // "当前文件"必须一起归零：这一页会被主窗口反复复用，留着旧路径的话，下次从托盘或
+    // 菜单"录制历史"打开的是一个没挂源的窗口，而裁剪/拆分/合并三个按钮仍按旧路径可用——
+    // 用户可以对"他以为已经关掉的那份文件"直接发起导出。
+    m_currentFile.clear();
+    if (m_pathLabel != nullptr) {
+        m_pathLabel->clear();
+    }
 }
 
 void WpsRecPlayerPage::keyPressEvent(QKeyEvent* event)
@@ -856,12 +1811,12 @@ bool WpsRecPlayerPage::eventFilter(QObject* watched, QEvent* event)
 {
     if (event->type() == QEvent::KeyPress) {
         auto* key = static_cast<QKeyEvent*>(event);
-        const bool trimSpin = watched == m_trimBeginSpin || watched == m_trimEndSpin
-            || (m_trimBeginSpin != nullptr
-                && watched == m_trimBeginSpin->findChild<QLineEdit*>())
-            || (m_trimEndSpin != nullptr
-                && watched == m_trimEndSpin->findChild<QLineEdit*>());
-        if (trimSpin && key->key() == Qt::Key_Space) {
+        const auto isSpin = [this, watched](QSpinBox* spin) {
+            return spin != nullptr
+                && (watched == spin || watched == spin->findChild<QLineEdit*>());
+        };
+        if ((isSpin(m_trimBeginSpin) || isSpin(m_trimEndSpin) || isSpin(m_splitPointSpin))
+            && key->key() == Qt::Key_Space) {
             togglePlay();
             return true;
         }

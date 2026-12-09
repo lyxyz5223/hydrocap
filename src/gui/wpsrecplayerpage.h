@@ -1,155 +1,150 @@
 #pragma once
 
-/**
- * @file wpsrecplayerpage.h
- * @brief 录完之后的播放窗口：播放 / 暂停 / 拖动进度 / 音量 / 倍速 / 全屏。
- *
- * 用 Qt Multimedia（`QMediaPlayer` + `QVideoWidget`）而不是自己接 FFmpeg 解码：
- * 这一页只需要"能把刚录的文件放出来"，是 GUI 的辅助功能；自己写解码等于在核心里
- * 再养一条播放器流水线，与录制链路的正确性无关。
- *
- * 键盘：空格播放/暂停、F11 切全屏、Esc 退出全屏（不在全屏时 Esc 仍是关窗）。画面
- * 双击同样切全屏。按钮与倍速下拉一律 `NoFocus`，否则空格会去点"最后用过的那个按钮"，
- * 或者被下拉框当成"展开列表"吃掉。**代价是倍速只能用鼠标改**（键盘换不了）——空格
- * 是主要操作，先保住它。
- *
- * 关窗时"停播放 + 放掉媒体"写在 `done()` 里，不是只写 `closeEvent()`：Esc 走的是
- * `QDialog::keyPressEvent` 的 `reject()` 分支，而 Qt 6.3 起 `QDialogPrivate::close()`
- * 会临时装一个 `CloseEventEater` 把 `QCloseEvent` 吃掉，只写在 `closeEvent()` 里的话
- * 这条路上根本不会被调用（症状是窗口没了声音还在放）。`closeEvent()` 也留着——
- * **从未显示过**的窗口 `close()` 只发 `QCloseEvent`、不经过 `done()`（实测
- * closeEvents=1、dones=0），那种情形只有它能兜住。
- *
- * 除播放之外这一页还兼着剪辑：底部的「剪辑」按钮展开一条面板，设起点/终点后导出片段。
- * 剪辑与播放共用同一个"当前文件"，所以左侧「录制历史」里选哪一项就剪哪一项——录完之后
- * 最想做的事是"掐掉头尾"，为此再开一个窗口、再走一遍文件选择，是把成本加在最不该有
- * 成本的那一步上。导出交给 `port::IWpsRecTranscoder` 做流拷贝，界面里不养第二条编码
- * 流水线；转码器是**同步**的，因此它跑在 `std::thread` 上，界面靠定时器轮询进度。
- */
-
-#include "wpsrec/core/wpsrecstatus.h"
 #include "wpsrec/port/iwpsrectranscoder.h"
+#include "wpsrec/port/iwpsrecfactories.h"
 
 #include <QDialog>
+#include <QList>
 #include <QMargins>
-#include <QUrl>
+#include <QString>
+#include <QStringList>
 
 #include <atomic>
-#include <memory>
+#include <cstdint>
+#include <functional>
 #include <thread>
 
+class QAudioOutput;
 class QComboBox;
 class QHBoxLayout;
-class QKeyEvent;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QMediaPlayer;
-class QAudioOutput;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QTabWidget;
 class QTimer;
+class QVBoxLayout;
 class QVideoWidget;
-
-namespace wpsrec::port {
-
-class IWpsRecPostProcessFactory;
-
-} // namespace wpsrec::port
 
 namespace wpsrec::gui {
 
+class WpsRecSubtitleDialog;
+
 /**
- * @brief 播放器窗口。
+ * @brief 播放器页：左侧录制历史、右侧播放画面、底部控件条，外加一条可展开的剪辑面板。
+ *
+ * 剪辑面板分三页——裁剪、拆分、合并——共用"当前文件"与同一个工作线程；同一时刻只允许
+ * 一个导出任务，导出期间该页的导出按钮变成"取消导出"。
+ *
+ * 为什么要这个页面：录制完不跳外部软件就能回看和掐头尾，是这个产品区别于"能录"的
+ * 工具的地方。把历史列表放进同一窗口，是为了回看时不用每点一条就重新弹一次窗口。
  */
-class WpsRecPlayerPage final : public QDialog {
+class WpsRecPlayerPage : public QDialog {
     Q_OBJECT
 
 public:
-    /**
-     * @brief 构造。
-     * @param[in] parent Qt 父窗口。
-     */
     explicit WpsRecPlayerPage(QWidget* parent = nullptr);
-
-    /**
-     * @brief 析构：收掉可能还在跑的导出线程。
-     * @note 被父窗口带着一起销毁时不会经过 `closeEvent()` / `done()`，joinable 的
-     *       `std::thread` 析构会直接 `std::terminate`，所以这里必须自己收一遍。
-     */
     ~WpsRecPlayerPage() override;
 
-    /**
-     * @brief 打开一个文件并开始播放。
-     * @param[in] filePath 本地文件路径；不存在时弹提示并保持窗口打开。
-     */
-    void openFile(const QString& filePath);
-
-    /**
-     * @brief 接上剪辑后端。
-     * @param[in] factory 后期处理工厂；传 nullptr 表示本页不提供剪辑能力。
-     * @note 能力有无完全由这一个指针决定：没有后端就把「剪辑」入口关掉，而不是让用户
-     *       点开面板、设好刀口，最后在按下"导出"那一刻才被一句错误打回去。
-     */
-    void setPostProcessFactory(port::IWpsRecPostProcessFactory* factory);
-
-    /**
-     * @brief 展开剪辑面板。
-     * @note 录完的那一刻最想做的事是"掐掉头尾"，主窗口在 `onFinished` 里直接展开它；
-     *       入口按钮的选中态跟着一起置位，面板可见性只有这一个来源。
-     */
-    void showEditPanel();
-
-    /**
-     * @brief 设置左侧录制历史要扫描的目录。
-     * @param[in] directory 输出目录；空表示不扫描。
-     */
+    // 返回录制文件所在目录：录制历史是按这个目录扫出来的；当前打开的文件不在这个目录
+    // 里时（从"打开录制…"选了别处的文件），列表会换成该文件所在的目录。
+    /** @brief 设置录制历史要扫描的目录（只影响列表，不动当前播放源）。 */
     void setRecordingsDirectory(const QString& directory);
-
-    /**
-     * @brief 只打开播放器并显示左侧列表，不自动播放。
-     * @note 主界面的「录制历史」按钮走这里；列表和播放器在同一个窗口里，播放不会关列表。
-     */
+    /** @brief 只把历史列表调出来，不打开新文件。 */
     void showRecordingList();
-
-    /** @brief 当前正在播放/最后打开的文件；没有时为空。 */
+    /** @brief 当前打开的文件路径；没打开时为空。 */
     [[nodiscard]] QString currentFilePath() const;
 
-    /**
-     * @brief 关掉对话框时的清理：停播放并放掉媒体。
-     * @param[in] result `QDialog::Accepted` 或 `QDialog::Rejected`。
-     *
-     * 基类是 public slot，覆盖也留在 public——挪到 protected 会悄悄把对外可见性收窄。
-     */
-    void done(int result) override;
+    /** @brief 打开一个录制文件：切播放源、按需切换历史目录、把剪辑刀口复位。 */
+    void openFile(const QString& filePath);
+
+    // 主窗口在拿到运行时后把剪辑后端接进来：空指针表示"没有剪辑能力"，剪辑入口保持
+    // 禁用（不能裁剪），而不是留着按钮点了才报错。传 nullptr 也会把已展开的面板收回。
+    /** @brief 注入剪辑后端；nullptr 表示本机没有剪辑能力，入口随之禁用。 */
+    void setPostProcessFactory(port::IWpsRecPostProcessFactory* factory);
+    /** @brief 展开剪辑面板并把刀口范围对齐到当前媒体时长。 */
+    void showEditPanel();
 
 protected:
-    void closeEvent(QCloseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+    // Esc 在对话框里走 reject()，不经过 closeEvent()，所以释放播放器要挂在这两处。
+    void done(int result) override;
 
 private:
+    friend struct WpsRecPlayerPageTestAccess;
+
+    enum class EditJob { None, Trim, Split, Join };
+
     /**
-     * @brief 把转码线程的进度/取消需求转给它。
-     * @note `IWpsRecTranscoder::run()` 是同步的，中途既不能回主线程更新界面，也不能
-     *       被按钮直接打断；观察者因此只碰原子量，界面刷新交给主线程的轮询定时器。
+     * @brief 转码进度 → 界面进度。工作线程只写两个原子量（百分比与取消位），
+     *        轮询在 `onEditPoll()` 里读，界面控件只在主线程碰。
      */
-    class WpsRecTrimObserver final : public port::IWpsRecProgressObserver {
-    public:
+    struct WpsRecTrimObserver final : port::IWpsRecProgressObserver {
         WpsRecTrimObserver(std::atomic<double>& progress, std::atomic<bool>& cancel);
 
         void onProgress(double fraction) override;
         [[nodiscard]] bool cancelled() const override;
 
     private:
-        std::atomic<double>& m_progress; /**< 进度百分数（0–100），轮询定时器来读。 */
-        std::atomic<bool>& m_cancel;     /**< 取消标志，关闭窗口时置位。 */
+        std::atomic<double>& m_progress;
+        std::atomic<bool>& m_cancel;
     };
 
-    void releasePlayback();
+    void onEditToggleClicked(bool checked);
+    /** @brief 把两个刀口框（以及拆分切点框）的量程对齐到媒体时长；0 表示"未知"，不覆盖。 */
+    void applyTrimRange(qint64 duration);
+    void useCurrentPositionAsBegin();
+    void useCurrentPositionAsEnd();
+
+    // 拆分：切点列表按升序保存，[0, 切点..., 末尾] 两两成段。
+    void useCurrentPositionAsSplitPoint();
+    void addSplitPoint();
+    void removeSelectedSplitPoint();
+    void clearSplitPoints();
+    [[nodiscard]] QList<qint64> splitPoints() const;
+    void updateSplitPreview();
+    void startSplitExport();
+
+    // 合并：清单顺序即拼接顺序。
+    void addCurrentFileToJoin();
+    void addSelectedRecordingsToJoin();
+    void addToJoinList(const QString& filePath);
+    void removeSelectedJoinItem();
+    void moveJoinItem(int delta);
+    void updateJoinOutputDefault();
+    [[nodiscard]] QStringList joinSegments() const;
+    void startJoinExport();
+
+    // 三个导出入口共用的 Job 生命周期。
+    void startEditJob(EditJob job, std::function<void(port::IWpsRecProgressObserver&)> task);
+    void onEditPoll();
+    void cancelEditJob();
+    void finishEditJob();
+    void finishTrimResult();
+    void finishSplitOrJoinResult(EditJob job);
+    void setEditStatusText(const QString& text);
+    void setEditControlsEnabled(bool enabled);
+    /** @brief 取消工作线程并 join；幂等，析构/关窗/收尾都会调。 */
+    void stopEditThread();
+    /**
+     * @brief 不等结果、就地收掉当前 job：取消并 join，再把 job 状态、状态栏与控件复位到空闲。
+     * @note 关窗时用。页面被主窗口反复复用，只停线程而不复位的话，`m_editJob` 会一直停在
+     *       Trim/Split/Join 上，控件永远保持禁用，轮询定时器也已经停了，没有第二次机会。
+     */
+    void abortEditJob();
+    void startTrimExport();
+
     void reloadPlaylist();
     void selectCurrentInPlaylist();
+
+    /** @brief 停播放、放源；closeEvent() 与 done() 共用，靠 `stopEditThread()` 幂等。 */
+    void releasePlayback();
     void togglePlay();
     void toggleFullscreen();
     void toggleMute();
@@ -159,64 +154,93 @@ private:
     void onPlaybackStateChanged(int state);
     void seekTo(int value);
 
-    void onEditToggleClicked(bool checked);
-    void applyTrimRange(qint64 duration);
-    void useCurrentPositionAsBegin();
-    void useCurrentPositionAsEnd();
-    void startTrimExport();
-    void onTrimPoll();
-    void finishTrimExport();
-    void setTrimControlsEnabled(bool enabled);
-    void stopTrimThread();
+    QMediaPlayer* m_player{nullptr};
+    QAudioOutput* m_audio{nullptr};
+    QVideoWidget* m_video{nullptr};
+    QWidget* m_videoArea{nullptr};
+    QLabel* m_pathLabel{nullptr};
+    QSlider* m_positionSlider{nullptr};
+    QLabel* m_timeLabel{nullptr};
+    QPushButton* m_playButton{nullptr};
+    QSlider* m_volumeSlider{nullptr};
+    QPushButton* m_muteButton{nullptr};
+    QComboBox* m_speedCombo{nullptr};
+    QPushButton* m_fullscreenButton{nullptr};
 
-    QMediaPlayer* m_player{nullptr};   /**< 播放器。 */
-    QAudioOutput* m_audio{nullptr};    /**< 音频出口（Qt6 必须显式挂一个）。 */
-    QWidget* m_videoArea{nullptr};     /**< 纯黑画面容器；全屏时铺满，不露窗口白底。 */
-    QVideoWidget* m_video{nullptr};    /**< 视频画面。 */
-    QSlider* m_positionSlider{nullptr}; /**< 进度条。 */
-    QLabel* m_timeLabel{nullptr};      /**< `当前 / 总时长`。 */
-    QPushButton* m_playButton{nullptr}; /**< 播放 / 暂停。 */
-    QSlider* m_volumeSlider{nullptr};  /**< 音量，0–100。 */
-    QPushButton* m_muteButton{nullptr}; /**< 静音 / 取消静音，文案跟着音量走。 */
-    QComboBox* m_speedCombo{nullptr};  /**< 倍速。 */
-    QPushButton* m_fullscreenButton{nullptr}; /**< 全屏。 */
-    QLabel* m_pathLabel{nullptr};      /**< 当前文件。 */
-    QWidget* m_controlsBar{nullptr};   /**< 底部控件条；全屏时整条隐藏。 */
-    QHBoxLayout* m_contentLayout{nullptr}; /**< 左列表 + 右播放区；全屏时去掉间距。 */
-    QMargins m_normalMargins;          /**< 全屏前的页面边距，退出全屏时恢复。 */
-    int m_normalContentSpacing{0};     /**< 全屏前的左右栏间距。 */
+    // 全屏开关前的窗口状态：全屏时 isMaximized() 恒为 false，不记的话退出全屏会掉尺寸。
+    bool m_wasMaximized{false};
+    QMargins m_normalMargins;
+    int m_normalContentSpacing{0};
 
-    QWidget* m_playlistPanel{nullptr}; /**< 左侧录制历史面板；全屏时隐藏。 */
-    QListWidget* m_playlist{nullptr};  /**< 目录里的录制文件。 */
-    QPushButton* m_refreshPlaylistButton{nullptr}; /**< 重扫目录。 */
-    QString m_recordingsDirectory;     /**< 列表扫描的目录。 */
-    QString m_currentFile;             /**< 当前文件，用于在列表里选中。 */
+    QString m_currentFile;
+    QString m_recordingsDirectory;
+    // 拖动滑块期间不让 positionChanged 回写，否则滑块会被播放位置拽回去。
+    bool m_userSeeking{false};
+    // 最近一次非 0 音量：静音就是拖到 0，取消静音要能回到原来的响度。
+    int m_volumeBeforeMute{100};
+    // 程序自己在改刀口（换文件、时长变化）时不要反推进度条。
+    bool m_syncingTrimRange{false};
 
-    QPushButton* m_editToggleButton{nullptr}; /**< 控件条上的「剪辑」，切换剪辑面板。 */
-    QWidget* m_editPanel{nullptr};            /**< 剪辑面板，默认收起；录制结束自动展开。 */
-    QSpinBox* m_trimBeginSpin{nullptr};       /**< 起点刀口，毫秒。 */
-    QSpinBox* m_trimEndSpin{nullptr};         /**< 终点刀口，毫秒；等于总时长表示到结尾。 */
-    QPushButton* m_trimUseBeginButton{nullptr}; /**< 把当前播放位置填进起点。 */
-    QPushButton* m_trimUseEndButton{nullptr};   /**< 把当前播放位置填进终点。 */
-    QPushButton* m_trimExportButton{nullptr};   /**< 导出片段。 */
-    QLabel* m_trimStatusLabel{nullptr};        /**< 导出进度 / 结果，就写在面板里，不弹窗。 */
-    QTimer* m_trimPollTimer{nullptr};          /**< 100 ms 轮询导出线程；转码器自己不回主线程。 */
-    port::IWpsRecPostProcessFactory* m_postProcessFactory{nullptr}; /**< 剪辑后端；空表示不支持剪辑。 */
+    // ---- 播放历史 ----------------------------------------------------
+    QWidget* m_playlistPanel{nullptr};
+    QListWidget* m_playlist{nullptr};
+    QPushButton* m_refreshPlaylistButton{nullptr};
 
-    std::thread m_trimThread;      /**< 正在跑的导出线程；结束时由轮询收尸。 */
-    std::atomic<bool> m_trimCancel{false};   /**< 让转码器尽快收手的标志。 */
-    std::atomic<bool> m_trimFinished{false}; /**< 线程是否已跑完，轮询据此收尾。 */
-    std::atomic<double> m_trimProgress{0.0}; /**< 进度百分数，工作线程写、界面线程读。 */
-    WpsRecStatus m_trimResult;     /**< 转码结果；只在线程 join 之后读，所以不用加锁。 */
-    QString m_trimOutputFile;      /**< 本次导出的目标文件，成功后用它刷新列表并选中。 */
+    // ---- 剪辑面板 ----------------------------------------------------
+    QWidget* m_editPanel{nullptr};
+    QTabWidget* m_editTabs{nullptr};
+    QPushButton* m_editToggleButton{nullptr};
 
-    bool m_syncingTrimRange{false}; /**< 正在程序性地改动刀口，此时不要把值映到进度条上。 */
+    QSpinBox* m_trimBeginSpin{nullptr};
+    QSpinBox* m_trimEndSpin{nullptr};
+    QPushButton* m_trimUseBeginButton{nullptr};
+    QPushButton* m_trimUseEndButton{nullptr};
+    QPushButton* m_trimExportButton{nullptr};
+    QLabel* m_trimStatusLabel{nullptr};
 
-    bool m_trimExporting{false};   /**< 导出中：期间禁用面板上的控件，避免改刀口。 */
+    QSpinBox* m_splitPointSpin{nullptr};
+    QPushButton* m_splitAddButton{nullptr};
+    QPushButton* m_splitUsePositionButton{nullptr};
+    QPushButton* m_splitRemoveButton{nullptr};
+    QPushButton* m_splitClearButton{nullptr};
+    QListWidget* m_splitList{nullptr};
+    QLabel* m_splitPreviewLabel{nullptr};
+    QPushButton* m_splitExportButton{nullptr};
+    QLabel* m_splitStatusLabel{nullptr};
 
-    bool m_userSeeking{false};         /**< 用户正在拖进度条，别让回调把滑块拽回去。 */
-    int m_volumeBeforeMute{100};       /**< 静音前的音量百分比，取消静音时恢复它。 */
-    bool m_wasMaximized{false};        /**< 进全屏前是不是最大化；全屏时问不出来，得记着。 */
+    QListWidget* m_joinList{nullptr};
+    QPushButton* m_joinAddCurrentButton{nullptr};
+    QPushButton* m_joinAddSelectedButton{nullptr};
+    QPushButton* m_joinRemoveButton{nullptr};
+    QPushButton* m_joinUpButton{nullptr};
+    QPushButton* m_joinDownButton{nullptr};
+    QLineEdit* m_joinOutputEdit{nullptr};
+    QPushButton* m_joinExportButton{nullptr};
+    QLabel* m_joinStatusLabel{nullptr};
+    // 用户手动改过输出名之后，换清单不再覆盖它。
+    bool m_joinOutputAuto{true};
+
+    // 剪辑后端由主窗口注入；空表示"无剪辑能力"。
+    port::IWpsRecPostProcessFactory* m_postProcessFactory{nullptr};
+
+    // 一个 job 一个线程：转码器/拼接器都是同步阻塞的，放主线程会把界面冻住。
+    EditJob m_editJob{EditJob::None};
+    std::thread m_editThread;
+    std::atomic<bool> m_editCancel{false};
+    std::atomic<bool> m_editFinished{false};
+    std::atomic<double> m_editProgress{0.0};
+    // 由工作线程写、主线程 join 之后读，不需要锁。
+    WpsRecStatus m_editResult;
+    QStringList m_editOutputs;
+    std::function<void(port::IWpsRecProgressObserver&)> m_editTask;
+
+    // 轮询而不是让转码器回调直接刷界面：回调在 worker 线程上，碰 QWidget 是跨线程调用。
+    QTimer* m_editPollTimer{nullptr};
+
+    // 控件条与内容行单独留指针：全屏时要整条隐藏、把边距收成 0，直接铺在 root 上的
+    // 布局藏不掉。
+    QWidget* m_controlsBar{nullptr};
+    QHBoxLayout* m_contentLayout{nullptr};
 };
 
 } // namespace wpsrec::gui
