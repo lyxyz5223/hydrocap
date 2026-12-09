@@ -424,6 +424,38 @@ TEST(CliParserTest, MalformedTimeIsRejected)
     }
 }
 
+TEST(CliParserTest, MinusSignInAnyTimeFieldIsRejected)
+{
+    // `1:-30` 的负号在第二段：只判 `text.front() == '-'` 拦不到它，
+    // 而 `parseUnsigned` 走的是 std::from_chars，对 signed 类型**接受**前导减号。
+    // 修法是把负号判断下沉到 parseUnsigned，一处管住所有字段。
+    for (const char* text : {"1:-30", "1:2:-3", "0:-0.5"}) {
+        const auto parsed =
+            parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
+        ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
+        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+    }
+}
+
+TEST(CliParserTest, AbsurdlyLargeTimeIsRejectedInsteadOfOverflowing)
+{
+    // 这些值都还在 long long 的**单字段**范围里（from_chars 不会报 range 错误），
+    // 但换算成纳秒时 `totalSeconds * 1'000'000'000` 会越过 int64——
+    // 有符号溢出是 UB，Release 下可能得到一个负的入点。必须在这里就拒掉。
+    for (const char* text :
+         {"9223372036854775807", "1000000000", "100000:0:0:0", "99999999999:0:0"}) {
+        const auto parsed =
+            parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
+        ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
+        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+    }
+    // 边界内侧仍然要能过：11 年的时长上限，课堂录制用不到但也不该误伤。
+    const auto accepted = parse(
+        {"--trim", "--input", "a.mp4", "--begin", "100000:0:0", "--output", "b.mp4"});
+    ASSERT_TRUE(accepted.ok()) << accepted.status().message();
+    EXPECT_EQ(accepted.value().trimBegin.count(), 360'000'000'000'000'000LL);
+}
+
 TEST(CliParserTest, TrimRejectsEmptySpan)
 {
     // --end 早于或等于 --begin 得到的是空片段，不该写出一个零长文件。

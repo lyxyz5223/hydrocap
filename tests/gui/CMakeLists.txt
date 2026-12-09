@@ -30,6 +30,7 @@ add_executable(wpsrec_gui_tests
 target_link_libraries(wpsrec_gui_tests PRIVATE
     wpsrec::gui
     wpsrec::ipc
+    wpsrec::mux
     GTest::gtest)
 
 target_include_directories(wpsrec_gui_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

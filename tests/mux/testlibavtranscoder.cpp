@@ -115,11 +115,13 @@ int64_t videoPacketCount(const std::filesystem::path& path)
  * @param[in] path     输出路径。
  * @param[in] durationMs 时长。
  * @param[in] keyframeInterval 关键帧间隔（帧），用来构造"剪切点不在关键帧上"的场景。
+ * @param[in] fps      帧率；合并一致性校验要能造出"分辨率相同、帧率不同"的两段。
  * @return true 表示成功。
  * @note 画面内容是逐帧变化的纯色，不是静态帧：静态画面下编码器可能只吐一个关键帧，
  *       那样"关键帧间隔"就无从构造。
  */
-bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeInterval = g_fps)
+bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeInterval = g_fps,
+                int fps = g_fps)
 {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -135,7 +137,7 @@ bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeI
     }
 
     codec::WpsRecLibavVideoEncoder encoder;
-    const media::WpsRecVideoFormat format{160, 90, media::WpsRecPixelFormat::Bgra, {g_fps, 1}};
+    const media::WpsRecVideoFormat format{160, 90, media::WpsRecPixelFormat::Bgra, {fps, 1}};
     port::WpsRecEncoderConfig encoderConfig;
     encoderConfig.zeroLatency = true;
     // 关键帧间隔由编码器决定：这里给它一个明确的 GOP，才能构造"非关键帧起点"。
@@ -175,7 +177,7 @@ bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeI
             : target(enc), packets(sink) {}
     } encodeSink{encoder, packets};
 
-    const int frameCount = durationMs * g_fps / 1000;
+    const int frameCount = durationMs * fps / 1000;
     const std::size_t rowBytes = 160U * 4U;
     for (int i = 0; i < frameCount; ++i) {
         auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(rowBytes * 90U);
@@ -185,9 +187,9 @@ bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeI
         planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
         const media::WpsRecVideoFrame frame(
             format,
-            media::WpsRecMediaTime{static_cast<std::int64_t>(i) * 1'000'000'000LL / g_fps},
+            media::WpsRecMediaTime{static_cast<std::int64_t>(i) * 1'000'000'000LL / fps},
             buffer, planes, 1,
-            media::WpsRecMediaTime{1'000'000'000LL / g_fps});
+            media::WpsRecMediaTime{1'000'000'000LL / fps});
         if (!encodeSink.onVideoFrame(frame).ok()) {
             return false;
         }
@@ -422,6 +424,29 @@ public:
 };
 
 /**
+ * @brief 前 `allowCount` 次查询放行、之后一律取消的观察者。
+ *
+ * 拼接器的检查点是确定性的顺序（开跑前 1 次、每段段首 1 次、段内每 64 个包 1 次），
+ * 所以"数第几次查询"就能稳定命中"已经写了一部分、但还没写完"的时刻，不必靠 sleep。
+ */
+class CountingCancelObserver final : public port::IWpsRecProgressObserver {
+public:
+    explicit CountingCancelObserver(int allowCount)
+        : m_allowCount(allowCount)
+    {
+    }
+
+    [[nodiscard]] bool cancelled() const override
+    {
+        return m_calls++ >= m_allowCount;
+    }
+
+private:
+    int m_allowCount;
+    mutable int m_calls{0};
+};
+
+/**
  * @brief 独立的目标路径，避免用例之间互相踩。
  */
 std::filesystem::path tempPath(const std::string& name)
@@ -541,7 +566,8 @@ TEST(LibavTranscoderTest, JoinAddsUpTheDurations)
 
     WpsRecLibavSegmentJoiner joiner;
     const auto output = tempPath("joined.mp4");
-    const auto joined = joiner.join({first, second}, output);
+    port::WpsRecNullProgressObserver observer;
+    const auto joined = joiner.join({first, second}, output, observer);
     ASSERT_TRUE(joined.ok()) << joined.status().message();
 
     // FR-B5-5：总时长 = 各段之和 ± 200 ms。
@@ -605,11 +631,35 @@ TEST(LibavTranscoderTest, RejectsMismatchedSegmentsInsteadOfProducingGarbage)
     }
 
     WpsRecLibavSegmentJoiner joiner;
-    const auto joined = joiner.join({small, big}, tempPath("bad-join.mp4"));
+    port::WpsRecNullProgressObserver observer;
+    const auto joined = joiner.join({small, big}, tempPath("bad-join.mp4"), observer);
     EXPECT_EQ(joined.status().code(), WpsRecErrorCode::InvalidArgument);
 
     std::error_code ignored;
     for (const auto& path : {small, big}) {
+        std::filesystem::remove(path, ignored);
+    }
+}
+
+TEST(LibavTranscoderTest, RejectsSegmentsWhoseFrameRateDiffers)
+{
+    // 分辨率、编码、容器都一样，只有帧率不同。旧的一致性校验只比 7 个标量，
+    // 这段会**通过**校验然后被按第一段的时间基平移——拼出来的文件总时长对得上，
+    // 但后半段是变速播放（第二段的 PTS 间隔按 25 fps 算，播放器按 30 fps 解释）。
+    // 这种坏文件不会报错，只会"看着有点快"，所以必须在拼接前拦掉。
+    const auto slow = tempPath("fps30.mp4");
+    const auto fast = tempPath("fps60.mp4");
+    ASSERT_TRUE(makeSource(slow, 1000, g_fps, 30));
+    ASSERT_TRUE(makeSource(fast, 1000, g_fps, 60));
+
+    WpsRecLibavSegmentJoiner joiner;
+    port::WpsRecNullProgressObserver observer;
+    const auto joined = joiner.join({slow, fast}, tempPath("fps-mismatch.mp4"), observer);
+    EXPECT_EQ(joined.status().code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_FALSE(std::filesystem::exists(tempPath("fps-mismatch.mp4")));
+
+    std::error_code ignored;
+    for (const auto& path : {slow, fast, tempPath("fps-mismatch.mp4")}) {
         std::filesystem::remove(path, ignored);
     }
 }
@@ -637,6 +687,32 @@ TEST(LibavTranscoderTest, CancelLeavesNoHalfProduct)
     EXPECT_GT(std::filesystem::file_size(source, ignored), 0U);
 
     std::filesystem::remove(source, ignored);
+}
+
+TEST(LibavTranscoderTest, JoinStopsWhenCancelledAndDeletesTheHalfProduct)
+{
+    // 检查点顺序是"开跑前 1 次 + 每段段首 1 次 + 段内每 64 个包 1 次"。放行前 2 次、
+    // 第 3 次（第一段已经整个写完、第二段还没开）取消：此时产物文件已建、内容非空，
+    // 正好覆盖"取消发生在写到一半"的时刻，而不是"还没开始"。
+    const auto first = tempPath("cancel-join1.mp4");
+    const auto second = tempPath("cancel-join2.mp4");
+    ASSERT_TRUE(makeSource(first, 1500));
+    ASSERT_TRUE(makeSource(second, 1500));
+
+    const auto output = tempPath("cancel-joined.mp4");
+    WpsRecLibavSegmentJoiner joiner;
+    CountingCancelObserver observer(2);
+    const auto joined = joiner.join({first, second}, output, observer);
+    EXPECT_EQ(joined.status().code(), WpsRecErrorCode::Cancelled);
+
+    // FR-B5-7：取消不留半成品；输入段保持原样。
+    std::error_code ignored;
+    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_TRUE(std::filesystem::exists(first));
+    EXPECT_TRUE(std::filesystem::exists(second));
+
+    std::filesystem::remove(first, ignored);
+    std::filesystem::remove(second, ignored);
 }
 
 TEST(LibavTranscoderTest, TrimStartingOffKeyframeStillCoversTheWholeRange)
@@ -812,6 +888,44 @@ TEST(LibavTranscoderTest, StreamCopyKeepsTheAudioVideoOffset)
 
     std::error_code ignored;
     std::filesystem::remove(request.output, ignored);
+    std::filesystem::remove(source, ignored);
+}
+
+TEST(LibavTranscoderTest, TrimOutsideTheSourceFailsInsteadOfWritingAnEmptyFile)
+{
+    // 第 9 轮回归：窗口整体落在文件之后（或窗口长度为零）时，两条路径以前都返回成功，
+    // 产物只有文件头、ffprobe 直接报 "End of file"，CLI 退出码却是 0。
+    const auto source = tempPath("beyond-src.mp4");
+    ASSERT_TRUE(makeSource(source, 1500));
+
+    WpsRecLibavTranscoder transcoder;
+    SilentObserver observer;
+
+    // (1) 起点超出文件时长：判定落在非关键帧上 → 走重编码路径。
+    port::WpsRecTranscodeRequest beyond;
+    beyond.input = source;
+    beyond.output = tempPath("beyond-out.mp4");
+    beyond.trimBegin = media::WpsRecMediaTime{10'000'000'000};
+    beyond.trimEnd = media::WpsRecMediaTime{12'000'000'000};
+    beyond.container = "mp4";
+    beyond.copyStreams = true;
+    const WpsRecStatus first = transcoder.run(beyond, observer);
+    EXPECT_EQ(first.code(), WpsRecErrorCode::MuxFailed) << first.message();
+    EXPECT_FALSE(std::filesystem::exists(beyond.output)) << "失败后不该留下只有文件头的空壳";
+
+    // (2) 零长窗口：起点落在关键帧上，走流拷贝路径，一个包都不该写出去。
+    port::WpsRecTranscodeRequest empty;
+    empty.input = source;
+    empty.output = tempPath("empty-out.mp4");
+    empty.trimBegin = media::WpsRecMediaTime{1'000'000'000};
+    empty.trimEnd = media::WpsRecMediaTime{1'000'000'000};
+    empty.container = "mp4";
+    empty.copyStreams = true;
+    const WpsRecStatus second = transcoder.run(empty, observer);
+    EXPECT_EQ(second.code(), WpsRecErrorCode::MuxFailed) << second.message();
+    EXPECT_FALSE(std::filesystem::exists(empty.output));
+
+    std::error_code ignored;
     std::filesystem::remove(source, ignored);
 }
 
