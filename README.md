@@ -20,7 +20,7 @@ WGC 不可用时才回落 `PrintWindow`；全屏录制按 WGC → DXGI → GDI �
 不中断录制；点击高亮按
 `WH_MOUSE_LL` 记点击、逐帧合成光圈（主色环 + 一道同形偏移的衬托色阴影，主色与背景撞色时靠阴影拉开
 对比，两道颜色与半径、时长都可调））已落地**。
-`ctest` 669 条全绿，其中 GUI 223 条在 `tests/gui`（主窗口 45、设置窗口 6、参数映射 30、参数持久化 20、播放器/剪辑页 36、控制器 12、坐标换算 8、浮层与窗口点选等，共 27 个套件），采集层新增窗口录制 13、WGC 抓屏 13、点击高亮 13、鼠标钩子 6（见 `docs/02` §9.1）。
+`ctest` 670 条全绿，其中 GUI 224 条在 `tests/gui`（主窗口 45、设置窗口 6、参数映射 30、参数持久化 20、播放器/剪辑页 36、控制器 12、坐标换算 8、浮层与窗口点选等，共 27 个套件），采集层新增窗口录制 13、WGC 抓屏 13、点击高亮 13、鼠标钩子 6（见 `docs/02` §9.1）。
 整屏 60 fps 录制时，裁剪、缩放与 BGRA→NV12 都在 GPU 上完成（WGC 走 `ID3D11VideoProcessor`），CPU 只付读回一帧 NV12 的代价：1080p 实测整机 CPU 约 1.5%（18 核），与 OBS 同一量级；开点击光圈时 GPU 只缩放、仍交 BGRA（圆圈按 BGRA 逐像素混合），缩放比例由 `draw()` 换算。
 剪辑：GUI 播放器页（录制结束后自动打开）带一个可收起的编辑面板，分**裁剪 / 拆分 / 合并**三页——
 裁剪是入点/出点微调框 + "取当前播放位置" + "导出片段"，产物 `<原名>_trim.<原扩展名>`；
@@ -136,7 +136,11 @@ wpsrecorder/
 ├─ scripts/build.bat           一键配置 + 构建 + 跑测试
 ├─ scripts/package.ps1         打包：Release 构建 → 组装 → zip → NSIS 安装包 → 双验证
 ├─ scripts/wpsrecorder.nsi     NSIS 脚本（按用户安装、不弹 UAC、带版本资源）
-├─ scripts/make_assets.py      生成安装包竖幅位图与图标（Pillow）
+├─ scripts/make_assets.py      生成程序图标与安装包竖幅位图（Pillow）
+├─ assets/                     程序图标（入库，是构建输入）
+│  ├─ wpsrecappicon.ico        编进 exe：标题栏 / 任务栏 / Alt-Tab / 资源管理器
+│  ├─ wpsrecappicon.png        编进 wpsrec_gui 的 qrc：Qt 的窗口图标
+│  └─ wpsrecappicon.rc         上面那个 .ico 的资源描述（`IDI_ICON1 ICON`）
 └─ pack/                       分发包产物目录（见 §10）
    ├─ work/                    唯一的中间物目录：build/ stage/ assets/ verify/
    └─ *.zip / *.exe / *.log    产物（都在 .gitignore 里）
@@ -619,3 +623,15 @@ python scripts\make_assets.py   # 需要 Pillow；字体取 Windows 自带的 ms
 
 - `welcome.bmp`（328×628，即 164×314 的 2 倍）—— 欢迎页与完成页左侧的竖幅；2 倍是为了在 150% 缩放下仍然是原生像素，不糊。
 - `wpsrecorder.ico`（16/24/32/48/64/128/256）—— 安装包窗口图标、快捷方式图标。
+
+同一个脚本还会写 `assets\` 下的**程序图标**（这两份入库，不是中间物——它们是构建的输入）：
+
+- `assets\wpsrecappicon.ico` —— 由 `assets\wpsrecappicon.rc` 以 `IDI_ICON1 ICON` 引用，`wpsrecorder.exe` 与
+  `wpsrecorder_cli.exe` 都编进这个资源。管的是**文件图标**：资源管理器里那一枚、任务栏固定、Alt-Tab。
+- `assets\wpsrecappicon.png` —— 编进 `wpsrec_gui` 的独立 qrc（前缀 `/appicon`），`wpsrec::gui::appIcon()`
+  解码后交给 `QApplication::setWindowIcon()`，所有顶层窗口（主窗口、悬浮条、标注层、倒计时叠层、对话框）自动继承。
+
+两者画的是同一个 `record_mark()`，视觉一致。为什么要分两份、而不是让 Qt 直接读 `.ico`：`.ico` 解码依赖
+imageformats 插件（`qico.dll`），少部署一个插件就多一种"开发机上正常、干净机上图标是空"的故障；
+PNG 在 QtGui 里是内建的。而 `.rc` 那一份也没法省——`setWindowIcon` 只管窗口，管不到 PE 里的文件图标。
+
