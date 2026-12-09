@@ -20,15 +20,16 @@ WGC 不可用时才回落 `PrintWindow`；全屏录制按 WGC → DXGI → GDI �
 不中断录制；点击高亮按
 `WH_MOUSE_LL` 记点击、逐帧合成光圈（主色环 + 一道同形偏移的衬托色阴影，主色与背景撞色时靠阴影拉开
 对比，两道颜色与半径、时长都可调））已落地**。
-`ctest` 574 条全绿，其中 GUI 133 条在 `tests/gui`（控制器 12 + 主窗口 34 + 参数映射 29 + 坐标换算 8 +
-参数持久化 19 + 播放器/剪辑页 14 + 预览抓帧 2 + 分辨率行/倒计时浮层/图标/设置窗口 11 + 窗口选择/点选 4），采集层新增窗口录制 13、
-WGC 抓屏 13、点击高亮 13、鼠标钩子 6（见 `docs/02` §9.1）。
+`ctest` 669 条全绿，其中 GUI 223 条在 `tests/gui`（主窗口 45、设置窗口 6、参数映射 30、参数持久化 20、播放器/剪辑页 36、控制器 12、坐标换算 8、浮层与窗口点选等，共 27 个套件），采集层新增窗口录制 13、WGC 抓屏 13、点击高亮 13、鼠标钩子 6（见 `docs/02` §9.1）。
 整屏 60 fps 录制时，裁剪、缩放与 BGRA→NV12 都在 GPU 上完成（WGC 走 `ID3D11VideoProcessor`），CPU 只付读回一帧 NV12 的代价：1080p 实测整机 CPU 约 1.5%（18 核），与 OBS 同一量级；开点击光圈时 GPU 只缩放、仍交 BGRA（圆圈按 BGRA 逐像素混合），缩放比例由 `draw()` 换算。
-剪辑：GUI 播放器页（录制结束后自动打开）带一个可收起的裁剪面板——入点/出点微调框 + "取当前播放位置"两个按钮 + "导出片段"，线程里跑流拷贝、100 ms 轮询进度且可取消，默认产物是 `<原名>_trim.<原扩展名>`，已存在则明确拒绝；左侧录制列表可随时换文件。
+剪辑：GUI 播放器页（录制结束后自动打开）带一个可收起的编辑面板，分**裁剪 / 拆分 / 合并**三页——
+裁剪是入点/出点微调框 + "取当前播放位置" + "导出片段"，产物 `<原名>_trim.<原扩展名>`；
+拆分是切点列表（按时间自动升序，可增删清空）导出到 `<原名>_parts/<原名>_partN.<原扩展名>`；
+合并是按清单顺序拼接（可增删、上下移），默认输出 `<第一段主名>_joined.<原扩展名>`。
+三条链路都在线程里跑、100 ms 轮询进度且可取消，目标已存在一律拒绝；能流拷贝就流拷贝，
+入点不在关键帧上由后端自动降级重编码。
 CLI 另有 `--trim`（裁剪首尾）、`--split`（按时间点拆分）、`--join`（多段合并），转码器与分段
-拼接器都在 `src/mux`（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`），能流拷贝就流拷贝、
-入点不在关键帧上自动降级重编码。
-仍未做：GUI 的拆分/合并入口（切点列表与多选合并都没做），原因见 `docs/02` §7.4。
+拼接器都在 `src/mux`（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`），与 GUI 是同一套后端。
 分发：`scripts\package.ps1` 一条命令产出免安装 zip 与 NSIS 安装包，见本文 §10。
 
 设计目标：录制（视频 / 音频）与编码（视频 / 音频）各自独立成模块，模块之间只通过抽象接口通信——
@@ -121,7 +122,7 @@ wpsrecorder/
 │  ├─ session/                 会话层测试：行为与停止序列（替身）、写盘线程、输出路径、
 │  │                           端到端产物（假源 + 真编码器 + 真封装器）、
 │  │                           强杀后 `.part` 可播（testrecoverpart，真子进程）
-│  ├─ cli/                     CLI 测试：testcliparser（44，含时间码三种写法与剪辑三子命令）、
+│  ├─ cli/                     CLI 测试：testcliparser（46，含时间码三种写法与剪辑三子命令）、
 │  │                           testclistatusjson（9）、
 │  │                           testclirecovery（11，假封装器工厂；"源删不掉"那条用
 │  │                           tools/file_lock 起一个独立进程占住文件）、
@@ -267,7 +268,7 @@ cmake --build build --parallel
 cd build && ctest --output-on-failure
 ```
 
-**测试必须串行跑**（就是上面这条，不要加 `-j`）：`tests/gui` 的主窗口那 34 条用同一个
+**测试必须串行跑**（就是上面这条，不要加 `-j`）：`tests/gui` 的主窗口那 45 条用同一个
 `QApplication` 加可编排的假会话工厂，并行时进程间抢 Qt 的平台插件与临时配置目录，会出现随机失败
 （症状是控件还没建好就断言，或事件没投递到）。串行约 100 s，代价可以接受；失败一次重跑排查的
 时间远不止这些。
@@ -494,7 +495,7 @@ GUI 的能力边界（**只剩界面层没做，内核侧都已就绪**）：
 
 | 项 | 现状 | 为什么 |
 | --- | --- | --- |
-| 剪辑操作 | 裁剪有 GUI 面板；拆分/合并只有 CLI（`--split` / `--join`） | 后端（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`）与 `WpsRecRuntime::postProcess` 都已就绪，缺的只是拆分用的切点列表与合并用的多选界面。页面设计见 `docs/02` §7.3 |
+| 剪辑操作 | 裁剪/拆分/合并都有 GUI 面板与 CLI（`--trim` / `--split` / `--join`） | 后端（`WpsRecLibavTranscoder` / `WpsRecLibavSegmentJoiner`）与 `WpsRecRuntime::postProcess` 共用一套；切点列表、合并清单、默认输出名、进度与取消的实现见 `docs/02` §7.3 |
 | 打包分发 | 有免安装 zip 与 NSIS 安装包（`scripts\package.ps1`） | 见本文 §10 |
 
 播放器页用 Qt Multimedia（`QMediaPlayer` + `QVideoWidget`）；图标用 Qt Svg 渲染随工程分发的
@@ -518,11 +519,15 @@ SVG。`WPSREC_BUILD_GUI=ON` 时 `find_package` 会一并要求 `Multimedia` / `M
 pack\
 ├─ work\                      唯一的中间物目录（可整删，删了重跑脚本会重建）
 │   ├─ build\                 Release 构建树
-│   ├─ stage\app\             组装暂存：两个 exe + Qt/FFmpeg/VC 运行库
+│   ├─ stage\<包名>\          组装暂存：exe + Qt/FFmpeg/VC 运行库
 │   ├─ assets\                安装包位图与图标（由 scripts\make_assets.py 生成）
-│   └─ verify\{zip,smoke,install}\  三处验证目录
-├─ wpsrecorder-<版本>-win64.zip
+│   └─ verify\{zip,smoke,install}\  验证目录
+├─ wpsrecorder-<版本>-win64.zip          合包（默认，GUI + CLI）
 ├─ wpsrecorder-<版本>-setup.exe
+├─ wpsrecorder-gui-<版本>-win64.zip      分包：仅 GUI
+├─ wpsrecorder-gui-<版本>-setup.exe
+├─ wpsrecorder-cli-<版本>-win64.zip      分包：仅 CLI
+├─ wpsrecorder-cli-<版本>-setup.exe
 ├─ MANIFEST.txt
 └─ package.log
 scripts\
@@ -531,14 +536,29 @@ scripts\
 └─ make_assets.py             生成 welcome.bmp 与 wpsrecorder.ico（需要 Pillow）
 ```
 
-一条命令出两种分发形态：
+默认等价于“合在一起、GUI 与 CLI 都打”：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-常用参数：`-Version 0.1.0`（不给就从 `wpsrecorder_cli.exe --version` 里读）、`-SkipBuild`（复用 `pack\work\build`）、
-`-Reconfigure`、`-QtRoot` / `-FfmpegRoot` / `-CMake` / `-VsPath` / `-NsisPath`（工具装在别处时指定）。
+按需要选择布局与组件：
+
+```powershell
+# GUI 与 CLI 分开，各自一个 zip 与一个安装包
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Layout separate
+
+# 只打 GUI（不需要 wpsrecorder_cli.exe；GUI 不依赖 CLI）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Components gui
+
+# 只打 CLI
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Components cli
+```
+
+`-Layout` 取 `together`（默认）或 `separate`；`-Components` 取 `both`（默认）、`gui`、`cli`。只有 `-Layout separate -Components both` 才产出两套包；只选一个组件时布局参数不会拆出空包。
+
+常用参数：`-Version 0.1.0`（不给时优先从 `wpsrecorder_cli.exe --version` 读，纯 GUI 包从 `CMakeLists.txt` 的 `project(VERSION)` 读）、
+`-SkipBuild`（复用 `pack\work\build`）、`-Reconfigure`、`-QtRoot` / `-FfmpegRoot` / `-CMake` / `-VsPath` / `-NsisPath`（工具装在别处时指定）。
 
 六个步骤：
 
@@ -546,18 +566,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 | --- | --- | --- |
 | 0/6 工具链 | 定位 VS 2022 / CMake / Ninja / Qt / FFmpeg / NSIS；用 `Microsoft.VisualStudio.DevShell.dll` 进 VS 环境 | 不用 `call vcvars64.bat`（路径带空格，cmd 引号转义太脆）；缺哪个依赖就当场报错并给出补救建议 |
 | 1/6 配置 | `pack\work\build`，`Release` + Ninja，`WPSREC_BUILD_TESTS=OFF`、`WPSREC_BUILD_TOOLS=OFF`、`WPSREC_BUILD_GUI=ON`、`WPSREC_WITH_FFMPEG=ON` | **必须另建一棵 Release 树**：原来的 `build\` 是 Debug，链接 `ucrtbased.dll` / `vcruntime140d.dll`，分发出去在别人机器上直接起不来；也不能用 `_b.bat Release` 就地重配，那会毁掉正在用的 Debug 测试树 |
-| 2/6 构建 | 只点名 `wpsrecorder` 与 `wpsrecorder_cli` 两个目标 | 测试与探针工具不进分发包 |
-| 3/6 组装 | `pack\work\stage\app`：两个 exe + `windeployqt` 的 Qt 运行库与插件 + FFmpeg 五个 DLL（`avcodec-62` / `avformat-62` / `avutil-60` / `swscale-9` / `swresample-6`）+ `ffprobe.exe` + 从 `%SystemRoot%\System32` 拷的 VC 运行库本体 + `README.txt` | `windeployqt --compiler-runtime` 给的是 `vc_redist.x64.exe` 安装器（要用户点下一步），换成运行库本体才叫"双击就能跑"；windeployqt 带进来的 `avcodec-60` 等 60/58 版 DLL 是 Qt Multimedia 自己要用的，不能删 |
-| 4/6 免安装包 | `pack\wpsrecorder-<版本>-win64.zip`，顶层是 `wpsrecorder/` 目录 | 解压到桌面不会把 52 个文件撒一地；zip 条目名用 `/` 分隔（手工建条目，`CreateFromDirectory` 在 .NET Framework 下会写反斜杠，别的系统上解出来是没有目录的一堆文件） |
-| 5/6 安装包 | `pack\wpsrecorder-<版本>-setup.exe`（NSIS 3，`scripts\wpsrecorder.nsi`） | 按用户安装，`RequestExecutionLevel user` → **不弹 UAC**；安装目录在"选择安装位置"页可改（默认 `%LOCALAPPDATA%\Programs\wpsrecorder`）；"选择组件"页可取消勾选桌面/开始菜单快捷方式；注册表卸载项、"设置 > 应用"里能看到名称/版本/体积；卸载只删自己装的那些文件 |
-| 6/6 验证 | 解压 → `cli --version` → 真录 3 s；静默装到 `pack\work\verify\install\app` → 跑 `cli --version` 与 GUI（进程存活 5 s）→ 静默卸载 → 确认 exe 已删 | 打包脚本自己报告"验证通过 / 失败的原因"，而不是打完就看运气 |
+| 2/6 构建 | 按 `-Components` 只点名需要的目标（`wpsrecorder` 和/或 `wpsrecorder_cli`） | 测试与探针工具不进分发包；只打 CLI 时不必编 GUI |
+| 3/6 组装 | `pack\work\stage\<包名>`：需要的 exe + `windeployqt` 的 Qt 运行库与插件（仅 GUI 包）+ FFmpeg 五个 DLL（`avcodec-62` / `avformat-62` / `avutil-60` / `swscale-9` / `swresample-6`）+ 从 `%SystemRoot%\System32` 拷的 VC 运行库本体 + `README.txt` | `windeployqt --compiler-runtime` 给的是 `vc_redist.x64.exe` 安装器（要用户点下一步），换成运行库本体才叫"双击就能跑"；windeployqt 带进来的 `avcodec-60` 等 60/58 版 DLL 是 Qt Multimedia 自己要用的，不能删；CLI 包不需要 Qt |
+| 4/6 免安装包 | 合包 `pack\wpsrecorder-<版本>-win64.zip`；分包 `wpsrecorder-gui-...` 与 `wpsrecorder-cli-...`，顶层目录名与包名一致 | 解压到桌面不会把几十个文件撒一地；zip 条目名用 `/` 分隔（手工建条目，`CreateFromDirectory` 在 .NET Framework 下会写反斜杠，别的系统上解出来是没有目录的一堆文件） |
+| 5/6 安装包 | 包名对应的 `-setup.exe`（NSIS 3，`scripts\wpsrecorder.nsi`）；CLI 包用独立注册表键与安装目录，不建快捷方式 | 按用户安装，`RequestExecutionLevel user` → **不弹 UAC**；合包与 GUI 包可在"选择组件"页取消勾选快捷方式；CLI 包与 GUI 包可并存；注册表卸载项、"设置 > 应用"里能看到名称/版本/体积 |
+| 6/6 验证 | 每个包分别验证：解压 → 有 CLI 的跑 `--version` 与真录 3 s；有 GUI 的启动后存活 5 s；再静默安装到独立目录 → 同样跑一遍 → 静默卸载 → 确认主程序已删 | 打包脚本自己报告"验证通过 / 失败的原因"，而不是打完就看运气 |
 
 产物（本机实测，Release、52 个文件、191 MB 未压缩）：
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `pack\wpsrecorder-0.1.0-win64.zip` | 81.0 MB | 解压即用，`wpsrecorder\` 顶层目录 |
-| `pack\wpsrecorder-0.1.0-setup.exe` | 57.2 MB | solid LZMA，带版本资源；`setup /S /D=<目录>` 可静默安装 |
+| `pack\wpsrecorder-0.1.0-win64.zip` | 81.1 MB | 合包，解压即用，`wpsrecorder\` 顶层目录 |
+| `pack\wpsrecorder-0.1.0-setup.exe` | 57.3 MB | 合包，solid LZMA，带版本资源；`setup /S /D=<目录>` 可静默安装 |
+| `pack\wpsrecorder-gui-0.1.0-win64.zip` | 80.8 MB | 分包：仅 GUI |
+| `pack\wpsrecorder-cli-0.1.0-win64.zip` | 42.6 MB | 分包：仅 CLI |
+| `pack\wpsrecorder-cli-0.1.0-setup.exe` | 29.7 MB | 分包：仅 CLI，独立安装目录与卸载项 |
 | `pack\MANIFEST.txt` | — | 构建配置、逐文件大小与 SHA256、验证结论 |
 | `pack\package.log` | — | 每一步的耗时与输出 |
 
@@ -566,7 +589,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 1. **两个脚本必须是 UTF-8 with BOM**。`scripts\package.ps1` 被 Windows PowerShell 5.1 按系统代码页（本机 936）读，
    没有 BOM 中文注释会让解析器就地报 `Missing closing ')'`；`scripts\wpsrecorder.nsi` 没有 BOM 时 `makensis` 报
    `Bad text encoding`。很多编辑器和补丁工具会顺手把 BOM 去掉——打包脚本现在会在编译前自己补上 `.nsi` 的 BOM。
-2. 静默安装的 `/D=` **必须是最后一个参数且不能带引号**，所以验证目录用了 `pack\work\verify\install\app`（没有空格）。
+2. 静默安装的 `/D=` **必须是最后一个参数且不能带引号**，所以验证目录用 `pack\work\verify\install\<包名>`（没有空格）。
 3. `pack\work\`、`*.zip`、`*.exe`、`*.log`、`MANIFEST.txt` 都在 `pack\.gitignore` 里；仓库只提交 `scripts\` 下的三个脚本与 `pack\.gitignore`。
    中间物全在 `pack\work\` 一个目录下（子目录随意加），删掉它不影响任何源码。
 
