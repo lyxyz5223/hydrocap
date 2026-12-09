@@ -716,15 +716,40 @@ int runSplit(const WpsRecCliRequest& request)
     boundaries.insert(boundaries.end(), request.splitPoints.begin(), request.splitPoints.end());
     boundaries.push_back(media::WpsRecMediaTime{0});
 
-    std::error_code ignored;
     if (!request.splitDirectory.empty()) {
-        std::filesystem::create_directories(request.splitDirectory, ignored);
+        std::error_code dirError;
+        std::filesystem::create_directories(request.splitDirectory, dirError);
+        if (dirError) {
+            std::cerr << "无法创建输出目录：" << toUtf8(request.splitDirectory) << "（"
+                      << dirError.message() << "）\n";
+            return exitValue(WpsRecExitCode::OutputFailed);
+        }
+    }
+
+    // 预检全部产物路径：先确认没有任何一段会撞上已存在的文件。
+    // 不预检的话，要到第 N 段才报 AlreadyExists——前面几段已经切出来了，用户既没拿到
+    // 完整结果，又得自己挑拣哪些文件是这次新生成的。GUI 的拆分页一开始就是全量预检。
+    const std::string stem = input.stem().string();
+    for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
+        const std::filesystem::path part =
+            request.splitDirectory
+            / (stem + "_part" + std::to_string(index + 1) + toUtf8(extension));
+        std::error_code probeError;
+        const bool exists = std::filesystem::exists(part, probeError);
+        if (probeError) {
+            std::cerr << "无法检查拆分产物是否已存在：" << toUtf8(part) << '\n';
+            return exitValue(WpsRecExitCode::OutputFailed);
+        }
+        if (exists) {
+            std::cerr << "拆分目标已存在：" << toUtf8(part)
+                      << "（换一个 --out-dir，或先清理旧产物）\n";
+            return exitValue(WpsRecExitCode::StateConflict);
+        }
     }
 
     g_interrupted.store(false, std::memory_order_relaxed);
     SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
 
-    const std::string stem = input.stem().string();
     WpsRecSilentProgress observer{request.verbose};
     for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
         port::WpsRecTranscodeRequest edit;
@@ -771,9 +796,20 @@ int runJoin(const WpsRecCliRequest& request)
 
     // 拼接是纯重封装：不重编码，所以参数不一致时只能报错。降级成重编码在这里不做——
     // 那会把"为什么慢"和"为什么画质变了"藏进一个用户没要求的操作里。
-    const auto joined = joiner.value()->join(request.inputs, request.editOutput);
+    //
+    // Ctrl+C 与 --trim / --split 对齐：让用户能中止一次大会话的拼接；拼接器在段内会
+    // 周期性检查取消点，命中后自己删半成品，这里再兜一次底（删不掉也不影响退出码）。
+    g_interrupted.store(false, std::memory_order_relaxed);
+    SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
+    WpsRecSilentProgress observer{request.verbose};
+    const auto joined = joiner.value()->join(request.inputs, request.editOutput, observer);
+    SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
     if (!joined.ok()) {
         std::cerr << joined.status().message() << '\n';
+        if (joined.status().code() == WpsRecErrorCode::Cancelled) {
+            std::error_code ignored;
+            std::filesystem::remove(request.editOutput, ignored);
+        }
         return exitValue(exitCodeFor(joined.status()));
     }
 

@@ -29,12 +29,17 @@ WpsRecResultOfRequest usageError(std::string_view message)
  * @brief 严格解析一个非负整数。
  * @param[in]  text  待解析文本。
  * @param[out] value 解析结果。
- * @return true 表示整串都是数字且没有溢出。
+ * @return true 表示整串都是数字且没有溢出、也没有负号。
  * @note 不用 std::stoi：它接受 "30abc" 这类前缀，还会抛异常。
+ * @note 负号在这里统一拒掉。`std::from_chars` 对 signed 类型**接受**前导减号
+ *       （`-30` 会解析成功），所以光靠"整串都是数字"这个条件拦不住 `1:-30`：
+ *       那样的输入会在 `totalSeconds * 60 + number` 里变成 60 - 30 = 30 秒。
+ *       宽、高、帧率、码率、时长、时间码的每一段都不该有负号，所以在这一处拒，
+ *       而不是让每个调用方各自记得检查。
  */
 bool parseUnsigned(std::string_view text, long long& value)
 {
-    if (text.empty()) {
+    if (text.empty() || text.front() == '-') {
         return false;
     }
     const char* first = text.data();
@@ -89,11 +94,15 @@ bool parseTime(std::string_view text, media::WpsRecMediaTime& value)
     if (text.empty()) {
         return false;
     }
-    // 负数一律拒：parseUnsigned 走 std::from_chars，它自己会接受前导减号。
-    // 时间码没有负的一侧，放行只会让转码器拿到一个往回跳的入点。
-    if (text.front() == '-') {
-        return false;
-    }
+    // 单个字段的数值上限。int64 纳秒能表达约 292 年，这里再收一档到 100000 小时
+    // （≈11 年）：远超任何课堂录制的合理长度，但**必须设**——不设的话
+    // `totalSeconds * 60 + number` 会在 `--begin 9999999999999999:0:0` 这类输入上
+    // 有符号溢出（C++ 里是 UB，Release 下可能直接把入点算成一个负数，
+    // 转码器再拿它去 seek，行为完全不可预期）。
+    // 有了这个上界，下面每一步乘 60、乘 1e9 都落在 int64 里，不会溢出。
+    constexpr std::int64_t kMaxField = 100'000LL * 3600LL;
+    // 负号由 parseUnsigned 统一拒（它自己会接受 std::from_chars 的前导减号），
+    // 这里不再重复判断：`-5` 会让 whole 变成 "-5" 而被拒，`1:-30` 会让第二段被拒。
 
     // 小数秒单独切出来：时、分、秒三段只允许整数，省掉"哪一段带小数点"的分支。
     std::string_view whole = text;
@@ -130,10 +139,18 @@ bool parseTime(std::string_view text, media::WpsRecMediaTime& value)
         const std::string_view part =
             colon == std::string_view::npos ? whole.substr(start) : whole.substr(start, colon - start);
         long long number = 0;
-        if (!parseUnsigned(part, number)) {
+        if (!parseUnsigned(part, number) || number > kMaxField) {
+            return false;
+        }
+        // 乘之前先把上一次的结果也夹一遍：`1:1:1:...` 到第四段已经被 parts > 3 拒了，
+        // 但累计值本身仍可能超过上界（`99:59:59` 合法，`99999:59:59` 不该放行）。
+        if (totalSeconds > kMaxField) {
             return false;
         }
         totalSeconds = totalSeconds * 60 + number;
+        if (totalSeconds > kMaxField) {
+            return false;
+        }
         ++parts;
         // HH:MM:SS 是上限；再多一段一定是把时间格式记错了。
         if (parts > 3) {
@@ -794,6 +811,18 @@ WpsRecResult<WpsRecCliRequest> parseArguments(const std::vector<std::string>& ar
             }
             if (sawSplitDirectory || !request.splitPoints.empty()) {
                 return usageError("--join 不接受 --out-dir / --at");
+            }
+
+            // 拼接器按**输出**扩展名推断容器，只认 mp4 / mov / mkv；推断不出来就拒绝。
+            // 在解析期拦住：用户拿到的是"用法错误"（退出码 2），而不是等它打开文件、
+            // 往磁盘里写了半个头才拿到"输出失败"（4）。扩展名大小写不敏感。
+            std::string joinExtension = request.editOutput.extension().string();
+            std::transform(joinExtension.begin(), joinExtension.end(), joinExtension.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (joinExtension != ".mp4" && joinExtension != ".mov" && joinExtension != ".mkv") {
+                return usageError("--join 的 --output 扩展名必须是 .mp4 / .mov / .mkv（得到 \""
+                                  + (joinExtension.empty() ? std::string{"<无>"} : joinExtension)
+                                  + "\"）");
             }
         }
         return request;
