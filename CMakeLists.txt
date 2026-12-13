@@ -9,7 +9,7 @@ project(wpsrec VERSION 0.1.0 LANGUAGES CXX)
 # 探测失败时用 VSLANG=1033 再试一次（强制英文），并把实际编译也切到英文，
 # 否则英文前缀和本地化输出仍然对不上；只有确认得到英文前缀才算兜底成功，
 # 两次都失败才警告。
-if(MSVC AND NOT CMAKE_CL_SHOWINCLUDES_PREFIX)
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja" AND NOT CMAKE_CL_SHOWINCLUDES_PREFIX)
     set(_wpsrec_showincludes_probe "${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.cpp")
     file(WRITE "${_wpsrec_showincludes_probe}" "#include <stdio.h>\nint main() { return 0; }\n")
 
