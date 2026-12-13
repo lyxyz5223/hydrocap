@@ -32,6 +32,8 @@ find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Sv
 add_library(wpsrec_gui STATIC
     wpsrecannotation.cpp
     wpsrecannotation.h
+    wpsrecclickoverlay.cpp
+    wpsrecclickoverlay.h
     wpsreccamera.cpp
     wpsreccamera.h
     wpsrecffmpeg.cpp
@@ -96,10 +98,14 @@ qt_add_resources(wpsrec_gui "wpsrecicons"
         icons/eraser.svg
         icons/expand.svg
         icons/eye.svg
+        icons/eye-open.svg
+        icons/eye-off.svg
         icons/folder.svg
         icons/grip.svg
         icons/highlighter.svg
         icons/list.svg
+        icons/lock.svg
+        icons/lock-slash.svg
         icons/minimize.svg
         icons/pen.svg
         icons/rectangle.svg

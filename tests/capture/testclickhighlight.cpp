@@ -70,21 +70,22 @@ WpsRecClickHighlightStyle styleForTest()
 
 TEST(WpsRecClickHighlight, AlphaFadesFromOpaqueToInvisible)
 {
-    // 刚点下去是全不透明，过一半时间剩一半，到期为 0。写反了就是"点下去没影、之后才冒出来"。
     EXPECT_DOUBLE_EQ(WpsRecClickHighlightRenderer::alphaAt(0, 500), 1.0);
-    EXPECT_DOUBLE_EQ(WpsRecClickHighlightRenderer::alphaAt(250, 500), 0.5);
+    EXPECT_GT(WpsRecClickHighlightRenderer::alphaAt(250, 500), 0.5);
+    EXPECT_LT(WpsRecClickHighlightRenderer::alphaAt(400, 500),
+              WpsRecClickHighlightRenderer::alphaAt(250, 500));
     EXPECT_DOUBLE_EQ(WpsRecClickHighlightRenderer::alphaAt(500, 500), 0.0);
     EXPECT_DOUBLE_EQ(WpsRecClickHighlightRenderer::alphaAt(900, 500), 0.0) << "过期之后不应复活";
     EXPECT_DOUBLE_EQ(WpsRecClickHighlightRenderer::alphaAt(-5, 500), 0.0) << "负的年龄按无效处理";
 }
 
-TEST(WpsRecClickHighlight, RadiusShrinksWithAge)
+TEST(WpsRecClickHighlight, RadiusExpandsWithAge)
 {
-    const int fresh = WpsRecClickHighlightRenderer::radiusAt(0, 500, 20);
-    const int middle = WpsRecClickHighlightRenderer::radiusAt(250, 500, 20);
-    EXPECT_EQ(fresh, 20) << "刚点下去是完整半径";
-    EXPECT_LT(middle, fresh) << "要边缩边淡，否则挨着的两个点会糊成一片";
-    EXPECT_GE(middle, 1);
+    const double fresh = WpsRecClickHighlightRenderer::radiusAt(0, 500, 20);
+    const double middle = WpsRecClickHighlightRenderer::radiusAt(250, 500, 20);
+    EXPECT_DOUBLE_EQ(fresh, 13.0);
+    EXPECT_GT(middle, fresh);
+    EXPECT_LT(middle, 20.0);
     EXPECT_EQ(WpsRecClickHighlightRenderer::radiusAt(500, 500, 20), 0) << "到期就不该再画";
 }
 
@@ -92,29 +93,24 @@ TEST(WpsRecClickHighlight, RingIsPaintedInBgraOrder)
 {
     Frame frame;
     WpsRecGrabRegion region = regionFor(frame);
-    const auto style = styleForTest();
+    auto style = styleForTest();
+    style.ringWidthPx = 2;
 
     std::vector<WpsRecClickMark> marks{{30, 24, 0}};
     ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, region, frame.pixels.data(),
                                                    Frame::kWidth * 4, Frame::kWidth, Frame::kHeight)
                     .ok());
 
-    // 环是主色（红）画的一圈，半径 10、环厚 3.5，所以距圆心 9 像素处落在环上。
-    const auto* ring = frame.at(30 + 9, 24);
+    const auto* ring = frame.at(30 + 6, 24);
     EXPECT_EQ(ring[2], 255) << "主色的红分量该写满：BGRA 第三个字节是红";
     EXPECT_EQ(ring[1], 0) << "绿色分量该被压向 0";
     EXPECT_EQ(ring[0], 0) << "蓝色分量该被压向 0";
 
-    // 阴影是同一圈环整体偏移到右下一点点，只露出主色没盖住的那一侧。默认偏移是环厚的
-    // 三分之一（此处 1 像素），所以影子只在朝右下那一侧露出来，读起来仍是一个圈。
-    const auto* shadow = frame.at(38, 32);
-    EXPECT_EQ(shadow[2], 0) << "阴影色（黑）该出现在主色环之外的右下侧";
-    EXPECT_EQ(shadow[1], 0);
-    EXPECT_EQ(shadow[0], 0);
-
-    // 主色压在阴影上面：影子若画在环之上，环就会变成一道黑弧。
-    const auto* overlapping = frame.at(37, 31);
-    EXPECT_EQ(overlapping[2], 255) << "主色与阴影重叠处必须取主色";
+    const auto* shadow = frame.at(37, 24);
+    EXPECT_LT(shadow[2], Frame::kBackground);
+    EXPECT_GT(shadow[2], 0);
+    EXPECT_EQ(shadow[2], frame.at(23, 24)[2]);
+    EXPECT_EQ(shadow[2], frame.at(30, 31)[2]);
 
     // 圆心本身不画（画的是环不是实心圆），否则会糊住被点的那个控件。
     const auto* center = frame.at(30, 24);
@@ -122,6 +118,23 @@ TEST(WpsRecClickHighlight, RingIsPaintedInBgraOrder)
 
     // alpha 通道保持原样：写成 0 会让预览里出现一个个黑洞。
     EXPECT_EQ(ring[3], Frame::kBackground);
+}
+
+TEST(WpsRecClickHighlight, ConfiguredWidthChangesTheRecordedRing)
+{
+    Frame thin;
+    Frame thick;
+    auto style = styleForTest();
+    const std::vector<WpsRecClickMark> marks{{30, 24, 0}};
+    style.ringWidthPx = 2;
+    ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(thin),
+        thin.pixels.data(), Frame::kWidth * 4, Frame::kWidth, Frame::kHeight).ok());
+    style.ringWidthPx = 5;
+    ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(thick),
+        thick.pixels.data(), Frame::kWidth * 4, Frame::kWidth, Frame::kHeight).ok());
+    EXPECT_LT(thin.at(27, 24)[2], Frame::kBackground);
+    EXPECT_EQ(thick.at(27, 24)[2], 255);
+    EXPECT_EQ(thick.at(30, 24)[2], Frame::kBackground);
 }
 
 TEST(WpsRecClickHighlight, RingAndItsShadowBothSurviveOnLightAndDarkScenes)
@@ -156,7 +169,7 @@ TEST(WpsRecClickHighlight, RingAndItsShadowBothSurviveOnLightAndDarkScenes)
                 brightest = std::max(brightest, red);
             }
         }
-        EXPECT_LT(darkest, 40) << "背景 " << int(background) << " 上应能看到黑色阴影";
+        EXPECT_LT(darkest, background) << "背景 " << int(background) << " 上应能看到柔边";
         EXPECT_GT(brightest, 220) << "背景 " << int(background) << " 上应能看到白色主环";
     }
 }
@@ -173,6 +186,7 @@ TEST(WpsRecClickHighlight, ShadowCanBeToldApartFromTheRing)
     style.shadowRed = 0;
     style.shadowGreen = 0;
     style.shadowBlue = 255;
+    style.ringWidthPx = 2;
 
     std::vector<WpsRecClickMark> marks{{30, 24, 0}};
     ASSERT_TRUE(WpsRecClickHighlightRenderer::draw(style, marks, 0, regionFor(frame),
@@ -180,8 +194,9 @@ TEST(WpsRecClickHighlight, ShadowCanBeToldApartFromTheRing)
                                                    Frame::kWidth, Frame::kHeight)
                     .ok());
 
-    EXPECT_EQ(frame.at(30 + 9, 24)[1], 255) << "主色环该是纯绿";
-    EXPECT_EQ(frame.at(38, 32)[0], 255) << "阴影该是纯蓝：BGRA 第一个字节是蓝";
+    EXPECT_EQ(frame.at(36, 24)[1], 255);
+    EXPECT_GT(frame.at(37, 24)[0], Frame::kBackground);
+    EXPECT_LT(frame.at(37, 24)[0], 255);
 }
 
 TEST(WpsRecClickHighlight, AlphaChannelIsUntouched)
@@ -198,6 +213,26 @@ TEST(WpsRecClickHighlight, AlphaChannelIsUntouched)
         ASSERT_EQ(frame.pixels[static_cast<std::size_t>(index) * 4U + 3U], Frame::kBackground)
             << "第 " << index << " 个像素的 alpha 被改了";
     }
+}
+
+TEST(WpsRecClickHighlight, Nv12KeepsUvPairsAlignedForAnOddClickPosition)
+{
+    constexpr int width = 64;
+    constexpr int height = 48;
+    std::vector<std::uint8_t> y(width * height, 40);
+    std::vector<std::uint8_t> uv(width * height / 2, 128);
+    Frame frame;
+    const auto region = regionFor(frame);
+    auto style = styleForTest();
+    style.ringWidthPx = 2;
+    ASSERT_TRUE(WpsRecClickHighlightRenderer::drawOnNv12(style, {{31, 25, 0}}, 0, region,
+        y.data(), width, uv.data(), width, width, height).ok());
+    EXPECT_GT(y[25 * width + 36], 40);
+    EXPECT_LT(uv[12 * width + 36], 128);
+    EXPECT_GT(uv[12 * width + 37], 128);
+    EXPECT_EQ(y[25 * width + 31], 40);
+    EXPECT_EQ(uv[12 * width + 30], 128);
+    EXPECT_EQ(uv[12 * width + 31], 128);
 }
 
 TEST(WpsRecClickHighlight, ClickOutsideTheRegionIsSkipped)
@@ -231,7 +266,7 @@ TEST(WpsRecClickHighlight, PartialRingIsClippedNotWrapped)
                                                    Frame::kWidth * 4, Frame::kWidth, Frame::kHeight)
                     .ok());
 
-    const auto* nearCorner = frame.at(4, 4);
+    const auto* nearCorner = frame.at(2, 2);
     EXPECT_GT(nearCorner[2], Frame::kBackground) << "靠近左上角的弧应该被画出来";
 
     const auto* farCorner = frame.at(Frame::kWidth - 1, Frame::kHeight - 1);

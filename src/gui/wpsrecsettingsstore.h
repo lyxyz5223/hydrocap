@@ -72,7 +72,8 @@ public:
      * @brief 构造。
      * @param[in] filePath 配置文件路径；空表示用 `defaultSettingsPath()`。
      */
-    explicit WpsRecSettingsStore(QString filePath = QString());
+    explicit WpsRecSettingsStore(QString filePath = QString(), QString group = QString());
+    [[nodiscard]] bool hasSavedSettings() const;
 
     /**
      * @brief 读一次配置。
@@ -89,6 +90,8 @@ public:
      * @note 保存失败不弹窗：录制本身不受影响，窗口把它写到提示行即可。
      */
     [[nodiscard]] bool save(const WpsRecRecordingSettings& settings);
+    [[nodiscard]] bool save(const WpsRecRecordingSettings& settings,
+                            const WpsRecRecordingSettings* inactiveSources);
 
     /** @brief 实际使用的配置文件路径。 */
     [[nodiscard]] QString path() const noexcept { return m_path; }
@@ -98,6 +101,7 @@ public:
 
 private:
     QString m_path;      /**< 配置文件路径，构造时定下。 */
+    QString m_group;
     QString m_lastError; /**< 最近一次失败的说明。 */
 };
 

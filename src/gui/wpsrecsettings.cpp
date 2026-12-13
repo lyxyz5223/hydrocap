@@ -70,6 +70,8 @@ config::WpsRecRecordingConfig WpsRecRecordingSettings::toConfig() const
     config.video.clickHighlight = clickHighlight;
     config.video.clickHighlightRadius =
         static_cast<std::uint32_t>(std::clamp(clickHighlightRadius, 2, 400));
+    config.video.clickHighlightWidth =
+        static_cast<std::uint32_t>(std::clamp(clickHighlightWidth, 0, 399));
     config.video.clickHighlightDurationMs =
         static_cast<std::uint32_t>(std::clamp(clickHighlightDurationMs, 50, 5000));
     config.video.clickHighlightRed = clampChannel(clickHighlightColor.red());

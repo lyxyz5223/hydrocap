@@ -22,7 +22,9 @@
 #include "gui/wpsrecpipwindow.h"
 #include "capture/wpsrecclickhighlight.h"
 #include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "wpsrec/media/wpsrecvideoframe.h"
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
+#include "wpsrec/port/iwpsrecmediasource.h"
 #include "wpsrec/port/iwpsrecsession.h"
 
 #include <QColor>
@@ -35,21 +37,26 @@
 #include <QVector>
 
 #include <memory>
+#include <optional>
 
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
 class QEvent;
 class QFormLayout;
-class QGroupBox;
+class QDialog;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QMouseEvent;
 class QPushButton;
 class QScrollArea;
 class QSlider;
 class QSpinBox;
-class QSplitter;
+class QDockWidget;
+class QListWidget;
+class QListWidgetItem;
+class QVBoxLayout;
 class QShowEvent;
 class QSystemTrayIcon;
 class QToolButton;
@@ -65,6 +72,10 @@ struct WpsRecRuntime;
 }
 
 namespace wpsrec::gui {
+
+class WpsRecClickOverlay;
+
+struct WpsRecGrabbedFrame;
 
 class WpsRecFloatingBar;
 class WpsRecPlayerPage;
@@ -120,6 +131,7 @@ protected:
 
     /** @brief 窗口显示后补一次预览（构造时还没有可见尺寸，抓不了）。 */
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
     /** @brief 预览标签尺寸变化时重新缩放缓存图（窗口拉大/缩小预览不糊不空）。 */
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -196,13 +208,14 @@ private:
     /** @brief 按当前录制模式刷新"选择"按钮的文案/图标/可用性。 */
     void updateTargetModeUi();
 
-    /** @brief 用当前目标抓一帧，显示在预览区。 */
+    /** @brief 预览显示节拍，从采集源读取最新可用帧。 */
     void refreshPreview();
+    void presentLatestPreviewFrame(bool recording);
+    void stopPreviewCapture();
+    bool previewIsVisible() const;
+    void setPreviewInterval(int milliseconds);
 
-    /** @brief 把缓存的预览图按当前预览框大小重新缩放。 */
-    void updatePreviewPixmap();
-
-    /** @brief 稍后自动刷新一次预览（合并连续的尺寸/目标变化）。 */
+    /** @brief 来源配置改变后重新启动预览，合并连续变化。 */
     void schedulePreviewRefresh();
 
     /** @brief 异步抓一帧存成 PNG；录制中直接取录制链路上的最近一帧。 */
@@ -242,9 +255,12 @@ private:
     void openSettings();
     /** @brief 切换简洁/高级模式并落盘。 */
     void setAdvancedMode(bool advanced);
+    void switchProfile(bool advanced);
+    void applySourceProfile(const WpsRecRecordingSettings& settings);
     /** @brief 打开录制历史（左侧列表 + 右侧播放器）；选中后播放。 */
     void showRecordingList();
     void openRecordingFromDisk();
+    void openRecording(const QString& file);
     /** @brief 从托盘/悬浮条把窗口叫回来。 */
     void restoreWindow();
 
@@ -370,6 +386,9 @@ private:
     QSystemTrayIcon* m_tray{nullptr};               /**< 托盘图标，系统没有托盘时为空。 */
     runtime::WpsRecRuntime& m_runtime;              /**< 组合根，不拥有；预览/截图与设备枚举都从它取。 */
     WpsRecSettingsStore m_settingsStore;            /**< 参数持久化；路径由入口给，测试用临时目录。 */
+    WpsRecRecordingSettings m_inactiveSources;
+    bool m_inheritFullSources{false};
+    QHBoxLayout* m_sourceRow{nullptr};
 
     QComboBox* m_targetCombo{nullptr};      /**< 录制目标：各显示器 + "自定义区域"。 */
     WpsRecResolutionRow* m_resolutionRow{nullptr}; /**< 录制分辨率预设/自定义。 */
@@ -405,7 +424,6 @@ private:
     QPushButton* m_browseButton{nullptr};    /**< 选择目录。 */
     QPushButton* m_selectButton{nullptr};    /**< "选择"：按模式框区域或选窗口。 */
     QPushButton* m_refreshTargetsButton{nullptr}; /**< 重新枚举设备。 */
-    QPushButton* m_previewButton{nullptr};   /**< 刷新预览。 */
     QPushButton* m_startButton{nullptr};     /**< 开始 / 停止（录制中变成停止）。 */
     QPushButton* m_pauseButton{nullptr};     /**< 暂停 / 继续；只在录制/暂停时显示。 */
     QPushButton* m_screenshotButton{nullptr}; /**< 截图。 */
@@ -413,27 +431,141 @@ private:
     bool m_screenshotInFlight{false};
     QFutureWatcher<QString>* m_prepareWatcher{nullptr};
     bool m_prepareInFlight{false};
-    QSplitter* m_contentSplitter{nullptr};  /**< 高级模式：左预览 / 右参数。 */
-    QScrollArea* m_paramsScroll{nullptr};    /**< 参数面板滚动区；高级模式行多时不挤。 */
+    QVBoxLayout* m_workspaceLayout{nullptr};
+    QDockWidget* m_sourcesDock{nullptr};
+    enum class SourceKind { Screen, Microphone, SystemAudio, Camera, Cursor, Click, Text, Image, Drawing };
+    bool sourceHidden(SourceKind kind, qsizetype layer = -1) const;
+    bool sourceLocked(SourceKind kind, qsizetype layer = -1) const;
+    void setSourceState(SourceKind kind, qsizetype layer, bool lock, bool enabled,
+                        bool commit = true);
+    QListWidgetItem* selectedSourceItem() const;
+    QList<std::pair<SourceKind, qsizetype>> selectedSources() const;
+    void removeSource(SourceKind kind, qsizetype layer);
+    void updateSourceActions();
+    WpsRecRecordingSettings effectiveRecordingSettings() const;
+    void refreshSourceList();
+    void addSource(SourceKind kind, qsizetype layerIndex = -1);
+    void editSelectedSource();
+    void editScreenSource();
+    void openSettingsPage(std::optional<SourceKind> source);
+    void removeSelectedSource();
+    QList<WpsRecSourceLayerVisual> sourceLayerVisuals() const;
+    void syncPreviewLayers();
+    void selectPreviewLayer(qsizetype index);
+    void selectPreviewSource(SourceKind kind);
+    SourceKind selectedPreviewSource() const;
+    void showPreviewSourceMenu(SourceKind kind, const QPoint& globalPosition);
+    bool handlePreviewBoxDrag(const QMouseEvent& event);
+    bool startGroupDrag(const QPointF& point, int handle = -1);
+    bool handleGroupDrag(const QMouseEvent& event);
+    void showPreviewLayerMenu(qsizetype index, const QPoint& globalPosition);
+    void savePreviewLayers();
+    void ensurePreviewDrawing();
+    void setPreviewDrawingEditing(bool editing);
+    void syncPreviewDrawingGeometry();
+    void syncPreviewDrawingToolbar();
+    void refreshPreviewCamera();
+    void stopPreviewCamera();
+    bool handlePreviewPointer(QEvent* event);
+    QListWidget* m_sourcesList{nullptr};
+    QPushButton* m_editSourceButton{nullptr};
+    QPushButton* m_removeSourceButton{nullptr};
+    quint32 m_hiddenSources{0};
+    quint32 m_lockedSources{0};
+    struct SourceLayer {
+        QString name;
+        QImage image;
+        SourceKind kind;
+        QString value;
+        std::optional<QPointF> position;
+        qreal scale{1.0};
+        qreal rotation{0.0};
+        QString fontFamily;
+        QColor textColor{Qt::white};
+        bool bold{false};
+        bool textBackground{true};
+        bool hidden{false};
+        bool locked{false};
+    };
+    QList<SourceLayer> m_sourceLayers;
+    bool m_sourcesVisible{true};
+    QScrollArea* m_paramsScroll{nullptr};
+    QDialog* m_screenSourceEditor{nullptr};
     QPushButton* m_openFolderButton{nullptr}; /**< 打开保存目录；不依赖是否已有成品。 */
     QPushButton* m_settingsButton{nullptr};  /**< 打开设置窗口。 */
     QPushButton* m_recordingListButton{nullptr}; /**< 打开录制历史。 */
     QToolButton* m_modeButton{nullptr};      /**< 简洁/高级模式切换。 */
 
-    QGroupBox* m_previewBox{nullptr};        /**< 预览区；简洁模式隐藏。 */
+    QWidget* m_previewBox{nullptr};
     WpsRecCountdownOverlay* m_countdownOverlay{nullptr}; /**< 录制区域上的倒计时。 */
     QColor m_countdownBackground{31, 36, 48};           /**< 倒计时叠层背景色。 */
 
-    QLabel* m_previewLabel{nullptr};         /**< 预览区。 */
-    QImage m_previewImage;                   /**< 最近一次抓到的原图；窗口缩放时重绘用。 */
-    bool m_previewHasImage{false};           /**< m_previewImage 是否是有效画面。 */
-    QTimer* m_previewRefreshTimer{nullptr};  /**< 目标/尺寸变化后的自动刷新（防抖）。 */
+    class PreviewCanvas;
+    PreviewCanvas* m_previewLabel{nullptr};
+    qsizetype m_dragLayer{-1};
+    enum class LayerDragMode { Move, Resize, Rotate };
+    LayerDragMode m_layerDragMode{LayerDragMode::Move};
+    QPointF m_layerDragOffset;
+    QRectF m_layerDragStartBounds;
+    QPointF m_layerDragAnchor;
+    QPointF m_layerDragStartPoint;
+    qreal m_layerDragStartScale{1.0};
+    qreal m_layerDragStartRotation{0.0};
+    bool m_layerDragChanged{false};
+    struct PreviewBoxDrag {
+        SourceKind source;
+        QRectF bounds;
+        QPointF press;
+        int corner{-1};
+        bool changed{false};
+        std::vector<WpsRecAnnotationStroke> strokes;
+    };
+    std::optional<PreviewBoxDrag> m_previewBoxDrag;
+    struct GroupDragItem {
+        SourceKind kind;
+        qsizetype layer;
+        QRectF bounds;
+        qreal scale{1.0};
+        qreal rotation{0.0};
+    };
+    struct GroupDrag {
+        QList<GroupDragItem> items;
+        QPointF press;
+        QRectF bounds;
+        int handle{-1};
+        std::vector<WpsRecAnnotationStroke> strokes;
+        bool changed{false};
+    };
+    std::optional<GroupDrag> m_groupDrag;
+    QRectF m_screenPlacement{0, 0, 1, 1};
+    bool m_previewSnapping{true};
+    std::optional<media::WpsRecVideoFrame> m_lastPreviewFrame;
+    QElapsedTimer m_previewVisibilityClock;
+    bool m_previewVisible{false};
+    QTimer* m_previewRefreshTimer{nullptr};
+    QFutureWatcher<WpsRecGrabbedFrame>* m_previewWatcher{nullptr};
+    class PreviewFrameSink;
+    std::unique_ptr<port::IWpsRecVideoSource> m_previewSource;
+    std::unique_ptr<PreviewFrameSink> m_previewTap;
+    bool m_previewInFlight{false};
+    quint64 m_previewRevision{0};
+    quint64 m_previewJobRevision{0};
+    bool m_previewJobShowsRecording{false};
+    QSize m_previewJobSourceSize;
+    bool m_previewDrawingEnabled{false};
+    bool m_previewDrawingEditing{false};
+    WpsRecAnnotationOverlay* m_previewDrawing{nullptr};
+    WpsRecAnnotationToolbar* m_previewDrawingToolbar{nullptr};
+    bool m_previewDrawingToolbarPositioned{false};
+    bool m_previewCameraActive{false};
+    bool m_previewCameraAttempted{false};
     QLabel* m_resolutionLabel{nullptr};      /**< 分辨率提示（只读）。 */
     QLabel* m_stateDot{nullptr};             /**< 状态灯。 */
     QLabel* m_stateText{nullptr};            /**< 状态文案。 */
     QLabel* m_elapsedLabel{nullptr};         /**< 计时。 */
     QLabel* m_metricsLabel{nullptr};         /**< 帧数 / 丢帧 / 体积 / 帧率。 */
-    QLabel* m_resultLabel{nullptr};          /**< 成品路径。 */
+    QLabel* m_resultLabel{nullptr};          /**< 已保存的文件名。 */
+    QPushButton* m_playResultButton{nullptr};
     QLabel* m_hintLabel{nullptr};            /**< 即时提示（截图结果、预览失败等）。 */
 
     QTimer m_countdownTimer;                 /**< 倒计时刷新节拍。 */
@@ -530,6 +662,9 @@ private:
      */
     capture::WpsRecClickHotspot& m_clickHotspot;
     std::unique_ptr<capture::WpsRecMouseHook> m_clickHook;
+    std::unique_ptr<WpsRecClickOverlay> m_clickOverlay;
+    bool m_showClickHighlightOnScreen{false};
+    int m_clickHighlightWidth{0};
 };
 
 } // namespace wpsrec::gui

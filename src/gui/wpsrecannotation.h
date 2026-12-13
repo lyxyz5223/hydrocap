@@ -16,21 +16,44 @@
 #include <QImage>
 #include <QObject>
 #include <QPointF>
+#include <QTransform>
 #include <QVector>
 #include <QWidget>
 
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 class QLabel;
+class QCloseEvent;
 class QToolButton;
 class QPainter;
 class QResizeEvent;
 class QSpinBox;
 
 namespace wpsrec::gui {
+
+struct WpsRecSourceLayerVisual {
+    QImage image;
+    std::optional<QPointF> position;
+    qreal scale{1.0};
+    qreal rotation{0.0};
+    bool visible{true};
+    bool sharedCapture{false};
+};
+
+std::vector<QRect> sourceLayerRects(const QSize& size,
+                                    const QList<WpsRecSourceLayerVisual>& layers);
+QTransform sourceLayerTransform(const QRectF& bounds, qreal rotation);
+void paintSourceLayers(QPainter& painter, const QRect& canvas,
+                       const QList<WpsRecSourceLayerVisual>& layers, bool clipToCanvas = true);
+std::shared_ptr<port::IWpsRecVideoProcessor> makeSourceLayers(QList<WpsRecSourceLayerVisual> layers,
+                                                             bool opaqueBackground = false);
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenPlacement(const QRectF& placement);
+std::shared_ptr<port::IWpsRecVideoProcessor> makeSharedScreenLayers(
+    const QRectF& primary, QList<WpsRecSourceLayerVisual> layers);
 
 /** @brief 标注工具。 */
 enum class WpsRecAnnotationTool : int {
@@ -46,25 +69,36 @@ struct WpsRecAnnotationStroke {
     WpsRecAnnotationTool tool{WpsRecAnnotationTool::Pen};
     QColor color{255, 82, 82};
     double widthRatio{0.004}; /**< 线宽 / min(宽,高)，保证窗口缩放时比例不变。 */
-    QVector<QPointF> points;  /**< 折线点；矩形/箭头只用首尾两点。 */
+    QVector<QPointF> points;  /**< 矩形用两对角点或四个顶点，箭头用首尾两点。 */
+    QSize samplingSize;      /**< 落笔时的画布物理像素尺寸，用于确定降噪容差。 */
+    double samplingScale{1.0}; /**< 旧存档中已经写入采样点的缩放倍率。 */
+    QTransform placement{}; /**< 自由笔画在原始采样坐标之外应用的编辑变换。 */
 };
+
+QVector<QPointF> annotationRectangleCorners(const WpsRecAnnotationStroke& stroke);
+void transformAnnotationStroke(WpsRecAnnotationStroke& stroke, const QTransform& transform,
+                               double scale = 1.0, bool rotate = false);
 
 /**
  * @brief 标注绘制器：把笔画画到任意尺寸的透明图上。
  * @param[in,out] painter 已经按目标尺寸设置好的画笔。
- * @param[in]     size    目标画布尺寸（像素）。
+ * @param[in]     size    目标画布在 painter 坐标系中的尺寸。
  * @param[in]     strokes 归一化笔画。
  * @note 覆盖层与视频处理器共用它，预览与成片才不会"看起来不一样"。
  */
 void paintAnnotationStrokes(QPainter& painter, const QSize& size,
-                            const std::vector<WpsRecAnnotationStroke>& strokes);
+                            const std::vector<WpsRecAnnotationStroke>& strokes,
+                            bool inProgress = false);
+
+QImage makeAnnotationImage(const QSize& logicalSize, qreal pixelRatio);
+bool annotationImageMatches(const QImage& image, const QSize& logicalSize, qreal pixelRatio);
 
 /**
  * @brief 计算笔画在给定画面尺寸下的脏矩形（像素，已含线宽与抗锯齿余量）。
  * @return 空矩形表示没有可画的笔画。
  */
 [[nodiscard]] QRect annotationDirtyRect(const std::vector<WpsRecAnnotationStroke>& strokes,
-                                        const QSize& size);
+                                        const QSize& size, bool clipToCanvas = true);
 
 /**
  * @brief 透明标注覆盖层。
@@ -112,6 +146,8 @@ public:
 
     [[nodiscard]] std::size_t strokeCount() const;
     [[nodiscard]] bool hasStrokes() const;
+    [[nodiscard]] std::vector<WpsRecAnnotationStroke> snapshot() const;
+    void replaceStrokes(std::vector<WpsRecAnnotationStroke> strokes);
 
     /** @brief 是否有过改动（用于主窗口判断是否需要保留覆盖层）。 */
     [[nodiscard]] bool dirty() const noexcept { return m_dirty; }
@@ -144,7 +180,6 @@ protected:
 private:
     void excludeFromCapture();
     [[nodiscard]] QPointF normalized(const QPointF& local) const;
-    [[nodiscard]] std::vector<WpsRecAnnotationStroke> snapshot() const;
     void ensureCache();
     void rebuildCache();
     void paintCurrentIntoCache();
@@ -187,8 +222,7 @@ private:
 
 /**
  * @brief 标注工具栏：工具、颜色、粗细、撤销、清空、退出。
- * @param[in] parent 仅测试可传入父控件；正式使用时传 nullptr，保持独立顶层窗口。
- * @note 正式使用时绘制工具、录制工具、标注画布是三个独立窗口，层次固定为
+ * @note 预览工具窗口由主窗口持有，可在桌面上拖动。录制时绘制工具、录制工具、标注画布为独立窗口，层次为
  *       “录制工具 > 绘制工具 > 标注画布”，由主窗口 raiseOverlayStack() 维护；
  *       不要把它挂成画布子控件，否则拖动会卡。
  */
@@ -196,7 +230,8 @@ class WpsRecAnnotationToolbar final : public QWidget {
     Q_OBJECT
 
 public:
-    explicit WpsRecAnnotationToolbar(QWidget* parent = nullptr);
+    enum class Mode { Default, PreviewWindow };
+    explicit WpsRecAnnotationToolbar(QWidget* parent = nullptr, Mode mode = Mode::Default);
 
     void setTool(WpsRecAnnotationTool tool);
     void setColor(const QColor& color);
@@ -215,6 +250,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void showEvent(QShowEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -223,6 +259,7 @@ private:
     void excludeFromCapture();
     void pickColor();
 
+    bool m_excludeFromCapture{true};
     QLabel* m_grip{nullptr};
     bool m_dragging{false};
     QPoint m_dragOffset;

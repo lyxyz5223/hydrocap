@@ -7,13 +7,17 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
+#include <QPushButton>
 #include <QSpinBox>
 #include <QStyle>
 #include <QStyleOptionSpinBox>
+#include <QTimer>
 
 namespace wpsrec::gui {
 namespace {
@@ -27,6 +31,48 @@ void clickSpinBox(QSpinBox* spin, const QPoint& position)
     QMouseEvent release(QEvent::MouseButtonRelease, position, spin->mapToGlobal(position),
                         Qt::LeftButton, Qt::NoButton, {});
     QApplication::sendEvent(spin, &release);
+}
+
+TEST(WpsRecSettingsDialogTest, ClickRingAppearanceUpdatesThePreview)
+{
+    runtime::WpsRecRuntime runtime;
+    WpsRecRecordingSettings initial;
+    initial.clickHighlight = true;
+    WpsRecSettingsDialog dialog(runtime, initial);
+    dialog.showModule(WpsRecSettingsDialog::Module::Click);
+    dialog.show();
+    auto* radius = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickRadiusSpin"));
+    auto* width = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickWidthSpin"));
+    auto* local = dialog.findChild<QCheckBox*>(QStringLiteral("settingsClickOnScreenCheck"));
+    auto* preview = dialog.findChild<QLabel*>(QStringLiteral("settingsClickPreview"));
+    auto* color = dialog.findChild<QPushButton*>(QStringLiteral("settingsClickColorButton"));
+    ASSERT_NE(radius, nullptr);
+    ASSERT_NE(width, nullptr);
+    ASSERT_NE(local, nullptr);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(color, nullptr);
+    ASSERT_TRUE(preview->isVisible());
+    const QImage original = preview->pixmap().toImage();
+    radius->setValue(72);
+    const QImage larger = preview->pixmap().toImage();
+    EXPECT_NE(larger, original);
+    width->setValue(4);
+    const QImage narrower = preview->pixmap().toImage();
+    EXPECT_NE(narrower, larger);
+    local->setChecked(true);
+    QTimer::singleShot(0, &dialog, [&] {
+        auto* picker = qobject_cast<QColorDialog*>(QApplication::activeModalWidget());
+        ASSERT_NE(picker, nullptr);
+        picker->setCurrentColor(QColor(230, 60, 40));
+        EXPECT_NE(preview->pixmap().toImage(), narrower);
+        picker->accept();
+    });
+    color->click();
+    const auto edited = dialog.settings();
+    EXPECT_TRUE(edited.showClickHighlightOnScreen);
+    EXPECT_EQ(edited.clickHighlightWidth, 4);
+    EXPECT_EQ(edited.clickHighlightColor, QColor(230, 60, 40));
+    EXPECT_EQ(edited.toConfig().video.clickHighlightWidth, 4u);
 }
 
 TEST(WpsRecSettingsDialogTest, LoadsEveryFieldIntoTheControls)
@@ -70,18 +116,23 @@ TEST(WpsRecSettingsDialogTest, EditsAreCollectedBack)
     auto* fps = dialog.findChild<QComboBox*>(QStringLiteral("settingsFpsCombo"));
     auto* minimize = dialog.findChild<QComboBox*>(QStringLiteral("settingsMinimizeCombo"));
     auto* volume = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickRadiusSpin"));
+    auto* snapping = dialog.findChild<QCheckBox*>(QStringLiteral("settingsPreviewSnapping"));
     ASSERT_NE(fps, nullptr);
     ASSERT_NE(minimize, nullptr);
     ASSERT_NE(volume, nullptr);
+    ASSERT_NE(snapping, nullptr);
 
     fps->setCurrentIndex(fps->findData(60));
     minimize->setCurrentIndex(minimize->findData(static_cast<int>(WpsRecMinimizeMode::None)));
     volume->setValue(80);
+    EXPECT_TRUE(snapping->isChecked());
+    snapping->setChecked(false);
 
     const WpsRecRecordingSettings edited = dialog.settings();
     EXPECT_EQ(edited.frameRate, 60);
     EXPECT_EQ(edited.minimizeMode, WpsRecMinimizeMode::None);
     EXPECT_EQ(edited.clickHighlightRadius, 80);
+    EXPECT_FALSE(edited.previewSnapping);
 }
 
 TEST(WpsRecSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)

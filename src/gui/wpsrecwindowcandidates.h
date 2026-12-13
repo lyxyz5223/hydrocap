@@ -30,4 +30,6 @@ struct WpsRecWindowCandidate {
  */
 [[nodiscard]] std::vector<WpsRecWindowCandidate> enumerateWindowCandidates();
 
+[[nodiscard]] bool hasVisibleWindowArea(quintptr handle);
+
 } // namespace wpsrec::gui

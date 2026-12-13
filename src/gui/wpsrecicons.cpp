@@ -86,6 +86,10 @@ const char* iconName(WpsRecIcon which) noexcept
     case WpsRecIcon::Expand: return "expand";
     case WpsRecIcon::Minimize: return "minimize";
     case WpsRecIcon::Eye: return "eye";
+    case WpsRecIcon::EyeOpen: return "eye-open";
+    case WpsRecIcon::EyeOff: return "eye-off";
+    case WpsRecIcon::Lock: return "lock";
+    case WpsRecIcon::Unlock: return "lock-slash";
     case WpsRecIcon::Close: return "close";
     case WpsRecIcon::Trash: return "trash";
     case WpsRecIcon::Volume: return "volume";

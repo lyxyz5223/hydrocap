@@ -1,6 +1,7 @@
 #include "gui/wpsrecsettingsdialog.h"
 
 #include "gui/wpsreccolorswatch.h"
+#include "gui/wpsrecclickoverlay.h"
 #include "gui/wpsrecresolutionrow.h"
 #include "gui/wpsrecwindowband.h"
 #include "runtime/wpsrecruntime.h"
@@ -19,10 +20,13 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMediaDevices>
+#include <QPainter>
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTabBar>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -53,8 +57,8 @@ WpsRecSettingsDialog::WpsRecSettingsDialog(runtime::WpsRecRuntime& runtime,
     , m_initial(settings)
 {
     setWindowTitle(tr("录制设置"));
-    setMinimumSize(760, 620);
-    resize(800, 660);
+    setMinimumWidth(760);
+    resize(800, 480);
     buildUi();
 }
 
@@ -109,11 +113,10 @@ void WpsRecSettingsDialog::buildUi()
     m_queueMemorySpin->setSingleStep(64);
     m_queueMemorySpin->setMinimumWidth(180);
     m_queueMemorySpin->setSuffix(tr(" MB"));
-    m_queueMemorySpin->setSpecialValueText(tr("不限制（按帧数）"));
+    m_queueMemorySpin->setSpecialValueText(tr("自动"));
     m_queueMemorySpin->setValue(std::clamp(m_initial.queueMemoryLimitMb, 0, 4096));
     m_queueMemorySpin->setToolTip(
-        tr("待编码帧队列的内存上限。0 表示不限制，只按帧数（最多 12 帧）；"
-           "设置后按字节丢最旧帧，内存有界但可能多丢帧。"));
+        tr("限制录制时用于缓冲画面的内存。降低上限可能增加丢帧。"));
 
     m_countdownCombo = new QComboBox(recordPage);
     m_countdownCombo->setObjectName(QStringLiteral("settingsCountdownCombo"));
@@ -151,31 +154,26 @@ void WpsRecSettingsDialog::buildUi()
     m_minimizeCombo->addItem(tr("最小化到任务栏"), static_cast<int>(WpsRecMinimizeMode::Taskbar));
     m_minimizeCombo->addItem(tr("隐藏到托盘"), static_cast<int>(WpsRecMinimizeMode::Tray));
     selectByData(m_minimizeCombo, static_cast<int>(m_initial.minimizeMode), 2);
-    m_minimizeCombo->setToolTip(
-        tr("录制开始时主窗口的处理方式。未选择最小化时，窗口仍会通过 WDA 排除出捕获。"));
 
     const bool highBandSupported = isWindowBandSupported();
     m_highBandCheck = new QCheckBox(
-        highBandSupported ? tr("使用更高的窗口层级（实验功能，默认关闭）")
-                          : tr("使用更高的窗口层级（系统不支持）"),
+        tr("允许录制工具条覆盖任务栏"),
         recordPage);
     m_highBandCheck->setObjectName(QStringLiteral("settingsHighBandCheck"));
     m_highBandCheck->setChecked(highBandSupported && m_initial.floatingBarHighBand);
     m_highBandCheck->setEnabled(highBandSupported);
     m_highBandCheck->setToolTip(
         highBandSupported
-            ? tr("尝试让悬浮条显示在任务栏之上。该接口未公开，可能随系统版本变化；失败时仍按工作区避让。")
-            : tr("当前系统版本不提供该接口，选项不可用。"));
+            ? tr("能否覆盖任务栏取决于 Windows 版本。")
+            : tr("当前 Windows 版本不支持此选项。"));
 
     recordForm->addRow(tr("分辨率"), m_resolution);
     recordForm->addRow(tr("帧率"), m_fpsCombo);
     recordForm->addRow(tr("画质"), m_qualityCombo);
     recordForm->addRow(tr("码率"), m_bitrateSpin);
-    recordForm->addRow(tr("队列内存上限"), m_queueMemorySpin);
     recordForm->addRow(tr("倒计时"), countdownRow);
-    recordForm->addRow(tr("容器"), m_containerCombo);
+    recordForm->addRow(tr("视频格式"), m_containerCombo);
     recordForm->addRow(tr("开始录制时"), m_minimizeCombo);
-    recordForm->addRow(QString(), m_highBandCheck);
     tabs->addTab(recordPage, tr("录制"));
 
     // ── 音视频 ────────────────────────────────────────────────────────
@@ -214,6 +212,7 @@ void WpsRecSettingsDialog::buildUi()
     m_volumeLabel = new QLabel(QStringLiteral("%1%").arg(m_volumeSlider->value()), avPage);
     m_volumeLabel->setObjectName(QStringLiteral("settingsVolumeLabel"));
     auto* volumeRow = new QHBoxLayout();
+    volumeRow->setObjectName(QStringLiteral("volumeRow"));
     volumeRow->addWidget(m_volumeSlider, 1);
     volumeRow->addWidget(m_volumeLabel);
 
@@ -221,7 +220,7 @@ void WpsRecSettingsDialog::buildUi()
     m_cursorCheck->setObjectName(QStringLiteral("settingsCursorCheck"));
     m_cursorCheck->setChecked(m_initial.drawCursor);
 
-    m_clickHighlightCheck = new QCheckBox(tr("点击时显示光圈"), avPage);
+    m_clickHighlightCheck = new QCheckBox(tr("将点击光圈录入视频"), avPage);
     m_clickHighlightCheck->setObjectName(QStringLiteral("settingsClickHighlightCheck"));
     m_clickHighlightCheck->setChecked(m_initial.clickHighlight);
     m_clickRadiusSpin = new QSpinBox(avPage);
@@ -231,6 +230,12 @@ void WpsRecSettingsDialog::buildUi()
     m_clickRadiusSpin->setSuffix(tr(" px"));
     m_clickRadiusSpin->setMinimumWidth(100);
     m_clickRadiusSpin->setToolTip(tr("光圈外圈半径（像素）"));
+    m_clickWidthSpin = new QSpinBox(avPage);
+    m_clickWidthSpin->setObjectName(QStringLiteral("settingsClickWidthSpin"));
+    m_clickWidthSpin->setRange(0, m_clickRadiusSpin->value() - 1);
+    m_clickWidthSpin->setSpecialValueText(tr("自动"));
+    m_clickWidthSpin->setSuffix(tr(" px"));
+    m_clickWidthSpin->setValue(m_initial.clickHighlightWidth);
     m_clickDurationSpin = new QSpinBox(avPage);
     m_clickDurationSpin->setObjectName(QStringLiteral("settingsClickDurationSpin"));
     m_clickDurationSpin->setRange(50, 5000);
@@ -251,27 +256,56 @@ void WpsRecSettingsDialog::buildUi()
     m_clickShadowColorButton->setObjectName(QStringLiteral("settingsClickShadowColorButton"));
     m_clickShadowColorButton->setFixedSize(52, 24);
     m_clickShadowColorButton->setCursor(Qt::PointingHandCursor);
-    applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
+    applyColorSwatch(m_clickShadowColorButton, tr("光圈柔边颜色"), m_clickShadowColor);
     connect(m_clickShadowColorButton, &QPushButton::clicked, this,
             &WpsRecSettingsDialog::chooseClickShadowColor);
-    auto* clickRadiusLabel = new QLabel(tr("半径"), avPage);
-    auto* clickDurationLabel = new QLabel(tr("时长"), avPage);
-    auto* clickRow = new QHBoxLayout();
-    clickRow->addWidget(clickRadiusLabel);
-    clickRow->addWidget(m_clickRadiusSpin);
-    clickRow->addWidget(clickDurationLabel);
-    clickRow->addWidget(m_clickDurationSpin);
-    clickRow->addWidget(new QLabel(tr("颜色"), avPage));
-    clickRow->addWidget(m_clickColorButton);
-    clickRow->addWidget(m_clickShadowColorButton);
-    clickRow->addStretch(1);
+    m_clickOptions = new QWidget(avPage);
+    auto* clickLayout = new QHBoxLayout(m_clickOptions);
+    clickLayout->setContentsMargins(0, 0, 0, 0);
+    auto* appearance = new QFormLayout();
+    appearance->addRow(tr("半径"), m_clickRadiusSpin);
+    appearance->addRow(tr("环宽"), m_clickWidthSpin);
+    appearance->addRow(tr("光圈颜色"), m_clickColorButton);
+    appearance->addRow(tr("柔边颜色"), m_clickShadowColorButton);
+    appearance->addRow(tr("时长"), m_clickDurationSpin);
+    m_clickOnScreenCheck = new QCheckBox(tr("录制时在本机屏幕显示"), m_clickOptions);
+    m_clickOnScreenCheck->setObjectName(QStringLiteral("settingsClickOnScreenCheck"));
+    m_clickOnScreenCheck->setChecked(m_initial.showClickHighlightOnScreen);
+    appearance->addRow(m_clickOnScreenCheck);
+    clickLayout->addLayout(appearance, 1);
+
+    auto* previewLayout = new QVBoxLayout();
+    m_clickPreview = new QLabel(m_clickOptions);
+    m_clickPreview->setObjectName(QStringLiteral("settingsClickPreview"));
+    m_clickPreview->setAccessibleName(tr("点击光圈预览"));
+    m_clickPreview->setAlignment(Qt::AlignCenter);
+    auto* tryClick = new QPushButton(tr("试播光圈"), m_clickOptions);
+    previewLayout->addWidget(m_clickPreview);
+    previewLayout->addWidget(tryClick, 0, Qt::AlignCenter);
+    clickLayout->addLayout(previewLayout);
+    m_clickPreviewTimer = new QTimer(this);
+    m_clickPreviewTimer->setInterval(16);
+    connect(m_clickPreviewTimer, &QTimer::timeout, this, &WpsRecSettingsDialog::updateClickPreview);
+    const auto animateClick = [this] {
+        m_clickPreviewClock.start();
+        m_clickPreviewTimer->start();
+        updateClickPreview();
+    };
+    connect(tryClick, &QPushButton::clicked, this, animateClick);
+    connect(m_clickRadiusSpin, &QSpinBox::valueChanged, this, [this](int radius) {
+        m_clickWidthSpin->setMaximum(radius - 1);
+        updateClickPreview();
+    });
+    connect(m_clickWidthSpin, &QSpinBox::valueChanged, this, &WpsRecSettingsDialog::updateClickPreview);
+    connect(m_clickDurationSpin, &QSpinBox::valueChanged, this, animateClick);
     const auto syncClick = [this] {
         const bool on = m_clickHighlightCheck->isChecked();
-        m_clickRadiusSpin->setEnabled(on);
-        m_clickDurationSpin->setEnabled(on);
-        // 颜色跟着开关一起灰掉：光圈关着时改颜色不会进画面，能改却不起作用最容易让人误会。
-        m_clickColorButton->setEnabled(on);
-        m_clickShadowColorButton->setEnabled(on);
+        m_clickOptions->setEnabled(on);
+        if (!on) {
+            m_clickPreviewTimer->stop();
+            m_clickPreviewClock.invalidate();
+        }
+        updateClickPreview();
     };
     connect(m_clickHighlightCheck, &QCheckBox::toggled, this, syncClick);
     syncClick();
@@ -347,16 +381,14 @@ void WpsRecSettingsDialog::buildUi()
     m_cameraPreviewCheck->setObjectName(QStringLiteral("settingsCameraPreviewCheck"));
     m_cameraPreviewCheck->setChecked(m_initial.cameraPreview);
     m_cameraPreviewCheck->setToolTip(
-        tr("显示的是一个可拖动、可缩放的窗口，摆在哪里、多大，录制进去的画中画就跟着变。\n"
-           "它不参与录制内容，只是让你看见位置。"));
+        tr("拖动画中画预览可调整视频中的位置，拖动边缘可调整大小。"));
     m_cameraPreviewCheck->setEnabled(m_initial.cameraEnabled);
 
-    m_cameraClickThroughCheck = new QCheckBox(tr("画中画窗口鼠标穿透"), avPage);
+    m_cameraClickThroughCheck = new QCheckBox(tr("允许点击画中画下方的窗口"), avPage);
     m_cameraClickThroughCheck->setObjectName(QStringLiteral("settingsCameraClickThroughCheck"));
     m_cameraClickThroughCheck->setChecked(m_initial.cameraClickThrough);
     m_cameraClickThroughCheck->setToolTip(
-        tr("穿透后鼠标点在画中画上会落到下面的窗口里，不挡操作；\n"
-           "穿透状态下它自己不接收右键，要关掉只能回到这里。"));
+        tr("开启后，可操作预览下方的窗口。要移动或调整预览大小，请先关闭此选项。"));
     m_cameraClickThroughCheck->setEnabled(m_initial.cameraEnabled && m_initial.cameraPreview);
 
     const auto syncCamera = [this] {
@@ -379,17 +411,20 @@ void WpsRecSettingsDialog::buildUi()
     avForm->addRow(tr("增益"), volumeRow);
     avForm->addRow(QString(), m_cursorCheck);
     avForm->addRow(QString(), m_clickHighlightCheck);
-    avForm->addRow(tr("光圈"), clickRow);
-    avForm->addRow(tr("采集方式"), m_backendCombo);
-    avForm->addRow(tr("编码方式"), m_encoderCombo);
-    avForm->addRow(QString(), m_cameraCheck);
-    avForm->addRow(tr("摄像头"), m_cameraDeviceCombo);
-    avForm->addRow(tr("画中画位置"), m_cameraCornerCombo);
-    avForm->addRow(tr("画中画大小"), m_cameraScaleSpin);
-    avForm->addRow(QString(), m_cameraMirrorCheck);
-    avForm->addRow(QString(), m_cameraPreviewCheck);
-    avForm->addRow(QString(), m_cameraClickThroughCheck);
-    tabs->addTab(avPage, tr("音视频"));
+    avForm->addRow(m_clickOptions);
+    tabs->addTab(avPage, tr("声音与鼠标"));
+
+    auto* cameraPage = new QWidget(tabs);
+    auto* cameraForm = new QFormLayout(cameraPage);
+    cameraForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    cameraForm->addRow(m_cameraCheck);
+    cameraForm->addRow(tr("摄像头"), m_cameraDeviceCombo);
+    cameraForm->addRow(tr("画中画位置"), m_cameraCornerCombo);
+    cameraForm->addRow(tr("画中画大小"), m_cameraScaleSpin);
+    cameraForm->addRow(m_cameraMirrorCheck);
+    cameraForm->addRow(m_cameraPreviewCheck);
+    cameraForm->addRow(m_cameraClickThroughCheck);
+    tabs->addTab(cameraPage, tr("摄像头"));
 
     // 表单已经把两个音频下拉都装进去了，这时才能按初始取值建列表：
     // `setRowVisible()` 对"还不在表单里的控件"是不生效的。
@@ -424,6 +459,20 @@ void WpsRecSettingsDialog::buildUi()
     outputForm->addRow(tr("文件名"), m_templateEdit);
     tabs->addTab(outputPage, tr("输出"));
 
+    auto* advancedPage = new QWidget(tabs);
+    auto* advancedForm = new QFormLayout(advancedPage);
+    advancedForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    advancedForm->addRow(tr("采集方式"), m_backendCombo);
+    advancedForm->addRow(tr("编码方式"), m_encoderCombo);
+    advancedForm->addRow(tr("录制缓冲内存"), m_queueMemorySpin);
+    advancedForm->addRow(m_highBandCheck);
+    m_previewSnappingCheck = new QCheckBox(tr("预览编辑时吸附到边界、中心线和常用角度"), advancedPage);
+    m_previewSnappingCheck->setObjectName(QStringLiteral("settingsPreviewSnapping"));
+    m_previewSnappingCheck->setChecked(m_initial.previewSnapping);
+    m_previewSnappingCheck->setToolTip(tr("移动和缩放时贴合录制边界或中心线，旋转时贴合 15° 的倍数。"));
+    advancedForm->addRow(m_previewSnappingCheck);
+    tabs->addTab(advancedPage, tr("高级"));
+
     root->addWidget(tabs, 1);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -450,6 +499,63 @@ void WpsRecSettingsDialog::buildUi()
         combo->setMinimumWidth(240);
     }
     onAudioModeChanged();
+}
+
+void WpsRecSettingsDialog::showGlobalSettings()
+{
+    auto* tabs = findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    auto* backendForm = qobject_cast<QFormLayout*>(m_backendCombo->parentWidget()->layout());
+    const auto update = [tabs, backendForm, this](bool inherited) {
+        const bool independent = !m_initial.advancedMode && !inherited;
+        tabs->setTabVisible(1, independent);
+        tabs->setTabVisible(2, independent);
+        backendForm->setRowVisible(m_backendCombo, independent);
+    };
+    if (!m_initial.advancedMode) {
+        m_inheritSources = new QCheckBox(tr("沿用完整模式的来源与模块设置"), this);
+        m_inheritSources->setObjectName(QStringLiteral("inheritFullSources"));
+        m_inheritSources->setChecked(m_initial.inheritFullSources);
+        qobject_cast<QVBoxLayout*>(layout())->insertWidget(0, m_inheritSources);
+        connect(m_inheritSources, &QCheckBox::toggled, this, update);
+    }
+    update(m_initial.inheritFullSources);
+}
+
+void WpsRecSettingsDialog::showModule(Module module)
+{
+    auto* tabs = findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    const int pageIndex = module == Module::Camera ? 2 : 1;
+    tabs->setCurrentIndex(pageIndex);
+    for (int page = 0; page < tabs->count(); ++page) {
+        tabs->setTabVisible(page, page == pageIndex);
+    }
+    tabs->tabBar()->hide();
+    switch (module) {
+    case Module::Camera:
+        setWindowTitle(tr("摄像头设置"));
+        break;
+    case Module::Microphone: setWindowTitle(tr("麦克风设置")); break;
+    case Module::SystemAudio: setWindowTitle(tr("系统声音设置")); break;
+    case Module::Cursor: setWindowTitle(tr("鼠标指针设置")); break;
+    case Module::Click: setWindowTitle(tr("点击光圈设置")); break;
+    }
+    if (module != Module::Camera) {
+        auto* page = tabs->currentWidget();
+        auto* form = qobject_cast<QFormLayout*>(page->layout());
+        const bool mixing = m_initial.audioMode == WpsRecAudioMode::Mix;
+        const bool second = module == Module::SystemAudio && mixing;
+        const bool audio = module == Module::Microphone || module == Module::SystemAudio;
+        form->setRowVisible(m_audioModeCombo, false);
+        form->setRowVisible(m_audioDeviceCombo, audio && !second);
+        form->setRowVisible(m_audioDevice2Combo, second);
+        form->setRowVisible(page->findChild<QHBoxLayout*>(QStringLiteral("volumeRow")), audio);
+        form->setRowVisible(m_cursorCheck, module == Module::Cursor);
+        form->setRowVisible(m_clickHighlightCheck, module == Module::Click);
+        form->setRowVisible(m_clickOptions, module == Module::Click);
+    }
+    setMinimumWidth(0);
+    resize(module == Module::Click ? 620 : 540,
+           module == Module::Camera || module == Module::Click ? 360 : 190);
 }
 
 void WpsRecSettingsDialog::onAudioModeChanged()
@@ -521,27 +627,70 @@ void WpsRecSettingsDialog::chooseCountdownBackground()
 
 void WpsRecSettingsDialog::chooseClickColor()
 {
-    const QColor picked = pickColor(m_clickColor, this, tr("选择光圈颜色"));
-    if (!picked.isValid()) {
-        return;
-    }
-    m_clickColor = picked;
-    applyColorSwatch(m_clickColorButton, tr("光圈颜色"), m_clickColor);
+    editClickColor(m_clickColor, m_clickColorButton, tr("光圈颜色"));
 }
 
 void WpsRecSettingsDialog::chooseClickShadowColor()
 {
-    const QColor picked = pickColor(m_clickShadowColor, this, tr("选择光圈阴影颜色"));
-    if (!picked.isValid()) {
-        return;
+    editClickColor(m_clickShadowColor, m_clickShadowColorButton, tr("柔边颜色"));
+}
+
+void WpsRecSettingsDialog::editClickColor(QColor& color, QPushButton* button, const QString& role)
+{
+    const QColor original = color;
+    QColorDialog dialog(color, this);
+    dialog.setOption(QColorDialog::DontUseNativeDialog);
+    dialog.setWindowTitle(role);
+    const auto apply = [this, &color, button, &role](const QColor& value) {
+        if (value.isValid()) {
+            color = value;
+            applyColorSwatch(button, role, color);
+            updateClickPreview();
+        }
+    };
+    connect(&dialog, &QColorDialog::currentColorChanged, this, apply);
+    if (dialog.exec() == QDialog::Accepted) {
+        apply(dialog.selectedColor());
+    } else {
+        apply(original);
     }
-    m_clickShadowColor = picked;
-    applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
+}
+
+void WpsRecSettingsDialog::updateClickPreview()
+{
+    const auto style = clickRingStyle(m_clickRadiusSpin->value(), m_clickWidthSpin->value(),
+                                     m_clickDurationSpin->value(), m_clickColor, m_clickShadowColor);
+    qint64 age = 0;
+    if (m_clickPreviewClock.isValid()) {
+        age = m_clickPreviewClock.elapsed();
+        if (age >= style.durationMs) {
+            m_clickPreviewClock.invalidate();
+            m_clickPreviewTimer->stop();
+            age = 0;
+        }
+    }
+
+    QPixmap image(230, 154);
+    image.fill(QColor(29, 34, 44));
+    QPainter painter(&image);
+    painter.fillRect(QRect(image.width() / 2, 0, image.width() / 2, image.height()),
+                     QColor(229, 233, 239));
+    if (m_clickHighlightCheck->isChecked()) {
+        const qreal scale = std::min(1.0, 46.0 / (style.radiusPx + 5.0));
+        const qreal sampleY = image.height() / 2.0;
+        paintClickRing(painter, QPointF(image.width() / 4.0, sampleY), style, age, scale);
+        paintClickRing(painter, QPointF(image.width() * 0.75, sampleY), style, age, scale);
+    }
+    painter.end();
+    m_clickPreview->setPixmap(image);
 }
 
 WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
 {
     WpsRecRecordingSettings settings = m_initial;
+    if (m_inheritSources != nullptr) {
+        settings.inheritFullSources = m_inheritSources->isChecked();
+    }
     settings.resolutionWidth = m_resolution->resolutionWidth();
     settings.resolutionHeight = m_resolution->resolutionHeight();
     settings.frameRate = m_fpsCombo->currentData().toInt();
@@ -560,7 +709,9 @@ WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
     settings.drawCursor = m_cursorCheck->isChecked();
 
     settings.clickHighlight = m_clickHighlightCheck->isChecked();
+    settings.showClickHighlightOnScreen = m_clickOnScreenCheck->isChecked();
     settings.clickHighlightRadius = m_clickRadiusSpin->value();
+    settings.clickHighlightWidth = m_clickWidthSpin->value();
     settings.clickHighlightDurationMs = m_clickDurationSpin->value();
     settings.clickHighlightColor = m_clickColor;
     settings.clickHighlightShadowColor = m_clickShadowColor;
@@ -579,6 +730,7 @@ WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
     settings.cameraClickThrough = m_cameraClickThroughCheck->isChecked();
 
     settings.floatingBarHighBand = m_highBandCheck->isEnabled() && m_highBandCheck->isChecked();
+    settings.previewSnapping = m_previewSnappingCheck->isChecked();
 
     settings.directory = m_directoryEdit->text();
     settings.nameTemplate = m_templateEdit->text();

@@ -12,9 +12,37 @@
 #include <QListWidget>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QScreen>
 
 namespace wpsrec::gui {
 namespace {
+
+TEST(WpsRecWindowPickerTest, VisibilityDetectsCompleteCoverageAndHiddenWindows)
+{
+    if (QGuiApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "Requires native Windows window ordering";
+    }
+    const auto area = QGuiApplication::primaryScreen()->availableGeometry();
+    QWidget target(nullptr, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    target.setGeometry(QRect(area.center(), QSize(160, 100)));
+    target.show();
+    target.raise();
+    QCoreApplication::processEvents();
+    const auto handle = static_cast<quintptr>(target.winId());
+    ASSERT_TRUE(hasVisibleWindowArea(handle));
+
+    QWidget cover(nullptr, target.windowFlags());
+    cover.setGeometry(target.geometry().adjusted(-10, -10, 10, 10));
+    cover.show();
+    cover.raise();
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(hasVisibleWindowArea(handle));
+
+    cover.hide();
+    EXPECT_TRUE(hasVisibleWindowArea(handle));
+    target.hide();
+    EXPECT_FALSE(hasVisibleWindowArea(handle));
+}
 
 TEST(WpsRecWindowPickerTest, RequiresAnExplicitSelection)
 {

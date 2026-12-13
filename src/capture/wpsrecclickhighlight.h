@@ -43,21 +43,19 @@ struct WpsRecClickMark {
 
 /**
  * @brief 点击热点样式。
- * @note 光圈是**双色**的：主色画环，另一色画它背后偏右下一点的阴影。只用一个颜色时，
- *       环压在同色的背景上就没了（白色光圈压在白色文档上、黑色压在终端窗口上）；
- *       多一层影子之后，"主色看不清"的那一半背景由阴影补上对比，而阴影只偏一点点，
- *       不会像黑白双层包边那样把环撑成三圈。
+ * @note 主色描边与同心的柔边衬底一起提供明暗对比。
  */
 struct WpsRecClickHighlightStyle {
     bool enabled{false};        /**< 是否画。关掉时渲染器直接返回，不做任何像素操作。 */
-    std::uint32_t radiusPx{36}; /**< **外圈**半径（像素）；整体直径就是这个值。 */
+    std::uint32_t radiusPx{36}; /**< 展开后的外圈半径（像素）。 */
     std::uint32_t durationMs{500}; /**< 从按下到完全消失的时间。 */
     std::uint8_t red{255};      /**< 主色（环本身）。 */
     std::uint8_t green{255};    /**< 主色。 */
     std::uint8_t blue{255};     /**< 主色。 */
-    std::uint8_t shadowRed{0};  /**< 阴影色：衬在环背后、偏右下，只解决问题不抢视线。 */
+    std::uint8_t shadowRed{0};  /**< 同心柔边衬底的颜色。 */
     std::uint8_t shadowGreen{0}; /**< 阴影色。 */
     std::uint8_t shadowBlue{0};  /**< 阴影色。 */
+    std::uint32_t ringWidthPx{0}; /**< 环宽（像素）；0 表示自动。 */
 
     /**
      * @brief 判断样式是否可用。
@@ -143,13 +141,28 @@ private:
  */
 class WpsRecClickHighlightRenderer {
 public:
+    struct Coverage {
+        double ring{0};
+        double halo{0};
+    };
+
+    static constexpr double edgePadding = 5.0;
+
+    [[nodiscard]] static Coverage sample(double distanceSquared, double radius,
+                                         double thickness) noexcept;
+
+    [[nodiscard]] static constexpr double thicknessAt(double radius, std::uint32_t widthPx,
+                                                       double scale = 1.0) noexcept
+    {
+        const double width = widthPx == 0 ? std::min(radius * 0.085, 3.0 * scale) : widthPx * scale;
+        return std::clamp(width, 0.75, std::max(0.75, radius - 1.0));
+    }
     /**
      * @brief 描点：某一时刻某个点击的圈还剩多透明。
      * @param[in] ageMs      距按下过了多少毫秒。
      * @param[in] durationMs 完整衰减时长。
      * @return 0~1 的不透明度；已经过期或参数非法时返回 0。
-     * @note 线性衰减，不透明 → 透明。做成静态的，是为了让它能被单独验证：
-     *       "越老越淡"这条一旦写反，画面上出现的是"点下去没影、之后才冒出来"。
+     * @note 点击时立即出现，短暂停留后平滑淡出。
      */
     [[nodiscard]] static constexpr double alphaAt(std::int64_t ageMs,
                                                   std::uint32_t durationMs) noexcept
@@ -157,7 +170,9 @@ public:
         if (durationMs == 0 || ageMs < 0 || ageMs >= static_cast<std::int64_t>(durationMs)) {
             return 0.0;
         }
-        return 1.0 - static_cast<double>(ageMs) / static_cast<double>(durationMs);
+        const double fade = std::clamp((static_cast<double>(ageMs) / durationMs - 0.14)
+                                       / 0.86, 0.0, 1.0);
+        return 1.0 - fade * fade * (3.0 - 2.0 * fade);
     }
 
     /**
@@ -166,9 +181,9 @@ public:
      * @param[in] durationMs 完整衰减时长。
      * @param[in] radiusPx   外圈半径。
      * @return 当前半径（像素），至少 1；过期时返回 0。
-     * @note 边缩边淡。只淡不缩的话，两个挨着的点会变成一片糊影。
+     * @note 点击后迅速向外展开，逐渐减速。
      */
-    [[nodiscard]] static constexpr std::int32_t radiusAt(std::int64_t ageMs,
+    [[nodiscard]] static constexpr double radiusAt(std::int64_t ageMs,
                                                          std::uint32_t durationMs,
                                                          std::uint32_t radiusPx) noexcept
     {
@@ -176,9 +191,8 @@ public:
         if (alpha <= 0.0) {
             return 0;
         }
-        const auto radius = static_cast<std::int32_t>(
-            static_cast<double>(radiusPx) * (0.5 + 0.5 * alpha));
-        return radius > 0 ? radius : 1;
+        const double remaining = 1.0 - static_cast<double>(ageMs) / durationMs;
+        return std::max(1.0, radiusPx * (1.0 - 0.35 * remaining * remaining * remaining));
     }
 
     /**
@@ -193,8 +207,7 @@ public:
      * @param[in]     height 帧高。
      * @return 成功返回 Ok；参数自相矛盾时返回 InvalidArgument。
      * @note 越界的点击直接跳过（录的是区域，点在区域外本来就不该出现在画面里）。
-     *       圆圈按"每个像素到圆心的距离落在环带内"逐像素混合，不做抗锯齿：录屏内容里
-     *       一个几十像素的圆，边缘那点锯齿看不出来，而逐像素判距离本身就是准的。
+     *       环带按每个像素覆盖率混合。
      * @note `width/height` 与 `region` 的宽高**不一样**时，圆心与半径按比例换算：抓屏
      *       后端可以在 GPU 上顺手缩到目标尺寸（省掉编码侧一次全画面颜色转换），那时
      *       帧内存的是缩放后的像素，而标记点仍是虚拟桌面坐标。
@@ -226,7 +239,8 @@ public:
      */
     static std::int64_t drawRing(std::uint8_t* buffer, std::ptrdiff_t stride,
                                  std::int32_t width, std::int32_t height, std::int32_t centerX,
-                                 std::int32_t centerY, std::int32_t radius, std::uint8_t ringRed,
+                                 std::int32_t centerY, double radius, double thickness,
+                                 std::uint8_t ringRed,
                                  std::uint8_t ringGreen, std::uint8_t ringBlue,
                                  std::uint8_t shadowRed, std::uint8_t shadowGreen,
                                  std::uint8_t shadowBlue, double alpha) noexcept;
@@ -249,7 +263,7 @@ public:
      * @param[in]     width        帧宽（像素，偶数）。
      * @param[in]     height       帧高（像素，偶数）。
      * @return 成功返回 Ok；参数矛盾时返回 InvalidArgument。
-     * @note 色度按 2×2 单元写，所以圆心与半径会先对齐到偶数像素。
+     * @note 色度取 2×2 单元内的平均覆盖率。
      */
     [[nodiscard]] static WpsRecStatus drawOnNv12(const WpsRecClickHighlightStyle& style,
                                                  const std::vector<WpsRecClickMark>& marks,

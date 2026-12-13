@@ -72,6 +72,7 @@ void applyClickHighlight(const config::WpsRecVideoTrackConfig& track, WpsRecGrab
 {
     region.clickHighlight.enabled = track.clickHighlight;
     region.clickHighlight.radiusPx = track.clickHighlightRadius;
+    region.clickHighlight.ringWidthPx = track.clickHighlightWidth;
     region.clickHighlight.durationMs = track.clickHighlightDurationMs;
     region.clickHighlight.red = track.clickHighlightRed;
     region.clickHighlight.green = track.clickHighlightGreen;

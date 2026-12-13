@@ -13,6 +13,7 @@
 #include "wpsrec/port/iwpsrecdeviceenumerator.h"
 
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QVector>
 
 class QCheckBox;
@@ -22,6 +23,7 @@ class QLineEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QTimer;
 
 namespace wpsrec::runtime {
 struct WpsRecRuntime;
@@ -54,7 +56,12 @@ public:
      */
     [[nodiscard]] WpsRecRecordingSettings settings() const;
 
+    enum class Module { Microphone, SystemAudio, Camera, Cursor, Click };
+    void showModule(Module module);
+    void showGlobalSettings();
+
 private:
+    QCheckBox* m_inheritSources{nullptr};
     void buildUi();
     [[nodiscard]] WpsRecRecordingSettings collect() const;
 
@@ -72,6 +79,8 @@ private:
 
     /** @brief 选光圈阴影色并刷新色块。 */
     void chooseClickShadowColor();
+    void editClickColor(QColor& color, QPushButton* button, const QString& role);
+    void updateClickPreview();
 
     runtime::WpsRecRuntime& m_runtime; /**< 设备枚举来源，不拥有。 */
     WpsRecRecordingSettings m_initial; /**< 构造时的取值；保留不在这里编辑的字段。 */
@@ -96,7 +105,13 @@ private:
     QCheckBox* m_cursorCheck{nullptr};
 
     QCheckBox* m_clickHighlightCheck{nullptr};
+    QCheckBox* m_clickOnScreenCheck{nullptr};
+    QWidget* m_clickOptions{nullptr};
+    QLabel* m_clickPreview{nullptr};
+    QTimer* m_clickPreviewTimer{nullptr};
+    QElapsedTimer m_clickPreviewClock;
     QSpinBox* m_clickRadiusSpin{nullptr};
+    QSpinBox* m_clickWidthSpin{nullptr};
     QSpinBox* m_clickDurationSpin{nullptr};
     QPushButton* m_clickColorButton{nullptr};       /**< 光圈主色色块。 */
     QPushButton* m_clickShadowColorButton{nullptr}; /**< 光圈阴影色色块。 */
@@ -114,6 +129,7 @@ private:
     QCheckBox* m_cameraClickThroughCheck{nullptr}; /**< 画中画窗口鼠标穿透。 */
 
     QCheckBox* m_highBandCheck{nullptr}; /**< 实验：悬浮条压过任务栏。 */
+    QCheckBox* m_previewSnappingCheck{nullptr};
 
     QLineEdit* m_directoryEdit{nullptr};
     QLineEdit* m_templateEdit{nullptr};

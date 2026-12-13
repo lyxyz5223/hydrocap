@@ -4,8 +4,11 @@
  */
 
 #include "gui/wpsrecannotation.h"
+#include "gui/wpsrecclickoverlay.h"
 #include "gui/wpsrecicons.h"
 #include "gui/wpsrecprocessorchain.h"
+#include "gui/wpsrecscreengeometry.h"
+#include "guieventpump.h"
 
 #include "wpsrec/media/wpsrecframebuffer.h"
 #include "wpsrec/media/wpsrecvideoframe.h"
@@ -13,13 +16,16 @@
 
 #include <gtest/gtest.h>
 
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QThread>
 #include <QToolButton>
 
@@ -29,6 +35,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -131,6 +138,144 @@ TEST(AnnotationPainting, NormalizedPointsSurviveDifferentFrameSizes)
     EXPECT_NEAR(small.center().y() / 100.0, 0.25, 0.05);
 }
 
+TEST(AnnotationOverlay, RedrawsASmallWindowStrokeAtTheNewSizeAndInTheRecording)
+{
+    QWidget owner;
+    WpsRecAnnotationOverlay overlay(&owner);
+    overlay.resize(200, 100);
+    overlay.begin();
+    overlay.setWidthPixels(12);
+    const auto mouse = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton button,
+                           Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, point, button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(&overlay, &event);
+    };
+    mouse(QEvent::MouseButtonPress, {40.25, 60}, Qt::LeftButton, Qt::LeftButton);
+    mouse(QEvent::MouseMove, {100, 35}, Qt::NoButton, Qt::LeftButton);
+    mouse(QEvent::MouseButtonRelease, {160, 60}, Qt::LeftButton, Qt::NoButton);
+
+    const auto strokes = overlay.snapshot();
+    ASSERT_EQ(strokes.size(), 1u);
+    ASSERT_EQ(strokes.front().points.size(), 3);
+    EXPECT_DOUBLE_EQ(strokes.front().points.front().x(), 40.25 / 200.0);
+    EXPECT_EQ(strokes.front().points.back(), QPointF(0.8, 0.6));
+    EXPECT_EQ(strokes.front().samplingSize, QSize(200, 100) * overlay.devicePixelRatioF());
+
+    // Populate the small cache first so the larger paint has to rebuild it.
+    (void)overlay.grab();
+    const QSize enlarged(800, 400);
+    overlay.resize(enlarged);
+    const qreal pixelRatio = overlay.devicePixelRatioF();
+    QImage preview = makeAnnotationImage(enlarged, pixelRatio);
+    overlay.render(&preview, QPoint(), QRegion(), QWidget::DrawChildren);
+    EXPECT_GT(preview.pixelColor(QPoint(280, 178) * pixelRatio).alpha(), 180);
+    EXPECT_LT(preview.pixelColor(QPoint(280, 190) * pixelRatio).alpha(), 10);
+
+    CollectingSink sink;
+    ASSERT_TRUE(overlay.process(makeSolidBgra(800, 400, 32, 32, 32), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    EXPECT_GT(pixelAt(sink.frames[0], 280, 178)[2], 180);
+    EXPECT_EQ(pixelAt(sink.frames[0], 280, 190)[2], 32);
+}
+
+TEST(AnnotationPainting, AStairSteppedMouseTraceDoesNotWobbleWhenEnlarged)
+{
+    const QSize canvas(1600, 800);
+    WpsRecAnnotationStroke stroke;
+    stroke.widthRatio = 0.006;
+    stroke.samplingSize = QSize(200, 100);
+    for (int x = 0; x <= 80; ++x) {
+        stroke.points.append(QPointF((20 + x) / 200.0, (20 + x / 2) / 100.0));
+    }
+    QImage image = makeAnnotationImage(canvas, 1.0);
+    {
+        QPainter painter(&image);
+        paintAnnotationStrokes(painter, canvas, {stroke});
+    }
+
+    // Check the center of the visible stroke across the entire enlarged diagonal.
+    qreal maxError = 0.0;
+    for (int x = 180; x < 780; ++x) {
+        const qreal expectedY = 160 + (x + 0.5 - 160) * 0.5;
+        int coverage = 0;
+        qreal weightedY = 0.0;
+        const int center = qRound(expectedY);
+        for (int y = center - 12; y <= center + 12; ++y) {
+            const int alpha = image.pixelColor(x, y).alpha();
+            coverage += alpha;
+            weightedY += alpha * (y + 0.5);
+        }
+        ASSERT_GT(coverage, 0);
+        maxError = std::max(maxError, std::abs(weightedY / coverage - expectedY));
+    }
+    EXPECT_LT(maxError, 0.7);
+}
+
+TEST(AnnotationPainting, ResizingDrawingKeepsTheOriginalSamplingPrecision)
+{
+    WpsRecAnnotationStroke stroke;
+    stroke.samplingSize = QSize(200, 100);
+    stroke.widthRatio = 0.008;
+    constexpr std::array<int, 4> jitter{0, 1, -1, 0};
+    for (int x = 0; x <= 32; ++x) {
+        stroke.points.append(QPointF((10 + x) / 200.0,
+                                     (3 + x * 5 / 8 + jitter[x % jitter.size()]) / 100.0));
+    }
+    const auto samples = stroke.points;
+    QImage reference = makeAnnotationImage(QSize(1600, 800), 1.0);
+    {
+        QPainter painter(&reference);
+        paintAnnotationStrokes(painter, reference.size(), {stroke});
+    }
+
+    transformAnnotationStroke(stroke, QTransform::fromScale(4, 4), 4);
+    EXPECT_EQ(stroke.points, samples);
+    QImage resized = makeAnnotationImage(QSize(400, 200), 1.0);
+    {
+        QPainter painter(&resized);
+        paintAnnotationStrokes(painter, resized.size(), {stroke});
+    }
+    EXPECT_EQ(resized, reference.copy(resized.rect()));
+
+    // The enlarged stroke still follows the intended diagonal between its endpoints.
+    for (int x = 95; x < 320; ++x) {
+        const qreal expected = 24 + (x + 0.5 - 80) * 0.625;
+        const int center = qRound(expected);
+        int coverage = 0;
+        qreal weightedY = 0.0;
+        for (int y = center - 12; y <= center + 12; ++y) {
+            const int alpha = resized.pixelColor(x, y).alpha();
+            coverage += alpha;
+            weightedY += alpha * (y + 0.5);
+        }
+        ASSERT_GT(coverage, 0);
+        EXPECT_NEAR(weightedY / coverage, expected, 0.7) << x;
+    }
+}
+
+TEST(AnnotationPainting, HighDpiRasterKeepsTheTipOfASharpCorner)
+{
+    const QSize canvas(800, 400);
+    QImage image = makeAnnotationImage(canvas, 1.5);
+    EXPECT_EQ(image.size(), QSize(1200, 600));
+    EXPECT_EQ(image.devicePixelRatio(), 1.5);
+    EXPECT_FALSE(annotationImageMatches(image, canvas, 1.0));
+    WpsRecAnnotationStroke stroke;
+    stroke.tool = WpsRecAnnotationTool::Highlighter;
+    stroke.widthRatio = 0.012;
+    stroke.points = {{0.3, 0.7}, {0.5, 0.25}, {0.7, 0.7}};
+    {
+        QPainter painter(&image);
+        paintAnnotationStrokes(painter, canvas, {stroke});
+    }
+    EXPECT_EQ(image.pixelColor(600, 150).alpha(), 96);
+    EXPECT_EQ(image.pixelColor(600, 144).alpha(), 96);
+    EXPECT_EQ(image.pixelColor(600, 140).alpha(), 0);
+    const int edgeAlpha = image.pixelColor(600, 141).alpha();
+    EXPECT_GT(edgeAlpha, 0);
+    EXPECT_LT(edgeAlpha, 96);
+}
+
 TEST(AnnotationOverlay, PassesFramesThroughWhileNoStrokeIsComposited)
 {
     WpsRecAnnotationOverlay overlay;
@@ -143,6 +288,75 @@ TEST(AnnotationOverlay, PassesFramesThroughWhileNoStrokeIsComposited)
     ASSERT_EQ(sink.frames.size(), 1u);
     EXPECT_EQ(sink.frames[0].buffer(), input.buffer());
     EXPECT_EQ(pixelAt(sink.frames[0], 10, 10)[0], 32);
+}
+
+TEST(AnnotationOverlay, CompositesARotatedRectangleUsingItsFourCorners)
+{
+    WpsRecAnnotationOverlay overlay;
+    WpsRecAnnotationStroke stroke;
+    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    stroke.color = Qt::red;
+    stroke.widthRatio = 0.03;
+    stroke.points = {{0.5, 0.2}, {0.8, 0.5}, {0.5, 0.8}, {0.2, 0.5}};
+    overlay.replaceStrokes({stroke});
+    overlay.setCompositing(true);
+    CollectingSink sink;
+    ASSERT_TRUE(overlay.process(makeSolidBgra(200, 200, 0, 0, 0), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    EXPECT_GT(pixelAt(sink.frames.front(), 130, 70)[2], 200);
+    EXPECT_EQ(pixelAt(sink.frames.front(), 130, 100)[2], 0);
+}
+
+TEST(AnnotationOverlay, EnlargedRectangleMatchesTheOriginalRectangleRendering)
+{
+    const QSize canvas(640, 360);
+    WpsRecAnnotationStroke stroke;
+    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    stroke.color = QColor(255, 82, 82);
+    stroke.widthRatio = 0.007;
+    stroke.points = {{0.127, 0.203}, {0.873, 0.797}};
+    for (const qreal pixelRatio : {1.0, 1.5}) {
+        QImage actual = makeAnnotationImage(canvas, pixelRatio);
+        QImage expected = makeAnnotationImage(canvas, pixelRatio);
+        {
+            QPainter painter(&actual);
+            paintAnnotationStrokes(painter, canvas, {stroke});
+        }
+        {
+            QPainter painter(&expected);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(stroke.color, stroke.widthRatio * canvas.height(),
+                                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            const QPointF a(stroke.points[0].x() * canvas.width(), stroke.points[0].y() * canvas.height());
+            const QPointF b(stroke.points[1].x() * canvas.width(), stroke.points[1].y() * canvas.height());
+            painter.drawRect(QRectF(a, b).normalized());
+        }
+        EXPECT_EQ(actual, expected) << "DPR " << pixelRatio;
+    }
+}
+
+TEST(AnnotationOverlay, EnlargedRotatedRectangleKeepsSmoothEdges)
+{
+    const QSize canvas(400, 400);
+    QImage image = makeAnnotationImage(canvas, 1.5);
+    WpsRecAnnotationStroke stroke;
+    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    stroke.widthRatio = 0.013;
+    stroke.points = {{0.5, 0.1}, {0.9, 0.5}, {0.5, 0.9}, {0.1, 0.5}};
+    {
+        QPainter painter(&image);
+        paintAnnotationStrokes(painter, canvas, {stroke});
+    }
+
+    // Sample one pixel row parallel to a long edge.
+    const int alpha = image.pixelColor(330, 95).alpha();
+    EXPECT_GT(alpha, 0);
+    EXPECT_LT(alpha, 255);
+    for (int x = 330; x < 510; ++x) {
+        EXPECT_NEAR(image.pixelColor(x, x - 235).alpha(), alpha, 2) << "x = " << x;
+    }
+    EXPECT_EQ(image.pixelColor(400, 240).alpha(), 0);
 }
 
 TEST(AnnotationOverlay, DrawsAMouseStrokeIntoTheCompositedFrame)
@@ -312,6 +526,43 @@ TEST(AnnotationOverlay, EndingWhileACompositeRunsDoesNotUseFreedBuffers)
     EXPECT_GT(sink.count.load(std::memory_order_relaxed), 0);
 }
 
+TEST(AnnotationToolbar, PreviewWindowMatchesRecordingSizeAndCentersTheWidthEditor)
+{
+    const QString previousStyle = qApp->styleSheet();
+    qApp->setStyleSheet(QStringLiteral(
+        "QLineEdit, QSpinBox { min-height: 28px; }"
+        "QLineEdit { padding: 2px 6px; }"
+        "QSpinBox { min-width: 96px; }"));
+    {
+        QWidget owner;
+        WpsRecAnnotationToolbar recording;
+        WpsRecAnnotationToolbar preview(&owner, WpsRecAnnotationToolbar::Mode::PreviewWindow);
+        owner.show();
+        recording.show();
+        preview.show();
+        wpsrec::test::pumpEvents();
+
+        EXPECT_EQ(preview.size(), recording.size());
+        EXPECT_EQ(preview.height(), 52);
+        auto* button = preview.findChild<QToolButton*>(QStringLiteral("annotationPenButton"));
+        auto* width = preview.findChild<QSpinBox*>(QStringLiteral("annotationWidthSpin"));
+        EXPECT_NE(button, nullptr);
+        EXPECT_NE(width, nullptr);
+        if (button && width) {
+            EXPECT_EQ(button->size(), QSize(34, 34));
+            EXPECT_EQ(width->size(), QSize(60, 30));
+            EXPECT_NEAR(width->geometry().center().y(), button->geometry().center().y(), 1);
+            const auto* editor = width->findChild<QLineEdit*>();
+            EXPECT_NE(editor, nullptr);
+            if (editor) {
+                EXPECT_TRUE(width->rect().contains(editor->geometry()));
+                EXPECT_NEAR(editor->geometry().center().y(), width->rect().center().y(), 1);
+            }
+        }
+    }
+    qApp->setStyleSheet(previousStyle);
+}
+
 TEST(AnnotationToolbar, PaintsAnOpaqueBackgroundSoIconsStayReadable)
 {
     WpsRecAnnotationOverlay overlay;
@@ -344,6 +595,175 @@ TEST(FrameTap, RemembersTheLatestFrameWithoutCopyingOrChangingIt)
 
     tap->clear();
     EXPECT_FALSE(tap->latest().has_value());
+}
+
+TEST(AnnotationOverlay, ScreenClickRingShowsAndIsExcludedFromCapture)
+{
+    if (QGuiApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "Requires a native Windows desktop";
+    }
+    const auto screens = screenMaps();
+    ASSERT_FALSE(screens.isEmpty());
+    const QPoint center = screens.front().physical.center();
+    capture::WpsRecClickHotspot hotspot;
+    WpsRecClickOverlay overlay(hotspot);
+    overlay.start(clickRingStyle(36, 5, 1200, Qt::white, Qt::black));
+    hotspot.noteClick({center.x(), center.y(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()});
+    QWidget* ring = nullptr;
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        for (auto* window : QApplication::topLevelWidgets()) {
+            if (window->objectName() == QStringLiteral("clickRingWindow") && window->isVisible()) {
+                ring = window;
+                return true;
+            }
+        }
+        return false;
+    }, 1000));
+    EXPECT_TRUE(ring->windowFlags().testFlag(Qt::WindowTransparentForInput));
+    DWORD affinity = WDA_NONE;
+    EXPECT_TRUE(GetWindowDisplayAffinity(reinterpret_cast<HWND>(ring->winId()), &affinity));
+    EXPECT_EQ(affinity, WDA_EXCLUDEFROMCAPTURE);
+    overlay.stop();
+    EXPECT_FALSE(ring->isVisible());
+}
+
+TEST(AnnotationOverlay, SourceLayersAppearInPreviewAndRecording)
+{
+    QImage sticker(20, 20, QImage::Format_ARGB32);
+    sticker.fill(QColor(255, 0, 0, 128));
+    QImage secondSticker(20, 20, QImage::Format_ARGB32);
+    secondSticker.fill(QColor(0, 0, 255, 128));
+    QImage preview(100, 80, QImage::Format_ARGB32);
+    preview.fill(Qt::black);
+    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.6, 0.5)},
+                                                {secondSticker, QPointF(0.6, 0.5)}};
+    QPainter painter(&preview);
+    paintSourceLayers(painter, preview.rect(), layers);
+    painter.end();
+
+    CollectingSink sink;
+    auto processor = makeSourceLayers(layers);
+    ASSERT_TRUE(processor->process(makeSolidBgra(100, 80, 0, 0, 0), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    const auto previewPixel = preview.pixelColor(65, 45);
+    const auto recordedPixel = pixelAt(sink.frames.front(), 65, 45);
+    EXPECT_GT(previewPixel.red(), 0);
+    EXPECT_GT(previewPixel.blue(), previewPixel.red());
+    EXPECT_NEAR(recordedPixel[2], previewPixel.red(), 1);
+    EXPECT_NEAR(recordedPixel[0], previewPixel.blue(), 1);
+    EXPECT_EQ(pixelAt(sink.frames.front(), 5, 5)[2], 0);
+}
+
+TEST(AnnotationOverlay, RotatedAndScaledLayersMatchRecordedPixels)
+{
+    QImage sticker(20, 10, QImage::Format_ARGB32);
+    sticker.fill(Qt::red);
+    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.45, 0.35), 1.5, 90.0}};
+    QImage preview(100, 80, QImage::Format_ARGB32);
+    preview.fill(Qt::black);
+    QPainter painter(&preview);
+    paintSourceLayers(painter, preview.rect(), layers);
+    painter.end();
+    CollectingSink sink;
+    auto processor = makeSourceLayers(layers);
+    ASSERT_TRUE(processor->process(makeSolidBgra(100, 80, 0, 0, 0), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    EXPECT_EQ(preview.pixelColor(69, 19), QColor(Qt::red));
+    EXPECT_EQ(pixelAt(sink.frames.front(), 69, 19)[2], 255);
+    EXPECT_EQ(pixelAt(sink.frames.front(), 47, 36)[2], 0);
+}
+
+TEST(AnnotationOverlay, RecordingOmitsHiddenLayersAndBlanksTheScreenIndependently)
+{
+    QImage sticker(20, 20, QImage::Format_ARGB32);
+    sticker.fill(Qt::red);
+    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.1, 0.1), 1.0, 0.0, false},
+                                                {sticker, QPointF(0.6, 0.5)}};
+    auto background = makeSourceLayers({}, true);
+    auto overlays = makeSourceLayers(layers);
+    CollectingSink blanked;
+    CollectingSink result;
+    ASSERT_TRUE(background->process(makeSolidBgra(100, 80, 255, 255, 255), blanked).ok());
+    ASSERT_EQ(blanked.frames.size(), 1u);
+    ASSERT_TRUE(overlays->process(blanked.frames.front(), result).ok());
+    ASSERT_EQ(result.frames.size(), 1u);
+    EXPECT_EQ(pixelAt(result.frames.front(), 15, 13), (std::array<std::uint8_t, 4>{0, 0, 0, 255}));
+    EXPECT_EQ(pixelAt(result.frames.front(), 65, 45), (std::array<std::uint8_t, 4>{0, 0, 255, 255}));
+}
+
+TEST(AnnotationOverlay, ScreenPlacementMovesTheCaptureWithinTheOriginalOutputSize)
+{
+    CollectingSink sink;
+    auto processor = makeScreenPlacement(QRectF(0.25, 0.25, 0.5, 0.5));
+    ASSERT_TRUE(processor->process(makeSolidBgra(100, 80, 10, 80, 200), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    const auto& frame = sink.frames.front();
+    EXPECT_EQ(frame.format().width, 100);
+    EXPECT_EQ(frame.format().height, 80);
+    EXPECT_EQ(pixelAt(frame, 0, 0), (std::array<std::uint8_t, 4>{0, 0, 0, 255}));
+    EXPECT_EQ(pixelAt(frame, 50, 40), (std::array<std::uint8_t, 4>{10, 80, 200, 255}));
+    EXPECT_EQ(pixelAt(frame, 75, 40), (std::array<std::uint8_t, 4>{0, 0, 0, 255}));
+}
+
+TEST(AnnotationOverlay, ScreenPlacementKeepsNv12ChromaPairsAligned)
+{
+    const QSize size(8, 8);
+    auto buffer = WpsRecFrameBuffer::allocate(96);
+    std::fill_n(buffer->data(), 64, 180);
+    for (int i = 64; i < 96; i += 2) {
+        buffer->data()[i] = 200;
+        buffer->data()[i + 1] = 70;
+    }
+    std::array<WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = {buffer->data(), 8};
+    planes[1] = {buffer->data() + 64, 8};
+    const WpsRecVideoFormat format{size.width(), size.height(), WpsRecPixelFormat::Nv12, {30, 1}};
+    const WpsRecVideoFrame input{format, media::WpsRecMediaTime{0}, buffer, planes, 2,
+                                media::WpsRecMediaTime::zero()};
+    CollectingSink sink;
+    auto processor = makeScreenPlacement(QRectF(0.25, 0.25, 0.5, 0.5));
+    ASSERT_TRUE(processor->process(input, sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    const auto output = sink.frames.front().planes();
+    EXPECT_EQ(output[0].data[0], 16);
+    EXPECT_EQ(output[0].data[18], 180);
+    EXPECT_EQ(output[1].data[0], 128);
+    EXPECT_EQ(output[1].data[10], 200);
+    EXPECT_EQ(output[1].data[11], 70);
+}
+
+TEST(AnnotationOverlay, SharedScreenLayersUseTheOriginalCaptureAndCropOverhang)
+{
+    const auto buffer = WpsRecFrameBuffer::allocate(32000);
+    for (int y = 0; y < 80; ++y) {
+        auto* row = buffer->data() + y * 400;
+        for (int x = 0; x < 100; ++x) {
+            row[x * 4] = x < 50 ? 0 : 255;
+            row[x * 4 + 2] = x < 50 ? 255 : 0;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    std::array<WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = {buffer->data(), 400};
+    const WpsRecVideoFormat format{100, 80, WpsRecPixelFormat::Bgra, {30, 1}};
+    const WpsRecVideoFrame input{format, media::WpsRecMediaTime{0}, buffer, planes, 1,
+                                media::WpsRecMediaTime::zero()};
+    const QList<WpsRecSourceLayerVisual> layers{
+        {{}, QPointF(-0.10, 0.25), 1.0, 0.0, true, true},
+        {{}, QPointF(0.70, 0.50), 1.0, 0.0, true, true}
+    };
+    auto processor = makeSharedScreenLayers({}, layers);
+    CollectingSink sink;
+    ASSERT_TRUE(processor->process(input, sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    const auto& frame = sink.frames.front();
+    EXPECT_EQ(pixelAt(frame, 0, 25)[0], 255);
+    EXPECT_EQ(pixelAt(frame, 6, 25)[0], 255);
+    EXPECT_EQ(pixelAt(frame, 12, 25)[0], 0);
+    EXPECT_EQ(pixelAt(frame, 73, 45)[2], 255);
+    EXPECT_EQ(pixelAt(frame, 85, 45)[0], 255);
 }
 
 TEST(AnnotationOverlay, ProcessorsChainInOrderAndStopAtTheFinalSink)

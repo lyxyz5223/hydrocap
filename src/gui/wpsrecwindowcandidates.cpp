@@ -1,6 +1,7 @@
 #include "gui/wpsrecwindowcandidates.h"
 
 #include <QFileInfo>
+#include <QRegion>
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -103,6 +104,40 @@ BOOL CALLBACK collectWindow(HWND window, LPARAM context)
 }
 
 } // namespace
+
+bool hasVisibleWindowArea(quintptr handle)
+{
+    const auto window = reinterpret_cast<HWND>(handle);
+    const auto visible = [](HWND candidate) {
+        DWORD cloaked = 0;
+        return IsWindowVisible(candidate) && !IsIconic(candidate)
+            && (FAILED(DwmGetWindowAttribute(candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
+                || cloaked == 0);
+    };
+    if (!visible(window)) {
+        return false;
+    }
+
+    QRegion displays;
+    EnumDisplayMonitors(nullptr, nullptr,
+        [](HMONITOR, HDC, LPRECT rect, LPARAM context) -> BOOL {
+            auto& region = *reinterpret_cast<QRegion*>(context);
+            region += QRect(rect->left, rect->top, rect->right - rect->left,
+                            rect->bottom - rect->top);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&displays));
+    QRegion remainder = displays.intersected(visibleFrameOf(window));
+    for (HWND above = GetWindow(window, GW_HWNDPREV);
+         above != nullptr && !remainder.isEmpty(); above = GetWindow(above, GW_HWNDPREV)) {
+        if (!visible(above)
+            || (GetWindowLongPtrW(above, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT))) {
+            continue;
+        }
+        const auto bounds = visibleFrameOf(above);
+        remainder -= bounds;
+    }
+    return !remainder.isEmpty();
+}
 
 std::vector<WpsRecWindowCandidate> enumerateWindowCandidates()
 {

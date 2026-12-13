@@ -13,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
+#include <QPainter>
 #include <QPointer>
 #include <QSize>
 #include <QThread>
@@ -111,6 +112,7 @@ Box computeBox(int frameWidth, int frameHeight, int imageWidth, int imageHeight,
 
     const int maxWidth = std::max(1, frameWidth - 2 * margin);
     const int maxHeight = std::max(1, frameHeight - 2 * margin);
+    const int minimumWidth = std::min(16, maxWidth);
 
     if (options.hasCustomRect) {
         // 自定义位置：用户把屏幕上的画中画窗口拖到哪、放到多大，成片里就照那个相对位置摆。
@@ -118,22 +120,20 @@ Box computeBox(int frameWidth, int frameHeight, int imageWidth, int imageHeight,
         // 免得录到一半因为窗口被拖出画面就整帧没有画中画。
         int width = std::clamp(
             static_cast<int>(std::lround(frameWidth * std::clamp(options.rectWidth, 0.05, 0.8))),
-            16, maxWidth);
+            minimumWidth, maxWidth);
         int height = static_cast<int>(std::lround(
             static_cast<double>(width) * static_cast<double>(imageHeight) / imageWidth));
         if (height > maxHeight) {
             height = maxHeight;
             width = std::clamp(static_cast<int>(std::lround(
                                    static_cast<double>(height) * imageWidth / imageHeight)),
-                               16, maxWidth);
+                               minimumWidth, maxWidth);
         }
         if (width < 4 || height < 4) {
             return box;
         }
-        const int x = std::clamp(static_cast<int>(std::lround(frameWidth * options.rectX)), 0,
-                                 frameWidth - width);
-        const int y = std::clamp(static_cast<int>(std::lround(frameHeight * options.rectY)), 0,
-                                 frameHeight - height);
+        const int x = static_cast<int>(std::lround(frameWidth * options.rectX));
+        const int y = static_cast<int>(std::lround(frameHeight * options.rectY));
         box.x = x;
         box.y = y;
         box.width = width;
@@ -143,14 +143,14 @@ Box computeBox(int frameWidth, int frameHeight, int imageWidth, int imageHeight,
         return box;
     }
 
-    int width = std::clamp(static_cast<int>(std::lround(frameWidth * scale)), 16, maxWidth);
+    int width = std::clamp(static_cast<int>(std::lround(frameWidth * scale)), minimumWidth, maxWidth);
     int height = static_cast<int>(std::lround(
         static_cast<double>(width) * static_cast<double>(imageHeight) / imageWidth));
     if (height > maxHeight) {
         height = maxHeight;
         width = std::clamp(static_cast<int>(std::lround(
                                static_cast<double>(height) * imageWidth / imageHeight)),
-                           16, maxWidth);
+                           minimumWidth, maxWidth);
     }
     if (width < 4 || height < 4) {
         return box;
@@ -430,7 +430,8 @@ bool buildScaled(WpsRecCameraOverlay::PipCache& cache, const Box& box,
  * 描边不在这里画——它只占周长那点像素，单独一遍反而更省。
  */
 void blitScaled(const WpsRecCameraOverlay::PipCache& cache,
-                const std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes>& planes) noexcept
+                const std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes>& planes,
+                const QSize& size) noexcept
 {
     if (!cache.valid || cache.scaledBuffer == nullptr || cache.scaledPlaneCount == 0) {
         return;
@@ -443,9 +444,9 @@ void blitScaled(const WpsRecCameraOverlay::PipCache& cache,
     const int channels = planar ? 1 : (cache.format == media::WpsRecPixelFormat::Rgb24 ? 3 : 4);
 
     auto* luma = const_cast<std::uint8_t*>(planes[0].data);
-    for (int dy = 0; dy < cache.height; ++dy) {
-        const int left = cache.left[static_cast<std::size_t>(dy)];
-        const int right = cache.right[static_cast<std::size_t>(dy)];
+    for (int dy = std::max(0, -cache.y); dy < std::min(cache.height, size.height() - cache.y); ++dy) {
+        const int left = std::max(cache.left[static_cast<std::size_t>(dy)], -cache.x);
+        const int right = std::min(cache.right[static_cast<std::size_t>(dy)], size.width() - cache.x);
         if (right <= left) {
             continue;
         }
@@ -512,7 +513,8 @@ void blitScaled(const WpsRecCameraOverlay::PipCache& cache,
  * 4:2:0 只动亮度：2 像素宽的环上色度取自摄像头画面，肉眼看不出来，省掉色度对齐的麻烦。
  */
 void whitenBorder(const WpsRecCameraOverlay::PipCache& cache,
-                  const std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes>& planes) noexcept
+                  const std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes>& planes,
+                  const QSize& size) noexcept
 {
     if (!cache.valid) {
         return;
@@ -521,9 +523,9 @@ void whitenBorder(const WpsRecCameraOverlay::PipCache& cache,
         || cache.format == media::WpsRecPixelFormat::Yuv420p;
     const int channels = planar ? 1 : (cache.format == media::WpsRecPixelFormat::Rgb24 ? 3 : 4);
     auto* luma = const_cast<std::uint8_t*>(planes[0].data);
-    for (int dy = 0; dy < cache.height; ++dy) {
-        const int left = cache.left[static_cast<std::size_t>(dy)];
-        const int right = cache.right[static_cast<std::size_t>(dy)];
+    for (int dy = std::max(0, -cache.y); dy < std::min(cache.height, size.height() - cache.y); ++dy) {
+        const int left = std::max(cache.left[static_cast<std::size_t>(dy)], -cache.x);
+        const int right = std::min(cache.right[static_cast<std::size_t>(dy)], size.width() - cache.x);
         if (right <= left) {
             continue;
         }
@@ -709,6 +711,35 @@ WpsRecCameraRect computeCameraRect(int frameWidth, int frameHeight, int imageWid
     return WpsRecCameraRect{box.x, box.y, box.width, box.height};
 }
 
+void paintCameraPreview(QPainter& painter, const QRect& canvas, const QImage& image,
+                        const WpsRecCameraOptions& options)
+{
+    if (image.isNull()) {
+        return;
+    }
+    const auto pip = computeCameraRect(canvas.width(), canvas.height(), image.width(), image.height(),
+                                       options);
+    painter.save();
+    painter.setClipRect(canvas, Qt::IntersectClip);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.drawImage(QRect(canvas.x() + pip.x, canvas.y() + pip.y, pip.width, pip.height), image);
+    painter.restore();
+}
+
+bool applyCameraPlacement(WpsRecCameraOptions& options, const QRectF& bounds,
+                          const QRectF& canvas)
+{
+    if (!bounds.isValid() || !canvas.isValid()) {
+        return false;
+    }
+    const auto relative = bounds.topLeft() - canvas.topLeft();
+    options.hasCustomRect = true;
+    options.rectX = std::clamp(relative.x() / canvas.width(), -8.0, 8.0);
+    options.rectY = std::clamp(relative.y() / canvas.height(), -8.0, 8.0);
+    options.rectWidth = std::clamp(bounds.width() / canvas.width(), 0.05, 0.8);
+    return true;
+}
+
 WpsRecCameraOverlay::WpsRecCameraOverlay(QObject* parent)
     : QObject(parent)
 {
@@ -829,8 +860,8 @@ void WpsRecCameraOverlay::setOptions(const WpsRecCameraOptions& options)
     m_options = options;
     m_options.scale = std::clamp(m_options.scale, 0.05, 0.8);
     m_options.margin = std::clamp(m_options.margin, 0.0, 0.2);
-    m_options.rectX = std::clamp(m_options.rectX, 0.0, 1.0);
-    m_options.rectY = std::clamp(m_options.rectY, 0.0, 1.0);
+    m_options.rectX = std::clamp(m_options.rectX, -8.0, 8.0);
+    m_options.rectY = std::clamp(m_options.rectY, -8.0, 8.0);
     m_options.rectWidth = std::clamp(m_options.rectWidth, 0.05, 0.8);
     const bool mirror = m_options.mirror;
     if (m_device != nullptr) {
@@ -986,8 +1017,9 @@ WpsRecStatus WpsRecCameraOverlay::process(const media::WpsRecVideoFrame& in,
         planes[i] = media::WpsRecPlaneView{buffer->data() + offset, sourcePlanes[i].stride};
     }
 
-    blitScaled(m_cache, planes);
-    whitenBorder(m_cache, planes);
+    const QSize frameSize(format.width, format.height);
+    blitScaled(m_cache, planes, frameSize);
+    whitenBorder(m_cache, planes, frameSize);
     media::WpsRecVideoFrame output{format, in.pts(), buffer, planes, in.planes().size(),
                                    in.duration()};
     lock.unlock();

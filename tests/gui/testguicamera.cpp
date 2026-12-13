@@ -19,6 +19,7 @@
 
 #include <QElapsedTimer>
 #include <QImage>
+#include <QPainter>
 #include <QTimer>
 #include <QVideoFrame>
 #include <QVideoFrameFormat>
@@ -34,6 +35,45 @@
 
 namespace wpsrec::gui {
 namespace {
+
+TEST(WpsRecGuiCamera, PreviewUsesTheConfiguredPictureInPictureRectangle)
+{
+    QImage canvas(240, 160, QImage::Format_RGB32);
+    canvas.fill(Qt::black);
+    QImage camera(80, 40, QImage::Format_RGB32);
+    camera.fill(Qt::green);
+    WpsRecCameraOptions options;
+    options.corner = WpsRecCameraCorner::TopLeft;
+    options.scale = 0.4;
+
+    const QRect viewport(20, 10, 200, 140);
+    const auto expected = computeCameraRect(viewport.width(), viewport.height(),
+                                            camera.width(), camera.height(), options);
+    QPainter painter(&canvas);
+    paintCameraPreview(painter, viewport, camera, options);
+    painter.end();
+    EXPECT_EQ(canvas.pixelColor(viewport.x() + expected.x + expected.width / 2,
+                                viewport.y() + expected.y + expected.height / 2), QColor(Qt::green));
+    EXPECT_EQ(canvas.pixelColor(viewport.right(), viewport.bottom()), QColor(Qt::black));
+    EXPECT_EQ(canvas.pixelColor(0, 0), QColor(Qt::black));
+}
+
+TEST(WpsRecGuiCamera, CanvasPlacementPreservesRelativePositionAndSizeAtRecordingResolution)
+{
+    WpsRecCameraOptions options;
+    const QRectF viewport(11, 23, 400, 300);
+    const QRectF edited(111, 83, 160, 80);
+    ASSERT_TRUE(applyCameraPlacement(options, edited, viewport));
+    EXPECT_TRUE(options.hasCustomRect);
+    EXPECT_DOUBLE_EQ(options.rectX, 0.25);
+    EXPECT_DOUBLE_EQ(options.rectY, 0.20);
+    EXPECT_DOUBLE_EQ(options.rectWidth, 0.40);
+    const auto output = computeCameraRect(800, 600, 80, 40, options);
+    EXPECT_EQ(output.x, 200);
+    EXPECT_EQ(output.y, 120);
+    EXPECT_EQ(output.width, 320);
+    EXPECT_EQ(output.height, 160);
+}
 
 using media::WpsRecFrameBuffer;
 using media::WpsRecPlaneView;
@@ -258,7 +298,7 @@ TEST(CameraGeometry, CustomRectPlacesTheBoxWhereThePreviewWindowWasDropped)
     EXPECT_EQ(rect.height, 576);
 }
 
-TEST(CameraGeometry, CustomRectStaysInsideTheFrameEvenWhenDraggedOut)
+TEST(CameraGeometry, CustomRectKeepsItsPositionWhenDraggedPastTheFrame)
 {
     WpsRecCameraOptions options;
     options.hasCustomRect = true;
@@ -267,10 +307,10 @@ TEST(CameraGeometry, CustomRectStaysInsideTheFrameEvenWhenDraggedOut)
     options.rectWidth = 0.5;
 
     const WpsRecCameraRect rect = computeCameraRect(1920, 1080, 640, 480, options);
-    EXPECT_GE(rect.x, 0);
-    EXPECT_GE(rect.y, 0);
-    EXPECT_LE(rect.x + rect.width, 1920);
-    EXPECT_LE(rect.y + rect.height, 1080);
+    EXPECT_EQ(rect.x, 1824);
+    EXPECT_EQ(rect.y, 1026);
+    EXPECT_GT(rect.x + rect.width, 1920);
+    EXPECT_GT(rect.y + rect.height, 1080);
 }
 
 TEST(CameraGeometry, CustomRectIsIgnoredUntilTheUserMovesTheWindow)
@@ -369,6 +409,25 @@ TEST(CameraOverlay, DrawsTheCameraIntoTheCornerWithoutTouchingTheInput)
     // 输入帧是只读的，必须没被改写。
     EXPECT_EQ(pixelAt(input, 10, 10)[1], 32);
     EXPECT_NE(output.buffer(), input.buffer());
+}
+
+TEST(CameraOverlay, CropsTheOverhangingPartWithoutMovingTheCamera)
+{
+    WpsRecCameraOverlay overlay;
+    WpsRecCameraOptions options;
+    options.hasCustomRect = true;
+    options.rectX = -0.125;
+    options.rectY = -0.1;
+    options.rectWidth = 0.25;
+    overlay.setOptions(options);
+    pushCameraFrame(overlay, QColor(0, 255, 0));
+
+    const auto input = makeSolidBgra(320, 240, 32, 32, 32);
+    CollectingSink sink;
+    ASSERT_EQ(overlay.process(input, sink).code(), WpsRecErrorCode::Ok);
+    ASSERT_EQ(sink.frames.size(), 1U);
+    EXPECT_GT(pixelAt(sink.frames.front(), 10, 10)[1], 200);
+    EXPECT_EQ(pixelAt(sink.frames.front(), 45, 10)[1], 32);
 }
 
 TEST(CameraOverlay, FollowsTheFinalFrameSizeInsteadOfStretching)

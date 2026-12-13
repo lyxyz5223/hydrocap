@@ -89,6 +89,8 @@ WpsRecRecordingSettings customSettings()
     // 在背景同色时整圈消失。
     settings.clickHighlight = true;
     settings.clickHighlightRadius = 48;
+    settings.clickHighlightWidth = 9;
+    settings.showClickHighlightOnScreen = true;
     settings.clickHighlightDurationMs = 750;
     settings.clickHighlightColor = QColor(10, 220, 30);
     settings.clickHighlightShadowColor = QColor(70, 80, 90);
@@ -137,6 +139,8 @@ void expectSame(const WpsRecRecordingSettings& actual, const WpsRecRecordingSett
     EXPECT_EQ(actual.countdownBackground, expected.countdownBackground) << "countdownBackground";
     EXPECT_EQ(actual.clickHighlight, expected.clickHighlight) << "clickHighlight";
     EXPECT_EQ(actual.clickHighlightRadius, expected.clickHighlightRadius) << "clickHighlightRadius";
+    EXPECT_EQ(actual.clickHighlightWidth, expected.clickHighlightWidth);
+    EXPECT_EQ(actual.showClickHighlightOnScreen, expected.showClickHighlightOnScreen);
     EXPECT_EQ(actual.clickHighlightDurationMs, expected.clickHighlightDurationMs)
         << "clickHighlightDurationMs";
     EXPECT_EQ(actual.clickHighlightColor, expected.clickHighlightColor) << "clickHighlightColor";
@@ -532,8 +536,8 @@ TEST(WpsRecSettingsStoreTest, SanitizeClampsTheCameraOverlay)
 {
     WpsRecRecordingSettings settings;
     settings.cameraCorner = static_cast<WpsRecCameraCorner>(99);
-    settings.cameraRectX = 4.0;
-    settings.cameraRectY = -2.0;
+    settings.cameraRectX = 40.0;
+    settings.cameraRectY = -20.0;
     settings.cameraRectWidth = 9.0;
     settings.cameraScale = 4.0;
     settings.cameraMargin = -1.0;
@@ -543,8 +547,8 @@ TEST(WpsRecSettingsStoreTest, SanitizeClampsTheCameraOverlay)
     // 越界的角落落回右下（默认），比例/边距按合成器能接受的边界裁，id 去空格。
     EXPECT_EQ(normalized.cameraCorner, WpsRecCameraCorner::BottomRight);
     EXPECT_DOUBLE_EQ(normalized.cameraScale, 0.8);
-    EXPECT_DOUBLE_EQ(normalized.cameraRectX, 1.0);
-    EXPECT_DOUBLE_EQ(normalized.cameraRectY, 0.0);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectX, 8.0);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectY, -8.0);
     EXPECT_DOUBLE_EQ(normalized.cameraRectWidth, 0.8);
     EXPECT_DOUBLE_EQ(normalized.cameraMargin, 0.0);
     EXPECT_EQ(normalized.cameraDeviceId, QStringLiteral("camera-1"));

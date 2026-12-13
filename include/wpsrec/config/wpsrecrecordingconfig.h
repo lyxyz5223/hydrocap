@@ -140,15 +140,13 @@ struct WpsRecVideoTrackConfig {
     std::string windowId;
     bool clickHighlight{false};                 /**< 是否把点击画成光圈录进画面。 */
     std::uint32_t clickHighlightRadius{36};     /**< 光圈外圈半径（像素）。 */
+    std::uint32_t clickHighlightWidth{0};       /**< 环宽（像素）；0 表示按半径自动计算。 */
     std::uint32_t clickHighlightDurationMs{500}; /**< 光圈从出现到消失的时长。 */
     std::uint8_t clickHighlightRed{255};        /**< 光圈主色：环本身。 */
     std::uint8_t clickHighlightGreen{255};      /**< 光圈主色。 */
     std::uint8_t clickHighlightBlue{255};       /**< 光圈主色。 */
     /*
-     * 主色之外的第二色，衬在环背后偏右下的位置。单色环压在同色背景上会整圈消失
-     * （白圈压白文档、黑圈压终端窗口），多这一层之后总有一侧与背景拉得开对比；
-     * 而它只偏移环厚的一小截，读起来仍是一个圈，不会像黑白双层包边那样变成三个同心环。
-     * 默认黑色：绝大多数录制背景是浅色的，暗影在浅底上有对比，在深底上则由主色负责。
+     * 与主色同心的柔边颜色，用于在相近的背景色上保留对比。
      */
     std::uint8_t clickHighlightShadowRed{0};    /**< 光圈阴影色。 */
     std::uint8_t clickHighlightShadowGreen{0};  /**< 光圈阴影色。 */

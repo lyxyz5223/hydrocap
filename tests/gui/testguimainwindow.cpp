@@ -17,6 +17,7 @@
 
 #include "guieventpump.h"
 #include "guifakesession.h"
+#include "../fake/fakesources.h"
 
 #include "gui/wpsreccountdownoverlay.h"
 #include "gui/wpsrecfloatingbar.h"
@@ -25,16 +26,24 @@
 #include "runtime/wpsrecruntime.h"
 
 #include <QAction>
+#include <QDockWidget>
+#include <QTabWidget>
+#include <QListWidget>
+#include <QMouseEvent>
+#include <QKeyEvent>
+#include <QContextMenuEvent>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPlainTextEdit>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
 #include <QFile>
 #include <QGuiApplication>
-#include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
-#include <QScrollArea>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -43,6 +52,7 @@
 #include <QScreen>
 #include <QSettings>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QSpinBox>
 #include <QString>
 #include <QSystemTrayIcon>
@@ -527,6 +537,10 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
     harness.window->show();
     pumpEvents();
     ASSERT_TRUE(harness.window->isVisible());
+    const auto handle = reinterpret_cast<HWND>(harness.window->winId());
+    DWORD affinity = WDA_EXCLUDEFROMCAPTURE;
+    ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
+    EXPECT_EQ(affinity, WDA_NONE) << "完整模式空闲时应允许其他程序截图";
 
     harness.clickStart();
     pumpEvents();
@@ -558,6 +572,8 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
     EXPECT_TRUE(harness.window->isVisible());
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("已完成"));
     EXPECT_TRUE(harness.openFolder->isVisible());
+    ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
+    EXPECT_EQ(affinity, WDA_NONE) << "录制结束后应恢复主窗口的截图权限";
 
     harness.window->close();
 }
@@ -1355,7 +1371,7 @@ TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
               static_cast<int>(wpsrec::gui::WpsRecAudioMode::None));
 }
 
-TEST(WpsRecGuiWindow, MixModeRevealsTheSecondDeviceRow)
+TEST(WpsRecGuiWindow, MixModeKeepsDeviceSelectionInSettings)
 {
     WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
@@ -1381,7 +1397,7 @@ TEST(WpsRecGuiWindow, MixModeRevealsTheSecondDeviceRow)
 
     audioMode->setCurrentIndex(mix);
     pumpEvents();
-    EXPECT_FALSE(audioDevice2->isHidden()) << "混音模式要能看到系统声设备";
+    EXPECT_TRUE(audioDevice2->isHidden()) << "设备选择集中在设置窗口";
     EXPECT_TRUE(audioDevice2->isEnabled()) << "混音模式下第二路设备应该可选";
     // 第一路在混音时固定是麦克风，列表不能混进回环设备。
     EXPECT_EQ(audioDevice->count(), 1) << "假设备表里没有麦克风，只剩'默认麦克风'";
@@ -1404,7 +1420,7 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
     auto* container = harness.require<QComboBox>(QStringLiteral("containerCombo"));
     auto* mode = harness.require<QToolButton>(QStringLiteral("modeButton"));
-    auto* preview = harness.require<QGroupBox>(QStringLiteral("previewBox"));
+    auto* preview = harness.require<QWidget>(QStringLiteral("previewBox"));
     auto* screenshot = harness.require<QPushButton>(QStringLiteral("screenshotButton"));
     auto* openFolder = harness.require<QPushButton>(QStringLiteral("openFolderButton"));
     auto* result = harness.require<QLabel>(QStringLiteral("resultLabel"));
@@ -1431,7 +1447,7 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
 
     // 简洁模式只留用户点名的项：录制/暂停/停止、截图、格式、区域、分辨率、倒计时、
     // 录制历史按钮、设置、状态/计时。预览、上次成品、菜单栏都不显示。
-    EXPECT_FALSE(resolution->isHidden()) << "分辨率属于简洁模式";
+    EXPECT_FALSE(resolution->parentWidget()->isHidden()) << "分辨率属于简洁模式";
     EXPECT_FALSE(countdown->isHidden()) << "倒计时属于简洁模式";
     EXPECT_FALSE(container->isHidden()) << "视频格式属于简洁模式";
     EXPECT_FALSE(listButton->isHidden()) << "录制历史按钮属于简洁模式";
@@ -1452,18 +1468,18 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     EXPECT_LE(harness.window->width(), 560) << "简洁模式应该是小工具，不能铺满屏幕";
     EXPECT_LE(harness.window->height(), 480) << "简洁模式不应该占满屏幕高度";
 
-    // 高级模式把这些都展开，且仍然保留简洁模式的全部功能。
+    // 完整模式保留采集操作，详细输出参数在设置中。
     harness.setAdvancedMode(true);
-    EXPECT_FALSE(fps->isHidden());
-    EXPECT_FALSE(audio->isHidden());
+    EXPECT_TRUE(fps->isHidden());
+    EXPECT_TRUE(audio->isHidden());
     EXPECT_FALSE(preview->isHidden());
     EXPECT_FALSE(screenshot->isHidden());
     EXPECT_FALSE(refreshTargets->isHidden());
     EXPECT_FALSE(resolutionLabel->isHidden());
     EXPECT_FALSE(harness.window->menuBar()->isHidden());
-    EXPECT_FALSE(resolution->isHidden());
-    EXPECT_FALSE(countdown->isHidden());
-    EXPECT_FALSE(container->isHidden());
+    EXPECT_TRUE(resolution->parentWidget()->isHidden());
+    EXPECT_TRUE(countdown->isHidden());
+    EXPECT_TRUE(container->isHidden());
     EXPECT_FALSE(listButton->isHidden());
     EXPECT_FALSE(settingsButton->isHidden());
     // 打开文件夹跟有没有成品无关：还没录过也应该能先看看文件放哪；结果行仍只在录完后出现。
@@ -1477,21 +1493,937 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     EXPECT_TRUE(harness.window->menuBar()->isHidden());
 }
 
-TEST(WpsRecGuiWindow, ParameterFieldsAreWideEnoughToReadTheirContent)
+TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
+{
+    if (QGuiApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "Requires an interactive Windows desktop";
+    }
+    class PreviewSourceFactory final : public wpsrec::port::IWpsRecSourceFactory {
+    public:
+        PreviewSourceFactory()
+        {
+            m_timer.setTimerType(Qt::PreciseTimer);
+            QObject::connect(&m_timer, &QTimer::timeout, [&] {
+                m_pts += std::chrono::milliseconds(16);
+                (void)m_source->emitFrame(m_pts);
+            });
+        }
+
+        wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecVideoSource>> createVideoSource(
+            const wpsrec::config::WpsRecVideoTrackConfig& track) override
+        {
+            auto format = track.format;
+            format.width = 640;
+            format.height = 360;
+            format.pixelFormat = wpsrec::media::WpsRecPixelFormat::Bgra;
+            auto source = std::make_unique<wpsrec::test::WpsRecFakeVideoSource>(format);
+            m_source = source.get();
+            source->setStartHook([this] { m_timer.start(16); });
+            source->setStopHook([this] {
+                m_timer.stop();
+                m_source = nullptr;
+            });
+            return std::unique_ptr<wpsrec::port::IWpsRecVideoSource>{std::move(source)};
+        }
+
+        wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecAudioSource>> createAudioSource(
+            const wpsrec::config::WpsRecAudioTrackConfig&) override
+        {
+            return wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::NotSupported, "video preview only"};
+        }
+
+    private:
+        QTimer m_timer;
+        wpsrec::test::WpsRecFakeVideoSource* m_source{nullptr};
+        wpsrec::media::WpsRecMediaTime m_pts{};
+    };
+
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    const QString stickerPath = files.filePath(QStringLiteral("sticker.png"));
+    QImage sticker(48, 48, QImage::Format_ARGB32);
+    sticker.fill(Qt::red);
+    ASSERT_TRUE(sticker.save(stickerPath));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.runtime.sources = std::make_unique<PreviewSourceFactory>();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(harness.window->findChild<QPushButton*>(QStringLiteral("previewButton")), nullptr);
+    harness.setAdvancedMode(true);
+    harness.window->setWindowFlag(Qt::WindowStaysOnTopHint);
+    harness.window->show();
+    harness.window->raise();
+    ASSERT_TRUE(spinUntil([&] { return !preview->pixmap().isNull(); }))
+        << preview->text().toStdString() << ' ' << preview->toolTip().toStdString();
+
+    const auto paintSize = preview->pixmap().deviceIndependentSize().toSize();
+    QRect frame(QPoint(), paintSize);
+    frame.moveCenter(preview->contentsRect().center());
+    const auto boxes = wpsrec::gui::sourceLayerRects(paintSize, {{sticker, std::nullopt}});
+    const QPoint start = frame.topLeft() + boxes.front().center();
+    const QPoint finish = start + QPoint(frame.width() / 3, frame.height() / 3);
+    const auto sendPointer = [&](QEvent::Type type, const QPoint& point,
+                                 Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    const auto beforeDrag = preview->pixmap().cacheKey();
+    sendPointer(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseMove, finish, Qt::NoButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
+    EXPECT_EQ(preview->pixmap().cacheKey(), beforeDrag);
+    const auto positions = store.load().fullSourcePositions;
+    ASSERT_EQ(positions.size(), 1);
+    const auto coordinates = positions.front().split(',');
+    ASSERT_EQ(coordinates.size(), 2);
+    EXPECT_GT(coordinates[0].toDouble(), 0.3);
+    EXPECT_GT(coordinates[1].toDouble(), 0.3);
+    const QPointF savedPosition(coordinates[0].toDouble(), coordinates[1].toDouble());
+    const auto boundsFor = [&](qreal scale) {
+        return QRectF(wpsrec::gui::sourceLayerRects(paintSize, {{sticker, savedPosition, scale}})
+                          .front().translated(frame.topLeft()));
+    };
+    const auto bounds = boundsFor(1.0);
+    const auto bottomRight = bounds.bottomRight().toPoint();
+    const QPoint resizeTo = bottomRight + QPoint(20, 20);
+    sendPointer(QEvent::MouseButtonPress, bottomRight, Qt::LeftButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseMove, resizeTo, Qt::NoButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseButtonRelease, resizeTo, Qt::LeftButton, Qt::NoButton);
+    const auto resized = QJsonDocument::fromJson(store.load().fullSourceProperties.value(0).toUtf8()).object();
+    const auto scale = resized.value(QStringLiteral("scale")).toDouble();
+    ASSERT_GT(scale, 1.0);
+    const auto grown = boundsFor(scale);
+    const auto rotationHandle = QPointF(grown.center().x(), grown.top() - 19.0).toPoint();
+    const auto rotateTo = (grown.center() + QPointF(55, -2)).toPoint();
+    sendPointer(QEvent::MouseButtonPress, rotationHandle, Qt::LeftButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseMove, rotateTo, Qt::NoButton, Qt::LeftButton);
+    sendPointer(QEvent::MouseButtonRelease, rotateTo, Qt::LeftButton, Qt::NoButton);
+    const auto rotated = QJsonDocument::fromJson(store.load().fullSourceProperties.value(0).toUtf8()).object();
+    EXPECT_DOUBLE_EQ(rotated.value(QStringLiteral("rotation")).toDouble(), 90.0);
+
+    qint64 lastKey = preview->pixmap().cacheKey();
+    int newFrames = 0;
+    QEventLoop measurement;
+    QTimer sampler;
+    sampler.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&sampler, &QTimer::timeout, &measurement, [&] {
+        const qint64 key = preview->pixmap().cacheKey();
+        if (key != lastKey) {
+            lastKey = key;
+            ++newFrames;
+        }
+    });
+    sampler.start(2);
+    QTimer::singleShot(1000, Qt::PreciseTimer, &measurement, &QEventLoop::quit);
+    measurement.exec();
+    RecordProperty("displayed_frames", newFrames);
+    EXPECT_GE(newFrames, 14) << "Preview update count over one second";
+}
+
+TEST(WpsRecGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
 {
     WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
 
-    auto* scroll = harness.require<QScrollArea>(QStringLiteral("paramsScroll"));
-    auto* name = harness.require<QLineEdit>(QStringLiteral("templateEdit"));
-    auto* directory = harness.require<QLineEdit>(QStringLiteral("directoryEdit"));
-    ASSERT_NE(scroll, nullptr);
-    ASSERT_NE(name, nullptr);
-    ASSERT_NE(directory, nullptr);
-    EXPECT_GE(scroll->minimumWidth(), 420) << "参数栏至少能放下常见路径";
-    EXPECT_GE(name->minimumWidth(), 260);
-    EXPECT_GE(directory->minimumWidth(), 260);
+    auto* sources = harness.require<QDockWidget>(QStringLiteral("sourcesDock"));
+    auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+    auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+    auto* remove = harness.require<QPushButton>(QStringLiteral("removeSourceButton"));
+    auto* params = harness.require<QWidget>(QStringLiteral("paramsScroll"));
+    ASSERT_NE(sources, nullptr);
+    ASSERT_NE(list, nullptr);
+    ASSERT_NE(add, nullptr);
+    ASSERT_NE(edit, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_NE(params, nullptr);
+    ASSERT_NE(add->menu(), nullptr);
+    const int originalCount = list->count();
+    for (auto* action : add->menu()->actions()) {
+        if (action->text() == QStringLiteral("麦克风")) {
+            action->trigger();
+            break;
+        }
+    }
+    EXPECT_EQ(list->count(), originalCount + 1);
+    ASSERT_NE(list->currentItem(), nullptr);
+    EXPECT_EQ(list->currentItem()->text(), QStringLiteral("麦克风"));
+    QTimer::singleShot(0, harness.window.get(), [] {
+        auto* editor = QApplication::activeModalWidget();
+        EXPECT_NE(editor, nullptr);
+        if (editor != nullptr) {
+            EXPECT_EQ(editor->windowTitle(), QStringLiteral("麦克风设置"));
+            auto* device = editor->findChild<QComboBox*>(QStringLiteral("settingsAudioDeviceCombo"));
+            EXPECT_TRUE(device != nullptr && device->isVisible());
+            editor->close();
+        }
+    });
+    edit->click();
+    remove->click();
+    EXPECT_EQ(list->count(), originalCount);
+    list->setCurrentRow(0);
+    EXPECT_TRUE(params->isHidden());
+    EXPECT_FALSE(sources->isAncestorOf(params));
+    QTimer::singleShot(0, harness.window.get(), [&] {
+        auto* editor = QApplication::activeModalWidget();
+        EXPECT_NE(editor, nullptr);
+        if (editor != nullptr) {
+            EXPECT_EQ(editor->objectName(), QStringLiteral("screenSourceEditor"));
+            EXPECT_GE(editor->height(), 280);
+            EXPECT_TRUE(editor->isAncestorOf(params));
+            editor->close();
+        }
+    });
+    edit->click();
+    EXPECT_TRUE(params->isHidden());
+    EXPECT_EQ(harness.window->dockWidgetArea(sources), Qt::LeftDockWidgetArea);
+    EXPECT_TRUE(sources->isAreaAllowed(Qt::BottomDockWidgetArea));
+    sources->close();
+    EXPECT_TRUE(sources->isHidden());
+    sources->toggleViewAction()->trigger();
+    EXPECT_FALSE(sources->isHidden());
+    harness.setAdvancedMode(false);
+    EXPECT_TRUE(sources->isHidden());
+}
+
+TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    const QString stickerPath = files.filePath(QStringLiteral("sticker.png"));
+    QImage sticker(36, 36, QImage::Format_ARGB32);
+    sticker.fill(Qt::red);
+    ASSERT_TRUE(sticker.save(stickerPath));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.previewSnapping = false;
+    settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath,
+                                            QStringLiteral("image"), stickerPath};
+    settings.fullSourcePositions = QStringList{QStringLiteral("0.2,0.2"), QStringLiteral("0.55,0.45")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+    ASSERT_TRUE(list && preview && edit);
+    QPixmap frame(320, 180);
+    frame.fill(Qt::black);
+    preview->setPixmap(frame);
+    pumpEvents();
+    EXPECT_TRUE(list->selectedItems().isEmpty());
+    EXPECT_FALSE(edit->isEnabled());
+
+    auto* first = list->item(list->count() - 1);
+    auto* second = list->item(list->count() - 2);
+    const auto sendMouse = [](QWidget* widget, QEvent::Type type, QPoint point,
+                              Qt::MouseButton button, Qt::MouseButtons buttons,
+                              Qt::KeyboardModifiers modifiers) {
+        QMouseEvent event(type, point, widget->mapToGlobal(point), button, buttons, modifiers);
+        QCoreApplication::sendEvent(widget, &event);
+    };
+    const auto click = [&](QListWidgetItem* row, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+        const auto point = list->visualItemRect(row).topLeft() + QPoint(12, 12);
+        sendMouse(list->viewport(), QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton, modifiers);
+        sendMouse(list->viewport(), QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton, modifiers);
+    };
+    click(first);
+    ASSERT_EQ(list->selectedItems(), QList<QListWidgetItem*>{first});
+    click(first);
+    EXPECT_TRUE(list->selectedItems().isEmpty());
+    click(first);
+    click(second, Qt::ControlModifier);
+    ASSERT_EQ(list->selectedItems().size(), 2);
+    click(second);
+    ASSERT_EQ(list->selectedItems(), QList<QListWidgetItem*>{second});
+    click(first, Qt::ShiftModifier);
+    ASSERT_EQ(list->selectedItems().size(), 2);
+
+    QRect canvas(QPoint(), frame.size());
+    canvas.moveCenter(preview->contentsRect().center());
+    const QPoint from = canvas.topLeft() + QPoint(74, 48);
+    const QPoint to = from + QPoint(16, 18);
+    sendMouse(preview, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    sendMouse(preview, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    sendMouse(preview, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    EXPECT_EQ(list->selectedItems().size(), 2);
+    const auto positions = store.load().fullSourcePositions;
+    ASSERT_EQ(positions.size(), 2);
+    EXPECT_NEAR(positions[0].section(',', 0, 0).toDouble(), 0.25, 0.002);
+    EXPECT_NEAR(positions[1].section(',', 0, 0).toDouble(), 0.60, 0.002);
+
+    const QPoint secondCenter = canvas.topLeft() + QPoint(210, 117);
+    for (const qsizetype count : {qsizetype(1), qsizetype(2)}) {
+        sendMouse(preview, QEvent::MouseButtonPress, secondCenter, Qt::LeftButton, Qt::LeftButton,
+                  Qt::ControlModifier);
+        sendMouse(preview, QEvent::MouseButtonRelease, secondCenter, Qt::LeftButton, Qt::NoButton,
+                  Qt::ControlModifier);
+        EXPECT_EQ(list->selectedItems().size(), count);
+    }
+
+    const auto drag = [&](QPoint begin, QPoint end) {
+        sendMouse(preview, QEvent::MouseButtonPress, begin, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        sendMouse(preview, QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        sendMouse(preview, QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    };
+    const QPoint groupCorner = canvas.topLeft() + QPoint(228, 135);
+    drag(groupCorner, groupCorner + QPoint(74, 41));
+    auto transformed = store.load();
+    for (const auto& entry : transformed.fullSourceProperties) {
+        EXPECT_NEAR(QJsonDocument::fromJson(entry.toUtf8()).object()
+                        .value(QStringLiteral("scale")).toDouble(), 1.5, 0.015);
+    }
+    QList<wpsrec::gui::WpsRecSourceLayerVisual> visuals;
+    for (qsizetype i = 0; i < transformed.fullSourcePositions.size(); ++i) {
+        const auto position = transformed.fullSourcePositions[i].split(',');
+        ASSERT_EQ(position.size(), 2);
+        const auto properties = QJsonDocument::fromJson(transformed.fullSourceProperties[i].toUtf8()).object();
+        visuals.append({sticker, QPointF(position[0].toDouble(), position[1].toDouble()),
+                        properties.value(QStringLiteral("scale")).toDouble()});
+    }
+    const auto bounds = wpsrec::gui::sourceLayerRects(canvas.size(), visuals);
+    ASSERT_EQ(bounds.size(), 2u);
+    const QRectF group = bounds[0].united(bounds[1]).translated(canvas.topLeft());
+    drag(QPointF(group.center().x(), group.top() - 19).toPoint(),
+         QPointF(group.right() + 19, group.center().y()).toPoint());
+    transformed = store.load();
+    for (const auto& entry : transformed.fullSourceProperties) {
+        EXPECT_NEAR(QJsonDocument::fromJson(entry.toUtf8()).object()
+                        .value(QStringLiteral("rotation")).toDouble(), 90.0, 2.0);
+    }
+    EXPECT_EQ(list->selectedItems().size(), 2);
+
+    QTimer::singleShot(0, harness.window.get(), [] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        ASSERT_NE(dialog, nullptr);
+        auto* hidden = dialog->findChild<QCheckBox*>(QStringLiteral("batchSourceHidden"));
+        auto* locked = dialog->findChild<QCheckBox*>(QStringLiteral("batchSourceLocked"));
+        if (hidden && locked) {
+            hidden->setChecked(true);
+            locked->setChecked(true);
+        } else {
+            ADD_FAILURE() << "Batch source controls were not available";
+        }
+        dialog->accept();
+    });
+    edit->click();
+    const auto properties = store.load().fullSourceProperties;
+    ASSERT_EQ(properties.size(), 2);
+    for (const auto& entry : properties) {
+        const auto state = QJsonDocument::fromJson(entry.toUtf8()).object();
+        EXPECT_TRUE(state.value(QStringLiteral("hidden")).toBool());
+        EXPECT_TRUE(state.value(QStringLiteral("locked")).toBool());
+    }
+    EXPECT_EQ(list->selectedItems().size(), 2);
+}
+
+TEST(WpsRecGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullDrawingEnabled = true;
+    settings.previewSnapping = false;
+    settings.fullDrawingStrokes = QStringList{QStringLiteral(
+        R"({"tool":2,"color":"#ffff5252","width":0.004,"points":[[0.25,0.30],[0.55,0.60]]})")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+        QStringLiteral("previewDrawingCanvas"));
+    ASSERT_TRUE(preview && sources && drawing);
+    QPixmap frame(320, 180);
+    frame.fill(Qt::black);
+    preview->setPixmap(frame);
+    QRect canvas(QPoint(), frame.size());
+    canvas.moveCenter(preview->contentsRect().center());
+    const auto matches = sources->findItems(QStringLiteral("自由绘图"), Qt::MatchExactly);
+    ASSERT_EQ(matches.size(), 1);
+    sources->setCurrentItem(matches.front());
+    const auto initial = drawing->snapshot();
+    ASSERT_EQ(initial.size(), 1u);
+    ASSERT_EQ(initial.front().tool, wpsrec::gui::WpsRecAnnotationTool::Rectangle);
+    const QPixmap selectedPreview = preview->grab();
+    const QRectF bounds = wpsrec::gui::annotationDirtyRect(initial, frame.size(), false)
+                              .translated(canvas.topLeft());
+    const auto editorEdge = QPointF(bounds.center().x(), bounds.top()).toPoint();
+    EXPECT_EQ(selectedPreview.toImage().pixelColor(editorEdge * selectedPreview.devicePixelRatio()),
+              QColor(Qt::black));
+    const QPointF handle(bounds.center().x(), bounds.top() - 19);
+    const QPointF target = bounds.center() + QPointF(45, -45);
+    const auto sendMouse = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton button,
+                               Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point.toPoint()), button, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    sendMouse(QEvent::MouseButtonPress, handle, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, target, Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, target, Qt::LeftButton, Qt::NoButton);
+    const auto rotated = drawing->snapshot();
+    ASSERT_EQ(rotated.size(), 1u);
+    ASSERT_EQ(rotated.front().points.size(), 4);
+    const auto pixels = [](const QPointF& p) { return QPointF(p.x() * 320, p.y() * 180); };
+    const QPointF a = pixels(rotated[0].points[1] - rotated[0].points[0]);
+    const QPointF b = pixels(rotated[0].points[2] - rotated[0].points[1]);
+    EXPECT_NEAR(a.x(), a.y(), 0.01);
+    EXPECT_NEAR(QLineF(QPointF(), a).length(), 96.0, 0.01);
+    EXPECT_NEAR(QLineF(QPointF(), b).length(), 54.0, 0.01);
+    EXPECT_NEAR(QPointF::dotProduct(a, b), 0.0, 0.01);
+
+    (void)preview->grab();
+    const QPointF edge = QPointF(canvas.topLeft()) + pixels(
+        (rotated[0].points[0] + rotated[0].points[1]) / 2.0);
+    const QPointF moved = edge + QPointF(16, 9);
+    sendMouse(QEvent::MouseButtonPress, edge, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, moved, Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, moved, Qt::LeftButton, Qt::NoButton);
+    const auto translated = drawing->snapshot();
+    ASSERT_EQ(translated.size(), 1u);
+    ASSERT_EQ(translated[0].points.size(), 4);
+    for (qsizetype i = 0; i < 4; ++i) {
+        const QPointF offset = pixels(translated[0].points[i] - rotated[0].points[i]);
+        EXPECT_NEAR(offset.x(), 16.0, 0.01);
+        EXPECT_NEAR(offset.y(), 9.0, 0.01);
+    }
+    (void)preview->grab();
+    const QRectF translatedBounds = wpsrec::gui::annotationDirtyRect(translated, frame.size(), false)
+                                        .translated(canvas.topLeft());
+    const QPointF corner = translatedBounds.bottomRight();
+    const QPointF scaledCorner = corner + (corner - translatedBounds.topLeft()) * 0.5;
+    sendMouse(QEvent::MouseButtonPress, corner, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, scaledCorner, Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, scaledCorner, Qt::LeftButton, Qt::NoButton);
+    const auto resized = drawing->snapshot();
+    ASSERT_EQ(resized.size(), 1u);
+    EXPECT_NEAR(resized[0].samplingScale, 1.5, 0.01);
+    EXPECT_DOUBLE_EQ(resized[0].widthRatio, initial[0].widthRatio);
+    const auto savedDrawing = QJsonDocument::fromJson(
+        store.load().fullDrawingStrokes.value(0).toUtf8()).object();
+    EXPECT_NEAR(savedDrawing.value(QStringLiteral("samplingScale")).toDouble(), 1.5, 0.01);
+    EXPECT_NE(store.load().fullDrawingStrokes, settings.fullDrawingStrokes);
+}
+
+TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullDrawingEnabled = true;
+    settings.previewSnapping = false;
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+        QStringLiteral("previewDrawingCanvas"));
+    ASSERT_TRUE(preview && sources && drawing);
+
+    QPixmap frame(320, 180);
+    frame.fill(Qt::black);
+    preview->setPixmap(frame);
+    QRect canvas(QPoint(), frame.size());
+    canvas.moveCenter(preview->contentsRect().center());
+    wpsrec::gui::WpsRecAnnotationStroke stroke;
+    stroke.samplingSize = frame.size();
+    for (int x = 0; x <= 32; ++x) {
+        const int jitter = x % 4 == 1 ? 1 : x % 4 == 2 ? -1 : 0;
+        stroke.points.append(QPointF((80 + x) / 320.0, (50 + x * 5 / 8 + jitter) / 180.0));
+    }
+    drawing->replaceStrokes({stroke});
+    const auto matches = sources->findItems(QStringLiteral("自由绘图"), Qt::MatchExactly);
+    ASSERT_EQ(matches.size(), 1);
+    sources->setCurrentItem(matches.front());
+    (void)preview->grab();
+
+    const QRectF bounds = wpsrec::gui::annotationDirtyRect({stroke}, frame.size(), false)
+                              .translated(canvas.topLeft());
+    const QPointF handle = bounds.bottomRight();
+    const QPointF target = bounds.topLeft() + (handle - bounds.topLeft()) * 4;
+    const auto sendMouse = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton button,
+                               Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point.toPoint()), button, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    sendMouse(QEvent::MouseButtonPress, handle, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, target, Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, target, Qt::LeftButton, Qt::NoButton);
+
+    const auto resized = drawing->snapshot();
+    ASSERT_EQ(resized.size(), 1u);
+    EXPECT_EQ(resized[0].points, stroke.points);
+    EXPECT_NEAR(resized[0].placement.m11(), 4.0, 0.01);
+    EXPECT_NEAR(resized[0].placement.m22(), 4.0, 0.01);
+
+    sources->clearSelection();
+    const QPixmap rendered = preview->grab();
+    const QImage image = rendered.toImage();
+    const auto toDevice = [&](const QPointF& point) {
+        const QPointF transformed = resized[0].placement.map(point);
+        return (QPointF(canvas.topLeft())
+            + QPointF(transformed.x() * canvas.width(), transformed.y() * canvas.height()))
+            * rendered.devicePixelRatio();
+    };
+    const QPointF first = toDevice(stroke.points.front());
+    const QPointF last = toDevice(stroke.points.back());
+    qreal maxDeviation = 0.0;
+    for (int x = qRound(first.x()) + 12; x < qRound(last.x()) - 12; ++x) {
+        const qreal fraction = (x + 0.5 - first.x()) / (last.x() - first.x());
+        const qreal expectedY = first.y() + (last.y() - first.y()) * fraction;
+        const int center = qRound(expectedY);
+        int coverage = 0;
+        qreal weightedY = 0.0;
+        for (int y = center - 10; y <= center + 10; ++y) {
+            const int red = image.pixelColor(x, y).red();
+            coverage += red;
+            weightedY += red * (y + 0.5);
+        }
+        ASSERT_GT(coverage, 0);
+        maxDeviation = std::max(maxDeviation, std::abs(weightedY / coverage - expectedY));
+    }
+    EXPECT_LT(maxDeviation, 0.9);
+
+    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(reopened.ready());
+    auto* loadedDrawing = reopened.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+        QStringLiteral("previewDrawingCanvas"));
+    ASSERT_NE(loadedDrawing, nullptr);
+    const auto loaded = loadedDrawing->snapshot();
+    ASSERT_EQ(loaded.size(), 1u);
+    EXPECT_EQ(loaded[0].points, stroke.points);
+    EXPECT_EQ(loaded[0].placement, resized[0].placement);
+}
+
+TEST(WpsRecGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    QSize samplingSize;
+    {
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.setAdvancedMode(true);
+        harness.window->show();
+        auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+        auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+        ASSERT_NE(preview, nullptr);
+        ASSERT_NE(add, nullptr);
+        ASSERT_NE(add->menu(), nullptr);
+        QPixmap frame(320, 180);
+        frame.fill(Qt::black);
+        preview->setPixmap(frame);
+        pumpEvents();
+        const QRect originalViewport = preview->geometry();
+        for (auto* action : add->menu()->actions()) {
+            if (action->text() == QStringLiteral("自由绘图")) {
+                action->trigger();
+                break;
+            }
+        }
+        auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+            QStringLiteral("previewDrawingCanvas"));
+        auto* tools = harness.require<wpsrec::gui::WpsRecAnnotationToolbar>(
+            QStringLiteral("previewDrawingToolbar"));
+        ASSERT_NE(drawing, nullptr);
+        ASSERT_NE(tools, nullptr);
+        EXPECT_TRUE(tools->isVisible());
+        EXPECT_TRUE(tools->isWindow());
+        EXPECT_EQ(tools->windowType(), Qt::Tool);
+        EXPECT_EQ(tools->parentWidget(), harness.window.get());
+        EXPECT_EQ(preview->geometry(), originalViewport);
+        const auto pointer = [](QWidget* widget, QEvent::Type type, QPoint point,
+                                Qt::MouseButton button, Qt::MouseButtons buttons) {
+            QMouseEvent event(type, point, widget->mapToGlobal(point), button, buttons, Qt::NoModifier);
+            QCoreApplication::sendEvent(widget, &event);
+        };
+        const QPoint grip(6, 6);
+        const QPoint destination(harness.window->frameGeometry().right() + 24, tools->y());
+        pointer(tools, QEvent::MouseButtonPress, grip, Qt::LeftButton, Qt::LeftButton);
+        pointer(tools, QEvent::MouseMove, tools->mapFromGlobal(destination + grip),
+                Qt::NoButton, Qt::LeftButton);
+        pointer(tools, QEvent::MouseButtonRelease, grip, Qt::LeftButton, Qt::NoButton);
+        EXPECT_EQ(tools->pos(), destination);
+        EXPECT_FALSE(harness.window->frameGeometry().contains(tools->frameGeometry().topLeft()));
+        EXPECT_EQ(preview->geometry(), originalViewport);
+        const auto mouse = [drawing](QEvent::Type type, QPoint point, Qt::MouseButton button,
+                                     Qt::MouseButtons buttons) {
+            QMouseEvent event(type, point, drawing->mapToGlobal(point), button, buttons, Qt::NoModifier);
+            QCoreApplication::sendEvent(drawing, &event);
+        };
+        mouse(QEvent::MouseButtonPress, QPoint(60, 60), Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseMove, QPoint(110, 90), Qt::NoButton, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, QPoint(110, 90), Qt::LeftButton, Qt::NoButton);
+        ASSERT_EQ(drawing->strokeCount(), 1u);
+        samplingSize = drawing->size() * drawing->devicePixelRatioF();
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(drawing, &escape);
+        EXPECT_FALSE(tools->isVisible());
+        EXPECT_EQ(drawing->strokeCount(), 1u);
+        EXPECT_EQ(store.load().fullDrawingStrokes.size(), 1);
+        (void)preview->grab();
+        const QPoint stroke = drawing->pos() + QPoint(60, 60);
+        pointer(preview, QEvent::MouseButtonDblClick, stroke, Qt::LeftButton, Qt::LeftButton);
+        EXPECT_TRUE(tools->isVisible());
+        EXPECT_EQ(tools->pos(), destination);
+        EXPECT_EQ(preview->geometry(), originalViewport);
+        QCoreApplication::sendEvent(drawing, &escape);
+        QTimer::singleShot(0, harness.window.get(), [] {
+            auto* dialog = QApplication::activeModalWidget();
+            EXPECT_NE(dialog, nullptr);
+            if (dialog) {
+                EXPECT_EQ(dialog->objectName(), QStringLiteral("screenSourceEditor"));
+                dialog->close();
+            }
+        });
+        const QPoint background = drawing->pos() + QPoint(220, 120);
+        pointer(preview, QEvent::MouseButtonDblClick, background, Qt::LeftButton, Qt::LeftButton);
+        QTimer::singleShot(0, harness.window.get(), [] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            ASSERT_NE(menu, nullptr);
+            bool hasCursor = false;
+            for (const auto* action : menu->actions()) {
+                hasCursor |= action->text() == QStringLiteral("鼠标指针设置…");
+            }
+            EXPECT_TRUE(hasCursor);
+            menu->close();
+        });
+        QContextMenuEvent context(QContextMenuEvent::Mouse, background,
+                                  preview->mapToGlobal(background));
+        QCoreApplication::sendEvent(preview, &context);
+    }
+    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    auto* drawing = restored.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+        QStringLiteral("previewDrawingCanvas"));
+    ASSERT_NE(drawing, nullptr);
+    ASSERT_EQ(drawing->strokeCount(), 1u);
+    EXPECT_EQ(drawing->snapshot().front().samplingSize, samplingSize);
+}
+
+TEST(WpsRecGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    const QString stickerPath = files.filePath(QStringLiteral("red.png"));
+    QImage sticker(40, 40, QImage::Format_ARGB32);
+    sticker.fill(Qt::red);
+    ASSERT_TRUE(sticker.save(stickerPath));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath};
+    settings.fullSourcePositions = QStringList{QStringLiteral("0.25,0.25")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    {
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.setAdvancedMode(true);
+        harness.window->show();
+        auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+        auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+        auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+        ASSERT_TRUE(list && preview && edit);
+        QPixmap background(320, 180);
+        background.fill(Qt::blue);
+        preview->setPixmap(background);
+        pumpEvents();
+        const int row = list->count() - 1;
+        list->setCurrentRow(row);
+        auto* imageRow = list->itemWidget(list->item(row));
+        ASSERT_NE(imageRow, nullptr);
+        auto* eye = imageRow->findChild<QToolButton*>(QStringLiteral("sourceVisibilityButton"));
+        auto* lock = imageRow->findChild<QToolButton*>(QStringLiteral("sourceLockButton"));
+        ASSERT_TRUE(eye && lock);
+        EXPECT_FALSE(eye->icon().isNull());
+        EXPECT_FALSE(lock->icon().isNull());
+        QRect canvas(QPoint(), background.size());
+        canvas.moveCenter(preview->contentsRect().center());
+        const QPoint stickerPoint = canvas.topLeft() + QPoint(90, 55);
+        const auto pixel = [&](QPoint point) {
+            const QPixmap image = preview->grab();
+            return image.toImage().pixelColor(point * image.devicePixelRatio());
+        };
+        EXPECT_EQ(pixel(stickerPoint), QColor(Qt::red));
+        lock->click();
+        EXPECT_FALSE(edit->isEnabled());
+        EXPECT_EQ(pixel(stickerPoint), QColor(Qt::red));
+        const auto move = [&](QEvent::Type type, QPoint point, Qt::MouseButton button,
+                              Qt::MouseButtons buttons) {
+            QMouseEvent event(type, point, preview->mapToGlobal(point), button, buttons,
+                              Qt::NoModifier);
+            QCoreApplication::sendEvent(preview, &event);
+        };
+        move(QEvent::MouseButtonPress, stickerPoint, Qt::LeftButton, Qt::LeftButton);
+        move(QEvent::MouseMove, stickerPoint + QPoint(50, 25), Qt::NoButton, Qt::LeftButton);
+        move(QEvent::MouseButtonRelease, stickerPoint + QPoint(50, 25), Qt::LeftButton, Qt::NoButton);
+        EXPECT_EQ(pixel(stickerPoint), QColor(Qt::red));
+        eye->click();
+        EXPECT_EQ(pixel(stickerPoint), QColor(Qt::blue));
+        auto* screenRow = list->itemWidget(list->item(0));
+        ASSERT_NE(screenRow, nullptr);
+        auto* screenEye = screenRow->findChild<QToolButton*>(QStringLiteral("sourceVisibilityButton"));
+        ASSERT_NE(screenEye, nullptr);
+        screenEye->click();
+        EXPECT_EQ(pixel(stickerPoint), QColor(Qt::black));
+    }
+    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
+    ASSERT_NE(list, nullptr);
+    auto* row = list->itemWidget(list->item(list->count() - 1));
+    ASSERT_NE(row, nullptr);
+    auto* eye = row->findChild<QToolButton*>(QStringLiteral("sourceVisibilityButton"));
+    auto* lock = row->findChild<QToolButton*>(QStringLiteral("sourceLockButton"));
+    ASSERT_TRUE(eye && lock);
+    EXPECT_TRUE(eye->isChecked());
+    EXPECT_TRUE(lock->isChecked());
+    EXPECT_NE(store.load().fullHiddenSources, 0u);
+}
+
+TEST(WpsRecGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    ASSERT_NE(preview, nullptr);
+
+    QPixmap frame(320, 180);
+    frame.fill(Qt::blue);
+    preview->setPixmap(frame);
+    pumpEvents();
+    QRect canvas(QPoint(), frame.size());
+    canvas.moveCenter(preview->contentsRect().center());
+    const QPoint start = canvas.center();
+    const QPoint end = start - QPoint(80, 0);
+    const auto send = [&](QEvent::Type type, QPoint point, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    send(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
+
+    EXPECT_EQ(store.load().fullScreenPlacement, QRectF(-0.25, 0, 1, 1));
+    const QPixmap output = preview->grab();
+    const QImage pixels = output.toImage();
+    EXPECT_EQ(pixels.pixelColor((canvas.topLeft() + QPoint(100, 100)) * output.devicePixelRatio()),
+              QColor(Qt::blue));
+    EXPECT_EQ(pixels.pixelColor((canvas.topLeft() + QPoint(280, 100)) * output.devicePixelRatio()),
+              QColor(Qt::black));
+}
+
+TEST(WpsRecGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
+{
+    for (const bool snap : {true, false}) {
+        QTemporaryDir files;
+        ASSERT_TRUE(files.isValid());
+        wpsrec::gui::WpsRecRecordingSettings settings;
+        settings.directory = files.path();
+        settings.previewSnapping = snap;
+        wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+        ASSERT_TRUE(store.save(settings));
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.setAdvancedMode(true);
+        harness.window->show();
+        auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+        auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+        ASSERT_TRUE(preview && sources);
+        sources->setCurrentRow(0);
+        QPixmap frame(320, 180);
+        frame.fill(Qt::blue);
+        preview->setPixmap(frame);
+        pumpEvents();
+        QRect frameRect(QPoint(), frame.size());
+        frameRect.moveCenter(preview->contentsRect().center());
+        const QRectF canvas(frameRect);
+        const auto pointer = [&](QEvent::Type type, QPointF point, Qt::MouseButton button,
+                                 Qt::MouseButtons buttons) {
+            QMouseEvent event(type, point, preview->mapToGlobal(point.toPoint()), button, buttons,
+                              Qt::NoModifier);
+            QCoreApplication::sendEvent(preview, &event);
+        };
+        const auto drag = [&](QPointF start, QPointF finish) {
+            pointer(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+            pointer(QEvent::MouseMove, finish, Qt::NoButton, Qt::LeftButton);
+            pointer(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
+        };
+        drag(canvas.bottomRight(), canvas.center());
+        auto saved = store.load();
+        EXPECT_NEAR(saved.fullScreenPlacement.width(), 0.5, 0.01);
+        EXPECT_NEAR(saved.fullScreenPlacement.height(), 0.5, 0.01);
+        const QPointF start = canvas.topLeft() + QPointF(40, 30);
+        drag(start, start + QPointF(canvas.width() / 4 + 5, 0));
+        saved = store.load();
+        EXPECT_EQ(saved.previewSnapping, snap);
+        EXPECT_NEAR(saved.fullScreenPlacement.center().x(), snap ? 0.5 : 0.5 + 5.0 / canvas.width(),
+                    0.002);
+        const QPixmap output = preview->grab();
+        EXPECT_EQ(output.toImage().pixelColor(
+            (canvas.topLeft() + QPointF(12, 100)).toPoint() * output.devicePixelRatio()),
+            QColor(Qt::black));
+        EXPECT_EQ(output.toImage().pixelColor(
+            (canvas.topLeft() + QPointF(150, 60)).toPoint() * output.devicePixelRatio()),
+            QColor(Qt::blue));
+        const QPointF from = canvas.topLeft() + QPointF(120, 30);
+        drag(from, from - QPointF(105, 0));
+        EXPECT_LT(store.load().fullScreenPlacement.left(), 0.0);
+    }
+}
+
+TEST(WpsRecGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    {
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.setAdvancedMode(true);
+        auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+        auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+        ASSERT_TRUE(list && add && add->menu());
+        const int before = list->count();
+        QAction* screen = nullptr;
+        for (auto* action : add->menu()->actions()) {
+            if (action->text() == QStringLiteral("屏幕采集")) {
+                screen = action;
+                break;
+            }
+        }
+        ASSERT_NE(screen, nullptr);
+        screen->trigger();
+        screen->trigger();
+        EXPECT_EQ(list->count(), before + 2);
+        const auto saved = store.load().fullSourceLayers;
+        ASSERT_EQ(saved.size(), 4);
+        EXPECT_EQ(saved[0], QStringLiteral("screen"));
+        EXPECT_EQ(saved[2], QStringLiteral("screen"));
+    }
+    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_GE(list->count(), 3);
+    EXPECT_EQ(list->item(list->count() - 1)->text(), QStringLiteral("屏幕采集副本"));
+    EXPECT_EQ(list->item(list->count() - 2)->text(), QStringLiteral("屏幕采集副本"));
+}
+
+TEST(WpsRecGuiWindow, TextLayerEditorSavesContentAndAppearance)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullSourceLayers = QStringList{QStringLiteral("text"), QStringLiteral("原文")};
+    settings.fullSourcePositions = QStringList{QStringLiteral("0.3,0.4")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+    ASSERT_NE(sources, nullptr);
+    ASSERT_NE(edit, nullptr);
+    sources->setCurrentRow(sources->count() - 1);
+    QTimer::singleShot(0, harness.window.get(), [] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        ASSERT_NE(dialog, nullptr);
+        auto* text = dialog->findChild<QPlainTextEdit*>(QStringLiteral("sourceTextEdit"));
+        auto* bold = dialog->findChild<QCheckBox*>(QStringLiteral("sourceTextBold"));
+        EXPECT_NE(text, nullptr);
+        EXPECT_NE(bold, nullptr);
+        if (text && bold) {
+            EXPECT_EQ(text->toPlainText(), QStringLiteral("原文"));
+            text->setPlainText(QStringLiteral("第一行\n第二行"));
+            bold->setChecked(true);
+        }
+        dialog->accept();
+    });
+    edit->click();
+    const auto edited = store.load();
+    EXPECT_EQ(edited.fullSourceLayers.value(1), QStringLiteral("第一行\n第二行"));
+    EXPECT_EQ(edited.fullSourcePositions.value(0), QStringLiteral("0.3,0.4"));
+    const auto properties = QJsonDocument::fromJson(
+        edited.fullSourceProperties.value(0).toUtf8()).object();
+    EXPECT_TRUE(properties.value(QStringLiteral("bold")).toBool());
+}
+
+TEST(WpsRecGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    auto* audio = harness.require<QComboBox>(QStringLiteral("audioModeCombo"));
+    auto* settings = harness.require<QPushButton>(QStringLiteral("settingsButton"));
+    auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
+    const auto none = static_cast<int>(wpsrec::gui::WpsRecAudioMode::None);
+    const auto mic = static_cast<int>(wpsrec::gui::WpsRecAudioMode::Microphone);
+    ASSERT_EQ(audio->currentData().toInt(), none);
+    harness.setAdvancedMode(true);
+    audio->setCurrentIndex(audio->findData(mic));
+    harness.setAdvancedMode(false);
+    EXPECT_EQ(audio->currentData().toInt(), none);
+
+    const auto setInheritance = [&](bool inherit) {
+        QTimer::singleShot(0, harness.window.get(), [inherit] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            auto* toggle = dialog->findChild<QCheckBox*>(QStringLiteral("inheritFullSources"));
+            auto* tabs = dialog->findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+            EXPECT_NE(toggle, nullptr);
+            EXPECT_NE(tabs, nullptr);
+            if (toggle && tabs) {
+                toggle->setChecked(inherit);
+                EXPECT_EQ(tabs->isTabVisible(1), !inherit);
+                EXPECT_EQ(tabs->isTabVisible(2), !inherit);
+            }
+            dialog->accept();
+        });
+        settings->click();
+    };
+    setInheritance(true);
+    EXPECT_EQ(audio->currentData().toInt(), mic);
+    EXPECT_TRUE(target->isHidden());
+    setInheritance(false);
+    EXPECT_EQ(audio->currentData().toInt(), none);
+    EXPECT_FALSE(target->isHidden());
+    harness.setAdvancedMode(true);
+    EXPECT_EQ(audio->currentData().toInt(), mic);
 }
 
 TEST(WpsRecGuiWindow, FloatingBarScreenshotButtonAsksTheWindowToShoot)

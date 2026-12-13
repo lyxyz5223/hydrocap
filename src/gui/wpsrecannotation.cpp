@@ -7,6 +7,7 @@
 #include <QAbstractSpinBox>
 #include <QButtonGroup>
 #include <QColorDialog>
+#include <QCloseEvent>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -15,13 +16,16 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QRegion>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QShowEvent>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSizeF>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QVariant>
 #include <QtMath>
 
 #include <algorithm>
@@ -61,6 +65,101 @@ QPointF scaledPoint(const QPointF& point, const QSize& size)
 double unitFor(const QSize& size)
 {
     return std::max(1, std::min(size.width(), size.height()));
+}
+
+QVector<QPointF> freehandAnchors(const WpsRecAnnotationStroke& stroke, const QSize& sampling)
+{
+    if (stroke.points.size() <= 2) {
+        return stroke.points;
+    }
+
+    // Adjacent samples on a diagonal can quantize in opposite directions.
+    const qreal tolerance = 2.25 * stroke.samplingScale;
+    const qsizetype last = stroke.points.size() - 1;
+    QVector<bool> keep(stroke.points.size(), false);
+    keep[0] = keep[last] = true;
+    std::vector<std::pair<qsizetype, qsizetype>> ranges{{0, last}};
+
+    // 在落笔时的像素坐标中简化折线。容差随原始采样精度走，与放大倍率无关。
+    while (!ranges.empty()) {
+        const auto [start, end] = ranges.back();
+        ranges.pop_back();
+        const QPointF first = scaledPoint(stroke.points[start], sampling);
+        const QPointF segment = scaledPoint(stroke.points[end], sampling) - first;
+        const qreal lengthSquared = QPointF::dotProduct(segment, segment);
+        const qreal runTolerance = std::min(tolerance,
+            std::max(stroke.samplingScale, std::sqrt(lengthSquared) * 0.16));
+        qreal maxDistanceSquared = runTolerance * runTolerance;
+        qsizetype farthest = start;
+        for (qsizetype i = start + 1; i < end; ++i) {
+            const QPointF offset = scaledPoint(stroke.points[i], sampling) - first;
+            const qreal projection = lengthSquared > 0.0
+                ? std::clamp(QPointF::dotProduct(offset, segment) / lengthSquared, 0.0, 1.0)
+                : 0.0;
+            const QPointF error = offset - projection * segment;
+            const qreal distanceSquared = QPointF::dotProduct(error, error);
+            if (distanceSquared > maxDistanceSquared) {
+                farthest = i;
+                maxDistanceSquared = distanceSquared;
+            }
+        }
+        if (farthest != start) {
+            keep[farthest] = true;
+            ranges.emplace_back(start, farthest);
+            ranges.emplace_back(farthest, end);
+        }
+    }
+
+    QVector<QPointF> anchors;
+    for (qsizetype i = 0; i <= last; ++i) {
+        if (keep[i]) {
+            anchors.append(stroke.points[i]);
+        }
+    }
+    return anchors;
+}
+
+QPainterPath freehandPath(const WpsRecAnnotationStroke& stroke, const QSize& size,
+                          bool inProgress = false)
+{
+    // 旧笔迹未记录落笔尺寸，用预览画布的最小尺寸估算一个采样像素。
+    const QSize sampling = stroke.samplingSize.isEmpty() ? QSize(320, 180) : stroke.samplingSize;
+    // 落笔期间只让新采样影响笔尾，抬笔后才用完整轨迹去除采样抖动。
+    const auto points = inProgress ? stroke.points : freehandAnchors(stroke, sampling);
+    const auto toCanvas = [&](const QPointF& point) {
+        return scaledPoint(stroke.placement.map(point), size);
+    };
+    QPainterPath path(toCanvas(points.first()));
+    if (points.size() == 1) {
+        return path;
+    }
+    if (points.size() == 2) {
+        path.lineTo(toCanvas(points.last()));
+        return path;
+    }
+
+    const auto slope = [](qreal before, qreal after) {
+        // 两个控制点都留在线段的坐标范围内，避免回勾或越过局部极值。
+        return before * after > 0.0 ? 2.0 * before * after / (before + after) : 0.0;
+    };
+    QVector<std::optional<QPointF>> tangent(points.size());
+    for (qsizetype i = 1; i + 1 < points.size(); ++i) {
+        const QPointF before = points[i] - points[i - 1];
+        const QPointF after = points[i + 1] - points[i];
+        const QPointF incoming = scaledPoint(before, sampling);
+        const QPointF outgoing = scaledPoint(after, sampling);
+        if (QPointF::dotProduct(incoming, outgoing)
+            > 0.25 * std::hypot(incoming.x(), incoming.y()) * std::hypot(outgoing.x(), outgoing.y())) {
+            tangent[i] = QPointF(slope(before.x(), after.x()), slope(before.y(), after.y()));
+        }
+    }
+    for (qsizetype i = 1; i < points.size(); ++i) {
+        const QPointF segment = points[i] - points[i - 1];
+        const QPointF from = points[i - 1] + tangent[i - 1].value_or(segment) / 3.0;
+        const QPointF to = points[i] - tangent[i].value_or(segment) / 3.0;
+        path.cubicTo(toCanvas(from), toCanvas(to), toCanvas(points[i]));
+    }
+    return path;
 }
 
 /** @brief 把颜色按比例混合进目标通道。 */
@@ -210,16 +309,11 @@ std::vector<QRect> paintRects(const std::vector<WpsRecAnnotationStroke>& strokes
         }
 
         if (stroke.tool == WpsRecAnnotationTool::Rectangle) {
-            if (stroke.points.size() < 2) {
-                continue;
+            const auto corners = annotationRectangleCorners(stroke);
+            for (qsizetype i = 0; i < corners.size(); ++i) {
+                addSegment(scaledPoint(corners[i], size),
+                           scaledPoint(corners[(i + 1) % corners.size()], size), width);
             }
-            const QRectF box = QRectF(scaledPoint(stroke.points.first(), size),
-                                      scaledPoint(stroke.points.last(), size))
-                                   .normalized();
-            addSegment(box.topLeft(), box.topRight(), width);
-            addSegment(box.bottomLeft(), box.bottomRight(), width);
-            addSegment(box.topLeft(), box.bottomLeft(), width);
-            addSegment(box.topRight(), box.bottomRight(), width);
             continue;
         }
 
@@ -241,14 +335,17 @@ std::vector<QRect> paintRects(const std::vector<WpsRecAnnotationStroke>& strokes
             continue;
         }
 
-        if (stroke.points.size() == 1) {
-            addSegment(scaledPoint(stroke.points.first(), size),
-                       scaledPoint(stroke.points.first(), size), width);
+        const QPainterPath path = freehandPath(stroke, size);
+        if (path.isEmpty()) {
+            const QPointF point = path.currentPosition();
+            addSegment(point, point, width);
             continue;
         }
-        for (qsizetype i = 1; i < stroke.points.size(); ++i) {
-            addSegment(scaledPoint(stroke.points.at(i - 1), size),
-                       scaledPoint(stroke.points.at(i), size), width);
+        const auto polylines = path.toSubpathPolygons();
+        for (const auto& polyline : polylines) {
+            for (qsizetype i = 1; i < polyline.size(); ++i) {
+                addSegment(polyline[i - 1], polyline[i], width);
+            }
         }
     }
 
@@ -383,8 +480,293 @@ void compositeYuv(const media::WpsRecVideoFrame& in, const QImage& overlay, cons
 
 } // namespace
 
+std::vector<QRect> sourceLayerRects(const QSize& size,
+                                  const QList<WpsRecSourceLayerVisual>& layers)
+{
+    std::vector<QRect> rects;
+    const int margin = std::min(size.width() / 40, size.height() / 8);
+    const int maxHeight = std::max(1, size.height() / 5);
+    const QSize bounds(std::max(1, size.width() / 3), maxHeight);
+    int y = margin;
+    int x = margin;
+    for (const auto& layer : layers) {
+        if (layer.image.isNull() && !layer.sharedCapture) {
+            rects.emplace_back();
+            continue;
+        }
+        const QSize base = (layer.sharedCapture ? size : layer.image.size())
+                               .scaled(bounds, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+        const qreal maximum = std::min(qreal(size.width()) / base.width(),
+                                       qreal(size.height()) / base.height());
+        const QSize fitted = (base * std::min(layer.scale, maximum)).expandedTo(QSize(1, 1));
+        if (y + base.height() > size.height() && y != margin) {
+            y = margin;
+            x += bounds.width() + margin;
+            if (x + bounds.width() > size.width()) {
+                x = margin;
+            }
+        }
+        QPoint origin(x, y);
+        if (layer.position) {
+            origin.setX(qRound(layer.position->x() * size.width()));
+            origin.setY(qRound(layer.position->y() * size.height()));
+        }
+        y += base.height() + margin;
+        rects.emplace_back(origin, fitted);
+    }
+    return rects;
+}
+
+QTransform sourceLayerTransform(const QRectF& bounds, qreal rotation)
+{
+    const QPointF center = bounds.center();
+    return QTransform().translate(center.x(), center.y()).rotate(rotation)
+                       .translate(-center.x(), -center.y());
+}
+
+namespace {
+
+class ScreenPlacement final : public port::IWpsRecVideoProcessor {
+public:
+    ScreenPlacement(const QRectF& placement, QList<WpsRecSourceLayerVisual> layers = {})
+        : m_placement(placement), m_layers(std::move(layers)) {}
+
+    std::string_view name() const noexcept override { return "screen-placement"; }
+    media::WpsRecVideoFormat outputFormat(const media::WpsRecVideoFormat& in) const override
+    {
+        return in;
+    }
+
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (!in.valid() || (m_layers.isEmpty() && m_placement == QRectF(0, 0, 1, 1))) {
+            return out.onVideoFrame(in);
+        }
+        const auto format = in.format();
+        const bool nv12 = format.pixelFormat == media::WpsRecPixelFormat::Nv12;
+        const bool subsampled = nv12 || format.pixelFormat == media::WpsRecPixelFormat::Yuv420p;
+        const QSize frameSize(format.width, format.height);
+        const QTransform normalize = QTransform::fromScale(1.0 / format.width, 1.0 / format.height);
+        QList<QRectF> placements;
+        if (!m_placement.isEmpty()) {
+            placements.append(m_placement);
+        }
+        const auto rects = sourceLayerRects(frameSize, m_layers);
+        for (qsizetype i = 0; i < m_layers.size(); ++i) {
+            if (m_layers[i].sharedCapture && m_layers[i].visible) {
+                placements.append(normalize.mapRect(QRectF(rects[static_cast<std::size_t>(i)])));
+            }
+        }
+        auto output = cloneFrame(in, m_buffers);
+        for (std::size_t i = 0; i < in.planes().size(); ++i) {
+            const bool chroma = i > 0;
+            const int divisor = chroma && subsampled ? 2 : 1;
+            const QSize size((format.width + divisor - 1) / divisor,
+                             (format.height + divisor - 1) / divisor);
+            const auto& source = in.planes()[i];
+            const auto& destination = output.planes()[i];
+            auto* data = const_cast<std::uint8_t*>(destination.data);
+            const bool interleavedChroma = nv12 && chroma;
+            QImage::Format imageFormat = QImage::Format_Grayscale8;
+            switch (format.pixelFormat) {
+            case media::WpsRecPixelFormat::Bgra: imageFormat = QImage::Format_RGB32; break;
+            case media::WpsRecPixelFormat::Rgba: imageFormat = QImage::Format_RGBX8888; break;
+            case media::WpsRecPixelFormat::Rgb24: imageFormat = QImage::Format_RGB888; break;
+            default: break;
+            }
+            const QImage image(source.data, size.width(), size.height(), source.stride, imageFormat);
+            QImage canvas(data, size.width(), size.height(), destination.stride, imageFormat);
+            if (imageFormat == QImage::Format_Grayscale8) {
+                for (int y = 0; y < size.height(); ++y) {
+                    auto* row = data + y * destination.stride;
+                    std::memset(row, chroma ? 128 : 16,
+                                static_cast<std::size_t>(size.width()) * (interleavedChroma ? 2 : 1));
+                }
+            } else {
+                canvas.fill(Qt::black);
+            }
+            for (const auto& placement : placements) {
+                const QRect target = QTransform::fromScale(size.width(), size.height())
+                                         .mapRect(placement).toRect();
+                const QRect box = target.intersected(QRect(QPoint(), size));
+                if (box.isEmpty()) {
+                    continue;
+                }
+                if (interleavedChroma) {
+                    // UV 是交错存储的，裁切和缩放时始终成对取样。
+                    for (int y = box.top(); y <= box.bottom(); ++y) {
+                        auto* row = data + y * destination.stride;
+                        const int sampleY = (y - target.top()) * size.height() / target.height();
+                        const auto* src = source.data + sampleY * source.stride;
+                        for (int x = box.left(); x <= box.right(); ++x) {
+                            const int sampleX = (x - target.left()) * size.width() / target.width();
+                            std::memcpy(row + 2 * x, src + 2 * sampleX, 2);
+                        }
+                    }
+                } else if (imageFormat == QImage::Format_Grayscale8) {
+                    const QImage scaled = image.scaled(target.size(), Qt::IgnoreAspectRatio,
+                                                       Qt::SmoothTransformation);
+                    if (!scaled.isNull()) {
+                        for (int y = box.top(); y <= box.bottom(); ++y) {
+                            auto* row = data + y * destination.stride;
+                            const auto* src = scaled.constScanLine(y - target.top());
+                            std::memcpy(row + box.left(), src + box.left() - target.left(), box.width());
+                        }
+                    }
+                } else {
+                    QPainter painter(&canvas);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                    painter.drawImage(target, image);
+                }
+            }
+        }
+        return out.onVideoFrame(output);
+    }
+
+private:
+    QRectF m_placement;
+    QList<WpsRecSourceLayerVisual> m_layers;
+    std::vector<std::shared_ptr<media::WpsRecFrameBuffer>> m_buffers;
+};
+
+class SourceLayers final : public port::IWpsRecVideoProcessor {
+public:
+    SourceLayers(QList<WpsRecSourceLayerVisual> layers, bool opaqueBackground)
+        : m_layers(std::move(layers)), m_opaqueBackground(opaqueBackground) {}
+    std::string_view name() const noexcept override { return "source-layers"; }
+    media::WpsRecVideoFormat outputFormat(const media::WpsRecVideoFormat& in) const override
+    {
+        return in;
+    }
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (!in.valid()) {
+            return out.onVideoFrame(in);
+        }
+        const QSize size(in.format().width, in.format().height);
+        if (m_overlay.size() != size) {
+            m_overlay = QImage(size, QImage::Format_ARGB32);
+            m_overlay.fill(m_opaqueBackground ? Qt::black : Qt::transparent);
+            QPainter painter(&m_overlay);
+            paintSourceLayers(painter, m_overlay.rect(), m_layers);
+            painter.end();
+            QRegion covered = m_opaqueBackground ? QRegion(m_overlay.rect()) : QRegion();
+            const auto rects = sourceLayerRects(size, m_layers);
+            for (std::size_t index = 0; index < rects.size(); ++index) {
+                const auto& layer = m_layers[static_cast<qsizetype>(index)];
+                if (!layer.visible || layer.sharedCapture) {
+                    continue;
+                }
+                const auto& bounds = rects[index];
+                const auto rect = sourceLayerTransform(QRectF(bounds),
+                    layer.rotation).mapRect(QRectF(bounds))
+                    .toAlignedRect();
+                if (!rect.isEmpty()) {
+                    // 对齐色度块并取并集，让有交叠的图层也只混合一次。
+                    const QRect aligned(QPoint(rect.left() & ~1, rect.top() & ~1),
+                                        QPoint(rect.right() | 1, rect.bottom() | 1));
+                    covered += aligned.intersected(m_overlay.rect());
+                }
+            }
+            m_rects.assign(covered.begin(), covered.end());
+        }
+        if (m_rects.empty()) {
+            return out.onVideoFrame(in);
+        }
+        auto frame = cloneFrame(in, m_buffer);
+        if (!compositePacked(in, m_overlay, m_rects, frame)) {
+            for (const auto& rect : m_rects) {
+                compositeYuv(in, m_overlay, rect, frame);
+            }
+        }
+        return out.onVideoFrame(frame);
+    }
+
+private:
+    QList<WpsRecSourceLayerVisual> m_layers;
+    bool m_opaqueBackground;
+    std::vector<QRect> m_rects;
+    QImage m_overlay;
+    std::vector<std::shared_ptr<media::WpsRecFrameBuffer>> m_buffer;
+};
+
+} // namespace
+
+void paintSourceLayers(QPainter& painter, const QRect& canvas,
+                       const QList<WpsRecSourceLayerVisual>& layers, bool clipToCanvas)
+{
+    const auto rects = sourceLayerRects(canvas.size(), layers);
+    painter.save();
+    if (clipToCanvas) {
+        painter.setClipRect(canvas, Qt::IntersectClip);
+    }
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    for (qsizetype index = 0; index < layers.size(); ++index) {
+        const auto& rect = rects[static_cast<std::size_t>(index)];
+        if (!rect.isEmpty() && layers[index].visible && !layers[index].sharedCapture) {
+            const QRectF bounds(rect.translated(canvas.topLeft()));
+            painter.save();
+            painter.setWorldTransform(sourceLayerTransform(bounds, layers[index].rotation), true);
+            painter.drawImage(bounds, layers[index].image);
+            painter.restore();
+        }
+    }
+    painter.restore();
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeSourceLayers(QList<WpsRecSourceLayerVisual> layers,
+                                                             bool opaqueBackground)
+{
+    return std::make_shared<SourceLayers>(std::move(layers), opaqueBackground);
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenPlacement(const QRectF& placement)
+{
+    return std::make_shared<ScreenPlacement>(placement);
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeSharedScreenLayers(
+    const QRectF& primary, QList<WpsRecSourceLayerVisual> layers)
+{
+    return std::make_shared<ScreenPlacement>(primary, std::move(layers));
+}
+
+QVector<QPointF> annotationRectangleCorners(const WpsRecAnnotationStroke& stroke)
+{
+    if (stroke.points.size() == 4) {
+        return stroke.points;
+    }
+    if (stroke.points.size() < 2) {
+        return {};
+    }
+    const QRectF bounds = QRectF(stroke.points.first(), stroke.points.last()).normalized();
+    return {bounds.topLeft(), bounds.topRight(), bounds.bottomRight(), bounds.bottomLeft()};
+}
+
+void transformAnnotationStroke(WpsRecAnnotationStroke& stroke, const QTransform& transform,
+                               double scale, bool rotate)
+{
+    if (stroke.tool != WpsRecAnnotationTool::Rectangle) {
+        stroke.widthRatio *= scale;
+    }
+    if (stroke.tool == WpsRecAnnotationTool::Pen || stroke.tool == WpsRecAnnotationTool::Highlighter) {
+        stroke.placement *= transform;
+        return;
+    }
+
+    stroke.samplingScale *= scale;
+    if (rotate && stroke.tool == WpsRecAnnotationTool::Rectangle) {
+        stroke.points = annotationRectangleCorners(stroke);
+    }
+    for (auto& point : stroke.points) {
+        point = transform.map(point);
+    }
+}
+
 void paintAnnotationStrokes(QPainter& painter, const QSize& size,
-                            const std::vector<WpsRecAnnotationStroke>& strokes)
+                            const std::vector<WpsRecAnnotationStroke>& strokes, bool inProgress)
 {
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setBrush(Qt::NoBrush);
@@ -405,12 +787,17 @@ void paintAnnotationStrokes(QPainter& painter, const QSize& size,
         painter.setPen(pen);
 
         if (stroke.tool == WpsRecAnnotationTool::Rectangle) {
-            if (stroke.points.size() < 2) {
-                continue;
+            if (stroke.points.size() == 4) {
+                QPolygonF polygon;
+                for (const auto& corner : stroke.points) {
+                    polygon.append(scaledPoint(corner, size));
+                }
+                painter.drawPolygon(polygon);
+            } else if (stroke.points.size() >= 2) {
+                const QPointF first = scaledPoint(stroke.points.first(), size);
+                const QPointF last = scaledPoint(stroke.points.last(), size);
+                painter.drawRect(QRectF(first, last).normalized());
             }
-            const QPointF first = scaledPoint(stroke.points.first(), size);
-            const QPointF last = scaledPoint(stroke.points.last(), size);
-            painter.drawRect(QRectF(first, last).normalized());
             continue;
         }
 
@@ -430,57 +817,79 @@ void paintAnnotationStrokes(QPainter& painter, const QSize& size,
             continue;
         }
 
-        QPolygonF polyline;
-        polyline.reserve(stroke.points.size());
-        for (const auto& point : stroke.points) {
-            polyline.append(scaledPoint(point, size));
-        }
-        if (polyline.size() == 1) {
-            painter.drawPoint(polyline.first());
+        const QPainterPath path = freehandPath(stroke, size, inProgress);
+        if (path.isEmpty()) {
+            painter.drawPoint(path.currentPosition());
         } else {
-            painter.drawPolyline(polyline);
+            painter.drawPath(path);
         }
     }
 }
 
-QRect annotationDirtyRect(const std::vector<WpsRecAnnotationStroke>& strokes, const QSize& size)
+QImage makeAnnotationImage(const QSize& logicalSize, qreal pixelRatio)
+{
+    QImage image(logicalSize * pixelRatio, QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(pixelRatio);
+    image.fill(Qt::transparent);
+    return image;
+}
+
+bool annotationImageMatches(const QImage& image, const QSize& logicalSize, qreal pixelRatio)
+{
+    return !image.isNull() && image.size() == logicalSize * pixelRatio
+           && image.devicePixelRatio() == pixelRatio;
+}
+
+QRect annotationDirtyRect(const std::vector<WpsRecAnnotationStroke>& strokes, const QSize& size,
+                          bool clipToCanvas)
 {
     if (strokes.empty() || size.isEmpty()) {
         return {};
     }
     const double unit = unitFor(size);
     QRectF bounds;
-    bool first = true;
     for (const auto& stroke : strokes) {
         if (stroke.points.isEmpty()) {
             continue;
         }
-        const double padding = std::max(2.0, stroke.widthRatio * unit * 2.5);
+        const double width = std::max(1.0, stroke.widthRatio * unit);
+        const double padding = stroke.tool == WpsRecAnnotationTool::Arrow
+            ? std::max(10.0, width * 4.5) + width * 0.5
+            : std::max(2.0, width * 1.2);
+        if (!stroke.placement.isIdentity()) {
+            const QPainterPath path = freehandPath(stroke, size);
+            const QRectF pathBounds = path.isEmpty()
+                ? QRectF(path.currentPosition(), QSizeF(1, 1)) : path.boundingRect();
+            bounds = bounds.united(pathBounds.adjusted(-padding, -padding, padding, padding));
+            continue;
+        }
+        QRectF strokeBounds;
         for (const auto& point : stroke.points) {
             const QPointF pixel = scaledPoint(point, size);
             // 用 1×1 而不是零尺寸矩形：QRectF 的零尺寸会被当成 null，united() 遇到 null
             // 会直接返回另一个矩形，整段包围盒就只剩最后一个点了。
             const QRectF dot(pixel, QSizeF(1.0, 1.0));
-            bounds = first ? dot : bounds.united(dot);
-            first = false;
+            strokeBounds = strokeBounds.united(dot);
         }
-        bounds = bounds.adjusted(-padding, -padding, padding, padding);
+        bounds = bounds.united(strokeBounds.adjusted(-padding, -padding, padding, padding));
     }
-    if (first) {
+    if (bounds.isEmpty()) {
         return {};
     }
-    const QRect rect = bounds.toAlignedRect().intersected(QRect(QPoint(0, 0), size));
-    // 加一点 padding 覆盖抗锯齿边缘，但不能再越出画布：分块扫描会直接取扫描线。
-    return rect.adjusted(-2, -2, 2, 2).intersected(QRect(QPoint(0, 0), size));
+    const QRect rect = bounds.toAlignedRect().adjusted(-2, -2, 2, 2);
+    return clipToCanvas ? rect.intersected(QRect(QPoint(0, 0), size)) : rect;
 }
 
 WpsRecAnnotationOverlay::WpsRecAnnotationOverlay(QWidget* parent)
-    : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
-                         | Qt::NoDropShadowWindowHint)
+    : QWidget(parent, parent ? Qt::WindowFlags(Qt::Widget)
+                             : Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+                                   | Qt::NoDropShadowWindowHint)
 {
     setObjectName(QStringLiteral("annotationOverlay"));
-    setAttribute(Qt::WA_TranslucentBackground, true);
-    setAttribute(Qt::WA_NoSystemBackground, true);
+    if (isWindow()) {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+    }
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::CrossCursor);
@@ -600,7 +1009,8 @@ bool WpsRecAnnotationOverlay::eraseAt(const QPointF& normalizedPoint, double rad
         const auto before = m_strokes.size();
         m_strokes.erase(std::remove_if(m_strokes.begin(), m_strokes.end(),
                                        [&](const WpsRecAnnotationStroke& stroke) {
-                                           for (const auto& point : stroke.points) {
+                                           for (const auto& sample : stroke.points) {
+                                               const QPointF point = stroke.placement.map(sample);
                                                const double dx = point.x() - normalizedPoint.x();
                                                const double dy = point.y() - normalizedPoint.y();
                                                if (dx * dx + dy * dy <= radiusRatio * radiusRatio) {
@@ -638,7 +1048,7 @@ bool WpsRecAnnotationOverlay::hasStrokes() const
 
 void WpsRecAnnotationOverlay::ensureCache()
 {
-    if (!m_cacheValid || m_cache.size() != size()) {
+    if (!m_cacheValid || !annotationImageMatches(m_cache, size(), devicePixelRatioF())) {
         rebuildCache();
     }
 }
@@ -650,25 +1060,16 @@ void WpsRecAnnotationOverlay::rebuildCache()
         m_cacheValid = false;
         return;
     }
-    m_cache = QImage(size(), QImage::Format_ARGB32_Premultiplied);
-    m_cache.fill(Qt::transparent);
-    std::vector<WpsRecAnnotationStroke> strokes = snapshot();
-    {
-        const std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_drawing && !m_current.points.isEmpty()) {
-            strokes.push_back(m_current);
-        }
-    }
+    m_cache = makeAnnotationImage(size(), devicePixelRatioF());
     QPainter painter(&m_cache);
-    paintAnnotationStrokes(painter, size(), strokes);
+    paintAnnotationStrokes(painter, size(), snapshot());
     painter.end();
     m_cacheValid = true;
 }
 
 void WpsRecAnnotationOverlay::paintCurrentIntoCache()
 {
-    if (!m_cacheValid || m_cache.size() != size()) {
-        rebuildCache();
+    if (!m_cacheValid || !annotationImageMatches(m_cache, size(), devicePixelRatioF())) {
         return;
     }
     QPainter painter(&m_cache);
@@ -687,13 +1088,13 @@ void WpsRecAnnotationOverlay::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     // 只重绘脏区：整窗 4K 每来一次鼠标移动就 drawImage 一整帧，会把界面线程
     // 和显存带宽吃满，摄像头帧还会因此排队。裁剪后只碰真正变化的像素。
-    painter.setClipRect(event->rect());
+    painter.setClipRegion(event->region());
     // 半透明顶层窗口在 Windows 上是分层窗口：完全透明的像素不参与命中测试，
     // 鼠标会直接穿到下面的窗口，一笔都画不出来。铺一层 alpha=1 的底色让整块画布
     // 都可点击；它肉眼不可见，而且这个窗口本来就被排除出捕获。
     painter.fillRect(event->rect(), QColor(0, 0, 0, 1));
     if (!m_cache.isNull()) {
-        painter.drawImage(event->rect(), m_cache, event->rect());
+        painter.drawImage(QPoint(0, 0), m_cache);
     }
 
     WpsRecAnnotationStroke current;
@@ -704,7 +1105,7 @@ void WpsRecAnnotationOverlay::paintEvent(QPaintEvent* event)
         drawing = m_drawing;
     }
     if (drawing && !current.points.isEmpty()) {
-        paintAnnotationStrokes(painter, size(), {current});
+        paintAnnotationStrokes(painter, size(), {current}, true);
     }
 }
 
@@ -737,6 +1138,7 @@ void WpsRecAnnotationOverlay::mousePressEvent(QMouseEvent* event)
         m_current.tool = m_tool;
         m_current.color = m_color;
         m_current.widthRatio = m_widthPixels / 1000.0;
+        m_current.samplingSize = size() * devicePixelRatioF();
         m_current.points.append(point);
         m_drawing = true;
         started = m_current;
@@ -766,14 +1168,17 @@ void WpsRecAnnotationOverlay::mouseMoveEvent(QMouseEvent* event)
         const std::lock_guard<std::mutex> lock(m_mutex);
         if (m_tool == WpsRecAnnotationTool::Pen
             || m_tool == WpsRecAnnotationTool::Highlighter) {
-            WpsRecAnnotationStroke segment = m_current;
-            segment.points.clear();
-            if (!m_current.points.isEmpty()) {
-                segment.points.append(m_current.points.last());
+            if (point == m_current.points.last()) {
+                return;
             }
-            segment.points.append(point);
+            // The new sample changes both the incoming curve at the former endpoint
+            // and the new segment.
+            WpsRecAnnotationStroke tail{m_current.tool, m_current.color, m_current.widthRatio,
+                                       m_current.points.last(std::min<qsizetype>(2, m_current.points.size())),
+                                       m_current.samplingSize};
+            tail.points.append(point);
             m_current.points.append(point);
-            dirty = annotationDirtyRect({segment}, size());
+            dirty = annotationDirtyRect({tail}, size());
         } else {
             const QRect before = annotationDirtyRect({m_current}, size());
             if (m_current.points.size() == 1) {
@@ -796,17 +1201,29 @@ void WpsRecAnnotationOverlay::mouseReleaseEvent(QMouseEvent* event)
         return;
     }
     WpsRecAnnotationStroke finished;
+    QRect dirty;
     bool keep = false;
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
+        const QPointF endpoint = normalized(event->position());
+        if (endpoint != m_current.points.last()) {
+            if (m_current.tool == WpsRecAnnotationTool::Pen
+                || m_current.tool == WpsRecAnnotationTool::Highlighter
+                || m_current.points.size() == 1) {
+                m_current.points.append(endpoint);
+            } else {
+                dirty = annotationDirtyRect({m_current}, size());
+                m_current.points.last() = endpoint;
+            }
+        }
         finished = m_current;
         keep = finished.points.size() >= 2 || m_tool == WpsRecAnnotationTool::Pen
                || m_tool == WpsRecAnnotationTool::Highlighter;
     }
 
-    const QRect dirty = annotationDirtyRect({finished}, size());
+    dirty = dirty.united(annotationDirtyRect({finished}, size()));
     if (keep) {
-        // 只把这一笔补画进缓存；缓存失效时才整幅重建（重建会连同正在画的这一笔一起画）。
+        // 只把这一笔补画进有效缓存。缓存失效时，提交后由 paintEvent 重建。
         paintCurrentIntoCache();
     }
     {
@@ -850,13 +1267,28 @@ void WpsRecAnnotationOverlay::showEvent(QShowEvent* event)
 
 void WpsRecAnnotationOverlay::excludeFromCapture()
 {
-    excludeWindowFromCapture(*this);
+    if (isWindow()) {
+        excludeWindowFromCapture(*this);
+    }
 }
 
 std::vector<WpsRecAnnotationStroke> WpsRecAnnotationOverlay::snapshot() const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
     return m_strokes;
+}
+
+void WpsRecAnnotationOverlay::replaceStrokes(std::vector<WpsRecAnnotationStroke> strokes)
+{
+    {
+        const std::lock_guard lock(m_mutex);
+        m_strokes = std::move(strokes);
+        m_dirty = !m_strokes.empty();
+        ++m_strokesRevision;
+    }
+    invalidateCache();
+    update();
+    emit strokesChanged();
 }
 
 WpsRecStatus WpsRecAnnotationOverlay::process(const media::WpsRecVideoFrame& in,
@@ -924,24 +1356,31 @@ WpsRecStatus WpsRecAnnotationOverlay::process(const media::WpsRecVideoFrame& in,
 
 // ── 工具栏 ────────────────────────────────────────────────────────────────
 
-WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
-    : QWidget(parent, parent != nullptr
+WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
+    : QWidget(parent, parent != nullptr && mode != Mode::PreviewWindow
                           ? Qt::WindowFlags(Qt::Widget)
                           : Qt::WindowFlags(Qt::Tool | Qt::FramelessWindowHint
                                             | Qt::WindowStaysOnTopHint
-                                            | Qt::NoDropShadowWindowHint))
+                                            | Qt::NoDropShadowWindowHint)),
+      m_excludeFromCapture(mode != Mode::PreviewWindow)
 {
     setObjectName(QStringLiteral("annotationToolbar"));
-    setAttribute(Qt::WA_TranslucentBackground, true);
-    setAttribute(Qt::WA_NoSystemBackground, true);
-    setFixedHeight(52);
+    setProperty("annotationTools", true);
+    if (isWindow()) {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+    }
+    const bool compact = !isWindow();
+    const int toolSize = compact ? 25 : 34;
+    const int padding = compact ? 6 : 8;
+    setFixedHeight(compact ? 40 : 52);
 
     auto* row = new QHBoxLayout(this);
-    row->setContentsMargins(8, 8, 8, 8);
-    row->setSpacing(4);
+    row->setContentsMargins(padding, padding, padding, padding);
+    row->setSpacing(compact ? 2 : 4);
 
     const QColor iconColor(0xe8, 0xed, 0xf7);
-    auto makeTool = [this, iconColor](WpsRecIcon which, const QString& tip) {
+    auto makeTool = [this, iconColor, toolSize](WpsRecIcon which, const QString& tip) {
         auto* button = new QToolButton(this);
         button->setIcon(icon(which, iconColor));
         button->setIconSize(QSize(18, 18));
@@ -949,7 +1388,7 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
         button->setAccessibleName(tip);
         button->setCheckable(true);
         button->setAutoRaise(true);
-        button->setFixedSize(34, 34);
+        button->setFixedSize(toolSize, toolSize);
         button->setCursor(Qt::PointingHandCursor);
         button->setFocusPolicy(Qt::NoFocus);
         return button;
@@ -958,7 +1397,8 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_grip = new QLabel(this);
     m_grip->setObjectName(QStringLiteral("annotationGrip"));
     m_grip->setPixmap(icon(WpsRecIcon::Grip, QColor(0x9a, 0xa6, 0xba)).pixmap(14, 14));
-    m_grip->setFixedSize(14, 34);
+    m_grip->setAlignment(Qt::AlignCenter);
+    m_grip->setFixedSize(14, toolSize);
     m_grip->setToolTip(QStringLiteral("拖动工具栏"));
     m_grip->setCursor(Qt::SizeAllCursor);
     // 手柄只负责显示，鼠标事件交给工具栏本身，拖动逻辑只有一处。
@@ -988,7 +1428,7 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_colorButton = new QToolButton(this);
     m_colorButton->setObjectName(QStringLiteral("annotationColorButton"));
     m_colorButton->setToolTip(QStringLiteral("颜色"));
-    m_colorButton->setFixedSize(34, 34);
+    m_colorButton->setFixedSize(toolSize, toolSize);
     m_colorButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_colorButton);
 
@@ -999,9 +1439,8 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_widthSpin->setSuffix(QStringLiteral(" px"));
     m_widthSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_widthSpin->setAlignment(Qt::AlignCenter);
-    m_widthSpin->setFixedSize(60, 30);
     m_widthSpin->setToolTip(QStringLiteral("线宽（按画面比例缩放）"));
-    row->addWidget(m_widthSpin);
+    row->addWidget(m_widthSpin, 0, Qt::AlignVCenter);
 
     m_undoButton = new QToolButton(this);
     m_undoButton->setObjectName(QStringLiteral("annotationUndoButton"));
@@ -1010,7 +1449,7 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_undoButton->setToolTip(QStringLiteral("撤销一笔"));
     m_undoButton->setAccessibleName(QStringLiteral("撤销一笔"));
     m_undoButton->setAutoRaise(true);
-    m_undoButton->setFixedSize(34, 34);
+    m_undoButton->setFixedSize(toolSize, toolSize);
     m_undoButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_undoButton);
 
@@ -1021,7 +1460,7 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_clearButton->setToolTip(QStringLiteral("清空标注"));
     m_clearButton->setAccessibleName(QStringLiteral("清空标注"));
     m_clearButton->setAutoRaise(true);
-    m_clearButton->setFixedSize(34, 34);
+    m_clearButton->setFixedSize(toolSize, toolSize);
     m_clearButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_clearButton);
 
@@ -1032,22 +1471,26 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
     m_closeButton->setToolTip(QStringLiteral("退出标注（Esc）"));
     m_closeButton->setAccessibleName(QStringLiteral("退出标注"));
     m_closeButton->setAutoRaise(true);
-    m_closeButton->setFixedSize(34, 34);
+    m_closeButton->setFixedSize(toolSize, toolSize);
     m_closeButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_closeButton);
 
     // 背景由 paintEvent 画：QSS 的 QWidget 规则会递归作用到所有子控件，
     // 这里只保留按钮/数字框的局部样式，避免把工具按钮也刷成不透明底。
     setStyleSheet(QStringLiteral(
-        "#annotationToolbar QToolButton { background: transparent; border: none;"
+        "QWidget[annotationTools=\"true\"] QToolButton { background: transparent; border: none;"
         " border-radius: 5px; padding: 0; }"
-        "#annotationToolbar QToolButton:hover { background: rgba(255,255,255,26); }"
-        "#annotationToolbar QToolButton:checked { background: #3d7eff; }"
-        "#annotationToolbar QSpinBox { color: #e8edf7; background: rgba(255,255,255,12);"
+        "QWidget[annotationTools=\"true\"] QToolButton:hover { background: rgba(255,255,255,26); }"
+        "QWidget[annotationTools=\"true\"] QToolButton:checked { background: #3d7eff; }"
+        "QWidget[annotationTools=\"true\"] QSpinBox { color: #e8edf7; background: rgba(255,255,255,12);"
         " border: 1px solid rgba(255,255,255,30); border-radius: 5px; padding: 1px 2px;"
-        " font-size: 12px; }"
-        "#annotationToolbar QSpinBox::up-button, #annotationToolbar QSpinBox::down-button {"
-        " width: 0; border: none; }"));
+        " min-width: %1px; max-width: %1px; min-height: %2px; max-height: %2px; font-size: 12px; }"
+        "QWidget[annotationTools=\"true\"] QSpinBox QLineEdit { min-width: 0; min-height: 0;"
+        " padding: 0; margin: 0; border: 0; background: transparent; }"
+        "QWidget[annotationTools=\"true\"] QSpinBox::up-button, QWidget[annotationTools=\"true\"] QSpinBox::down-button {"
+        " width: 0; border: none; }")
+        .arg(compact ? 40 : 54)
+        .arg(compact ? 20 : 26));
 
     connect(m_penButton, &QToolButton::clicked, this,
             [this] { emit toolChanged(WpsRecAnnotationTool::Pen); });
@@ -1069,6 +1512,9 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent)
             &WpsRecAnnotationToolbar::clearRequested);
     connect(m_closeButton, &QToolButton::clicked, this,
             &WpsRecAnnotationToolbar::closeRequested);
+    auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    escape->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escape, &QShortcut::activated, this, &WpsRecAnnotationToolbar::closeRequested);
 
     setColor(m_color);
     adjustSize();
@@ -1140,8 +1586,18 @@ void WpsRecAnnotationToolbar::paintEvent(QPaintEvent* event)
 void WpsRecAnnotationToolbar::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
-    excludeFromCapture();
-    adjustSize();
+    if (isWindow()) {
+        if (m_excludeFromCapture) {
+            excludeFromCapture();
+        }
+        adjustSize();
+    }
+}
+
+void WpsRecAnnotationToolbar::closeEvent(QCloseEvent* event)
+{
+    emit closeRequested();
+    QWidget::closeEvent(event);
 }
 
 void WpsRecAnnotationToolbar::mousePressEvent(QMouseEvent* event)
@@ -1161,7 +1617,7 @@ void WpsRecAnnotationToolbar::mouseMoveEvent(QMouseEvent* event)
         QWidget::mouseMoveEvent(event);
         return;
     }
-    if (parentWidget() != nullptr) {
+    if (!isWindow() && parentWidget() != nullptr) {
         // 子控件只能在自己的父窗口内移动；用父坐标计算，避免被裁到屏幕外。
         const QPoint wanted = mapToParent(event->position().toPoint()) - m_dragOffset;
         const int maxX = std::max(0, parentWidget()->width() - width());

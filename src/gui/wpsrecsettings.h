@@ -19,6 +19,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QString>
+#include <QStringList>
 
 #include <algorithm>
 #include <array>
@@ -202,9 +203,11 @@ struct WpsRecRecordingSettings {
 
     /** 是否把点击画成光圈录进画面（FR-B6-5）。 */
     bool clickHighlight{false};
+    bool showClickHighlightOnScreen{false};
 
     /** 光圈外圈半径（像素）。 */
     int clickHighlightRadius{36};
+    int clickHighlightWidth{0};
 
     /** 光圈从出现到消失的时长（毫秒）。 */
     int clickHighlightDurationMs{500};
@@ -217,8 +220,7 @@ struct WpsRecRecordingSettings {
     QColor clickHighlightColor{255, 255, 255};
 
     /**
-     * @brief 光圈阴影色：衬在环背后偏右下一点。
-     * @note 默认黑。它只在环附近露出很窄的一道，作用是给"主色与背景同色"的场合兜底对比。
+     * @brief 光圈柔边颜色，用于衬托主色。
      */
     QColor clickHighlightShadowColor{0, 0, 0};
 
@@ -268,6 +270,16 @@ struct WpsRecRecordingSettings {
 
     /** true 表示上次退出时处于高级模式；下次打开按它恢复（默认简洁）。 */
     bool advancedMode{false};
+    bool inheritFullSources{false};
+    QStringList fullSourceLayers; // Alternating layer type and text or image path.
+    QStringList fullSourcePositions; // Normalized x,y per layer. Empty entries use automatic placement.
+    QStringList fullSourceProperties; // Transform and text appearance per layer.
+    quint32 fullHiddenSources{0};
+    quint32 fullLockedSources{0};
+    QRectF fullScreenPlacement{0, 0, 1, 1};
+    bool previewSnapping{true};
+    bool fullDrawingEnabled{false};
+    QStringList fullDrawingStrokes;
 
     /// 实验功能：尝试用 Windows window band 把悬浮条放到任务栏之上。
     bool floatingBarHighBand{false};

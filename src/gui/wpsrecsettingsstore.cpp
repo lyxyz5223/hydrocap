@@ -108,6 +108,8 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     // 点击高亮：半径与时长按面板/配置允许的范围裁。0 会让光圈画不出来（渲染器直接跳过），
     // 从配置文件里冒出一个 0 就是"勾着高亮却什么都看不到"，所以裁到下限而不是当成关闭。
     settings.clickHighlightRadius = std::clamp(settings.clickHighlightRadius, 2, 400);
+    settings.clickHighlightWidth = std::clamp(settings.clickHighlightWidth, 0,
+                                              settings.clickHighlightRadius - 1);
     settings.clickHighlightDurationMs = std::clamp(settings.clickHighlightDurationMs, 50, 5000);
 
     const int audioMode = static_cast<int>(settings.audioMode);
@@ -149,8 +151,8 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     }
     settings.cameraScale = std::clamp(settings.cameraScale, 0.05, 0.8);
     // 坏 ini 里可能是 NaN 或离谱值：夹到合法区间，别让画中画跑到画面外面或大到盖住整屏。
-    settings.cameraRectX = std::clamp(settings.cameraRectX, 0.0, 1.0);
-    settings.cameraRectY = std::clamp(settings.cameraRectY, 0.0, 1.0);
+    settings.cameraRectX = std::clamp(settings.cameraRectX, -8.0, 8.0);
+    settings.cameraRectY = std::clamp(settings.cameraRectY, -8.0, 8.0);
     settings.cameraRectWidth = std::clamp(settings.cameraRectWidth, 0.05, 0.8);
     settings.cameraMargin = std::clamp(settings.cameraMargin, 0.0, 0.2);
     settings.cameraDeviceId = settings.cameraDeviceId.trimmed();
@@ -198,9 +200,17 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     return settings;
 }
 
-WpsRecSettingsStore::WpsRecSettingsStore(QString filePath)
+WpsRecSettingsStore::WpsRecSettingsStore(QString filePath, QString group)
     : m_path(filePath.isEmpty() ? defaultSettingsPath() : std::move(filePath))
 {
+    m_group = group.isEmpty() ? QLatin1String(kGroup) : std::move(group);
+}
+
+bool WpsRecSettingsStore::hasSavedSettings() const
+{
+    QSettings file(m_path, QSettings::IniFormat);
+    file.beginGroup(m_group);
+    return file.contains(QStringLiteral("advancedMode"));
 }
 
 WpsRecRecordingSettings WpsRecSettingsStore::load()
@@ -227,7 +237,7 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
         return sanitizeSettings(defaults);
     }
 
-    file.beginGroup(QLatin1String(kGroup));
+    file.beginGroup(m_group);
 
     WpsRecRecordingSettings settings = defaults;
     settings.videoDeviceId = file.value(QStringLiteral("videoDeviceId"), settings.videoDeviceId).toString();
@@ -281,8 +291,12 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
     }
     settings.clickHighlight =
         file.value(QStringLiteral("clickHighlight"), settings.clickHighlight).toBool();
+    settings.showClickHighlightOnScreen = file.value(QStringLiteral("showClickHighlightOnScreen"),
+        settings.showClickHighlightOnScreen).toBool();
     settings.clickHighlightRadius =
         file.value(QStringLiteral("clickHighlightRadius"), settings.clickHighlightRadius).toInt();
+    settings.clickHighlightWidth =
+        file.value(QStringLiteral("clickHighlightWidth"), settings.clickHighlightWidth).toInt();
     settings.clickHighlightDurationMs =
         file.value(QStringLiteral("clickHighlightDurationMs"), settings.clickHighlightDurationMs)
             .toInt();
@@ -312,6 +326,22 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
         file.value(QStringLiteral("minimizeMode"), static_cast<int>(settings.minimizeMode)).toInt());
     settings.advancedMode =
         file.value(QStringLiteral("advancedMode"), settings.advancedMode).toBool();
+    settings.inheritFullSources = file.value(QStringLiteral("inheritFullSources"), false).toBool();
+    settings.fullSourceLayers = file.value(QStringLiteral("fullSourceLayers")).toStringList();
+    settings.fullSourcePositions = file.value(QStringLiteral("fullSourcePositions")).toStringList();
+    settings.fullSourceProperties = file.value(QStringLiteral("fullSourceProperties")).toStringList();
+    settings.fullHiddenSources = file.value(QStringLiteral("fullHiddenSources")).toUInt();
+    settings.fullLockedSources = file.value(QStringLiteral("fullLockedSources")).toUInt();
+    const QRectF placement = file.value(QStringLiteral("fullScreenPlacement"),
+                                       settings.fullScreenPlacement).toRectF();
+    if (placement.width() >= 0.05 && placement.width() <= 1.0
+        && placement.height() >= 0.05 && placement.height() <= 1.0
+        && std::abs(placement.x()) <= 8.0 && std::abs(placement.y()) <= 8.0) {
+        settings.fullScreenPlacement = placement;
+    }
+    settings.previewSnapping = file.value(QStringLiteral("previewSnapping"), true).toBool();
+    settings.fullDrawingEnabled = file.value(QStringLiteral("fullDrawingEnabled"), false).toBool();
+    settings.fullDrawingStrokes = file.value(QStringLiteral("fullDrawingStrokes")).toStringList();
     settings.floatingBarHighBand =
         file.value(QStringLiteral("floatingBarHighBand"), settings.floatingBarHighBand)
             .toBool();
@@ -353,22 +383,10 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
     return sanitizeSettings(settings);
 }
 
-bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
+static void writeSettings(QSettings& file, const QString& group,
+                          const WpsRecRecordingSettings& normalized)
 {
-    m_lastError.clear();
-
-    const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
-
-    const QFileInfo info(m_path);
-    const QDir directory = info.absoluteDir();
-    if (!directory.exists() && !QDir().mkpath(directory.absolutePath())) {
-        m_lastError = QCoreApplication::translate(kContext, "建不出配置目录：%1")
-                          .arg(QDir::toNativeSeparators(directory.absolutePath()));
-        return false;
-    }
-
-    QSettings file(m_path, QSettings::IniFormat);
-    file.beginGroup(QLatin1String(kGroup));
+    file.beginGroup(group);
     file.setValue(QStringLiteral("videoDeviceId"), normalized.videoDeviceId);
     file.setValue(QStringLiteral("windowId"), normalized.windowId);
     file.setValue(QStringLiteral("regionEnabled"), normalized.regionEnabled);
@@ -387,7 +405,9 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     file.setValue(QStringLiteral("encoderPreference"),
                   static_cast<int>(normalized.encoderPreference));
     file.setValue(QStringLiteral("clickHighlight"), normalized.clickHighlight);
+    file.setValue(QStringLiteral("showClickHighlightOnScreen"), normalized.showClickHighlightOnScreen);
     file.setValue(QStringLiteral("clickHighlightRadius"), normalized.clickHighlightRadius);
+    file.setValue(QStringLiteral("clickHighlightWidth"), normalized.clickHighlightWidth);
     file.setValue(QStringLiteral("clickHighlightDurationMs"), normalized.clickHighlightDurationMs);
     file.setValue(QStringLiteral("clickHighlightColor"),
                   normalized.clickHighlightColor.name(QColor::HexRgb));
@@ -405,6 +425,16 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
                   normalized.countdownBackground.name(QColor::HexRgb));
     file.setValue(QStringLiteral("minimizeMode"), static_cast<int>(normalized.minimizeMode));
     file.setValue(QStringLiteral("advancedMode"), normalized.advancedMode);
+    file.setValue(QStringLiteral("inheritFullSources"), normalized.inheritFullSources);
+    file.setValue(QStringLiteral("fullSourceLayers"), normalized.fullSourceLayers);
+    file.setValue(QStringLiteral("fullSourcePositions"), normalized.fullSourcePositions);
+    file.setValue(QStringLiteral("fullSourceProperties"), normalized.fullSourceProperties);
+    file.setValue(QStringLiteral("fullHiddenSources"), normalized.fullHiddenSources);
+    file.setValue(QStringLiteral("fullLockedSources"), normalized.fullLockedSources);
+    file.setValue(QStringLiteral("fullScreenPlacement"), normalized.fullScreenPlacement);
+    file.setValue(QStringLiteral("previewSnapping"), normalized.previewSnapping);
+    file.setValue(QStringLiteral("fullDrawingEnabled"), normalized.fullDrawingEnabled);
+    file.setValue(QStringLiteral("fullDrawingStrokes"), normalized.fullDrawingStrokes);
     file.setValue(QStringLiteral("floatingBarHighBand"), normalized.floatingBarHighBand);
     file.setValue(QStringLiteral("cameraEnabled"), normalized.cameraEnabled);
     file.setValue(QStringLiteral("cameraPreview"), normalized.cameraPreview);
@@ -419,6 +449,42 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
     file.setValue(QStringLiteral("cameraMargin"), normalized.cameraMargin);
     file.setValue(QStringLiteral("cameraMirror"), normalized.cameraMirror);
     file.endGroup();
+}
+
+bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings)
+{
+    return save(settings, nullptr);
+}
+
+bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings,
+                               const WpsRecRecordingSettings* inactiveSources)
+{
+    m_lastError.clear();
+
+    const WpsRecRecordingSettings normalized = sanitizeSettings(settings);
+
+    const QFileInfo info(m_path);
+    const QDir directory = info.absoluteDir();
+    if (!directory.exists() && !QDir().mkpath(directory.absolutePath())) {
+        m_lastError = QCoreApplication::translate(kContext, "建不出配置目录：%1")
+                          .arg(QDir::toNativeSeparators(directory.absolutePath()));
+        return false;
+    }
+
+    QSettings file(m_path, QSettings::IniFormat);
+    writeSettings(file, m_group, normalized);
+    if (inactiveSources != nullptr) {
+        auto inactive = sanitizeSettings(*inactiveSources);
+        inactive.fullSourceLayers.clear();
+        inactive.fullSourcePositions.clear();
+        inactive.fullSourceProperties.clear();
+        inactive.fullHiddenSources = 0;
+        inactive.fullLockedSources = 0;
+        inactive.fullScreenPlacement = QRectF(0, 0, 1, 1);
+        inactive.fullDrawingEnabled = false;
+        inactive.fullDrawingStrokes.clear();
+        writeSettings(file, QStringLiteral("inactiveSources"), inactive);
+    }
     file.sync();
 
     if (file.status() != QSettings::NoError) {

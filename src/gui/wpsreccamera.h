@@ -16,6 +16,7 @@
 
 #include <QImage>
 #include <QObject>
+#include <QRectF>
 #include <QString>
 
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <string_view>
 #include <vector>
 
+class QPainter;
 class QThread;
 
 namespace wpsrec::codec {
@@ -89,6 +91,10 @@ struct WpsRecCameraRect {
 [[nodiscard]] WpsRecCameraRect computeCameraRect(int frameWidth, int frameHeight,
                                                  int imageWidth, int imageHeight,
                                                  const WpsRecCameraOptions& options) noexcept;
+void paintCameraPreview(QPainter& painter, const QRect& canvas, const QImage& image,
+                        const WpsRecCameraOptions& options);
+bool applyCameraPlacement(WpsRecCameraOptions& options, const QRectF& bounds,
+                          const QRectF& canvas);
 
 /**
  * @brief 摄像头采集 + 画中画合成器。
