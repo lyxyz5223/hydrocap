@@ -474,19 +474,13 @@ public:
                                 " --backend dxgi，或打开\"录制鼠标指针\""};
         }
 
-        // 可用性只在一处判断，避免"强制"与"Auto"两条路各写一遍探测。
-        const bool dxgiUsable =
-            backend != config::WpsRecCaptureBackend::Gdi && isDxgiDuplicationAvailable(region);
-        if (dxgiUsable) {
+        // 自动模式需要探测以决定是否回退。显式 DXGI 直接由实际采集源初始化，
+        // 让调用方拿到设备、复制接口或首帧的真实错误。
+        if (backend == config::WpsRecCaptureBackend::Dxgi
+            || (backend == config::WpsRecCaptureBackend::Auto
+                && isDxgiDuplicationAvailable(region))) {
             grabber = createDxgiScreenGrabber();
             prefix = "ddi";
-        } else if (backend == config::WpsRecCaptureBackend::Dxgi) {
-            // 这里就该失败，不能等到 prepare()：那时用户已看到"正在录制"，
-            // 报错太晚，还会留下一个空的输出文件。
-            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
-                                "已指定 DXGI 抓取，但当前会话不支持 Desktop Duplication"
-                                "（远程桌面、无 WDDM 驱动或受保护内容）。"
-                                "改用 --backend auto 或 --backend gdi"};
         } else {
             // Auto 模式下 WGC 与 DXGI 都不可用：回落 GDI 是正常路径，不是错误。
             grabber = createGdiScreenGrabber();

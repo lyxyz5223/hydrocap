@@ -5,6 +5,7 @@
 #include "wpsrec/port/iwpsrecframesink.h"
 #include "wpsrec/port/iwpsrecmediasource.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 
@@ -126,7 +127,7 @@ QImage yuv420ToImage(const media::WpsRecVideoFrame& frame)
  * @note 打包格式逐行直拷；YUV420 需要做色彩空间转换。不认识的格式返回空，让调用方报
  *       "不支持"，而不是画出一张花屏。
  */
-QImage toImage(const media::WpsRecVideoFrame& frame)
+QImage toImage(const media::WpsRecVideoFrame& frame, const QSize& displaySize)
 {
     const media::WpsRecVideoFormat& format = frame.format();
     const auto planes = frame.planes();
@@ -136,7 +137,9 @@ QImage toImage(const media::WpsRecVideoFrame& frame)
 
     if (format.pixelFormat == media::WpsRecPixelFormat::Nv12
         || format.pixelFormat == media::WpsRecPixelFormat::Yuv420p) {
-        return yuv420ToImage(frame);
+        const QImage image = yuv420ToImage(frame);
+        return displaySize.isEmpty()
+            ? image : image.scaled(displaySize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
 
     QImage::Format imageFormat = QImage::Format_Invalid;
@@ -153,16 +156,22 @@ QImage toImage(const media::WpsRecVideoFrame& frame)
         return {};
     }
 
-    QImage image(width, height, imageFormat);
-    if (image.isNull()) {
-        return {};
-    }
-
-    // 逐行拷：stride 可能大于有效宽度（对齐填充），直接按整块 memcpy 会把填充字节
-    // 当成像素写进去。
     const int rowBytes = width * (imageFormat == QImage::Format_RGB888 ? 3 : 4);
     const std::ptrdiff_t stride = planes.front().stride;
     if (stride < rowBytes) {
+        return {};
+    }
+    if (!displaySize.isEmpty()) {
+        // 缩放发生在源帧仍有所有权时，只分配显示图像所需的内存。
+        const QImage view(planes.front().data, width, height, stride, imageFormat);
+        const QSize fitted = view.size().scaled(displaySize, Qt::KeepAspectRatio);
+        return fitted == view.size() ? view.copy()
+                                     : view.scaled(fitted, Qt::IgnoreAspectRatio,
+                                                   Qt::SmoothTransformation);
+    }
+
+    QImage image(width, height, imageFormat);
+    if (image.isNull()) {
         return {};
     }
     for (int row = 0; row < height; ++row) {
@@ -205,15 +214,43 @@ WpsRecGrabbedFrame grabSingleFrame(runtime::WpsRecRuntime& runtime,
     (void)source->stop();
 
     if (!frame.has_value()) {
+        const auto error = source->lastError();
+        if (!error.ok()) {
+            const auto message = error.message();
+            return {{}, QString::fromUtf8(message.data(), static_cast<qsizetype>(message.size()))};
+        }
         return {QImage{}, QStringLiteral("等了 %1 ms 没有收到画面").arg(timeoutMs)};
     }
 
     return frameToImage(*frame);
 }
 
+WpsRecGrabbedFrame grabScreenshotFrame(runtime::WpsRecRuntime& runtime,
+                                       config::WpsRecVideoTrackConfig video)
+{
+    if (runtime.sources == nullptr) {
+        return {{}, QCoreApplication::translate("WpsRecMainWindow", "当前无法使用截图功能")};
+    }
+    if (video.captureBackend == config::WpsRecCaptureBackend::Dxgi) {
+        return grabSingleFrame(runtime, video);
+    }
+    video.captureBackend = config::WpsRecCaptureBackend::Auto;
+    auto grabbed = grabSingleFrame(runtime, video);
+    if (grabbed.error.isEmpty()) {
+        return grabbed;
+    }
+    video.captureBackend = config::WpsRecCaptureBackend::Gdi;
+    return grabSingleFrame(runtime, video);
+}
+
 WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame)
 {
-    const QImage image = toImage(frame);
+    return frameToImage(frame, QSize());
+}
+
+WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame, const QSize& displaySize)
+{
+    const QImage image = toImage(frame, displaySize);
     if (image.isNull()) {
         return {QImage{}, QStringLiteral("采集端返回的像素格式暂不支持预览（%1）")
                              .arg(QString::fromUtf8(

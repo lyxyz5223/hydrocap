@@ -41,12 +41,14 @@ struct WpsRecGrabbedFrame {
  * @param[in] video     视频轨道配置：设备、区域、是否画光标都在里面。
  * @param[in] timeoutMs 等第一帧的上限。抓屏源的节奏由它自己定，30 fps 时首帧通常 <100 ms。
  * @return 图像或错误。
- * @note 同步阻塞调用方，最长 timeoutMs。GUI 里只在点"刷新预览"/"截图"时调一次，
- *       不要放进定时器高频调用——一次整屏拷贝在 4K 下是二十几 MB。
+ * @note 同步阻塞调用方，最长 timeoutMs。预览和截图在工作线程中调用。
  */
 [[nodiscard]] WpsRecGrabbedFrame grabSingleFrame(runtime::WpsRecRuntime& runtime,
                                                  const config::WpsRecVideoTrackConfig& video,
                                                  int timeoutMs = 3000);
+
+[[nodiscard]] WpsRecGrabbedFrame grabScreenshotFrame(runtime::WpsRecRuntime& runtime,
+                                                     config::WpsRecVideoTrackConfig video);
 
 /**
  * @brief 把一帧已经采集到的画面转成 QImage。
@@ -55,6 +57,8 @@ struct WpsRecGrabbedFrame {
  * @note 录制中的截图走这条路径：不新建采集源，直接转换录制链路上的最近一帧。
  */
 [[nodiscard]] WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame);
+[[nodiscard]] WpsRecGrabbedFrame frameToImage(const media::WpsRecVideoFrame& frame,
+                                              const QSize& displaySize);
 
 /**
  * @brief 把图像存成 PNG。

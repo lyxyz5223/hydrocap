@@ -19,6 +19,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <utility>
+#include <vector>
 
 namespace wpsrec::gui {
 namespace {
@@ -77,6 +79,78 @@ TEST(WpsRecGuiFrameGrab, PreviewIsNotBlack)
     // 关键断言：第一帧必须有内容。曾经这里就是全黑。
     EXPECT_FALSE(looksBlack(grabbed.image))
         << "预览抓到的第一帧是纯黑（DXGI 空首帧没有被跳过？）";
+}
+
+TEST(WpsRecGuiFrameGrab, ScreenshotFallsBackWhenAutomaticCaptureFails)
+{
+    if (!hasInteractiveDesktop()) {
+        GTEST_SKIP() << "没有可抓的桌面";
+    }
+
+    class FallbackSourceFactory final : public port::IWpsRecSourceFactory {
+    public:
+        WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
+            const config::WpsRecVideoTrackConfig& video) override
+        {
+            attempts.push_back(video.captureBackend);
+            if (video.captureBackend == config::WpsRecCaptureBackend::Gdi) {
+                return real->createVideoSource(video);
+            }
+            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "capture unavailable"};
+        }
+
+        WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
+            const config::WpsRecAudioTrackConfig&) override
+        {
+            return WpsRecStatus{WpsRecErrorCode::NotSupported, "no audio needed"};
+        }
+
+        std::unique_ptr<port::IWpsRecSourceFactory> real;
+        std::vector<config::WpsRecCaptureBackend> attempts;
+    };
+
+    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    ASSERT_TRUE(created.ok());
+    auto& runtime = *created.value();
+    auto factory = std::make_unique<FallbackSourceFactory>();
+    factory->real = std::move(runtime.sources);
+    auto* observed = factory.get();
+    runtime.sources = std::move(factory);
+
+    using Backend = config::WpsRecCaptureBackend;
+    config::WpsRecVideoTrackConfig video;
+    video.captureBackend = Backend::Auto;
+    const auto screenshot = grabScreenshotFrame(runtime, video);
+    EXPECT_TRUE(screenshot.error.isEmpty()) << screenshot.error.toStdString();
+    EXPECT_FALSE(screenshot.image.isNull());
+    const std::vector<Backend> expected{Backend::Auto, Backend::Gdi};
+    EXPECT_EQ(observed->attempts, expected);
+    EXPECT_EQ(video.captureBackend, Backend::Auto);
+
+    observed->attempts.clear();
+    video.captureBackend = Backend::Dxgi;
+    const auto dxgi = grabScreenshotFrame(runtime, video);
+    EXPECT_EQ(dxgi.error, QStringLiteral("capture unavailable"));
+    const std::vector<Backend> strict{Backend::Dxgi};
+    EXPECT_EQ(observed->attempts, strict);
+}
+
+TEST(WpsRecGuiFrameGrab, ExplicitDxgiScreenshotUsesDesktopDuplication)
+{
+    if (!hasInteractiveDesktop()) {
+        GTEST_SKIP() << "没有可抓的桌面";
+    }
+
+    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    ASSERT_TRUE(created.ok());
+    config::WpsRecVideoTrackConfig video;
+    video.captureBackend = config::WpsRecCaptureBackend::Dxgi;
+    const auto screenshot = grabScreenshotFrame(*created.value(), video);
+    if (!screenshot.error.isEmpty()) {
+        GTEST_SKIP() << screenshot.error.toStdString();
+    }
+    EXPECT_FALSE(screenshot.image.isNull());
+    EXPECT_FALSE(looksBlack(screenshot.image));
 }
 
 TEST(WpsRecGuiFrameGrab, GdiBackendPreviewIsNotBlack)

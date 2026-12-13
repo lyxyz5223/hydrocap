@@ -176,7 +176,8 @@ bool hasDesktopImage(const DXGI_OUTDUPL_FRAME_INFO& info) noexcept
  */
 WpsRecStatus describeDuplicateOutputFailure(HRESULT hr)
 {
-    const std::string code = "0x" + std::to_string(static_cast<unsigned>(hr));
+    char code[11];
+    std::snprintf(code, sizeof(code), "0x%08X", static_cast<unsigned>(hr));
     if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
         // 这一条不是"环境不支持"，而是"此刻被占着"：过一会儿或换个后端就能录。
         return {WpsRecErrorCode::DeviceBusy,
@@ -200,11 +201,10 @@ WpsRecStatus describeDuplicateOutputFailure(HRESULT hr)
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         return {WpsRecErrorCode::DeviceUnavailable,
-                "显卡设备已重置或被移除（" + code + "），复制接口失效。重新开始录制即可。"};
+                std::string("显卡设备已重置或被移除（") + code + "），桌面复制接口失效。"};
     }
     return {WpsRecErrorCode::DeviceUnavailable,
-            "创建桌面复制接口失败（" + code
-                + "）：这块屏不可复制。改用 --backend wgc 或 --backend gdi。"};
+            std::string("创建 DXGI 桌面复制接口失败（") + code + "）。"};
 }
 
 /**
