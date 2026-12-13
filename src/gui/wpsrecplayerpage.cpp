@@ -395,7 +395,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     joinButtons->setSpacing(6);
     m_joinAddCurrentButton = new QPushButton(tr("添加当前文件"), joinTab);
     m_joinAddCurrentButton->setObjectName(QStringLiteral("playerJoinAddCurrentButton"));
-    m_joinAddSelectedButton = new QPushButton(tr("添加选中的历史"), joinTab);
+    m_joinAddSelectedButton = new QPushButton(tr("添加所选录制"), joinTab);
     m_joinAddSelectedButton->setObjectName(QStringLiteral("playerJoinAddSelectedButton"));
     m_joinAddSelectedButton->setToolTip(tr("左侧历史里按住 Ctrl 可以多选"));
     m_joinRemoveButton = new QPushButton(tr("移除"), joinTab);
@@ -421,7 +421,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_joinOutputEdit->setFocusPolicy(Qt::ClickFocus);
     m_joinExportButton = new QPushButton(tr("合并"), joinTab);
     m_joinExportButton->setObjectName(QStringLiteral("playerJoinExportButton"));
-    m_joinExportButton->setToolTip(tr("把清单里的分段按顺序拼成一条；只做流拷贝，参数必须一致"));
+    m_joinExportButton->setToolTip(tr("按列表顺序合并视频。各段的分辨率、帧率和编码设置须一致。"));
     m_joinStatusLabel = new QLabel(joinTab);
     m_joinStatusLabel->setObjectName(QStringLiteral("playerJoinStatusLabel"));
     m_joinStatusLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -681,7 +681,7 @@ void WpsRecPlayerPage::setPostProcessFactory(port::IWpsRecPostProcessFactory* fa
     // 按钮灰着 + tooltip 说明原因，比让用户点开、设好刀口再被一句"不支持"打回来好。
     if (factory == nullptr) {
         m_editToggleButton->setEnabled(false);
-        m_editToggleButton->setToolTip(tr("当前没有可用的剪辑后端"));
+        m_editToggleButton->setToolTip(tr("当前版本不支持视频剪辑"));
         // 后端被撤掉时把已经展开的面板一并收起来，免得留一个点不动的空面板。
         if (m_editToggleButton->isChecked()) {
             m_editToggleButton->setChecked(false);
@@ -879,7 +879,7 @@ void WpsRecPlayerPage::startSplitExport()
         return;
     }
     if (m_postProcessFactory == nullptr) {
-        m_splitStatusLabel->setText(tr("当前没有可用的剪辑后端"));
+        m_splitStatusLabel->setText(tr("当前版本不支持视频剪辑"));
         return;
     }
     if (m_currentFile.isEmpty()) {
@@ -1083,7 +1083,7 @@ void WpsRecPlayerPage::startJoinExport()
         return;
     }
     if (m_postProcessFactory == nullptr) {
-        m_joinStatusLabel->setText(tr("当前没有可用的剪辑后端"));
+        m_joinStatusLabel->setText(tr("当前版本不支持视频剪辑"));
         return;
     }
 
@@ -1496,7 +1496,7 @@ void WpsRecPlayerPage::startTrimExport()
         return;
     }
     if (m_postProcessFactory == nullptr) {
-        m_trimStatusLabel->setText(tr("当前没有可用的剪辑后端"));
+        m_trimStatusLabel->setText(tr("当前版本不支持视频剪辑"));
         return;
     }
     if (m_currentFile.isEmpty()) {

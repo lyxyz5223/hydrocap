@@ -80,7 +80,7 @@ void WpsRecSubtitleDialog::buildUi()
     root->addWidget(m_tabs, 1);
 
     auto* footer = new QHBoxLayout();
-    m_statusLabel = new QLabel(tr("可直接编辑字幕，也可先执行语音识别再修改。"), this);
+    m_statusLabel = new QLabel(this);
     m_statusLabel->setObjectName(QStringLiteral("subtitleStatusLabel"));
     m_statusLabel->setWordWrap(true);
     m_progress = new QProgressBar(this);
@@ -121,7 +121,7 @@ QWidget* WpsRecSubtitleDialog::buildSubtitlePage()
     layout->addWidget(m_table, 1);
 
     auto* row = new QHBoxLayout();
-    m_addButton = new QPushButton(tr("添加一条"), page);
+    m_addButton = new QPushButton(tr("添加字幕"), page);
     m_addButton->setObjectName(QStringLiteral("addCueButton"));
     m_removeButton = new QPushButton(tr("删除选中"), page);
     m_removeButton->setObjectName(QStringLiteral("removeCueButton"));
@@ -129,7 +129,7 @@ QWidget* WpsRecSubtitleDialog::buildSubtitlePage()
     m_importButton->setObjectName(QStringLiteral("importSrtButton"));
     m_saveButton = new QPushButton(tr("保存 SRT…"), page);
     m_saveButton->setObjectName(QStringLiteral("saveSrtButton"));
-    m_burnButton = new QPushButton(tr("烧录字幕并导出…"), page);
+    m_burnButton = new QPushButton(tr("导出带字幕的视频…"), page);
     m_burnButton->setObjectName(QStringLiteral("burnSubtitlesButton"));
     m_burnButton->setDefault(true);
     row->addWidget(m_addButton);
@@ -372,7 +372,7 @@ void WpsRecSubtitleDialog::burnSubtitles()
     const auto list = cues();
     const QString problem = validateSubtitles(list);
     if (!problem.isEmpty()) {
-        QMessageBox::warning(this, tr("暂无法烧录"), problem);
+        QMessageBox::warning(this, tr("无法导出带字幕的视频"), problem);
         return;
     }
     QString path = QFileDialog::getSaveFileName(
@@ -495,7 +495,7 @@ void WpsRecSubtitleDialog::showFinished(bool ok, const QString& outputPath,
             if (!parsed.isEmpty()) {
                 setCues(parsed);
                 m_tabs->setCurrentIndex(0);
-                m_statusLabel->setText(tr("识别完成，共 %1 条，可直接修改后烧录。").arg(parsed.size()));
+                m_statusLabel->setText(tr("已识别 %1 条字幕。可在字幕页修改并导出。").arg(parsed.size()));
                 return;
             }
         }

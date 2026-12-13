@@ -144,7 +144,7 @@ int main(int argc, char* argv[])
     auto created = wpsrec::runtime::createRuntime(std::move(clickHooks));
     if (!created.ok()) {
         QMessageBox::critical(nullptr, QObject::tr("wpsrecorder"),
-                              QObject::tr("初始化录制后端失败：%1")
+                              QObject::tr("无法启动录制功能：%1")
                                   .arg(QString::fromUtf8(created.status().message().data(),
                                                          int(created.status().message().size()))));
         return 1;

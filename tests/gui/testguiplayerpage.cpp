@@ -807,8 +807,7 @@ TEST(WpsRecGuiPlayer, EditEntryFollowsTheBackendAvailability)
 
     // 没接后端时入口是灰的：让人点开、设好刀口、最后才被一句"不支持"打回来最糟。
     EXPECT_FALSE(toggle->isEnabled()) << "没有剪辑后端时不该让人点进去";
-    EXPECT_TRUE(toggle->toolTip().contains(QStringLiteral("后端")))
-        << toggle->toolTip().toStdString();
+    EXPECT_EQ(toggle->toolTip(), QStringLiteral("当前版本不支持视频剪辑"));
 
     page.setPostProcessFactory(nullptr);
     EXPECT_FALSE(toggle->isEnabled()) << "显式传 nullptr 同样是不提供剪辑能力";
