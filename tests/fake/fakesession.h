@@ -222,17 +222,17 @@ public:
     /**
      * @brief 造一个两路混音替身。
      * @param[in] inputs 每路的增益与标签，长度必须是 2。
-     * @return 成功时携带混音器；路数不对返回 InvalidArgument。
+     * @return 成功时携带混音器；没有任何输入时返回 InvalidArgument。
      * @note 替身只做"逐样本相加再乘增益"，不做对齐——对齐逻辑在
      *       `codec/wpsreclibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp`
-     *       用真数据验。这里需要它，是为了让会话层能跑通"两路 → 一个编码器"这条接线。
+     *       用真数据验。这里需要它，是为了让会话层能跑通"多路 → 一个编码器"这条接线。
      */
     WpsRecResult<std::unique_ptr<port::IWpsRecAudioProcessor>> createAudioMixer(
         std::vector<port::WpsRecMixerInput> inputs) override
     {
-        if (inputs.size() != 2) {
+        if (inputs.empty()) {
             return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
-                                "the mixer needs exactly two inputs"};
+                                "the mixer needs at least one input"};
         }
         m_mixerCreated.fetch_add(1, std::memory_order_relaxed);
         auto mixer = std::make_unique<WpsRecFakeAudioMixer>(std::move(inputs));

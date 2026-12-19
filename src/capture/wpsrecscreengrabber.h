@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 namespace wpsrec::capture {
 
@@ -43,6 +44,9 @@ struct WpsRecGrabRegion {
      *       `valid()` 不看它——高亮开着与区域能不能用是两件事。
      */
     WpsRecClickHighlightStyle clickHighlight{};
+
+    /** @brief 额外点击高亮样式（多实例点击高亮），逐个叠加，不合并热点表。 */
+    std::vector<WpsRecClickHighlightStyle> extraClickHighlights;
 
     /**
      * @brief 点击热点表，可为空。
@@ -96,6 +100,24 @@ struct WpsRecGrabRegion {
     {
         outWidth = targetWidth > 0 ? targetWidth : width;
         outHeight = targetHeight > 0 ? targetHeight : height;
+    }
+
+    /**
+     * @brief 是否至少有一路点击高亮处于启用状态。
+     * @note 主高亮或任何额外高亮开启都要走"留有干净画面再叠画"的路径，
+     *       否则额外高亮只会在动画期间被反复重绘，静止时丢失。
+     */
+    [[nodiscard]] bool hasClickHighlight() const noexcept
+    {
+        if (clickHighlight.enabled) {
+            return true;
+        }
+        for (const WpsRecClickHighlightStyle& style : extraClickHighlights) {
+            if (style.enabled) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 

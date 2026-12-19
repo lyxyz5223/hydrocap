@@ -722,7 +722,7 @@ private:
             }
             // 注意这里**不**更新 m_lastRaw：那张图永远按 BGRA 解释（光圈动画期间要
             // 在它上面重画），把 NV12 塞进去会让 renderFromRaw 读到乱码。
-            if (m_region.clickHighlight.enabled && m_region.clickHotspot != nullptr) {
+            if (m_region.hasClickHighlight() && m_region.clickHotspot != nullptr) {
                 const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count();
@@ -733,6 +733,19 @@ private:
                     static_cast<std::ptrdiff_t>(outWidth), outWidth, outHeight);
                 if (!painted.ok()) {
                     return painted;
+                }
+                for (const WpsRecClickHighlightStyle& extra : m_region.extraClickHighlights) {
+                    if (!extra.enabled) {
+                        continue;
+                    }
+                    const WpsRecStatus extraPainted = WpsRecClickHighlightRenderer::drawOnNv12(
+                        extra, m_region.clickHotspot->snapshot(), nowMs, m_region,
+                        target->data(), static_cast<std::ptrdiff_t>(outWidth),
+                        target->data() + static_cast<std::ptrdiff_t>(outWidth) * outHeight,
+                        static_cast<std::ptrdiff_t>(outWidth), outWidth, outHeight);
+                    if (!extraPainted.ok()) {
+                        return extraPainted;
+                    }
                 }
             }
             m_lastCompleted = target;
@@ -761,7 +774,7 @@ private:
             }
             m_lastRaw = target;
             m_hasFrame = true;
-            if (!m_region.clickHighlight.enabled) {
+            if (!m_region.hasClickHighlight()) {
                 m_lastCompleted = target;
                 result.buffer = std::move(target);
                 applyOutputMeta(result);
@@ -777,7 +790,7 @@ private:
         }
 
         // 没有点击光圈时直接写进要交出去的缓冲，省掉一次整帧拷贝。
-        if (!m_region.clickHighlight.enabled) {
+        if (!m_region.hasClickHighlight()) {
             auto target = acquireBuffer(bytes);
             if (target == nullptr || !readBack(target->data(), target->size(), rowBytes)) {
                 return {WpsRecErrorCode::Internal, "读回捕获帧失败"};
@@ -939,7 +952,7 @@ private:
     [[nodiscard]] bool paintOverlays(std::uint8_t* pixels, std::size_t rowBytes,
                                      std::int32_t width, std::int32_t height)
     {
-        if (!m_region.clickHighlight.enabled || m_region.clickHotspot == nullptr) {
+        if (!m_region.hasClickHighlight() || m_region.clickHotspot == nullptr) {
             return true;
         }
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -948,7 +961,21 @@ private:
         const WpsRecStatus status = WpsRecClickHighlightRenderer::draw(
             m_region.clickHighlight, m_region.clickHotspot->snapshot(), nowMs, m_region, pixels,
             rowBytes, width, height);
-        return status.ok();
+        if (!status.ok()) {
+            return false;
+        }
+        for (const WpsRecClickHighlightStyle& extra : m_region.extraClickHighlights) {
+            if (!extra.enabled) {
+                continue;
+            }
+            const WpsRecStatus extraStatus = WpsRecClickHighlightRenderer::draw(
+                extra, m_region.clickHotspot->snapshot(), nowMs, m_region, pixels, rowBytes,
+                width, height);
+            if (!extraStatus.ok()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -957,7 +984,7 @@ private:
      */
     [[nodiscard]] bool highlightActive() const
     {
-        if (!m_region.clickHighlight.enabled || m_region.clickHotspot == nullptr) {
+        if (!m_region.hasClickHighlight() || m_region.clickHotspot == nullptr) {
             return false;
         }
         return m_region.clickHotspot->size() > 0;

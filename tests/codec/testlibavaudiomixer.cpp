@@ -700,4 +700,131 @@ TEST(LibavAudioMixerTest, FlushSplitsALargeTailIntoSeveralFrames)
         << "flush 交出的总帧数超过了两路剩余量，重复输出了";
 }
 
+TEST(LibavAudioMixerTest, ThreeAlignedBlocksAreSummed)
+{
+    std::vector<port::WpsRecMixerInput> inputs;
+    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    mixer->setInputStartTimes({0, 0, 0});
+    CollectingSink sink;
+
+    // 三路都在时间轴 0 处：1000 + 2000 + 3000 = 6000。
+    for (std::size_t i = 0; i < 2; ++i) {
+        mixer->setCurrentInput(i);
+        ASSERT_TRUE(
+            mixer->process(makeBlock(0, 10, static_cast<std::int16_t>(1000 * (i + 1))), sink)
+                .ok());
+    }
+    EXPECT_EQ(sink.blocks(), 0U) << "第三路还没到，不该输出";
+
+    mixer->setCurrentInput(2);
+    ASSERT_TRUE(mixer->process(makeBlock(0, 10, 3000), sink).ok());
+    ASSERT_EQ(sink.blocks(), 1U);
+
+    const auto& mixed = sink.samplesAt(0);
+    ASSERT_EQ(mixed.size(), 10U);
+    for (const auto value : mixed) {
+        EXPECT_NEAR(static_cast<double>(value), 6000.0 * g_monoToStereo, 60.0);
+    }
+}
+
+TEST(LibavAudioMixerTest, ThreeInputsHonourTheirStartTimes)
+{
+    std::vector<port::WpsRecMixerInput> inputs;
+    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    // 第 1 路晚 50 ms（2400 采样），第 2 路晚 100 ms（4800 采样）。
+    mixer->setInputStartTimes({0, 50'000'000, 100'000'000});
+    CollectingSink sink;
+
+    for (std::size_t i = 0; i < 3; ++i) {
+        mixer->setCurrentInput(i);
+        ASSERT_TRUE(
+            mixer->process(makeBlock(0, 4800, static_cast<std::int16_t>(1000 * (i + 1))), sink)
+                .ok());
+    }
+    ASSERT_GE(sink.blocks(), 1U);
+    const std::vector<std::int64_t> all = sink.flatten();
+    ASSERT_GE(all.size(), 4800U);
+    // 前 50 ms 只有第 0 路：1000。
+    for (std::size_t i = 0; i < 2400; ++i) {
+        EXPECT_NEAR(static_cast<double>(all[i]), 1000.0 * g_monoToStereo, 60.0)
+            << "sample " << i;
+    }
+    // 50 ms 之后第 0 + 第 1 路：3000。第 2 路要到 100 ms 才出现，这里还没到。
+    for (std::size_t i = 2400; i < 4800; ++i) {
+        EXPECT_NEAR(static_cast<double>(all[i]), 3000.0 * g_monoToStereo, 60.0)
+            << "sample " << i;
+    }
+}
+
+TEST(LibavAudioMixerTest, FlushEmitsTheTailOfTheThirdInputToo)
+{
+    std::vector<port::WpsRecMixerInput> inputs;
+    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
+    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    mixer->setInputStartTimes({0, 0, 0});
+    CollectingSink sink;
+
+    // 第 0 路交 2 秒，第 1 路 1 秒，第 2 路只交 1 个采样：process 只能推进 1 个采样
+    // （三路 available 的 min），剩下近 2 秒必须由 flush 取 max 交出来。
+    constexpr std::int64_t g_twoSeconds = 96000;
+    mixer->setCurrentInput(0);
+    ASSERT_TRUE(mixer->process(makeBlock(0, g_twoSeconds, 1000), sink).ok());
+    mixer->setCurrentInput(1);
+    ASSERT_TRUE(mixer->process(makeBlock(0, 48000, 2000), sink).ok());
+    mixer->setCurrentInput(2);
+    ASSERT_TRUE(mixer->process(makeBlock(0, 1, 3000), sink).ok());
+
+    const std::size_t beforeFlush = sink.blocks();
+    ASSERT_TRUE(mixer->flush(sink).ok());
+    EXPECT_GT(sink.blocks(), beforeFlush) << "flush 没把第 0 路剩下的尾巴交出去";
+
+    // 交出总量必须等于第 0 路的 2 秒：多一分是重复，少一分是丢数据。
+    std::size_t totalFrames = 0;
+    for (std::size_t i = 0; i < sink.blocks(); ++i) {
+        totalFrames += sink.samplesAt(i).size();
+    }
+    EXPECT_EQ(totalFrames, static_cast<std::size_t>(g_twoSeconds));
+}
+
+TEST(LibavAudioMixerTest, SingleInputProcessesAndFlushesWithoutWaiting)
+{
+    std::vector<port::WpsRecMixerInput> inputs;
+    inputs.push_back(port::WpsRecMixerInput{1.0, "only"});
+    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    mixer->setInputStartTimes({0});
+    CollectingSink sink;
+
+    mixer->setCurrentInput(0);
+    ASSERT_TRUE(mixer->process(makeBlock(0, 10, 1000), sink).ok());
+    ASSERT_EQ(sink.blocks(), 1U) << "单路输入不该等第二路（那会永久死锁）";
+    const auto& mixed = sink.samplesAt(0);
+    ASSERT_EQ(mixed.size(), 10U);
+    for (const auto value : mixed) {
+        EXPECT_NEAR(static_cast<double>(value), 1000.0 * g_monoToStereo, 60.0);
+    }
+
+    // flush 在单路下也必须安全且不重复输出。
+    const std::size_t beforeFlush = sink.blocks();
+    ASSERT_TRUE(mixer->flush(sink).ok());
+    EXPECT_EQ(sink.blocks(), beforeFlush);
+}
+
+TEST(LibavAudioMixerTest, ZeroInputsIsRejectedByProcess)
+{
+    WpsRecLibavAudioMixer mixer({});
+    CollectingSink sink;
+    mixer.setCurrentInput(0);
+    const WpsRecStatus status = mixer.process(makeBlock(0, 10, 1000), sink);
+    EXPECT_FALSE(status.ok()) << "0 路混音器不该假装处理成功";
+    EXPECT_EQ(sink.blocks(), 0U);
+}
+
 } // namespace wpsrec::codec

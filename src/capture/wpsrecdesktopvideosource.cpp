@@ -232,7 +232,7 @@ WpsRecDesktopVideoSource::WpsRecDesktopVideoSource(std::unique_ptr<WpsRecScreenG
     // 只有后端能把圈画进像素时才挂热点表：挂上一个后端不认的表，等于让用户以为
     // "高亮开着"，而画面里什么都没有。
     if (m_grabber != nullptr && m_grabber->drawsClickHighlight()
-        && m_grabRegion.clickHighlight.enabled) {
+        && m_grabRegion.hasClickHighlight()) {
         m_grabRegion.clickHotspot = &clickHotspot();
     }
 }

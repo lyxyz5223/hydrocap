@@ -2,7 +2,7 @@
 
 /**
  * @file wpsreclibavaudiomixer.h
- * @brief 两路音频混音处理器（麦克风 + 系统回环）。
+ * @brief 多路音频混音处理器（麦克风 + 系统回环 + 额外来源，任意 N 路）。
  *
  * 解决的问题（FR-B3-3）：两路音频来自同一张声卡的两个端点，共享硬件时钟，但**各自
  * 从自己的 0 起算 pts**。先启动的那一路从它启动的那一刻计时，后启动的那一路晚几十到
@@ -55,18 +55,16 @@ namespace wpsrec::codec {
 [[nodiscard]] media::WpsRecAudioFormat mixedAudioFormat() noexcept;
 
 /**
- * @brief 两路混音处理器。
+ * @brief 多路混音处理器（N 路，构造时由 inputs 的长度决定）。
  * @note 输入各路格式可以不同（44.1k 单声道 / 48k 立体声都行），内部统一重采样到
  *       `mixedAudioFormat()`。混音在 float 域做，最后限幅回 s16，避免 16 位整数相加溢出。
  */
 class WpsRecLibavAudioMixer final : public port::IWpsRecAudioProcessor {
 public:
-    /** @brief 混音路数。 */
-    static constexpr std::size_t g_inputCount = 2;
-
     /**
      * @brief 构造。
-     * @param[in] inputs 每路的增益与标签，长度必须等于 g_inputCount。
+     * @param[in] inputs 每路的增益与标签；路数由本向量的长度决定（允许 0 路，仅供
+     *                   outputFormat 等不碰混合路径的调用使用）。
      */
     explicit WpsRecLibavAudioMixer(std::vector<port::WpsRecMixerInput> inputs);
 
@@ -101,7 +99,7 @@ public:
 
     /**
      * @brief 指定当前调用属于哪一路。
-     * @param[in] index 路号，0 ~ g_inputCount-1。
+     * @param[in] index 路号，0 ~ 路数-1；越界夹到最后一 路，0 路时忽略。
      * @note `IWpsRecAudioProcessor::process()` 没有路号参数，而会话层给每路接了一个
      *       独立的 sink。这两个 sink 在调 process 之前各自声明自己是第几路，
      *       混音器据此选增益与时间轴。**不能用线程 id 反查**：WASAPI 每路一条线程，
@@ -131,7 +129,7 @@ public:
      * @brief 暂停恢复后清空时间轴状态，让下一次 start 的 pts 重新从 0 对起。
      * @note 采集源每次 start() 都从 pts 0 重算，而本类已经推进到暂停点。不重置的话
      *       恢复后 ready 永远 <= emitted：一路的 available 冻在暂停点，
-     *       min(两路) 上不去，**一个样本都不再输出**，且不报任何错。
+     *       min(各路) 上不去，**一个样本都不再输出**，且不报任何错。
      */
     void resetForResume() override;
 
@@ -142,12 +140,12 @@ public:
      *       不是"整场录制结束"。暂停之后 resume 会接着录下一段。
      * @note 不交出去就是丢掉——混音模式下音频会比视频短最多一个块周期（约 10 ms），
      *       重采样时还要多一点 swr 内部延迟；暂停点也一样丢。
-     * @note 与 `process()` 的唯一差别是输出上限取两路里**较丰**的那个：这一段已经结束，
-     *       在本次调用的时刻不会再有数据补齐另一路，取 min 就永远停在较贫的那一路、
-     *       剩下的全是丢弃。缺席的那一路按静音补齐。
+     * @note 与 `process()` 的唯一差别是输出上限取各路里**较丰**的那个：这一段已经结束，
+     *       在本次调用的时刻不会再有数据补齐其余路，取 min 就永远停在较贫的那一路、
+     *       剩下的全是丢弃。缺席的路按静音补齐。
      *       注意这只对**本次调用**成立：调用返回后采集源若还活着并继续交帧，
      *       那部分就是下一段的内容。
-     * @note 按普通块大小分段交出去，不把整段塞进一个音频帧——第二路"很慢但不是零"
+     * @note 按普通块大小分段交出去，不把整段塞进一个音频帧——某一路"很慢但不是零"
      *       时 pending 可能攒出十几秒。
      */
     WpsRecStatus flush(port::IWpsRecAudioFrameSink& out) override;

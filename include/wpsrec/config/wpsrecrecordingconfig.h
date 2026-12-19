@@ -95,6 +95,22 @@ enum class WpsRecCaptureBackend {
 }
 
 /**
+ * @brief 额外点击光圈的样式（除主路之外的每一路来源）。
+ */
+struct WpsRecClickHighlightConfig {
+    bool enabled{true};
+    std::uint32_t radius{36};
+    std::uint32_t width{0};
+    std::uint32_t durationMs{500};
+    std::uint8_t red{255};
+    std::uint8_t green{255};
+    std::uint8_t blue{255};
+    std::uint8_t shadowRed{0};
+    std::uint8_t shadowGreen{0};
+    std::uint8_t shadowBlue{0};
+};
+
+/**
  * @brief 视频轨道配置。
  */
 struct WpsRecVideoTrackConfig {
@@ -151,6 +167,8 @@ struct WpsRecVideoTrackConfig {
     std::uint8_t clickHighlightShadowRed{0};    /**< 光圈阴影色。 */
     std::uint8_t clickHighlightShadowGreen{0};  /**< 光圈阴影色。 */
     std::uint8_t clickHighlightShadowBlue{0};   /**< 光圈阴影色。 */
+    /** 额外的点击光圈来源；每个元素是一路独立的样式。 */
+    std::vector<WpsRecClickHighlightConfig> extraClickHighlights;
 };
 
 /**
@@ -219,11 +237,17 @@ struct WpsRecRecordingConfig {
      */
     std::optional<WpsRecAudioTrackConfig> audioMixWith;
 
+    /** 额外的音频来源；与 `audio`（及 `audioMixWith`）一起混进同一条音轨。 */
+    std::vector<WpsRecAudioTrackConfig> extraAudioTracks;
+
     /**
      * @brief 判断这次录制是不是混音。
-     * @return true 表示 `audioMixWith` 有值。
+     * @return true 表示除主路外还有音频来源。
      */
-    [[nodiscard]] bool isMixedAudio() const noexcept { return audioMixWith.has_value(); }
+    [[nodiscard]] bool isMixedAudio() const noexcept
+    {
+        return audioMixWith.has_value() || !extraAudioTracks.empty();
+    }
 
     /**
      * @brief 开始前倒计时秒数，0 表示立即开始。
@@ -421,25 +445,49 @@ inline std::string availableContainerList()
                 return fail("点击高亮时长必须为正");
             }
         }
+        for (const WpsRecClickHighlightConfig& extra : config.video.extraClickHighlights) {
+            if (!extra.enabled) {
+                continue;
+            }
+            if (extra.radius == 0) {
+                return fail("点击高亮半径必须为正");
+            }
+            if (extra.durationMs == 0) {
+                return fail("点击高亮时长必须为正");
+            }
+        }
     }
     if (config.audio.enabled && !config.audio.format.valid()) {
         return fail("音频格式不合法（采样率/声道数）");
     }
     // 混音的第二路：两路的增益各自校，第二路本身不能再套一层混音（不做三层混音）。
     if (config.isMixedAudio()) {
-        const WpsRecAudioTrackConfig& second = *config.audioMixWith;
         if (!config.audio.enabled) {
             return fail("混音需要启用音频轨道");
         }
-        if (!second.format.valid()) {
-            return fail("混音第二路的音频格式不合法");
+        if (config.audioMixWith.has_value()) {
+            const WpsRecAudioTrackConfig& second = *config.audioMixWith;
+            if (!second.format.valid()) {
+                return fail("混音第二路的音频格式不合法");
+            }
+            if (second.volume < 0.0 || second.volume > 2.0) {
+                return fail("混音第二路的音量增益超出 [0,2] 范围");
+            }
+            // 两路都是同一方向没有意义，而且会抢同一台设备：混音就是"一个输入 + 一个回环"。
+            if (second.loopback == config.audio.loopback) {
+                return fail("混音的两路必须一路麦克风、一路系统声音");
+            }
         }
-        if (second.volume < 0.0 || second.volume > 2.0) {
-            return fail("混音第二路的音量增益超出 [0,2] 范围");
-        }
-        // 两路都是同一方向没有意义，而且会抢同一台设备：混音就是"一个输入 + 一个回环"。
-        if (second.loopback == config.audio.loopback) {
-            return fail("混音的两路必须一路麦克风、一路系统声音");
+        for (const WpsRecAudioTrackConfig& extra : config.extraAudioTracks) {
+            if (!extra.enabled) {
+                continue;
+            }
+            if (!extra.format.valid()) {
+                return fail("额外音频来源的音频格式不合法");
+            }
+            if (extra.volume < 0.0 || extra.volume > 2.0) {
+                return fail("额外音频来源的音量增益超出 [0,2] 范围");
+            }
         }
     }
     if (config.output.directory.empty()) {

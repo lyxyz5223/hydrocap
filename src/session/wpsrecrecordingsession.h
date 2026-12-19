@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace wpsrec::session {
 
@@ -424,14 +425,14 @@ private:
     std::unique_ptr<port::IWpsRecVideoSource> m_source;      /**< 视频源，start 时创建。 */
     std::unique_ptr<port::IWpsRecAudioSource> m_audioSource; /**< 音频源，start 时创建。 */
     /**
-     * @brief 混音的第二路音频源，可为空。
-     * @note 只有 `config.audio.mixWith` 非空时才有。它和 `m_audioSource` 一起进混音器，
-     *       之后**只有一条**音轨与一个音频编码器。
+     * @brief 除主音源之外的所有音频源（按混音输入顺序：audioMixWith 在前，
+     *       随后是各条已启用的 extraAudioTracks），可为空。
+     * @note 与 `m_audioSource` 一起进混音器，之后**只有一条**音轨与一个音频编码器。
      */
-    std::unique_ptr<port::IWpsRecAudioSource> m_audioSource2;
+    std::vector<std::unique_ptr<port::IWpsRecAudioSource>> m_extraAudioSources;
     /**
      * @brief 混音器，可为空。
-     * @note 非空时两路音频都先过它，再进 `encodeAudioFrame`。对齐算术全在它内部，
+     * @note 非空时所有音频都先过它，再进 `encodeAudioFrame`。对齐算术全在它内部，
      *       会话层不参与——那份逻辑只允许有一处实现。
      */
     std::unique_ptr<port::IWpsRecAudioProcessor> m_audioProcessor;
@@ -465,8 +466,8 @@ private:
     // unique_ptr 的异常清理路径需要完整类型才能实例化。
     std::unique_ptr<port::IWpsRecVideoFrameSink> m_frameSink;   /**< 视频源的出口。 */
     std::unique_ptr<port::IWpsRecAudioFrameSink> m_audioFrameSink; /**< 音频源的出口。 */
-    /** @brief 第二路音频源的出口，可为空。 */
-    std::unique_ptr<port::IWpsRecAudioFrameSink> m_audioFrameSink2;
+    /** @brief 附加音频源的出口，与 m_extraAudioSources 一一对应（同下标）。 */
+    std::vector<std::unique_ptr<port::IWpsRecAudioFrameSink>> m_extraAudioFrameSinks;
     std::unique_ptr<port::IWpsRecPacketSink> m_packetSink;      /**< 两个编码器共用的包出口。 */
 
     /** @brief 一条流在封装器里的位置。索引即 media::WpsRecMediaKind 的取值。 */
@@ -496,7 +497,7 @@ private:
      *       首包要等一个缓冲周期；恢复后立刻 stop 时本轮计数必然是 0。
      *       跨段累计就不一样：只要这一路在**任何一段**交过帧，就说明设备是好的。
      */
-    std::array<std::atomic<bool>, 2> m_audioEverDelivered{};
+    std::vector<std::atomic<bool>> m_audioEverDelivered{};
 
     /**
      * @brief 标记某一路在本轮里交过帧。

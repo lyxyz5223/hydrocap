@@ -80,6 +80,24 @@ void applyClickHighlight(const config::WpsRecVideoTrackConfig& track, WpsRecGrab
     region.clickHighlight.shadowRed = track.clickHighlightShadowRed;
     region.clickHighlight.shadowGreen = track.clickHighlightShadowGreen;
     region.clickHighlight.shadowBlue = track.clickHighlightShadowBlue;
+    region.extraClickHighlights.clear();
+    for (const config::WpsRecClickHighlightConfig& extra : track.extraClickHighlights) {
+        if (!extra.enabled) {
+            continue;
+        }
+        WpsRecClickHighlightStyle style;
+        style.enabled = true;
+        style.radiusPx = extra.radius;
+        style.ringWidthPx = extra.width;
+        style.durationMs = extra.durationMs;
+        style.red = extra.red;
+        style.green = extra.green;
+        style.blue = extra.blue;
+        style.shadowRed = extra.shadowRed;
+        style.shadowGreen = extra.shadowGreen;
+        style.shadowBlue = extra.shadowBlue;
+        region.extraClickHighlights.push_back(style);
+    }
 }
 
 /**

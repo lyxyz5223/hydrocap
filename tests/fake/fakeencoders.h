@@ -411,10 +411,10 @@ class WpsRecFakeAudioMixer final : public port::IWpsRecAudioProcessor {
 public:
     /**
      * @brief 构造。
-     * @param[in] inputs 每路的增益与标签，长度必须是 2。
+     * @param[in] inputs 每路的增益与标签，路数由向量长度决定（至少 1 路）。
      */
     explicit WpsRecFakeAudioMixer(std::vector<port::WpsRecMixerInput> inputs)
-        : m_inputs(std::move(inputs))
+        : m_inputs(std::move(inputs)), m_seen(m_inputs.size(), false)
     {
     }
 
@@ -430,7 +430,9 @@ public:
      */
     void setCurrentInput(std::size_t index) noexcept override
     {
-        m_current = index < m_inputs.size() ? index : m_inputs.size() - 1;
+        if (!m_inputs.empty()) {
+            m_current = std::min(index, m_inputs.size() - 1);
+        }
     }
 
     /**
@@ -522,7 +524,10 @@ public:
      * @brief 输出过几块。
      * @return 计数。
      */
-    [[nodiscard]] int mixedBlocks() const noexcept { return m_blocks / static_cast<int>(m_inputs.size()); }
+    [[nodiscard]] int mixedBlocks() const noexcept
+    {
+        return m_inputs.empty() ? 0 : m_blocks / static_cast<int>(m_inputs.size());
+    }
 
     /**
      * @brief 暂停恢复后重整状态：清掉"哪一路已经来过"的标记与启动时刻。
@@ -540,7 +545,7 @@ public:
     /**
      * @brief 收尾：把攒着的块交出去。
      * @param[out] out 输出出口。
-     * @note 替身只在"两路都来过"时输出，与真混音器一致；收尾时如果还有没凑齐的块，
+     * @note 替身只在"所有路都来过"时输出，与真混音器一致；收尾时如果还有没凑齐的块，
      *       就把已累加的部分交出去，这样会话层的 flush 调用能被验证到。
      */
     WpsRecStatus flush(port::IWpsRecAudioFrameSink& out) override
@@ -611,7 +616,7 @@ private:
     int m_resetCount{0};                          /**< resetForResume 被调用次数。 */
     int m_flushCount{0};                          /**< flush 被调用次数。 */
     std::vector<std::int64_t> m_startTimes;       /**< 会话层报上来的启动时刻。 */
-    std::array<bool, 2> m_seen{};                 /**< 每路是否已经来过了。 */
+    std::vector<bool> m_seen;                     /**< 每路是否已经来过了，长度同 m_inputs。 */
 };
 
 /**

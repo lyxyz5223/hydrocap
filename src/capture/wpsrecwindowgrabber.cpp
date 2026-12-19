@@ -270,7 +270,7 @@ private:
         if (region.drawCursor) {
             drawCursor(target.dc, clientOrigin);
         }
-        if (region.clickHighlight.enabled && region.clickHotspot != nullptr) {
+        if (region.hasClickHighlight() && region.clickHotspot != nullptr) {
             const std::int64_t nowMs =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -286,6 +286,14 @@ private:
                 region.clickHighlight, region.clickHotspot->snapshot(), nowMs, mapped,
                 static_cast<std::uint8_t*>(target.bits), target.width * 4, target.width,
                 target.height);
+            for (const WpsRecClickHighlightStyle& extra : region.extraClickHighlights) {
+                if (extra.enabled) {
+                    (void)WpsRecClickHighlightRenderer::draw(
+                        extra, region.clickHotspot->snapshot(), nowMs, mapped,
+                        static_cast<std::uint8_t*>(target.bits), target.width * 4, target.width,
+                        target.height);
+                }
+            }
         }
     }
 

@@ -52,9 +52,9 @@ WpsRecLibavEncoderFactory::createVideoProcessor(const media::WpsRecVideoFormat& 
 WpsRecResult<std::unique_ptr<port::IWpsRecAudioProcessor>>
 WpsRecLibavEncoderFactory::createAudioMixer(std::vector<port::WpsRecMixerInput> inputs)
 {
-    if (inputs.size() != WpsRecLibavAudioMixer::g_inputCount) {
+    if (inputs.empty()) {
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
-                            "the mixer needs exactly two inputs"};
+                            "the mixer needs at least one input"};
     }
     return std::unique_ptr<port::IWpsRecAudioProcessor>{
         std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs))};

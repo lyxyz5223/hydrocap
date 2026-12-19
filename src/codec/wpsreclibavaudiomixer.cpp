@@ -38,12 +38,12 @@ constexpr media::WpsRecSampleFormat g_outputSampleFormat = media::WpsRecSampleFo
 /**
  * @brief 单路暂存区的上限（字节）。
  *
- * 为什么需要上限：`pending` 只在"两路都已定位"之后才会被消费。若某一路设备打开成功
+ * 为什么需要上限：`pending` 只在"各路都已定位"之后才会被消费。若某一路设备打开成功
  * 却一直不交帧（或交得极慢），另一路就会无休止地往里塞——48 kHz 立体声 s16 是
  * 192 KB/s，10 分钟约 115 MB，直接顶 FR-B1-6 的内存约束，而且**没有任何报错**，
  * 用户只看到"视频没声音"。
  *
- * 取 16 MB ≈ 约 87 秒的单路缓冲：正常录制里两路都持续交付，pending 只有几百毫秒的
+ * 取 16 MB ≈ 约 87 秒的单路缓冲：正常录制里各路都持续交付，pending 只有几百毫秒的
  * 深度，远达不到这个量；一旦达到，说明另一路确实没在供数，此时宁可报错也不能
  * 让内存无限涨下去。
  */
@@ -183,15 +183,15 @@ struct WpsRecLibavAudioMixer::InputState {
 };
 
 struct WpsRecLibavAudioMixer::Impl {
-    mutable std::mutex mutex;              /**< 两路采集线程并发进入 process 时的串行化。 */
-    std::vector<InputState> inputs;        /**< 两路的运行状态。 */
+    mutable std::mutex mutex;              /**< 各路采集线程并发进入 process 时的串行化。 */
+    std::vector<InputState> inputs;        /**< 各路的运行状态。 */
     std::int64_t emitted{0};               /**< 已输出样本数（每声道），只在持锁时写。 */
     /**
      * @brief 时间轴原点（ns）；-1 表示还没定。
      * @note 取"第一块喂进来的数据"的 pts，只在真正放行时锁定。
      */
     std::int64_t originNs{-1};
-    std::int64_t earliestStartNs{0};       /**< 两路里最早的那个启动时刻，作为对齐基准。 */
+    std::int64_t earliestStartNs{0};       /**< 各路里最早的那个启动时刻，作为对齐基准。 */
     /**
      * @brief 启动时刻是否已由调用方补齐。
      * @note 这是 P0「启动时刻时序」的核心开关。
@@ -211,7 +211,7 @@ struct WpsRecLibavAudioMixer::Impl {
     bool startTimesKnown{false};
     /**
      * @brief 当前调用属于哪一路。
-     * @note 用 thread_local 而不是成员变量：两路是不同线程，成员变量会被另一路覆盖；
+     * @note 用 thread_local 而不是成员变量：各路是不同线程，成员变量会被另一路覆盖；
      *       process() 全程持锁，同线程内的两次调用是串行的，thread_local 同样成立。
      */
     static thread_local std::size_t currentInput;
@@ -222,11 +222,9 @@ thread_local std::size_t WpsRecLibavAudioMixer::Impl::currentInput = 0;
 WpsRecLibavAudioMixer::WpsRecLibavAudioMixer(std::vector<port::WpsRecMixerInput> inputs)
     : m_impl(std::make_unique<Impl>())
 {
-    m_impl->inputs.resize(g_inputCount);
-    for (std::size_t i = 0; i < g_inputCount; ++i) {
-        if (i < inputs.size()) {
-            m_impl->inputs[i].config = inputs[i];
-        }
+    m_impl->inputs.resize(inputs.size());
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        m_impl->inputs[i].config = inputs[i];
     }
     // 构造参数里的 startedAtNs 只是"将来会被覆盖的预置值"，**不算真实时刻**：
     // 会话层要先 start() 采集源才知道真实时刻，所以真实值由 setInputStartTimes() 补。
@@ -254,7 +252,9 @@ media::WpsRecAudioFormat WpsRecLibavAudioMixer::outputFormat(
 
 void WpsRecLibavAudioMixer::setCurrentInput(std::size_t index) noexcept
 {
-    Impl::currentInput = index < g_inputCount ? index : g_inputCount - 1;
+    const std::size_t count = m_impl->inputs.size();
+    // 0 路时没有"最后一路"可夹（count - 1 会下溢），直接保留 0；反正 process() 会拒绝。
+    Impl::currentInput = count == 0 ? 0 : std::min(index, count - 1);
 }
 
 void WpsRecLibavAudioMixer::setInputStartTimes(const std::vector<std::int64_t>& startTimesNs)
@@ -262,7 +262,7 @@ void WpsRecLibavAudioMixer::setInputStartTimes(const std::vector<std::int64_t>& 
     const std::lock_guard<std::mutex> lock(m_impl->mutex);
     std::int64_t earliest = 0;
     bool hasStart = false;
-    for (std::size_t i = 0; i < g_inputCount && i < startTimesNs.size(); ++i) {
+    for (std::size_t i = 0; i < m_impl->inputs.size() && i < startTimesNs.size(); ++i) {
         m_impl->inputs[i].config.startedAtNs = startTimesNs[i];
         if (!hasStart || startTimesNs[i] < earliest) {
             earliest = startTimesNs[i];
@@ -326,12 +326,17 @@ WpsRecStatus WpsRecLibavAudioMixer::process(const media::WpsRecAudioFrame& in,
         return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid audio frame"};
     }
 
-    const std::size_t index = Impl::currentInput;
-    InputState& state = m_impl->inputs.at(index);
-
-    // 两路采集线程会并发进来：混音的状态（原点、两路游标、输出进度）必须串行访问。
+    // 各路采集线程会并发进来：混音的状态（原点、各路游标、输出进度）必须串行访问。
     // 与单路处理器（WpsRecLibavScaler，只在一条线程上跑）不同，这里必须自带锁。
     const std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if (m_impl->inputs.empty()) {
+        return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+                            "audio mixer has no inputs configured"};
+    }
+    // 路号来自调用前的 setCurrentInput()；这里再夹一次，防止跨实例共用 thread_local
+    // 或调用方漏调时越界。
+    const std::size_t index = std::min(Impl::currentInput, m_impl->inputs.size() - 1);
+    InputState& state = m_impl->inputs[index];
 
     // ── ① 把这一块搬到输出采样率的坐标系上 ──────────────────────────────
     //
@@ -465,7 +470,7 @@ WpsRecStatus WpsRecLibavAudioMixer::process(const media::WpsRecAudioFrame& in,
             "audio mixer input " + std::to_string(index)
                 + " has buffered more than "
                 + std::to_string(g_maxPendingBytes / (1024U * 1024U))
-                + " MB while waiting for the other input; the other audio source "
+                + " MB while waiting for the other inputs; another audio source "
                   "is probably not delivering any frames"};
     }
     state.pending.resize(oldSize + grownBytes);
@@ -482,12 +487,12 @@ WpsRecStatus WpsRecLibavAudioMixer::process(const media::WpsRecAudioFrame& in,
     // 下面 available() 按 size 算可混样本时也会多算。
     state.pending.resize(oldSize + static_cast<std::size_t>(produced) * bytesPerFrame);
 
-    // ── ④ 只输出"两路都已知"的那一段 ─────────────────────────────────────
-    // 混音必须"两路都到齐"才算完整：只有一路的数据就输出，另一路后到的样本就永远
+    // ── ④ 只输出"各路都已知"的那一段 ─────────────────────────────────────
+    // 混音必须"各路都到齐"才算完整：只有一部分路的数据就输出，后到路的样本就永远
     // 混不进已经写出去的那一段（那一段已经交给编码器了）。
     //
     // 但"到齐"不能理解成"必须完全同步到达"：先起的那一路会一直往前跑，后起的那一路
-    // 永远差一截。所以判据是**两路都已定位**（positioned）——定位之后，每一路从自己的
+    // 永远差一截。所以判据是**各路都已定位**（positioned）——定位之后，每一路从自己的
     // cursor 到 cursor+pending 的区间就是它已知的全部内容；超出这个区间的部分，
     // 说明那一块还没到，输出的那一段里它缺席，按静音算。
     //
@@ -499,12 +504,15 @@ WpsRecStatus WpsRecLibavAudioMixer::process(const media::WpsRecAudioFrame& in,
         return s.cursor + static_cast<std::int64_t>(usable / target.bytesPerFrame());
     };
 
-    const std::int64_t firstAvailable = available(m_impl->inputs[0]);
-    const std::int64_t secondAvailable = available(m_impl->inputs[1]);
-    std::int64_t ready = std::min(firstAvailable, secondAvailable);
+    std::int64_t ready = available(m_impl->inputs[0]);
+    bool allPositioned = m_impl->inputs[0].positioned;
+    for (std::size_t i = 1; i < m_impl->inputs.size(); ++i) {
+        ready = std::min(ready, available(m_impl->inputs[i]));
+        allPositioned = allPositioned && m_impl->inputs[i].positioned;
+    }
 
-    // 两路都还没定位时（第一次进来），先不输出：原点刚定，还没有可比的东西。
-    if (!m_impl->inputs[0].positioned || !m_impl->inputs[1].positioned) {
+    // 只要有路还没定位（第一次进来），先不输出：原点刚定，还没有可比的东西。
+    if (!allPositioned) {
         return WpsRecStatus{};
     }
     if (ready <= m_impl->emitted) {
@@ -514,7 +522,7 @@ WpsRecStatus WpsRecLibavAudioMixer::process(const media::WpsRecAudioFrame& in,
     const std::size_t channels = target.channels;
     std::vector<float> mix(static_cast<std::size_t>(ready - m_impl->emitted) * channels, 0.0F);
 
-    for (std::size_t i = 0; i < g_inputCount; ++i) {
+    for (std::size_t i = 0; i < m_impl->inputs.size(); ++i) {
         InputState& each = m_impl->inputs[i];
 
         const float gain = static_cast<float>(each.config.gain);
@@ -601,11 +609,17 @@ WpsRecStatus WpsRecLibavAudioMixer::flush(port::IWpsRecAudioFrameSink& out)
     if (bytesPerFrame <= 0) {
         return WpsRecStatus{};
     }
+    if (m_impl->inputs.empty()) {
+        return WpsRecStatus{};
+    }
 
     // 没有传过启动时刻（一次都没定位）就没什么可交的：攒下的数据连原点都不知道，
     // 交出去也只能是错的。
-    if (!m_impl->startTimesKnown
-        || !m_impl->inputs[0].positioned || !m_impl->inputs[1].positioned) {
+    bool allPositioned = true;
+    for (const auto& each : m_impl->inputs) {
+        allPositioned = allPositioned && each.positioned;
+    }
+    if (!m_impl->startTimesKnown || !allPositioned) {
         return WpsRecStatus{};
     }
 
@@ -614,13 +628,15 @@ WpsRecStatus WpsRecLibavAudioMixer::flush(port::IWpsRecAudioFrameSink& out)
         return s.cursor + static_cast<std::int64_t>(usable / target.bytesPerFrame());
     };
 
-    // 与 process() 唯一的差别：上限取两路里**较丰**的那一个，而不是 min。
+    // 与 process() 唯一的差别：上限取各路里**较丰**的那一个，而不是 min。
     //
     // 理由：录制已经结束，不会再有数据补齐另一路。取 min 永远停在"较贫的那一路"，
     // 剩下的就是丢掉。取 max 让较丰的那一路走完，另一路缺席的部分自然留作静音
     // （mix 数组初始化为 0）。这正是"这一段已经结束"应有的处理。
-    const std::int64_t ready = std::max(available(m_impl->inputs[0]),
-                                       available(m_impl->inputs[1]));
+    std::int64_t ready = available(m_impl->inputs[0]);
+    for (std::size_t i = 1; i < m_impl->inputs.size(); ++i) {
+        ready = std::max(ready, available(m_impl->inputs[i]));
+    }
     if (ready <= m_impl->emitted) {
         return WpsRecStatus{};
     }
@@ -628,7 +644,7 @@ WpsRecStatus WpsRecLibavAudioMixer::flush(port::IWpsRecAudioFrameSink& out)
     const std::size_t channels = target.channels;
     std::vector<float> mix(static_cast<std::size_t>(ready - m_impl->emitted) * channels, 0.0F);
 
-    for (std::size_t i = 0; i < g_inputCount; ++i) {
+    for (std::size_t i = 0; i < m_impl->inputs.size(); ++i) {
         InputState& each = m_impl->inputs[i];
         const float gain = static_cast<float>(each.config.gain);
         if (gain == 0.0F) {

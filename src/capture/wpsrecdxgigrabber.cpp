@@ -723,7 +723,7 @@ private:
         }
 
         // 点击光圈：与 GDI 后端同一套渲染器，保证两条路径画出来的圈一致。
-        if (region.clickHighlight.enabled && region.clickHotspot != nullptr) {
+        if (region.hasClickHighlight() && region.clickHotspot != nullptr) {
             const std::int64_t nowMs =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -731,6 +731,13 @@ private:
             (void)WpsRecClickHighlightRenderer::draw(
                 region.clickHighlight, region.clickHotspot->snapshot(), nowMs, region, pixels,
                 static_cast<std::ptrdiff_t>(rowBytes), outWidth, outHeight);
+            for (const WpsRecClickHighlightStyle& extra : region.extraClickHighlights) {
+                if (extra.enabled) {
+                    (void)WpsRecClickHighlightRenderer::draw(
+                        extra, region.clickHotspot->snapshot(), nowMs, region, pixels,
+                        static_cast<std::ptrdiff_t>(rowBytes), outWidth, outHeight);
+                }
+            }
         }
     }
 

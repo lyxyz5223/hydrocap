@@ -150,7 +150,7 @@ public:
         // 点击高亮画在拷贝之后：圆圈属于"录出来的画面"，不该被下一次 BitBlt 覆盖，
         // 也不该进 m_res.bits（那是屏幕内容的镜像，留下圈会让下一帧的源像素已经是脏的）。
         // 时刻取 steady_clock，与采集源推 pts 用的是同一条单调时间轴。
-        if (region.clickHighlight.enabled && region.clickHotspot != nullptr) {
+        if (region.hasClickHighlight() && region.clickHotspot != nullptr) {
             const std::int64_t nowMs =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch())
@@ -159,6 +159,14 @@ public:
                 region.clickHighlight, region.clickHotspot->snapshot(), nowMs, region,
                 buffer->data(), static_cast<std::ptrdiff_t>(rowBytes), region.width,
                 region.height);
+            for (const WpsRecClickHighlightStyle& extra : region.extraClickHighlights) {
+                if (extra.enabled) {
+                    (void)WpsRecClickHighlightRenderer::draw(
+                        extra, region.clickHotspot->snapshot(), nowMs, region,
+                        buffer->data(), static_cast<std::ptrdiff_t>(rowBytes), region.width,
+                        region.height);
+                }
+            }
         }
 
         result.buffer = std::move(buffer);

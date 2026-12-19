@@ -722,6 +722,138 @@ TEST(RecordingSessionTest, MixCreatesTwoAudioSourcesAndOneMixer)
     EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U);
 }
 
+TEST(RecordingSessionTest, MixCreatesThreeAudioSourcesAndOneMixer)
+{
+    // N 路混音：主路 + 第二路 + 一个启用的额外来源，关掉的额外来源不算输入。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    config::WpsRecAudioTrackConfig extraEnabled{};
+    extraEnabled.enabled = true;
+    extraEnabled.loopback = false;
+    extraEnabled.format = harness.config.audio.format;
+    config::WpsRecAudioTrackConfig extraDisabled{};
+    extraDisabled.enabled = false;
+    extraDisabled.format = harness.config.audio.format;
+    harness.config.extraAudioTracks.push_back(extraEnabled);
+    harness.config.extraAudioTracks.push_back(extraDisabled);
+    ASSERT_TRUE(harness.create());
+
+    const auto startBegan = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto startCost = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startBegan);
+    EXPECT_LT(startCost.count(), 250) << "三路混音的 start() 等满了预热超时";
+
+    EXPECT_EQ(harness.sources.audioSourceCount(), 3U) << "关掉的额外来源不该被打开";
+    EXPECT_EQ(harness.encoders.mixerCreated(), 1) << "只造一个混音器";
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr);
+    EXPECT_EQ(mixer->startTimes().size(), 3U)
+        << "混音器没收到三路的启动时刻；会话层的 setInputStartTimes 调用丢了？";
+    EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U)
+        << "三路混音后仍然只有一条音轨";
+
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok()) << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, MixWithExtraTracksOnlyStartsAllOfThem)
+{
+    // 没有 audioMixWith、只有 extraAudioTracks 也是混音；关掉的条目不算路。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    for (int i = 0; i < 2; ++i) {
+        config::WpsRecAudioTrackConfig extra{};
+        extra.enabled = true;
+        extra.loopback = (i == 0);
+        extra.format = harness.config.audio.format;
+        harness.config.extraAudioTracks.push_back(extra);
+    }
+    config::WpsRecAudioTrackConfig disabled{};
+    disabled.enabled = false;
+    disabled.format = harness.config.audio.format;
+    harness.config.extraAudioTracks.push_back(disabled);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    EXPECT_EQ(harness.sources.audioSourceCount(), 3U);
+    EXPECT_EQ(harness.encoders.mixerCreated(), 1);
+    ASSERT_NE(harness.encoders.lastMixer(), nullptr);
+    EXPECT_EQ(harness.encoders.lastMixer()->startTimes().size(), 3U);
+    EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U);
+
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok()) << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, MixWithSilentThirdSourceReportsAudioInputTwo)
+{
+    // 零帧检查必须覆盖每一条额外输入，且错误信息点名正确的路号。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    config::WpsRecAudioTrackConfig extra{};
+    extra.enabled = true;
+    extra.loopback = false;
+    extra.format = harness.config.audio.format;
+    harness.config.extraAudioTracks.push_back(extra);
+    harness.sources.setAudioSilentIndex(2);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    const auto stopped = harness.session->stop();
+    ASSERT_FALSE(stopped.ok()) << "第三路整场一帧没交，stop() 必须报错";
+    EXPECT_NE(std::string(stopped.status().message()).find("audio input 2"),
+              std::string::npos)
+        << "错误信息要点名是第三路（audio input 2）没交帧，实际是："
+        << std::string(stopped.status().message());
+}
+
+TEST(RecordingSessionTest, ResumeRestartsThreeAudioSourcesAndResubmitsStartTimes)
+{
+    // 暂停恢复必须重启每一条额外输入，并把三路的启动时刻重新报给混音器。
+    Harness harness;
+    harness.enableAudio();
+    harness.config.audio.loopback = false;
+    config::WpsRecAudioTrackConfig system{};
+    system.enabled = true;
+    system.loopback = true;
+    system.format = harness.config.audio.format;
+    harness.config.audioMixWith = system;
+    config::WpsRecAudioTrackConfig extra{};
+    extra.enabled = true;
+    extra.loopback = false;
+    extra.format = harness.config.audio.format;
+    harness.config.extraAudioTracks.push_back(extra);
+    ASSERT_TRUE(harness.create());
+
+    ASSERT_TRUE(harness.session->start().ok());
+    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    ASSERT_NE(mixer, nullptr);
+    ASSERT_TRUE(harness.session->pause().ok());
+    const auto resumed = harness.session->resume();
+    ASSERT_TRUE(resumed.ok()) << std::string(resumed.message());
+    EXPECT_EQ(mixer->resetCount(), 1) << "resume() 没有重置混音器的时间轴状态";
+    EXPECT_EQ(mixer->startTimes().size(), 3U)
+        << "resume() 之后混音器没收到新的三路启动时刻";
+
+    ASSERT_TRUE(harness.emit(0).ok());
+    const auto stopped = harness.session->stop();
+    EXPECT_TRUE(stopped.ok()) << std::string(stopped.status().message());
+}
+
 TEST(RecordingSessionTest, MixModeReportsFirstAudioFrameSoTheVideoOffsetIsNotSkipped)
 {
     // P0「混音模式下预热信号永远等不到」的第二个后果。

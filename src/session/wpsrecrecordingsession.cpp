@@ -521,6 +521,10 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
         std::lock_guard lock(m_preheatMutex);
         m_audioFirstFrameArrived = false;
     }
+    // 附加路按"本次装配"重建：上一次失败的 prepare() 可能已经创建了若干条，
+    // 留在向量里既会与新路号错位，也可能留下未启动/未停止的采集源。
+    m_extraAudioSources.clear();
+    m_extraAudioFrameSinks.clear();
 
     std::string reason;
     if (!config::validate(m_config, &reason)) {
@@ -688,34 +692,69 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
                                 "audio source reported an invalid format"};
         }
 
-        // ②' 混音的第二路 + 混音器（FR-B3-3）。
+        // ②' 混音的附加路 + 混音器（FR-B3-3）。
         //
         // 编码器按**混音器的输出格式**打开，而不是主路的设备格式：混音之后只有一条轨，
-        // 它的格式由混音器说了算（固定 48 kHz / 立体声），两路的设备格式只影响混音器内部
-        // 的重采样。对齐算术全在混音器里，这里只负责"把两路接上去"。
+        // 它的格式由混音器说了算（固定 48 kHz / 立体声），各路设备格式只影响混音器内部
+        // 的重采样。对齐算术全在混音器里，这里只负责"把各路接上去"。
+        //
+        // 输入顺序固定为：主路（audio）→ audioMixWith（若有）→ 各条已启用的
+        // extraAudioTracks。这个顺序同时决定混音增益、AudioFrameSink 的路号与启动时刻
+        // 的下标，三处必须完全一致，否则会出现"这一路用了另一路的增益/时间轴"。
         if (m_config.isMixedAudio()) {
-            auto second = m_sources.createAudioSource(*m_config.audioMixWith);
-            if (!second.ok()) {
-                return withContext(second.status(), "while creating the second audio source");
-            }
-            m_audioSource2 = std::move(second).value();
-
-            const WpsRecStatus preparedSecond = m_audioSource2->prepare();
-            if (!preparedSecond.ok()) {
-                return withContext(preparedSecond, "while preparing the second audio source");
-            }
-            if (!m_audioSource2->format().valid()) {
-                return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
-                                    "the second audio source reported an invalid format"};
-            }
-
             std::vector<port::WpsRecMixerInput> inputs;
-            inputs.reserve(2);
+            inputs.reserve(1 + (m_config.audioMixWith.has_value() ? 1U : 0U)
+                           + m_config.extraAudioTracks.size());
             // 路号与 gain 的顺序必须与下面 AudioFrameSink 的路号一致：混音器靠
             // setCurrentInput() 选增益，顺序错了就是"麦克风用了系统声的增益"。
             inputs.push_back(port::WpsRecMixerInput{m_config.audio.volume, "primary"});
-            inputs.push_back(
-                port::WpsRecMixerInput{m_config.audioMixWith->volume, "secondary"});
+
+            if (m_config.audioMixWith.has_value()) {
+                auto second = m_sources.createAudioSource(*m_config.audioMixWith);
+                if (!second.ok()) {
+                    return withContext(second.status(), "while creating the second audio source");
+                }
+                m_extraAudioSources.push_back(std::move(second).value());
+
+                const WpsRecStatus preparedSecond = m_extraAudioSources.back()->prepare();
+                if (!preparedSecond.ok()) {
+                    return withContext(preparedSecond, "while preparing the second audio source");
+                }
+                if (!m_extraAudioSources.back()->format().valid()) {
+                    return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                        "the second audio source reported an invalid format"};
+                }
+                inputs.push_back(
+                    port::WpsRecMixerInput{m_config.audioMixWith->volume, "secondary"});
+            }
+
+            // 附加路：只把 enabled == true 的条目当成真实输入；否则它们既不该被创建，
+            // 也不该占据混音路号。验证已经拒绝"audio 未启用却带 extras"的配置，这里
+            // 仍以当前启用状态为唯一判据，避免静默混入一条没被启用的设备。
+            for (const auto& extra : m_config.extraAudioTracks) {
+                if (!extra.enabled) {
+                    continue;
+                }
+                const std::size_t routeIndex = inputs.size();
+                auto extraSource = m_sources.createAudioSource(extra);
+                if (!extraSource.ok()) {
+                    return withContext(extraSource.status(),
+                                       "while creating an extra audio source");
+                }
+                m_extraAudioSources.push_back(std::move(extraSource).value());
+
+                const WpsRecStatus preparedExtra = m_extraAudioSources.back()->prepare();
+                if (!preparedExtra.ok()) {
+                    return withContext(preparedExtra,
+                                       "while preparing an extra audio source");
+                }
+                if (!m_extraAudioSources.back()->format().valid()) {
+                    return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+                                        "an extra audio source reported an invalid format"};
+                }
+                inputs.push_back(port::WpsRecMixerInput{
+                    extra.volume, "extra-" + std::to_string(routeIndex + 1)});
+            }
 
             auto mixer = m_encoders.createAudioMixer(std::move(inputs));
             if (!mixer.ok()) {
@@ -724,6 +763,13 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
             m_audioProcessor = std::move(mixer).value();
             m_mixedSink = std::make_unique<MixedAudioSink>(*this);
             format = m_audioProcessor->outputFormat(format);
+        }
+
+        // 每一路（主路 + 附加路）一个"整场是否交过帧"的标记。单路路径虽然用不到
+        // 它，也照常分配 1 个，保持下标与混音输入顺序一致。
+        m_audioEverDelivered = std::vector<std::atomic<bool>>(1 + m_extraAudioSources.size());
+        for (auto& delivered : m_audioEverDelivered) {
+            delivered.store(false, std::memory_order_relaxed);
         }
 
         auto encoder = m_encoders.createAudioEncoder(std::string_view{m_config.audio.codecId});
@@ -760,9 +806,11 @@ WpsRecStatus WpsRecRecordingSession::openPipeline()
     m_packetSink = std::make_unique<PacketSink>(*this);
     m_frameSink = std::make_unique<FrameSink>(*this);
     m_audioFrameSink = std::make_unique<AudioFrameSink>(*this, 0);
-    if (m_audioSource2 != nullptr) {
-        // 第二路必须带路号 1：混音器靠它选增益与时间轴。
-        m_audioFrameSink2 = std::make_unique<AudioFrameSink>(*this, 1);
+    m_extraAudioFrameSinks.reserve(m_extraAudioSources.size());
+    for (std::size_t i = 0; i < m_extraAudioSources.size(); ++i) {
+        // 附加路的路号 = 1 + 在 m_extraAudioSources 中的下标：混音器靠它选增益与
+        // 时间轴，必须与上面 inputs 的 push 顺序一致（audioMixWith 在下标 0）。
+        m_extraAudioFrameSinks.push_back(std::make_unique<AudioFrameSink>(*this, i + 1));
     }
 
     // 采集源由 start() 单独启动：prepare() 只把设备和编码器打开，等到倒计时结束
@@ -819,24 +867,36 @@ WpsRecStatus WpsRecRecordingSession::startSources()
         }
     }
 
-    if (m_audioSource2 != nullptr) {
-        const WpsRecStatus started = m_audioSource2->start(*m_audioFrameSink2);
-        if (!started.ok()) {
-            if (m_audioSource != nullptr) {
-                (void)m_audioSource->stop();
-            }
-            return withContext(started, "while starting the second audio source");
-        }
-        const std::int64_t secondStartNs = steadyNowNs();
+    if (m_audioSource != nullptr) {
+        // 附加路的启动时刻必须按与混音输入相同的路号顺序收集：主路（下标 0）→
+        // audioMixWith → 各条已启用的 extraAudioTracks。audioMixWith 不为空时它在
+        // m_extraAudioSources 里是下标 0，路号 1。
+        std::vector<std::int64_t> audioStartTimesNs;
+        audioStartTimesNs.reserve(1 + m_extraAudioSources.size());
+        audioStartTimesNs.push_back(audioOriginNs);
 
-        // 两路的**对齐算术**仍然只在混音器里，这里只负责把"各自几点开始出数据"告诉它。
+        for (std::size_t i = 0; i < m_extraAudioSources.size(); ++i) {
+            const WpsRecStatus started =
+                m_extraAudioSources[i]->start(*m_extraAudioFrameSinks[i]);
+            if (!started.ok()) {
+                (void)m_audioSource->stop();
+                for (std::size_t j = 0; j < i; ++j) {
+                    (void)m_extraAudioSources[j]->stop();
+                }
+                return withContext(started, i == 0 ? "while starting the second audio source"
+                                                   : "while starting an extra audio source");
+            }
+            audioStartTimesNs.push_back(steadyNowNs());
+        }
+
+        // 各路的**对齐算术**仍然只在混音器里，这里只负责把"各自几点开始出数据"告诉它。
         //
-        // 为什么必须补这一份：采集源帧上的 pts 是"本路第一块起算的采样数"，两路首块
-        // pts 都是 0，光靠 pts 相减恒为 0。而第二路实际比第一路晚启动（设备预缓冲 +
-        // 首帧编码，几十毫秒），这段差会原样变成两路声音的恒定错位。
-        // 用同一把单调时钟记录两路启动时刻，混音器据此定各自的初始 cursor。
-        if (m_audioProcessor != nullptr) {
-            m_audioProcessor->setInputStartTimes({audioOriginNs, secondStartNs});
+        // 为什么必须补这一份：采集源帧上的 pts 是"本路第一块起算的采样数"，各路首块
+        // pts 都是 0，光靠 pts 相减恒为 0。而后续路实际比主路晚启动（设备预缓冲 +
+        // 首帧编码，几十毫秒），这段差会原样变成路与路之间的恒定错位。
+        // 用同一把单调时钟记录各路启动时刻，混音器据此定各自的初始 cursor。
+        if (m_audioProcessor != nullptr && audioStartTimesNs.size() > 1) {
+            m_audioProcessor->setInputStartTimes(audioStartTimesNs);
         }
     }
 
@@ -893,8 +953,8 @@ WpsRecStatus WpsRecRecordingSession::startSources()
             if (m_audioSource != nullptr) {
                 (void)m_audioSource->stop(); // 别留下一条还在跑的音频采集线程
             }
-            if (m_audioSource2 != nullptr) {
-                (void)m_audioSource2->stop();
+            for (auto& extra : m_extraAudioSources) {
+                (void)extra->stop();
             }
             return withContext(started, "while starting the video source");
         }
@@ -982,7 +1042,11 @@ WpsRecStatus WpsRecRecordingSession::stopSources(bool finalizing)
     WpsRecStatus first;
     stopSourceIfPresent(m_source, "video", first);
     stopSourceIfPresent(m_audioSource, "audio", first);
-    stopSourceIfPresent(m_audioSource2, "second audio", first);
+    for (std::size_t i = 0; i < m_extraAudioSources.size(); ++i) {
+        const std::string label =
+            i == 0 ? "second audio" : ("extra audio " + std::to_string(i + 1));
+        stopSourceIfPresent(m_extraAudioSources[i], label.c_str(), first);
+    }
 
     // 配了混音，但**某一路一帧都没交**，必须报出来。
     //
@@ -1000,7 +1064,7 @@ WpsRecStatus WpsRecRecordingSession::stopSources(bool finalizing)
     // 放在这里（源都停了、线程已退出）而不是在 process() 里：录制中段某一瞬间没数据
     // 是正常的；而且 `emittedFrames()` 的契约要求 stop() 之后才读。
     if (finalizing && first.ok() && m_audioProcessor != nullptr && m_audioSource != nullptr
-        && m_audioSource2 != nullptr) {
+        && !m_extraAudioSources.empty()) {
         // 判据用**跨段累计**的"有没有交过帧"，不是采集源本轮的 `emittedFrames() == 0`。
         //
         // 为什么不能只看本轮：那个计数每次 `start()` 归零，而暂停恢复也会重新 start。
@@ -1009,17 +1073,21 @@ WpsRecStatus WpsRecRecordingSession::stopSources(bool finalizing)
         // 一份明明有声音的录像被判失败。本轮为零只能说明"这一段还没轮到"，
         // 分不开"设备坏了"和"刚起来"。跨段累计才能区分：只要在任何一段交过帧，
         // 设备就是好的。
-        if (m_audioEverDelivered[0].load(std::memory_order_relaxed)
-            && m_audioEverDelivered[1].load(std::memory_order_relaxed)) {
-            // 两路都供过数，没什么可报的。
-        } else {
+        const std::size_t routeCount = 1 + m_extraAudioSources.size();
+        std::size_t silentInput = routeCount;
+        for (std::size_t i = 0; i < routeCount; ++i) {
+            const bool delivered = i < m_audioEverDelivered.size()
+                && m_audioEverDelivered[i].load(std::memory_order_relaxed);
+            if (!delivered) {
+                silentInput = i;
+                break;
+            }
+        }
+        if (silentInput < routeCount) {
             // 至少有一路从头到尾一帧没交（跨所有段）。本来想用采集源自己的
             // `emittedFrames()` 点名，但它只反映本轮；这里改用会话自己的跨段标记。
-            const char* silent =
-                m_audioEverDelivered[0].load(std::memory_order_relaxed) ? "audio input 1"
-                                                                        : "audio input 0";
             first = WpsRecStatus{WpsRecErrorCode::EncodeFailed,
-                                 std::string(silent)
+                                 "audio input " + std::to_string(silentInput)
                                      + " delivered no frames during the whole recording; "
                                        "the mixed audio track is empty"};
         }
@@ -1165,23 +1233,34 @@ WpsRecStatus WpsRecRecordingSession::resume()
         }
         audioOriginNs = steadyNowNs();
     }
-    // 第二路也要重启。pause() 会把它一起停掉（stopSources 停三路），
-    // 少了这一步它就不再交帧，混音从那一点起彻底断掉。
-    if (m_audioSource2 != nullptr) {
-        const WpsRecStatus started = withContext(
-            m_audioSource2->start(*m_audioFrameSink2), "while resuming the second audio source");
-        if (!started.ok()) {
-            m_acceptingFrames.store(false, std::memory_order_release);
-            if (m_audioSource != nullptr) {
+    // 附加路也要重启。pause() 会把它们一起停掉（stopSources），少了这一步它们就
+    // 不再交帧，混音从那一点起彻底断掉。
+    if (m_audioSource != nullptr) {
+        std::vector<std::int64_t> audioStartTimesNs;
+        audioStartTimesNs.reserve(1 + m_extraAudioSources.size());
+        audioStartTimesNs.push_back(audioOriginNs);
+
+        for (std::size_t i = 0; i < m_extraAudioSources.size(); ++i) {
+            const WpsRecStatus started = withContext(
+                m_extraAudioSources[i]->start(*m_extraAudioFrameSinks[i]),
+                i == 0 ? "while resuming the second audio source"
+                       : "while resuming an extra audio source");
+            if (!started.ok()) {
+                m_acceptingFrames.store(false, std::memory_order_release);
                 (void)m_audioSource->stop();
+                for (std::size_t j = 0; j < i; ++j) {
+                    (void)m_extraAudioSources[j]->stop();
+                }
+                recordError(started);
+                return started;
             }
-            recordError(started);
-            return started;
+            audioStartTimesNs.push_back(steadyNowNs());
         }
-        // 两路都起了，把**新的**启动时刻报给混音器。resetForResume() 已经把
+
+        // 各路都起了，把**新的**启动时刻报给混音器。resetForResume() 已经把
         // "已声明"置回未声明，混音器正等着这一份；不补的话它会一直攒数据不输出。
-        if (m_audioProcessor != nullptr) {
-            m_audioProcessor->setInputStartTimes({audioOriginNs, steadyNowNs()});
+        if (m_audioProcessor != nullptr && audioStartTimesNs.size() > 1) {
+            m_audioProcessor->setInputStartTimes(audioStartTimesNs);
         }
     }
     if (m_source != nullptr) {
@@ -1192,8 +1271,8 @@ WpsRecStatus WpsRecRecordingSession::resume()
             if (m_audioSource != nullptr) {
                 (void)m_audioSource->stop();
             }
-            if (m_audioSource2 != nullptr) {
-                (void)m_audioSource2->stop();
+            for (auto& extra : m_extraAudioSources) {
+                (void)extra->stop();
             }
             recordError(started);
             return started;
