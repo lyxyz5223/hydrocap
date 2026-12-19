@@ -467,8 +467,8 @@ GUI 录制期间读到的也是这一份记录，同样是降级读数。
 如果录制过程中设备掉线，则只提示，不打断正在进行的录制。
 
 播放器顶部多了「字幕」：可以手编/导入/导出 SRT 并烧成硬字幕（`subtitles` 滤镜），可以用 whisper 模型把音轨
-识别成 SRT，也可以把一段文字用系统语音合成后混进原声。这三项调用外部 `ffmpeg.exe`（顺序查找环境变量
-`WPSREC_FFMPEG_EXE`、程序同目录、PATH）；找不到 ffmpeg、没提供 whisper 模型时会明确提示，不会产生半截文件。
+识别成 SRT，也可以把一段文字用系统语音合成后混进原声。这三项都在进程内通过 `libavfilter` 等动态库完成，
+不再启动外部 `ffmpeg.exe` / `ffprobe.exe`；缺少滤镜或没提供 whisper 模型时会明确提示，不会产生半截文件。
 
 参数面板的取值会自动保存：点「开始录制」时存一次，关窗时再存一次。配置文件在
 `%LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini`（标准 INI，可手改）。重启后目标显示器、区域、
@@ -634,4 +634,3 @@ python scripts\make_assets.py   # 需要 Pillow；字体取 Windows 自带的 ms
 两者画的是同一个 `record_mark()`，视觉一致。为什么要分两份、而不是让 Qt 直接读 `.ico`：`.ico` 解码依赖
 imageformats 插件（`qico.dll`），少部署一个插件就多一种"开发机上正常、干净机上图标是空"的故障；
 PNG 在 QtGui 里是内建的。而 `.rc` 那一份也没法省——`setWindowIcon` 只管窗口，管不到 PE 里的文件图标。
-
