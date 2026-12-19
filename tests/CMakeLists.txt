@@ -1,6 +1,6 @@
-wpsrec_require_gtest()
+hydrocap_require_gtest()
 
-set(WPSREC_TEST_SOURCES
+set(HYDROCAP_TEST_SOURCES
     unit/teststatusresult.cpp
     unit/testtimebase.cpp
     unit/testmediatypes.cpp
@@ -18,16 +18,16 @@ set(WPSREC_TEST_SOURCES
     contract/testmuxercontract.cpp
 )
 
-add_executable(wpsrec_tests ${WPSREC_TEST_SOURCES})
-target_link_libraries(wpsrec_tests PRIVATE wpsrec::api GTest::gtest_main)
-target_include_directories(wpsrec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(wpsrec_tests PRIVATE
-    WPSREC_PUBLIC_INCLUDE_DIR="${WPSREC_PUBLIC_INCLUDE}"
-    WPSREC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-wpsrec_set_warnings(wpsrec_tests)
+add_executable(hydrocap_tests ${HYDROCAP_TEST_SOURCES})
+target_link_libraries(hydrocap_tests PRIVATE hydrocap::api GTest::gtest_main)
+target_include_directories(hydrocap_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(hydrocap_tests PRIVATE
+    HYDROCAP_PUBLIC_INCLUDE_DIR="${HYDROCAP_PUBLIC_INCLUDE}"
+    HYDROCAP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+hydrocap_set_warnings(hydrocap_tests)
 
 include(GoogleTest)
-gtest_discover_tests(wpsrec_tests DISCOVERY_TIMEOUT 60)
+gtest_discover_tests(hydrocap_tests DISCOVERY_TIMEOUT 60)
 
 # ─────────────────────────────────────────────────────────────────────
 #  头文件自包含检查：为每个公共头生成一个只 #include 它的翻译单元。
@@ -35,8 +35,8 @@ gtest_discover_tests(wpsrec_tests DISCOVERY_TIMEOUT 60)
 # ─────────────────────────────────────────────────────────────────────
 set(_selfcontained_dir ${CMAKE_CURRENT_BINARY_DIR}/selfcontained)
 file(MAKE_DIRECTORY ${_selfcontained_dir})
-file(GLOB_RECURSE _public_headers RELATIVE ${WPSREC_PUBLIC_INCLUDE}
-     ${WPSREC_PUBLIC_INCLUDE}/wpsrec/*.h)
+file(GLOB_RECURSE _public_headers RELATIVE ${HYDROCAP_PUBLIC_INCLUDE}
+     ${HYDROCAP_PUBLIC_INCLUDE}/hydrocap/*.h)
 
 set(_selfcontained_sources)
 foreach(_header IN LISTS _public_headers)
@@ -47,8 +47,8 @@ foreach(_header IN LISTS _public_headers)
     list(APPEND _selfcontained_sources ${_tu})
 endforeach()
 
-add_library(wpsrec_header_check OBJECT ${_selfcontained_sources})
-target_link_libraries(wpsrec_header_check PRIVATE wpsrec::api)
+add_library(hydrocap_header_check OBJECT ${_selfcontained_sources})
+target_link_libraries(hydrocap_header_check PRIVATE hydrocap::api)
 
 # 实现层（src/）的测试：对应模块存在时才加入
 add_subdirectory(session)
@@ -59,7 +59,7 @@ add_subdirectory(cli)
 add_subdirectory(media)
 
 # GUI 的控制器状态机测试。它自带 QCoreApplication 入口，不属于上面那个 gtest_main。
-if (TARGET wpsrec_gui)
+if (TARGET hydrocap_gui)
     add_subdirectory(gui)
 endif()
 
@@ -71,30 +71,30 @@ endif()
 #  mux / codec 的头要额外挂 FFmpeg 的 include，按模块挂进来是另一件事，暂不纳入。
 # ─────────────────────────────────────────────────────────────────────
 set(_internal_headers)
-if (TARGET wpsrec_session)
+if (TARGET hydrocap_session)
     file(GLOB _session_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/session/*.h)
     list(APPEND _internal_headers ${_session_headers})
 endif()
-if (TARGET wpsrec_capture)
+if (TARGET hydrocap_capture)
     file(GLOB _capture_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/capture/*.h)
     list(APPEND _internal_headers ${_capture_headers})
 endif()
-if (TARGET wpsrec_cli)
+if (TARGET hydrocap_cli)
     # CLI 的头同样不许"靠别人先 include"：它内部 include 的是 "cli/xxx.h"，
     # 只有一个 TU 单独编过，才能证明这套写法自洽。
     file(GLOB _cli_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/cli/*.h)
     list(APPEND _internal_headers ${_cli_headers})
 endif()
-if (TARGET wpsrec_ipc)
+if (TARGET hydrocap_ipc)
     # 跨进程契约层的头要能被 GUI（Qt 工程）直接 include，所以更得先证明它不靠别人。
     file(GLOB _ipc_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/ipc/*.h)
     list(APPEND _internal_headers ${_ipc_headers})
 endif()
-if (TARGET wpsrec_runtime)
+if (TARGET hydrocap_runtime)
     file(GLOB _runtime_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/runtime/*.h)
     list(APPEND _internal_headers ${_runtime_headers})
@@ -113,8 +113,8 @@ if (_internal_headers)
         list(APPEND _internal_sources ${_tu})
     endforeach()
 
-    add_library(wpsrec_internal_header_check OBJECT ${_internal_sources})
-    target_link_libraries(wpsrec_internal_header_check PRIVATE wpsrec::api)
-    target_include_directories(wpsrec_internal_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    wpsrec_set_warnings(wpsrec_internal_header_check)
+    add_library(hydrocap_internal_header_check OBJECT ${_internal_sources})
+    target_link_libraries(hydrocap_internal_header_check PRIVATE hydrocap::api)
+    target_include_directories(hydrocap_internal_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    hydrocap_set_warnings(hydrocap_internal_header_check)
 endif()

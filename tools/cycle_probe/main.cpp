@@ -1,10 +1,10 @@
-// wpsrec_cycle_probe：在**同一个进程里**反复 start/stop 录制，逐轮报帧率。
+// hydrocap_cycle_probe：在**同一个进程里**反复 start/stop 录制，逐轮报帧率。
 //
 // 为什么要有它：用户报的症状是「反复操作会导致累积下降」——单次录制测不出来，
 // 必须让同一个进程连续开停，才能看出第 2 轮、第 5 轮、第 10 轮是否比第 1 轮慢。
 // CLI 的 --record 每次都起新进程，物理上无法暴露这个症状。
 //
-// 用法：wpsrec_cycle_probe <轮数> <每轮秒数> <宽> <高> <fps> <hardware|software>
+// 用法：hydrocap_cycle_probe <轮数> <每轮秒数> <宽> <高> <fps> <hardware|software>
 //
 // 每轮都**新建**一个 session（不复用），与用户点一次「开始录制」再点「停止」同构。
 // 输出一行 CSV，便于直接喂给脚本看趋势：
@@ -12,11 +12,11 @@
 //
 // 退出码：0 全部成功；1 有任一轮失败；2 命令行用错；3 环境不可用（首轮就起不来）。
 
-#include "capture/wpsrecsteadyclock.h"
-#include "capture/wpsrecwindowssourcefactory.h"
-#include "codec/wpsreclibavencoderfactory.h"
-#include "mux/wpsreclibavmuxerfactory.h"
-#include "session/wpsrecdefaultsessionfactory.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "capture/hydrocapwindowssourcefactory.h"
+#include "codec/hydrocaplibavencoderfactory.h"
+#include "mux/hydrocaplibavmuxerfactory.h"
+#include "session/hydrocapdefaultsessionfactory.h"
 
 #include <chrono>
 #include <cstdio>
@@ -27,7 +27,7 @@ int main(int argc, char** argv)
 {
     if (argc < 7) {
         std::fprintf(stderr,
-                     "usage: wpsrec_cycle_probe <rounds> <seconds> <width> <height> <fps> "
+                     "usage: hydrocap_cycle_probe <rounds> <seconds> <width> <height> <fps> "
                      "<hardware|software>\n");
         return 2;
     }
@@ -42,16 +42,16 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    auto clock = wpsrec::capture::createSteadyClock();
-    auto sources = wpsrec::capture::createWin32SourceFactory(*clock);
-    wpsrec::codec::WpsRecLibavEncoderFactory encoders;
-    wpsrec::mux::WpsRecLibavMuxerFactory muxers;
-    wpsrec::session::WpsRecDefaultSessionFactory factory{*sources, encoders, muxers};
+    auto clock = hydrocap::capture::createSteadyClock();
+    auto sources = hydrocap::capture::createWin32SourceFactory(*clock);
+    hydrocap::codec::HydrocapLibavEncoderFactory encoders;
+    hydrocap::mux::HydrocapLibavMuxerFactory muxers;
+    hydrocap::session::HydrocapDefaultSessionFactory factory{*sources, encoders, muxers};
 
     std::printf("round,seconds,frames,fps,dropped\n");
 
     for (int round = 1; round <= rounds; ++round) {
-        wpsrec::config::WpsRecRecordingConfig config;
+        hydrocap::config::HydrocapRecordingConfig config;
         config.video.enabled = true;
         config.video.drawCursor = false;
         config.video.format.width = width;
@@ -59,8 +59,8 @@ int main(int argc, char** argv)
         config.video.format.frameRate = {fps, 1};
         config.video.encoder.zeroLatency = true;
         config.video.encoder.preference = backend == "software"
-                                              ? wpsrec::port::WpsRecEncoderPreference::Software
-                                              : wpsrec::port::WpsRecEncoderPreference::Hardware;
+                                              ? hydrocap::port::HydrocapEncoderPreference::Software
+                                              : hydrocap::port::HydrocapEncoderPreference::Hardware;
         config.audio.enabled = false;
         config.output.directory = ".";
         config.output.nameTemplate = "cycle";
@@ -76,7 +76,7 @@ int main(int argc, char** argv)
         auto session = std::move(created).value();
 
         const auto startedAt = std::chrono::steady_clock::now();
-        const wpsrec::WpsRecStatus started = session->start();
+        const hydrocap::HydrocapStatus started = session->start();
         if (!started.ok()) {
             std::fprintf(stderr, "round %d: cannot start recording: %s\n", round,
                          std::string(started.message()).c_str());
@@ -86,7 +86,7 @@ int main(int argc, char** argv)
         std::this_thread::sleep_for(std::chrono::seconds(seconds));
 
         // 统计要在 stop() 之前取：stop 之后会话进入完成态，实时统计不再更新。
-        const wpsrec::port::WpsRecSessionStats live = session->stats();
+        const hydrocap::port::HydrocapSessionStats live = session->stats();
 
         const auto stopped = session->stop();
         const double elapsed =

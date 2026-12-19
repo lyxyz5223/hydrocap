@@ -14,7 +14,7 @@ rem  without FFmpeg produces a recorder that cannot encode anything.
 rem
 rem  Dependency roots are never hard-coded. Each one is resolved in this order:
 rem    1. command line   --ffmpeg <dir> / --qt <dir>
-rem    2. environment    WPSREC_FFMPEG_ROOT / WPSREC_QT_ROOT
+rem    2. environment    HYDROCAP_FFMPEG_ROOT / HYDROCAP_QT_ROOT
 rem    3. project-local  <repo>\third_party\ffmpeg, <repo>\third_party\Qt6
 rem  Anything installed elsewhere has to come through 1 or 2, so a clone builds
 rem  on another machine by setting two variables -- no path from the author's
@@ -70,30 +70,30 @@ if errorlevel 1 exit /b 1
 
 rem -- FFmpeg dev package: argument > env > project-local third_party\ffmpeg --
 :deps
-if defined FFMPEG_ARG set "WPSREC_FFMPEG_ROOT=%FFMPEG_ARG%"
-if defined WPSREC_FFMPEG_ROOT goto :ffmpeg_check
+if defined FFMPEG_ARG set "HYDROCAP_FFMPEG_ROOT=%FFMPEG_ARG%"
+if defined HYDROCAP_FFMPEG_ROOT goto :ffmpeg_check
 if exist "%ROOT%\third_party\ffmpeg\include\libavformat\avformat.h" (
-    set "WPSREC_FFMPEG_ROOT=%ROOT%\third_party\ffmpeg"
+    set "HYDROCAP_FFMPEG_ROOT=%ROOT%\third_party\ffmpeg"
     goto :ffmpeg_check
 )
 echo [x] FFmpeg dev package not located. Pick one:
 echo       scripts\build.bat --ffmpeg ^<dir^>
-echo       set WPSREC_FFMPEG_ROOT=^<dir^>
+echo       set HYDROCAP_FFMPEG_ROOT=^<dir^>
 echo       place it at third_party\ffmpeg ^(with include\ and lib\ inside^)
 echo     The directory must contain libavformat\avformat.h under include\.
 exit /b 1
 
 :ffmpeg_check
-if not exist "%WPSREC_FFMPEG_ROOT%\include\libavformat\avformat.h" (
-    echo [x] FFmpeg dev package not found: "%WPSREC_FFMPEG_ROOT%"
+if not exist "%HYDROCAP_FFMPEG_ROOT%\include\libavformat\avformat.h" (
+    echo [x] FFmpeg dev package not found: "%HYDROCAP_FFMPEG_ROOT%"
     echo     The directory must hold include\ and lib\.
     exit /b 1
 )
-if not exist "%WPSREC_FFMPEG_ROOT%\lib" (
-    echo [x] "%WPSREC_FFMPEG_ROOT%\lib" is missing; the dev package needs both include\ and lib\.
+if not exist "%HYDROCAP_FFMPEG_ROOT%\lib" (
+    echo [x] "%HYDROCAP_FFMPEG_ROOT%\lib" is missing; the dev package needs both include\ and lib\.
     exit /b 1
 )
-set "DEPS_OPT=-DWPSREC_WITH_FFMPEG=ON -DWPSREC_FFMPEG_ROOT="%WPSREC_FFMPEG_ROOT%""
+set "DEPS_OPT=-DHYDROCAP_WITH_FFMPEG=ON -DHYDROCAP_FFMPEG_ROOT="%HYDROCAP_FFMPEG_ROOT%""
 
 rem Prefer a local googletest checkout: FetchContent needs github.com, which some
 rem networks block. third_party/ is git-ignored, so the copy never enters the repo.
@@ -103,26 +103,26 @@ if exist "%ROOT%\third_party\googletest-1.15.2\CMakeLists.txt" set "GTEST_OPT=-D
 if /i not "%WITH_GUI%"=="ON" goto :skip_gui
 
 rem -- Qt6: argument > env > project-local third_party\Qt6 --
-if defined QT_ARG set "WPSREC_QT_ROOT=%QT_ARG%"
-if defined WPSREC_QT_ROOT goto :qt_check
+if defined QT_ARG set "HYDROCAP_QT_ROOT=%QT_ARG%"
+if defined HYDROCAP_QT_ROOT goto :qt_check
 if exist "%ROOT%\third_party\Qt6\lib\cmake\Qt6" (
-    set "WPSREC_QT_ROOT=%ROOT%\third_party\Qt6"
+    set "HYDROCAP_QT_ROOT=%ROOT%\third_party\Qt6"
     goto :qt_check
 )
 echo [x] Qt6 not located. Pick one:
 echo       scripts\build.bat --qt ^<dir^>
-echo       set WPSREC_QT_ROOT=^<dir^>
+echo       set HYDROCAP_QT_ROOT=^<dir^>
 echo       place it at third_party\Qt6 ^(the folder holding lib\cmake\Qt6^)
 echo     Or pass --no-gui to build cores and tests only.
 exit /b 1
 
 :qt_check
-if not exist "%WPSREC_QT_ROOT%\lib\cmake\Qt6" (
-    echo [x] Qt6 not found: "%WPSREC_QT_ROOT%"
+if not exist "%HYDROCAP_QT_ROOT%\lib\cmake\Qt6" (
+    echo [x] Qt6 not found: "%HYDROCAP_QT_ROOT%"
     echo     Point it at the folder that holds lib\cmake\Qt6.
     exit /b 1
 )
-set "DEPS_OPT=%DEPS_OPT% -DWPSREC_BUILD_GUI=ON -DWPSREC_QT_ROOT="%WPSREC_QT_ROOT%""
+set "DEPS_OPT=%DEPS_OPT% -DHYDROCAP_BUILD_GUI=ON -DHYDROCAP_QT_ROOT="%HYDROCAP_QT_ROOT%""
 :skip_gui
 
 set "NINJA_EXE="
@@ -135,11 +135,11 @@ if not defined NINJA_EXE (
 
 echo.
 echo [1/3] configure  (%CONFIG%, GUI=%WITH_GUI%)
-echo       ffmpeg: %WPSREC_FFMPEG_ROOT%
-if /i "%WITH_GUI%"=="ON" echo       qt:     %WPSREC_QT_ROOT%
+echo       ffmpeg: %HYDROCAP_FFMPEG_ROOT%
+if /i "%WITH_GUI%"=="ON" echo       qt:     %HYDROCAP_QT_ROOT%
 if defined GTEST_OPT echo       gtest:  %ROOT%\third_party\googletest-1.15.2 (local)
 if not defined GTEST_OPT echo       gtest:  FetchContent (github)
-cmake -S "%ROOT%" -B "%BUILD%" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%" -DCMAKE_BUILD_TYPE=%CONFIG% -DWPSREC_BUILD_TESTS=ON -DWPSREC_FETCH_GTEST=ON %DEPS_OPT% %GTEST_OPT%
+cmake -S "%ROOT%" -B "%BUILD%" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%" -DCMAKE_BUILD_TYPE=%CONFIG% -DHYDROCAP_BUILD_TESTS=ON -DHYDROCAP_FETCH_GTEST=ON %DEPS_OPT% %GTEST_OPT%
 if errorlevel 1 exit /b 1
 
 echo.

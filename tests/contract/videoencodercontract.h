@@ -13,17 +13,17 @@
  * 这也正是"调用方不需要读实现"的前提——语义被测试钉住了。
  */
 
-#include "wpsrec/media/wpsrecvideoformat.h"
-#include "wpsrec/port/iwpsrecencoder.h"
+#include "hydrocap/media/hydrocapvideoformat.h"
+#include "hydrocap/port/ihydrocapencoder.h"
 
 #include <functional>
 #include <memory>
 #include <string>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /** @brief 创建一台待测视频编码器的工厂函数。 */
-using WpsRecVideoEncoderFactory = std::function<std::unique_ptr<port::IWpsRecVideoEncoder>()>;
+using HydrocapVideoEncoderFactory = std::function<std::unique_ptr<port::IHydrocapVideoEncoder>()>;
 
 /**
  * @brief 对一台视频编码器执行全部契约断言。
@@ -33,7 +33,7 @@ using WpsRecVideoEncoderFactory = std::function<std::unique_ptr<port::IWpsRecVid
  * @note 断言失败即测试失败；该函数本身不返回状态。
  */
 void runVideoEncoderContract(const std::string& label,
-                                const WpsRecVideoEncoderFactory& factory,
-                                const media::WpsRecVideoFormat& format);
+                                const HydrocapVideoEncoderFactory& factory,
+                                const media::HydrocapVideoFormat& format);
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

@@ -7,12 +7,12 @@
 
 #include "fake/fakesession.h"
 
-#include "session/wpsrecdefaultsessionfactory.h"
-#include "wpsrec/media/wpsrecaudioformat.h"
-#include "wpsrec/media/wpsreccodecparameters.h"
-#include "wpsrec/media/wpsrecframebuffer.h"
-#include "wpsrec/media/wpsrecvideoframe.h"
-#include "wpsrec/port/iwpsrecsession.h"
+#include "session/hydrocapdefaultsessionfactory.h"
+#include "hydrocap/media/hydrocapaudioformat.h"
+#include "hydrocap/media/hydrocapcodecparameters.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
+#include "hydrocap/media/hydrocapvideoframe.h"
+#include "hydrocap/port/ihydrocapsession.h"
 
 #include <gtest/gtest.h>
 
@@ -34,32 +34,32 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
-using media::WpsRecMediaTime;
-using media::WpsRecPixelFormat;
-using media::WpsRecVideoFormat;
-using port::WpsRecSessionState;
+using media::HydrocapMediaTime;
+using media::HydrocapPixelFormat;
+using media::HydrocapVideoFormat;
+using port::HydrocapSessionState;
 
-constexpr WpsRecVideoFormat kFormat{320, 240, WpsRecPixelFormat::Bgra, {30, 1}};
+constexpr HydrocapVideoFormat kFormat{320, 240, HydrocapPixelFormat::Bgra, {30, 1}};
 
 /**
  * @brief 造一帧合法画面，供"会话停止后仍有人塞帧"这类测试直接调用。
  * @param[in] pts 时间戳。
  * @return 共享缓冲的只读帧。
  */
-media::WpsRecVideoFrame makeFrame(WpsRecMediaTime pts)
+media::HydrocapVideoFrame makeFrame(HydrocapMediaTime pts)
 {
     const auto stride = static_cast<std::size_t>(kFormat.width) * 4U;
-    auto buffer = media::WpsRecFrameBuffer::allocate(stride
+    auto buffer = media::HydrocapFrameBuffer::allocate(stride
                                                      * static_cast<std::size_t>(kFormat.height));
     std::memset(buffer->data(), 0x40, buffer->size());
 
-    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(stride)};
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(stride)};
 
-    return media::WpsRecVideoFrame(kFormat, pts, buffer, planes, 1,
+    return media::HydrocapVideoFrame(kFormat, pts, buffer, planes, 1,
                                    media::frameInterval(kFormat.frameRate));
 }
 
@@ -68,21 +68,21 @@ media::WpsRecVideoFrame makeFrame(WpsRecMediaTime pts)
  * @note 回调可能来自采集线程（出错时），与测试主线程并发，因此内部加锁；
  *       对外只给快照，避免测试在 vector 扩容的瞬间读到半截数据。
  */
-class RecordingObserver final : public port::IWpsRecSessionObserver {
+class RecordingObserver final : public port::IHydrocapSessionObserver {
 public:
-    void onStateChanged(WpsRecSessionState state) override
+    void onStateChanged(HydrocapSessionState state) override
     {
         std::lock_guard lock(m_mutex);
         m_states.push_back(state);
     }
 
-    void onError(const WpsRecStatus& status) override
+    void onError(const HydrocapStatus& status) override
     {
         std::lock_guard lock(m_mutex);
         m_errors.push_back(status);
     }
 
-    void onCompleted(const port::WpsRecSessionResult& sessionResult) override
+    void onCompleted(const port::HydrocapSessionResult& sessionResult) override
     {
         std::lock_guard lock(m_mutex);
         m_completed = true;
@@ -90,14 +90,14 @@ public:
     }
 
     /** @brief 状态序列快照。 @return 按到达顺序排列的状态。 */
-    [[nodiscard]] std::vector<WpsRecSessionState> states() const
+    [[nodiscard]] std::vector<HydrocapSessionState> states() const
     {
         std::lock_guard lock(m_mutex);
         return m_states;
     }
 
     /** @brief 错误快照。 @return 按到达顺序排列的错误。 */
-    [[nodiscard]] std::vector<WpsRecStatus> errors() const
+    [[nodiscard]] std::vector<HydrocapStatus> errors() const
     {
         std::lock_guard lock(m_mutex);
         return m_errors;
@@ -112,10 +112,10 @@ public:
 
 private:
     mutable std::mutex m_mutex;             /**< 保护下面四个成员。 */
-    std::vector<WpsRecSessionState> m_states; /**< 收到的状态序列。 */
-    std::vector<WpsRecStatus> m_errors;     /**< 收到的错误。 */
+    std::vector<HydrocapSessionState> m_states; /**< 收到的状态序列。 */
+    std::vector<HydrocapStatus> m_errors;     /**< 收到的错误。 */
     bool m_completed{false};                /**< 是否收到完成回调。 */
-    port::WpsRecSessionResult m_result{};   /**< 完成回调里的产物描述。 */
+    port::HydrocapSessionResult m_result{};   /**< 完成回调里的产物描述。 */
 };
 
 /**
@@ -124,32 +124,32 @@ private:
  *       返回 FailedPrecondition，而不是让 std::system_error（MSVC）从回调里穿出去、
  *       或者干脆挂在那把生命周期锁上。
  */
-class ReentrantObserver final : public port::IWpsRecSessionObserver {
+class ReentrantObserver final : public port::IHydrocapSessionObserver {
 public:
     /**
      * @brief 绑定要重入的会话。
      * @param[in] session 会话，生命周期由测试保证。
      */
-    explicit ReentrantObserver(port::IWpsRecRecordingSession& session) noexcept
+    explicit ReentrantObserver(port::IHydrocapRecordingSession& session) noexcept
         : m_session(session)
     {
     }
 
-    void onStateChanged(WpsRecSessionState state) override
+    void onStateChanged(HydrocapSessionState state) override
     {
-        if (m_stopOnFailed && state == WpsRecSessionState::Failed) {
+        if (m_stopOnFailed && state == HydrocapSessionState::Failed) {
             reenterStop();
         }
     }
 
-    void onError(const WpsRecStatus& /*status*/) override
+    void onError(const HydrocapStatus& /*status*/) override
     {
         if (m_stopOnError) {
             reenterStop();
         }
     }
 
-    void onCompleted(const port::WpsRecSessionResult& /*result*/) override
+    void onCompleted(const port::HydrocapSessionResult& /*result*/) override
     {
         if (m_stopOnCompleted) {
             reenterStop();
@@ -169,7 +169,7 @@ public:
     [[nodiscard]] int stopCalls() const noexcept { return m_calls; }
 
     /** @brief 回调里那次 stop() 的结果。 @return 最后一次的状态。 */
-    [[nodiscard]] WpsRecStatus stopStatus() const noexcept { return m_stopStatus; }
+    [[nodiscard]] HydrocapStatus stopStatus() const noexcept { return m_stopStatus; }
 
 private:
     /** @brief 在回调里调一次 stop() 并记下结果。 */
@@ -179,8 +179,8 @@ private:
         ++m_calls;
     }
 
-    port::IWpsRecRecordingSession& m_session; /**< 被测会话。 */
-    WpsRecStatus m_stopStatus;                /**< 回调里那次 stop() 的结果。 */
+    port::IHydrocapRecordingSession& m_session; /**< 被测会话。 */
+    HydrocapStatus m_stopStatus;                /**< 回调里那次 stop() 的结果。 */
     int m_calls{0};                           /**< 回调里调 stop() 的次数。 */
     bool m_stopOnError{false};
     bool m_stopOnFailed{false};
@@ -191,31 +191,31 @@ private:
  * @brief 在 A 会话的回调里停 B 会话。
  * @note 用来看住"守卫是会话级而不是线程级"：B 的锁此刻是空的，没有任何理由拒绝它。
  */
-class CrossSessionObserver final : public port::IWpsRecSessionObserver {
+class CrossSessionObserver final : public port::IHydrocapSessionObserver {
 public:
     /**
      * @brief 绑定"另一个"会话。
      * @param[in] other 回调里要去停的会话，生命周期由测试保证。
      */
-    explicit CrossSessionObserver(port::IWpsRecRecordingSession& other) noexcept
+    explicit CrossSessionObserver(port::IHydrocapRecordingSession& other) noexcept
         : m_other(other)
     {
     }
 
-    void onStateChanged(WpsRecSessionState state) override
+    void onStateChanged(HydrocapSessionState state) override
     {
-        if (state == WpsRecSessionState::Recording && !m_called) {
+        if (state == HydrocapSessionState::Recording && !m_called) {
             m_called = true;
             m_status = m_other.stop().status();
         }
     }
 
     /** @brief 回调里那次"停别的会话"的结果。 @return 状态。 */
-    [[nodiscard]] WpsRecStatus status() const { return m_status; }
+    [[nodiscard]] HydrocapStatus status() const { return m_status; }
 
 private:
-    port::IWpsRecRecordingSession& m_other; /**< 回调里要停的另一个会话。 */
-    WpsRecStatus m_status;                  /**< 那次 stop() 的结果。 */
+    port::IHydrocapRecordingSession& m_other; /**< 回调里要停的另一个会话。 */
+    HydrocapStatus m_status;                  /**< 那次 stop() 的结果。 */
     bool m_called{false};                   /**< 只停一次，避免重入自己。 */
 };
 
@@ -224,13 +224,13 @@ private:
  * @note 模拟宿主自己的代码出问题：bad_alloc、日志库、拼字符串。这类异常不该由会话承担，
  *       尤其是采集线程那条路——异常一穿出线程入口就是 std::terminate，录制中途进程没了。
  */
-class ThrowingObserver final : public port::IWpsRecSessionObserver {
+class ThrowingObserver final : public port::IHydrocapSessionObserver {
 public:
-    void onStateChanged(WpsRecSessionState /*state*/) override { throwIf(m_throwOnState); }
+    void onStateChanged(HydrocapSessionState /*state*/) override { throwIf(m_throwOnState); }
 
-    void onError(const WpsRecStatus& /*status*/) override { throwIf(m_throwOnError); }
+    void onError(const HydrocapStatus& /*status*/) override { throwIf(m_throwOnError); }
 
-    void onCompleted(const port::WpsRecSessionResult& /*result*/) override
+    void onCompleted(const port::HydrocapSessionResult& /*result*/) override
     {
         throwIf(m_throwOnCompleted);
     }
@@ -272,7 +272,7 @@ public:
         config.video.enabled = true;
         config.video.format = kFormat;
         config.audio.enabled = false;
-        config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-fake";
+        config.output.directory = std::filesystem::temp_directory_path() / "hydrocap-session-fake";
         config.output.nameTemplate = "fake";
         config.output.container = "mp4";
         config.output.fastStart = true;
@@ -302,7 +302,7 @@ public:
      * @param[in] index 帧序号，用于算时间戳。
      * @return 采集源（即会话入口）返回的状态。
      */
-    WpsRecStatus emit(int index)
+    HydrocapStatus emit(int index)
     {
         return sources.lastVideoSource()->emitFrame(media::frameInterval(kFormat.frameRate)
                                                     * index);
@@ -315,8 +315,8 @@ public:
     void enableAudio(bool enabled = true)
     {
         config.audio.enabled = enabled;
-        config.audio.format = media::WpsRecAudioFormat{48000, 2, media::WpsRecSampleFormat::S16,
-                                                       media::WpsRecChannelLayout::Stereo};
+        config.audio.format = media::HydrocapAudioFormat{48000, 2, media::HydrocapSampleFormat::S16,
+                                                       media::HydrocapChannelLayout::Stereo};
     }
 
     /**
@@ -325,11 +325,11 @@ public:
      * @param[in] pts    这一块的起始时间戳。
      * @return 采集源（即会话入口）返回的状态。
      */
-    WpsRecStatus emitAudio(std::int64_t frames, WpsRecMediaTime pts)
+    HydrocapStatus emitAudio(std::int64_t frames, HydrocapMediaTime pts)
     {
         auto* source = sources.lastAudioSource();
         if (source == nullptr) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "no audio source"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "no audio source"};
         }
         return source->emitFrames(frames, pts);
     }
@@ -359,7 +359,7 @@ public:
     /**
      * @brief 观察者回调是否抛过异常。
      * @return true 表示抛过且被会话挡下。
-     * @note 走的是**接口**，不是具体类：工厂只交出 `unique_ptr<IWpsRecRecordingSession>`，
+     * @note 走的是**接口**，不是具体类：工厂只交出 `unique_ptr<IHydrocapRecordingSession>`，
      *       宿主能拿到的诊断能力必须在这一层，否则这个能力只有测试可达。
      */
     [[nodiscard]] bool observerThrew() const
@@ -367,15 +367,15 @@ public:
         return session != nullptr && session->observerThrew();
     }
 
-    test::WpsRecFakeSourceFactory sources;   /**< 采集源工厂替身。 */
-    test::WpsRecFakeEncoderFactory encoders; /**< 编码器工厂替身。 */
-    test::WpsRecFakeMuxerFactory muxers;     /**< 封装器工厂替身。 */
-    session::WpsRecDefaultSessionFactory factory; /**< 被测会话的工厂。 */
-    config::WpsRecRecordingConfig config;    /**< 录制配置。 */
-    test::WpsRecEventLog events;             /**< 编码器与封装器共用的事件日志（线程安全）。 */
+    test::HydrocapFakeSourceFactory sources;   /**< 采集源工厂替身。 */
+    test::HydrocapFakeEncoderFactory encoders; /**< 编码器工厂替身。 */
+    test::HydrocapFakeMuxerFactory muxers;     /**< 封装器工厂替身。 */
+    session::HydrocapDefaultSessionFactory factory; /**< 被测会话的工厂。 */
+    config::HydrocapRecordingConfig config;    /**< 录制配置。 */
+    test::HydrocapEventLog events;             /**< 编码器与封装器共用的事件日志（线程安全）。 */
     std::set<std::thread::id> writeThreads;  /**< 真正调用过 writePacket 的线程。 */
     RecordingObserver observer;              /**< 观察者。 */
-    std::unique_ptr<port::IWpsRecRecordingSession> session; /**< 被测会话。 */
+    std::unique_ptr<port::IHydrocapRecordingSession> session; /**< 被测会话。 */
 };
 
 /**
@@ -384,13 +384,13 @@ public:
  *       而 port 接口允许 stop() 失败。这个替身只实现接口允许、现有替身没覆盖的那一半：
  *       用来钉住"stopSources 的失败必须以带上下文的同一个状态交回调用方"。
  */
-class StopFailingVideoSource final : public port::IWpsRecVideoSource {
+class StopFailingVideoSource final : public port::IHydrocapVideoSource {
 public:
     /**
      * @brief 用指定格式构造。
      * @param[in] format 报给会话的帧格式。
      */
-    explicit StopFailingVideoSource(media::WpsRecVideoFormat format)
+    explicit StopFailingVideoSource(media::HydrocapVideoFormat format)
         : m_format(format)
     {
     }
@@ -415,61 +415,61 @@ public:
      * @param[in] sink 下游出口。
      * @return 首次调用返回 ok；重复调用返回 failedPrecondition。
      */
-    WpsRecStatus start(port::IWpsRecVideoFrameSink& sink) override
+    HydrocapStatus start(port::IHydrocapVideoFrameSink& sink) override
     {
-        port::IWpsRecVideoFrameSink* expected = nullptr;
+        port::IHydrocapVideoFrameSink* expected = nullptr;
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source already started"};
         }
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
      * @brief 解绑 sink 并报"设备没了"。
      * @return 恒为 DeviceUnavailable。
      */
-    WpsRecStatus stop() override
+    HydrocapStatus stop() override
     {
         m_sink.store(nullptr, std::memory_order_release);
-        return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "capture device disappeared"};
+        return HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "capture device disappeared"};
     }
 
     /**
      * @brief 取当前格式。
      * @return 构造时传入的格式。
      */
-    [[nodiscard]] media::WpsRecVideoFormat format() const override { return m_format; }
+    [[nodiscard]] media::HydrocapVideoFormat format() const override { return m_format; }
 
     /**
      * @brief 取能力声明。
      * @return 支持区域抓取的最小能力集。
      */
-    [[nodiscard]] port::WpsRecVideoSourceCaps capabilities() const noexcept override
+    [[nodiscard]] port::HydrocapVideoSourceCaps capabilities() const noexcept override
     {
-        port::WpsRecVideoSourceCaps caps;
+        port::HydrocapVideoSourceCaps caps;
         caps.supportsRegion = true;
         return caps;
     }
 
 private:
-    media::WpsRecVideoFormat m_format;                        /**< 报给会话的格式。 */
-    std::atomic<port::IWpsRecVideoFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
+    media::HydrocapVideoFormat m_format;                        /**< 报给会话的格式。 */
+    std::atomic<port::IHydrocapVideoFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
 };
 
 /**
  * @brief 只造"stop() 会失败"的视频源的采集源工厂。
  */
-class StopFailingSourceFactory final : public port::IWpsRecSourceFactory {
+class StopFailingSourceFactory final : public port::IHydrocapSourceFactory {
 public:
     /**
      * @brief 造一个 stop() 恒失败的视频源。
      * @param[in] trackConfig 视频轨道配置，format 原样用作源格式。
      * @return 成功时携带源对象。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
-        const config::WpsRecVideoTrackConfig& trackConfig) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapVideoSource>> createVideoSource(
+        const config::HydrocapVideoTrackConfig& trackConfig) override
     {
-        return std::unique_ptr<port::IWpsRecVideoSource>{
+        return std::unique_ptr<port::IHydrocapVideoSource>{
             std::make_unique<StopFailingVideoSource>(trackConfig.format)};
     }
 
@@ -477,10 +477,10 @@ public:
      * @brief 本工厂不提供音频源。
      * @return NotSupported。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
-        const config::WpsRecAudioTrackConfig& /*trackConfig*/) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> createAudioSource(
+        const config::HydrocapAudioTrackConfig& /*trackConfig*/) override
     {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported, "this fake only provides video"};
+        return HydrocapStatus{HydrocapErrorCode::NotSupported, "this fake only provides video"};
     }
 };
 
@@ -490,13 +490,13 @@ public:
  *       lastError() 上、不回传给 start()（见 capture 层头文件的 stop()/lastError() 说明）。
  *       用它把"会话在 start() 内部就已经失败"变成确定的时序。
  */
-class FirstBlockRejectedAudioSource final : public port::IWpsRecAudioSource {
+class FirstBlockRejectedAudioSource final : public port::IHydrocapAudioSource {
 public:
     /**
      * @brief 用指定格式构造。
      * @param[in] format 报给会话的格式（编码器按它 open）。
      */
-    explicit FirstBlockRejectedAudioSource(media::WpsRecAudioFormat format)
+    explicit FirstBlockRejectedAudioSource(media::HydrocapAudioFormat format)
         : m_format(format)
     {
     }
@@ -524,47 +524,47 @@ public:
      * @param[in] sink 下游出口。
      * @return 恒为 ok：这一块被下游拒绝的事按接口约定由源自己承担（真源记在 lastError() 上）。
      */
-    WpsRecStatus start(port::IWpsRecAudioFrameSink& sink) override
+    HydrocapStatus start(port::IHydrocapAudioFrameSink& sink) override
     {
-        port::IWpsRecAudioFrameSink* expected = nullptr;
+        port::IHydrocapAudioFrameSink* expected = nullptr;
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source already started"};
         }
 
         // 8 kHz / 单声道：与会话按 format() 打开的编码器不符，编码器必然拒绝这一块。
-        const media::WpsRecAudioFormat mismatched{8000, 1, media::WpsRecSampleFormat::S16,
-                                                  media::WpsRecChannelLayout::Mono};
+        const media::HydrocapAudioFormat mismatched{8000, 1, media::HydrocapSampleFormat::S16,
+                                                  media::HydrocapChannelLayout::Mono};
         constexpr std::int64_t frames = 80; // 8 kHz 下 10 ms
-        auto buffer = media::WpsRecFrameBuffer::allocate(
+        auto buffer = media::HydrocapFrameBuffer::allocate(
             static_cast<std::size_t>(frames) * mismatched.bytesPerFrame());
-        const media::WpsRecAudioFrame frame(mismatched, media::WpsRecMediaTime{0}, buffer, frames);
+        const media::HydrocapAudioFrame frame(mismatched, media::HydrocapMediaTime{0}, buffer, frames);
         (void)sink.onAudioFrame(frame);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
      * @brief 解绑 sink，幂等。
      * @return 恒为 ok。
      */
-    WpsRecStatus stop() override
+    HydrocapStatus stop() override
     {
         m_sink.store(nullptr, std::memory_order_release);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
      * @brief 取当前格式。
      * @return 构造时传入的格式。
      */
-    [[nodiscard]] media::WpsRecAudioFormat format() const override { return m_format; }
+    [[nodiscard]] media::HydrocapAudioFormat format() const override { return m_format; }
 
     /**
      * @brief 取能力声明。
      * @return 回环标志与格式里的采样率/通道数。
      */
-    [[nodiscard]] port::WpsRecAudioSourceCaps capabilities() const noexcept override
+    [[nodiscard]] port::HydrocapAudioSourceCaps capabilities() const noexcept override
     {
-        port::WpsRecAudioSourceCaps caps;
+        port::HydrocapAudioSourceCaps caps;
         caps.isLoopback = true;
         caps.nativeSampleRate = m_format.sampleRate;
         caps.nativeChannels = m_format.channels;
@@ -572,23 +572,23 @@ public:
     }
 
 private:
-    media::WpsRecAudioFormat m_format;                     /**< 报给会话的格式。 */
-    std::atomic<port::IWpsRecAudioFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
+    media::HydrocapAudioFormat m_format;                     /**< 报给会话的格式。 */
+    std::atomic<port::IHydrocapAudioFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
 };
 
 /**
  * @brief 只造"首块会被拒绝"的音频源的采集源工厂。
  */
-class FirstBlockRejectedSourceFactory final : public port::IWpsRecSourceFactory {
+class FirstBlockRejectedSourceFactory final : public port::IHydrocapSourceFactory {
 public:
     /**
      * @brief 本工厂不提供视频源。
      * @return NotSupported。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
-        const config::WpsRecVideoTrackConfig& /*trackConfig*/) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapVideoSource>> createVideoSource(
+        const config::HydrocapVideoTrackConfig& /*trackConfig*/) override
     {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported, "this fake only provides audio"};
+        return HydrocapStatus{HydrocapErrorCode::NotSupported, "this fake only provides audio"};
     }
 
     /**
@@ -596,10 +596,10 @@ public:
      * @param[in] trackConfig 音频轨道配置，format 原样用作源格式。
      * @return 成功时携带源对象。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
-        const config::WpsRecAudioTrackConfig& trackConfig) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> createAudioSource(
+        const config::HydrocapAudioTrackConfig& trackConfig) override
     {
-        return std::unique_ptr<port::IWpsRecAudioSource>{
+        return std::unique_ptr<port::IHydrocapAudioSource>{
             std::make_unique<FirstBlockRejectedAudioSource>(trackConfig.format)};
     }
 };
@@ -615,13 +615,13 @@ TEST(RecordingSessionTest, FailureInTheCaptureThreadFailsTheRecording)
     ASSERT_TRUE(harness.emit(0).ok());
 
     harness.sources.lastVideoSource()->setLastError(
-        WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "device was unplugged"});
+        HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "device was unplugged"});
 
     const auto stopped = harness.session->stop();
 
     ASSERT_FALSE(stopped.ok()) << "采集线程的失败必须让 stop() 报错，否则截断的产物被当成成功";
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::DeviceUnavailable);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::DeviceUnavailable);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed);
     EXPECT_EQ(harness.countOf("mux:abort"), 1U) << "失败收尾必须放弃半成品";
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized()) << "半成品不该被写成完整文件";
 }
@@ -630,12 +630,12 @@ TEST(RecordingSessionTest, StartsIdleAndRejectsStopBeforeStart)
 {
     Harness harness;
     ASSERT_TRUE(harness.create());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Idle);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Idle);
 
     const auto stopped = harness.session->stop();
     ASSERT_FALSE(stopped.ok());
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::FailedPrecondition);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Idle);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::FailedPrecondition);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Idle);
 }
 
 TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
@@ -644,12 +644,12 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
     ASSERT_TRUE(harness.create());
 
     ASSERT_TRUE(harness.session->start().ok());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Recording);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Recording);
 
     const auto states = harness.observer.states();
     ASSERT_EQ(states.size(), 2U);
-    EXPECT_EQ(states[0], WpsRecSessionState::Preparing);
-    EXPECT_EQ(states[1], WpsRecSessionState::Recording);
+    EXPECT_EQ(states[0], HydrocapSessionState::Preparing);
+    EXPECT_EQ(states[1], HydrocapSessionState::Recording);
 
     // 流水线按固定顺序装配：先开封装器，再开编码器，最后才启动采集。
     EXPECT_LT(harness.indexOf("mux:open"), harness.indexOf("mux:addStream"));
@@ -657,7 +657,7 @@ TEST(RecordingSessionTest, StartWalksThroughPreparingToRecording)
     EXPECT_EQ(harness.muxers.lastMuxer()->streams().size(), 1U);
 
     const auto second = harness.session->start();
-    EXPECT_EQ(second.code(), WpsRecErrorCode::AlreadyExists);
+    EXPECT_EQ(second.code(), HydrocapErrorCode::AlreadyExists);
 }
 
 TEST(RecordingSessionTest, PrepareOpensThePipelineWithoutStartingSources)
@@ -667,7 +667,7 @@ TEST(RecordingSessionTest, PrepareOpensThePipelineWithoutStartingSources)
     ASSERT_TRUE(harness.create());
 
     ASSERT_TRUE(harness.session->prepare().ok());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Preparing);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Preparing);
 
     auto part = std::filesystem::path(harness.session->outputPath());
     part += ".part";
@@ -678,7 +678,7 @@ TEST(RecordingSessionTest, PrepareOpensThePipelineWithoutStartingSources)
         << "prepare() 只开设备/编码器，不能启动采集源";
 
     ASSERT_TRUE(harness.session->start().ok());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Recording);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Recording);
     EXPECT_TRUE(harness.sources.lastVideoSource()->running())
         << "start() 在已 prepare 的会话上只负责启动采集源";
 }
@@ -689,7 +689,7 @@ TEST(RecordingSessionTest, MixCreatesTwoAudioSourcesAndOneMixer)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false; // 主路麦克风
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;                // 第二路系统回环
     system.format = harness.config.audio.format;
@@ -714,7 +714,7 @@ TEST(RecordingSessionTest, MixCreatesTwoAudioSourcesAndOneMixer)
     // 会话层必须把两路的启动时刻报给混音器：混音器只拿得到"本路 pts 过了多久"，
     // 拿不到"从哪个物理时刻开始"，没有这份时刻就只能按 pts 对齐，启动差整段落空。
     // 之前这条没有任何断言，把会话层那行调用删掉，全部用例照样绿。
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr) << "拿不到混音器实例";
     EXPECT_EQ(mixer->startTimes().size(), 2U)
         << "混音器没收到两路的启动时刻；会话层的 setInputStartTimes 调用丢了？";
@@ -728,16 +728,16 @@ TEST(RecordingSessionTest, MixCreatesThreeAudioSourcesAndOneMixer)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
     harness.config.audioMixWith = system;
-    config::WpsRecAudioTrackConfig extraEnabled{};
+    config::HydrocapAudioTrackConfig extraEnabled{};
     extraEnabled.enabled = true;
     extraEnabled.loopback = false;
     extraEnabled.format = harness.config.audio.format;
-    config::WpsRecAudioTrackConfig extraDisabled{};
+    config::HydrocapAudioTrackConfig extraDisabled{};
     extraDisabled.enabled = false;
     extraDisabled.format = harness.config.audio.format;
     harness.config.extraAudioTracks.push_back(extraEnabled);
@@ -752,7 +752,7 @@ TEST(RecordingSessionTest, MixCreatesThreeAudioSourcesAndOneMixer)
 
     EXPECT_EQ(harness.sources.audioSourceCount(), 3U) << "关掉的额外来源不该被打开";
     EXPECT_EQ(harness.encoders.mixerCreated(), 1) << "只造一个混音器";
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr);
     EXPECT_EQ(mixer->startTimes().size(), 3U)
         << "混音器没收到三路的启动时刻；会话层的 setInputStartTimes 调用丢了？";
@@ -770,13 +770,13 @@ TEST(RecordingSessionTest, MixWithExtraTracksOnlyStartsAllOfThem)
     harness.enableAudio();
     harness.config.audio.loopback = false;
     for (int i = 0; i < 2; ++i) {
-        config::WpsRecAudioTrackConfig extra{};
+        config::HydrocapAudioTrackConfig extra{};
         extra.enabled = true;
         extra.loopback = (i == 0);
         extra.format = harness.config.audio.format;
         harness.config.extraAudioTracks.push_back(extra);
     }
-    config::WpsRecAudioTrackConfig disabled{};
+    config::HydrocapAudioTrackConfig disabled{};
     disabled.enabled = false;
     disabled.format = harness.config.audio.format;
     harness.config.extraAudioTracks.push_back(disabled);
@@ -799,12 +799,12 @@ TEST(RecordingSessionTest, MixWithSilentThirdSourceReportsAudioInputTwo)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
     harness.config.audioMixWith = system;
-    config::WpsRecAudioTrackConfig extra{};
+    config::HydrocapAudioTrackConfig extra{};
     extra.enabled = true;
     extra.loopback = false;
     extra.format = harness.config.audio.format;
@@ -827,12 +827,12 @@ TEST(RecordingSessionTest, ResumeRestartsThreeAudioSourcesAndResubmitsStartTimes
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
     harness.config.audioMixWith = system;
-    config::WpsRecAudioTrackConfig extra{};
+    config::HydrocapAudioTrackConfig extra{};
     extra.enabled = true;
     extra.loopback = false;
     extra.format = harness.config.audio.format;
@@ -840,7 +840,7 @@ TEST(RecordingSessionTest, ResumeRestartsThreeAudioSourcesAndResubmitsStartTimes
     ASSERT_TRUE(harness.create());
 
     ASSERT_TRUE(harness.session->start().ok());
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr);
     ASSERT_TRUE(harness.session->pause().ok());
     const auto resumed = harness.session->resume();
@@ -867,7 +867,7 @@ TEST(RecordingSessionTest, MixModeReportsFirstAudioFrameSoTheVideoOffsetIsNotSki
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -908,7 +908,7 @@ TEST(RecordingSessionTest, MixWithOneSilentSourceReportsFailureInsteadOfSilentVi
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -920,7 +920,7 @@ TEST(RecordingSessionTest, MixWithOneSilentSourceReportsFailureInsteadOfSilentVi
     ASSERT_TRUE(harness.session->start().ok()) << "start 本身应当成功：设备起来了";
 
     const auto stopped = harness.session->stop();
-    // **必须**是 ASSERT_FALSE：下一条要读 status()，而 `WpsRecResult::status()` 的
+    // **必须**是 ASSERT_FALSE：下一条要读 status()，而 `HydrocapResult::status()` 的
     // 前置条件是 `Ok() == false`（它直接 `std::get<1>(m_storage)`）。
     // 用 EXPECT_FALSE 的话，一旦"本该失败却成功了"，下一条会抛 bad_variant_access，
     // 把真正的原因（"第二路零帧检查没生效"）整条盖掉——反向验证时踩过。
@@ -953,7 +953,7 @@ TEST(RecordingSessionTest, MixShortRecordingWithBothInputsDeliveringIsNotAnError
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -984,7 +984,7 @@ TEST(RecordingSessionTest, PausingRightAfterStartIsNotTreatedAsASilentSource)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -997,7 +997,7 @@ TEST(RecordingSessionTest, PausingRightAfterStartIsNotTreatedAsASilentSource)
 
     ASSERT_TRUE(harness.session->start().ok());
 
-    const WpsRecStatus paused = harness.session->pause();
+    const HydrocapStatus paused = harness.session->pause();
     // 这一条就是 finalizing 参数存在的全部理由：第二路此刻一帧没交，
     // 但 pause 只是暂停（之后 resume 会重新启动采集、继续交帧），
     // 不是"设备不供数"的结论。若 pause 也跑零帧检查，这里会误报
@@ -1018,7 +1018,7 @@ TEST(RecordingSessionTest, ResumeRestartsBothAudioSourcesAndResetsTheMixer)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1027,7 +1027,7 @@ TEST(RecordingSessionTest, ResumeRestartsBothAudioSourcesAndResetsTheMixer)
 
     ASSERT_TRUE(harness.session->start().ok());
 
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr);
     EXPECT_EQ(mixer->resetCount(), 0) << "start() 不该调 resetForResume";
 
@@ -1063,7 +1063,7 @@ TEST(RecordingSessionTest, StopFlushesTheMixerTailBeforeClosingTheEncoder)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1071,7 +1071,7 @@ TEST(RecordingSessionTest, StopFlushesTheMixerTailBeforeClosingTheEncoder)
     ASSERT_TRUE(harness.create());
 
     ASSERT_TRUE(harness.session->start().ok());
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr);
     EXPECT_EQ(mixer->flushCount(), 0) << "start() 阶段不该 flush";
 
@@ -1095,7 +1095,7 @@ TEST(RecordingSessionTest, MixerTailFromAnOddBlockActuallyReachesTheEncoder)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1103,18 +1103,18 @@ TEST(RecordingSessionTest, MixerTailFromAnOddBlockActuallyReachesTheEncoder)
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    test::WpsRecFakeAudioSource* first = harness.sources.audioSourceAt(0);
-    test::WpsRecFakeAudioSource* second = harness.sources.audioSourceAt(1);
+    test::HydrocapFakeAudioSource* first = harness.sources.audioSourceAt(0);
+    test::HydrocapFakeAudioSource* second = harness.sources.audioSourceAt(1);
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
 
     // 两路各来一块 → 混音器凑齐、输出一次、清标记。
-    ASSERT_TRUE(first->emitFrames(480, media::WpsRecMediaTime{0}).ok());
-    ASSERT_TRUE(second->emitFrames(480, media::WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(first->emitFrames(480, media::HydrocapMediaTime{0}).ok());
+    ASSERT_TRUE(second->emitFrames(480, media::HydrocapMediaTime{0}).ok());
     ASSERT_GE(harness.encoders.lastMixer()->mixedBlocks(), 1) << "用例前提不成立：第一段没凑齐";
 
     // 之后**只有第一路**再来一块 → 收尾时 m_seen 不为空，flush 会真的输出尾巴。
-    ASSERT_TRUE(first->emitFrames(480, media::WpsRecMediaTime{10000000}).ok());
+    ASSERT_TRUE(first->emitFrames(480, media::HydrocapMediaTime{10000000}).ok());
 
     const auto stopped = harness.session->stop();
     EXPECT_TRUE(stopped.ok())
@@ -1131,7 +1131,7 @@ TEST(RecordingSessionTest, PauseAlsoFlushesTheMixerTail)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1139,7 +1139,7 @@ TEST(RecordingSessionTest, PauseAlsoFlushesTheMixerTail)
     ASSERT_TRUE(harness.create());
 
     ASSERT_TRUE(harness.session->start().ok());
-    const test::WpsRecFakeAudioMixer* mixer = harness.encoders.lastMixer();
+    const test::HydrocapFakeAudioMixer* mixer = harness.encoders.lastMixer();
     ASSERT_NE(mixer, nullptr);
     EXPECT_EQ(mixer->flushCount(), 0) << "start() 阶段不该 flush";
 
@@ -1162,7 +1162,7 @@ TEST(RecordingSessionTest, StoppingRightAfterResumeIsNotTreatedAsASilentDevice)
     Harness harness;
     harness.enableAudio();
     harness.config.audio.loopback = false;
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1253,7 +1253,7 @@ TEST(RecordingSessionTest, StopFlushesBeforeFinalizeAndClosesEncoder)
         << "flush 之后不得再向编码器喂帧";
 
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
 
     EXPECT_EQ(harness.countOf("video:encode"), 3U);
     EXPECT_EQ(harness.countOf("video:flush"), 1U);
@@ -1271,10 +1271,10 @@ TEST(RecordingSessionTest, StopFlushesBeforeFinalizeAndClosesEncoder)
     EXPECT_GT(result.duration.count(), 0);
 
     EXPECT_TRUE(harness.observer.completed());
-    EXPECT_EQ(harness.observer.states().back(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.observer.states().back(), HydrocapSessionState::Completed);
 
     // 再停一次：已完成是终态，不允许"再收一次尾"。
-    EXPECT_EQ(harness.session->stop().status().code(), WpsRecErrorCode::FailedPrecondition);
+    EXPECT_EQ(harness.session->stop().status().code(), HydrocapErrorCode::FailedPrecondition);
 }
 
 TEST(RecordingSessionTest, RejectsFramesAfterFlush)
@@ -1288,27 +1288,27 @@ TEST(RecordingSessionTest, RejectsFramesAfterFlush)
     ASSERT_TRUE(harness.emit(0).ok());
 
     // 抓住采集源手里的 sink：模拟"停止之后还有一个在途调用"。
-    port::IWpsRecVideoFrameSink* lateSink = source->sink();
+    port::IHydrocapVideoFrameSink* lateSink = source->sink();
     ASSERT_NE(lateSink, nullptr);
 
     ASSERT_TRUE(harness.session->stop().ok());
     const std::size_t before = harness.events.size();
 
-    const WpsRecStatus late = lateSink->onVideoFrame(makeFrame(WpsRecMediaTime{100'000'000}));
-    EXPECT_EQ(late.code(), WpsRecErrorCode::FailedPrecondition);
+    const HydrocapStatus late = lateSink->onVideoFrame(makeFrame(HydrocapMediaTime{100'000'000}));
+    EXPECT_EQ(late.code(), HydrocapErrorCode::FailedPrecondition);
     EXPECT_EQ(harness.events.size(), before) << "被拒绝的帧不得进入编码器";
     EXPECT_EQ(harness.encoders.lastVideoEncoder()->encodedFrames(), 1);
     EXPECT_EQ(harness.muxers.lastMuxer()->packets().size(), 1U);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed)
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed)
         << "迟到的帧不该把已完成的会话拖回失败";
 }
 
 TEST(RecordingSessionTest, FrameInFlightDuringStopIsEncodedNotFailed)
 {
     // 真源的采集线程可能在 stop() 生效之前正好把手上那一帧交过来。sink 接口约定要求
-    // 采集源把这个拒绝"原样上报"（见 iwpsrecframesink.h），于是会话若"先关闸门、再停源"，
+    // 采集源把这个拒绝"原样上报"（见 ihydrocapframesink.h），于是会话若"先关闸门、再停源"，
     // 它自己关闸门的动作就会被记成采集线程失败：stop() 走 finishWithError()，
-    // 正常收尾变成失败，产物只剩 `.part`。实测 `wpsrecorder_cli --record` 5 次里 1 次。
+    // 正常收尾变成失败，产物只剩 `.part`。实测 `hydrocap_cli --record` 5 次里 1 次。
     // 修法是把顺序反过来（先停源、再关闸门），这条用例把那段窗口钉死。
     Harness harness;
     ASSERT_TRUE(harness.create());
@@ -1320,13 +1320,13 @@ TEST(RecordingSessionTest, FrameInFlightDuringStopIsEncodedNotFailed)
 
     // 让替身像真源的 runLoop 那样，把下游拒绝记进 lastError()——要复现的正是这条上报路径。
     source->setRecordSinkErrors(true);
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     source->setStopHook([source, interval] { (void)source->emitFrame(interval); });
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
     EXPECT_EQ(stopped.value().frameCount, 2U) << "停之前已经产生的那一帧必须被编码，不能丢";
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
 }
 
@@ -1344,7 +1344,7 @@ TEST(RecordingSessionTest, ConcurrentFramesAreNeverEncodedAfterFlush)
     auto* source = harness.sources.lastVideoSource();
     ASSERT_NE(source, nullptr);
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     std::atomic<bool> stopFeeding{false};
     std::thread producer{[&harness, source, interval, &stopFeeding] {
         for (int index = 0; index < 2000 && !stopFeeding.load(std::memory_order_relaxed); ++index) {
@@ -1358,7 +1358,7 @@ TEST(RecordingSessionTest, ConcurrentFramesAreNeverEncodedAfterFlush)
     producer.join();
 
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
 
     const std::size_t flush = harness.indexOf("video:flush");
@@ -1377,11 +1377,11 @@ TEST(RecordingSessionTest, ResumeBeforeAnyPacketStartsTheTimelineAtZero)
     ASSERT_TRUE(harness.session->pause().ok());
     ASSERT_TRUE(harness.session->resume().ok());
 
-    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).ok());
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_EQ(packets.size(), 1U);
-    EXPECT_EQ(packets.front().pts(), WpsRecMediaTime{0})
+    EXPECT_EQ(packets.front().pts(), HydrocapMediaTime{0})
         << "首帧被推后了：一包未写时没有\"上一帧\"可接，只能从头开始";
 
     ASSERT_TRUE(harness.session->stop().ok());
@@ -1393,20 +1393,20 @@ TEST(RecordingSessionTest, PauseResumeKeepsTimelineMonotonic)
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
-    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).ok());
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
+    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).ok());
     ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval).ok());
     ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval * 2).ok());
 
     ASSERT_TRUE(harness.session->pause().ok());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Paused);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Paused);
     EXPECT_EQ(harness.countOf("video:flush"), 0U) << "暂停不能 flush：那会结束这次编码会话";
 
     ASSERT_TRUE(harness.session->resume().ok());
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Recording);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Recording);
 
     // 暂停后采集源的时钟重新对齐，pts 回到 0 附近；会话负责把它接到原来的时间轴上。
-    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).ok());
     ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval).ok());
 
     const auto stopped = harness.session->stop();
@@ -1428,16 +1428,16 @@ TEST(RecordingSessionTest, StartFailsWhenTheFirstAudioBlockIsRejectedDuringPrehe
     // transition(Recording)，失败就被"复活"成录制中——start() 报成功、观察者收到
     // Failed → Recording，首个错误要等到 stop() 才露面。
     FirstBlockRejectedSourceFactory sources;
-    test::WpsRecFakeEncoderFactory encoders;
-    test::WpsRecFakeMuxerFactory muxers;
-    session::WpsRecDefaultSessionFactory factory(sources, encoders, muxers);
+    test::HydrocapFakeEncoderFactory encoders;
+    test::HydrocapFakeMuxerFactory muxers;
+    session::HydrocapDefaultSessionFactory factory(sources, encoders, muxers);
 
-    config::WpsRecRecordingConfig config;
+    config::HydrocapRecordingConfig config;
     config.video.enabled = false;
     config.audio.enabled = true;
-    config.audio.format = media::WpsRecAudioFormat{48000, 2, media::WpsRecSampleFormat::S16,
-                                                   media::WpsRecChannelLayout::Stereo};
-    config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-fake";
+    config.audio.format = media::HydrocapAudioFormat{48000, 2, media::HydrocapSampleFormat::S16,
+                                                   media::HydrocapChannelLayout::Stereo};
+    config.output.directory = std::filesystem::temp_directory_path() / "hydrocap-session-fake";
     config.output.nameTemplate = "fake";
     config.output.container = "mp4";
     config.output.fastStart = true;
@@ -1448,14 +1448,14 @@ TEST(RecordingSessionTest, StartFailsWhenTheFirstAudioBlockIsRejectedDuringPrehe
     RecordingObserver observer;
     session->attach(&observer);
 
-    const WpsRecStatus started = session->start();
+    const HydrocapStatus started = session->start();
     EXPECT_FALSE(started.ok()) << "首块被拒时会话已经是 Failed，start() 不该报成功";
-    EXPECT_EQ(started.code(), WpsRecErrorCode::InvalidArgument)
+    EXPECT_EQ(started.code(), HydrocapErrorCode::InvalidArgument)
         << "原因要原样透出（编码器给的是无效帧），不能被换成一句笼统的失败";
-    EXPECT_EQ(session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(session->state(), HydrocapSessionState::Failed);
 
     const auto states = observer.states();
-    EXPECT_EQ(std::count(states.begin(), states.end(), WpsRecSessionState::Recording), 0)
+    EXPECT_EQ(std::count(states.begin(), states.end(), HydrocapSessionState::Recording), 0)
         << "观察者收到了 Recording：失败被 transition(Recording) 又翻回来了";
     EXPECT_EQ(observer.errors().size(), 1U) << "只该上报首个错误";
 }
@@ -1466,15 +1466,15 @@ TEST(RecordingSessionTest, PauseReportsTheStopFailureWithTheSameContextAsTheObse
     // 光秃秃的 "capture device disappeared"，他不知道停在哪一步；两边不一致更糟——
     // 日志里有一条带上下文的、手里却没有，对账时无从下手。
     StopFailingSourceFactory sources;
-    test::WpsRecFakeEncoderFactory encoders;
-    test::WpsRecFakeMuxerFactory muxers;
-    session::WpsRecDefaultSessionFactory factory(sources, encoders, muxers);
+    test::HydrocapFakeEncoderFactory encoders;
+    test::HydrocapFakeMuxerFactory muxers;
+    session::HydrocapDefaultSessionFactory factory(sources, encoders, muxers);
 
-    config::WpsRecRecordingConfig config;
+    config::HydrocapRecordingConfig config;
     config.video.enabled = true;
     config.video.format = kFormat;
     config.audio.enabled = false;
-    config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-fake";
+    config.output.directory = std::filesystem::temp_directory_path() / "hydrocap-session-fake";
     config.output.nameTemplate = "fake";
     config.output.container = "mp4";
     config.output.fastStart = true;
@@ -1486,13 +1486,13 @@ TEST(RecordingSessionTest, PauseReportsTheStopFailureWithTheSameContextAsTheObse
     session->attach(&observer);
     ASSERT_TRUE(session->start().ok());
 
-    const WpsRecStatus paused = session->pause();
+    const HydrocapStatus paused = session->pause();
     ASSERT_FALSE(paused.ok()) << "采集源 stop() 失败，pause() 不该报成功";
-    EXPECT_EQ(paused.code(), WpsRecErrorCode::DeviceUnavailable)
+    EXPECT_EQ(paused.code(), HydrocapErrorCode::DeviceUnavailable)
         << "错误码要原样透出，不能由会话自己换一个";
     EXPECT_NE(paused.message().find("while pausing the capture sources"), std::string_view::npos)
         << "返回给调用方的状态缺了上下文：只有\"失败了\"，没有\"停在哪一步\"";
-    EXPECT_EQ(session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(session->state(), HydrocapSessionState::Failed);
 
     const auto errors = observer.errors();
     ASSERT_EQ(errors.size(), 1U) << "只该上报首个错误";
@@ -1521,8 +1521,8 @@ TEST(RecordingSessionTest, RebaseUsesTheInputTimelineWhenTheEncoderDelaysPackets
     ASSERT_NE(encoder, nullptr);
     encoder->setPacketDelay(1);
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
-    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).ok());
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
+    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).ok());
     EXPECT_TRUE(harness.muxers.lastMuxer()->packets().empty())
         << "延迟模式下这一帧还压在编码器里，不该已经出包";
 
@@ -1530,12 +1530,12 @@ TEST(RecordingSessionTest, RebaseUsesTheInputTimelineWhenTheEncoderDelaysPackets
     ASSERT_TRUE(harness.session->resume().ok());
 
     // 暂停后采集源时钟重新对齐，pts 回到 0。
-    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).ok());
     ASSERT_TRUE(harness.session->stop().ok());
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_EQ(packets.size(), 2U);
-    EXPECT_EQ(packets[0].pts(), WpsRecMediaTime{0});
+    EXPECT_EQ(packets[0].pts(), HydrocapMediaTime{0});
     EXPECT_EQ(packets[1].pts(), interval)
         << "恢复帧必须接在已交给编码器的那一帧之后；接在 0 会出现两个相同的 pts";
 }
@@ -1553,7 +1553,7 @@ TEST(RecordingSessionTest, AudioPacketsDoNotCountAsVideoFrames)
     // 音频轨由 openPipeline 自己 addStream：视频占 0，音频必须是另一条。
     ASSERT_EQ(harness.muxers.lastMuxer()->streams().size(), 2U);
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(harness.emit(index).ok());
         ASSERT_TRUE(harness.emitAudio(480, interval * index).ok());
@@ -1563,7 +1563,7 @@ TEST(RecordingSessionTest, AudioPacketsDoNotCountAsVideoFrames)
     std::size_t videoPackets = 0;
     std::size_t audioPackets = 0;
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        (packet.kind() == media::WpsRecMediaKind::Video ? videoPackets : audioPackets) += 1;
+        (packet.kind() == media::HydrocapMediaKind::Video ? videoPackets : audioPackets) += 1;
     }
     EXPECT_EQ(videoPackets, 3U);
     EXPECT_GE(audioPackets, 4U);
@@ -1592,34 +1592,34 @@ TEST(RecordingSessionTest, InterleavedAudioPacketsDoNotRewindTheElapsedTime)
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
 
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(harness.emit(index).ok());
         if (index > 0) {
             // 音频块比同帧视频早 10 ms，且是后写进去的——正是"后到的包 pts 更小"的场景。
-            ASSERT_TRUE(harness.emitAudio(480, interval * index - WpsRecMediaTime{10'000'000}).ok());
+            ASSERT_TRUE(harness.emitAudio(480, interval * index - HydrocapMediaTime{10'000'000}).ok());
         }
     }
 
     // 最后写入的是音频块（56.7 ms），而视频已经到 66.7 ms。
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_GE(packets.size(), 5U);
-    ASSERT_EQ(packets.back().kind(), media::WpsRecMediaKind::Audio);
-    EXPECT_EQ(packets.back().pts(), interval * 2 - WpsRecMediaTime{10'000'000});
+    ASSERT_EQ(packets.back().kind(), media::HydrocapMediaKind::Audio);
+    EXPECT_EQ(packets.back().pts(), interval * 2 - HydrocapMediaTime{10'000'000});
 
     // 视频整条时间轴带着起始偏移（按音频首块内容起点后移的量），所以期望值从
     // **实际的首个视频包**推，而不是写死 interval*N。偏移本身不是这条用例要验的东西，
     // 但它会让绝对时间戳整体平移。
-    WpsRecMediaTime firstVideoPts{-1};
+    HydrocapMediaTime firstVideoPts{-1};
     for (const auto& packet : packets) {
-        if (packet.kind() == media::WpsRecMediaKind::Video) {
+        if (packet.kind() == media::HydrocapMediaKind::Video) {
             firstVideoPts = packet.pts();
             break;
         }
     }
     ASSERT_GE(firstVideoPts.count(), 0) << "没有视频包";
-    const WpsRecMediaTime expectedEnd = firstVideoPts + interval * 3;
+    const HydrocapMediaTime expectedEnd = firstVideoPts + interval * 3;
 
     const auto stats = harness.session->stats();
     EXPECT_EQ(stats.elapsed, expectedEnd)
@@ -1648,16 +1648,16 @@ TEST(RecordingSessionTest, SamePtsPacketDoesNotRewriteTheTailDuration)
     ASSERT_TRUE(harness.session->start().ok());
 
     // start() 的预热那块已经写下 pts = 0、480 采样（10 ms），它是这条流的首包。
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
     // 同 pts、960 采样（20 ms）：pts 没变大，它不该成为尾包。
-    ASSERT_TRUE(harness.emitAudio(960, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(960, HydrocapMediaTime{0}).ok());
 
-    EXPECT_EQ(harness.session->stats().elapsed, WpsRecMediaTime{10'000'000})
+    EXPECT_EQ(harness.session->stats().elapsed, HydrocapMediaTime{10'000'000})
         << "同 pts 的后到包改写了尾包时长：先到那块的 10 ms 被 20 ms 盖掉了";
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
-    EXPECT_EQ(stopped.value().duration, WpsRecMediaTime{10'000'000});
+    EXPECT_EQ(stopped.value().duration, HydrocapMediaTime{10'000'000});
 }
 
 TEST(RecordingSessionTest, AudioPacketsGoToTheirOwnStream)
@@ -1680,10 +1680,10 @@ TEST(RecordingSessionTest, AudioPacketsGoToTheirOwnStream)
     int videoPackets = 0;
     int audioPackets = 0;
     for (const auto& packet : packets) {
-        if (packet.kind() == media::WpsRecMediaKind::Video) {
+        if (packet.kind() == media::HydrocapMediaKind::Video) {
             EXPECT_EQ(packet.streamIndex(), 0) << "视频包被改到了别的轨";
             ++videoPackets;
-        } else if (packet.kind() == media::WpsRecMediaKind::Audio) {
+        } else if (packet.kind() == media::HydrocapMediaKind::Audio) {
             EXPECT_EQ(packet.streamIndex(), 1) << "音频包被写进了视频轨";
             ++audioPackets;
         } else {
@@ -1704,11 +1704,11 @@ TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
     ASSERT_TRUE(harness.create());
     ASSERT_TRUE(harness.session->start().ok());
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     ASSERT_TRUE(harness.emit(0).ok());   // 视频 0
     ASSERT_TRUE(harness.emit(1).ok());   // 视频 33.3
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());          // 音频 0
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{10'000'000}).ok()); // 音频 10
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());          // 音频 0
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{10'000'000}).ok()); // 音频 10
 
     ASSERT_TRUE(harness.session->pause().ok());
 
@@ -1717,31 +1717,31 @@ TEST(RecordingSessionTest, PauseResumePutsBothStreamsOnTheSameAnchor)
     // 起始偏移（视频按音频首块内容起点后移的那一块/几毫秒）会让整条视频时间轴平移。
     const auto& packetsBefore = harness.muxers.lastMuxer()->packets();
     const std::size_t beforeCount = packetsBefore.size();
-    WpsRecMediaTime lastPrePauseVideo{-1};
+    HydrocapMediaTime lastPrePauseVideo{-1};
     for (const auto& packet : packetsBefore) {
-        if (packet.kind() == media::WpsRecMediaKind::Video) {
+        if (packet.kind() == media::HydrocapMediaKind::Video) {
             lastPrePauseVideo = packet.pts();
         }
     }
     ASSERT_GE(lastPrePauseVideo.count(), 0) << "暂停前没有视频包";
-    const WpsRecMediaTime expected = lastPrePauseVideo + interval;
+    const HydrocapMediaTime expected = lastPrePauseVideo + interval;
 
     ASSERT_TRUE(harness.session->resume().ok());
 
     // 恢复后两路都从 0 重新开始（源的行为），会话必须把它们接到同一个位置上。
     ASSERT_TRUE(harness.emit(0).ok());
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_GE(packets.size(), beforeCount + 2U);
 
-    WpsRecMediaTime resumedVideo{-1};
-    WpsRecMediaTime resumedAudio{-1};
+    HydrocapMediaTime resumedVideo{-1};
+    HydrocapMediaTime resumedAudio{-1};
     for (std::size_t index = beforeCount; index < packets.size(); ++index) {
         const auto& packet = packets[index];
-        if (packet.kind() == media::WpsRecMediaKind::Video && resumedVideo.count() < 0) {
+        if (packet.kind() == media::HydrocapMediaKind::Video && resumedVideo.count() < 0) {
             resumedVideo = packet.pts();
-        } else if (packet.kind() == media::WpsRecMediaKind::Audio && resumedAudio.count() < 0) {
+        } else if (packet.kind() == media::HydrocapMediaKind::Audio && resumedAudio.count() < 0) {
             resumedAudio = packet.pts();
         }
     }
@@ -1773,12 +1773,12 @@ TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioFirstBlock)
     ASSERT_TRUE(harness.emit(0).ok());
 
     // 音频的首块在 start() 里就交出去了，所以这里不能看 packets.front()，要按模态找。
-    WpsRecMediaTime videoPts{-1};
-    WpsRecMediaTime audioPts{-1};
+    HydrocapMediaTime videoPts{-1};
+    HydrocapMediaTime audioPts{-1};
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+        if (packet.kind() == media::HydrocapMediaKind::Video && videoPts.count() < 0) {
             videoPts = packet.pts();
-        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+        } else if (packet.kind() == media::HydrocapMediaKind::Audio && audioPts.count() < 0) {
             audioPts = packet.pts();
         }
     }
@@ -1789,7 +1789,7 @@ TEST(RecordingSessionTest, VideoClockIsShiftedByTheAudioFirstBlock)
         << "视频首帧没有后移：它应该落在音频首块的内容起点之后";
     EXPECT_LE(videoPts.count(), 40'000'000)
         << "平移量应该只有一块，不是整个设备启动延迟（那会让画面比声音快 50 ms）";
-    EXPECT_EQ(audioPts, WpsRecMediaTime{0}) << "音频是主时钟，自己的起点不动";
+    EXPECT_EQ(audioPts, HydrocapMediaTime{0}) << "音频是主时钟，自己的起点不动";
 
     ASSERT_TRUE(harness.session->stop().ok());
 }
@@ -1808,12 +1808,12 @@ TEST(RecordingSessionTest, VideoOffsetUsesTheFirstAudioArrivalNotItsEncodeTime)
 
     ASSERT_TRUE(harness.emit(0).ok());
 
-    WpsRecMediaTime videoPts{-1};
-    WpsRecMediaTime audioPts{-1};
+    HydrocapMediaTime videoPts{-1};
+    HydrocapMediaTime audioPts{-1};
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+        if (packet.kind() == media::HydrocapMediaKind::Video && videoPts.count() < 0) {
             videoPts = packet.pts();
-        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+        } else if (packet.kind() == media::HydrocapMediaKind::Audio && audioPts.count() < 0) {
             audioPts = packet.pts();
         }
     }
@@ -1823,7 +1823,7 @@ TEST(RecordingSessionTest, VideoOffsetUsesTheFirstAudioArrivalNotItsEncodeTime)
     EXPECT_GE(videoPts.count(), 70'000'000)
         << "视频偏移没把首块的编码耗时算进去：画面会比声音提前一个编码耗时";
     EXPECT_LE(videoPts.count(), 200'000'000);
-    EXPECT_EQ(audioPts, WpsRecMediaTime{0});
+    EXPECT_EQ(audioPts, HydrocapMediaTime{0});
 
     ASSERT_TRUE(harness.session->stop().ok());
 }
@@ -1846,20 +1846,20 @@ TEST(RecordingSessionTest, LateFirstAudioBlockIsShiftedToItsArrivalTime)
 
     // 视频先录一帧（此时视频是主时钟），然后音频才交出它的首块。
     ASSERT_TRUE(harness.emit(0).ok());
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
 
-    WpsRecMediaTime videoPts{-1};
-    WpsRecMediaTime audioPts{-1};
+    HydrocapMediaTime videoPts{-1};
+    HydrocapMediaTime audioPts{-1};
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+        if (packet.kind() == media::HydrocapMediaKind::Video && videoPts.count() < 0) {
             videoPts = packet.pts();
-        } else if (packet.kind() == media::WpsRecMediaKind::Audio && audioPts.count() < 0) {
+        } else if (packet.kind() == media::HydrocapMediaKind::Audio && audioPts.count() < 0) {
             audioPts = packet.pts();
         }
     }
     ASSERT_GE(videoPts.count(), 0) << "没有视频包";
     ASSERT_GE(audioPts.count(), 0) << "没有音频包";
-    EXPECT_EQ(videoPts, WpsRecMediaTime{0}) << "音频没出数据之前，视频就是主时钟";
+    EXPECT_EQ(videoPts, HydrocapMediaTime{0}) << "音频没出数据之前，视频就是主时钟";
     // 音频首块晚到约 300 ms（预热超时）；它的内容结束于到达时刻，所以要落在
     // [到达 - 一块] ≈ 290 ms 之后，而不是 0。
     EXPECT_GE(audioPts.count(), 200'000'000)
@@ -1876,7 +1876,7 @@ TEST(RecordingSessionTest, MixModeAlsoUsesTheAudioBlockAsTheVideoShift)
     // 视频偏移会少算一块（混音录像画面比声音快约 10 ms）。
     Harness harness;
     harness.enableAudio();
-    config::WpsRecAudioTrackConfig system{};
+    config::HydrocapAudioTrackConfig system{};
     system.enabled = true;
     system.loopback = true;
     system.format = harness.config.audio.format;
@@ -1895,9 +1895,9 @@ TEST(RecordingSessionTest, MixModeAlsoUsesTheAudioBlockAsTheVideoShift)
 
     ASSERT_TRUE(harness.emit(0).ok());
 
-    WpsRecMediaTime videoPts{-1};
+    HydrocapMediaTime videoPts{-1};
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        if (packet.kind() == media::WpsRecMediaKind::Video && videoPts.count() < 0) {
+        if (packet.kind() == media::HydrocapMediaKind::Video && videoPts.count() < 0) {
             videoPts = packet.pts();
             break;
         }
@@ -1909,7 +1909,7 @@ TEST(RecordingSessionTest, MixModeAlsoUsesTheAudioBlockAsTheVideoShift)
 
     // 收尾的零帧检查要求两路都交过帧。第二路的首块也被 30 ms 延迟推迟了，测试停得
     // 比它早，这里补一块，免得用例变成"设备没供数"的失败。
-    ASSERT_TRUE(harness.sources.audioSourceAt(1)->emitFrames(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.sources.audioSourceAt(1)->emitFrames(480, HydrocapMediaTime{0}).ok());
 
     ASSERT_TRUE(harness.session->stop().ok());
 }
@@ -1929,8 +1929,8 @@ TEST(RecordingSessionTest, AudioPreheatTimeoutKeepsTheVideoClockAtZero)
 
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_FALSE(packets.empty());
-    ASSERT_EQ(packets.front().kind(), media::WpsRecMediaKind::Video);
-    EXPECT_EQ(packets.front().pts(), WpsRecMediaTime{0})
+    ASSERT_EQ(packets.front().kind(), media::HydrocapMediaKind::Video);
+    EXPECT_EQ(packets.front().pts(), HydrocapMediaTime{0})
         << "音频一块都没出时仍按 start 返回的时刻平移了视频，文件开头会白空一段";
 
     ASSERT_TRUE(harness.session->stop().ok());
@@ -1960,7 +1960,7 @@ TEST(RecordingSessionTest, StartReturnsOnlyAfterTheFirstAudioBlockIsProcessed)
     // 一帧视频都没 emit：此刻封装器里若有包，只可能是预热那段音频。
     const auto& packets = harness.muxers.lastMuxer()->packets();
     ASSERT_FALSE(packets.empty()) << "start() 返回时首块音频还没处理完：预热信号放早了";
-    EXPECT_EQ(packets.front().kind(), media::WpsRecMediaKind::Audio);
+    EXPECT_EQ(packets.front().kind(), media::HydrocapMediaKind::Audio);
 
     ASSERT_TRUE(harness.session->stop().ok());
 }
@@ -1977,19 +1977,19 @@ TEST(RecordingSessionTest, UnregisteredMediaKindIsRejectedInsteadOfRidingTheVide
     ASSERT_NE(encoder, nullptr);
     encoder->setExtraAudioPacketsPerFrame(1);
 
-    const WpsRecStatus written = harness.emit(0);
+    const HydrocapStatus written = harness.emit(0);
     EXPECT_FALSE(written.ok());
-    EXPECT_EQ(written.code(), WpsRecErrorCode::Internal)
+    EXPECT_EQ(written.code(), HydrocapErrorCode::Internal)
         << "这是会话自己的装配错误（包来自它自己开的编码器，却没有对应的轨），"
            "不是调用方的用法问题，所以不该报 FailedPrecondition";
     EXPECT_NE(written.message().find("audio"), std::string_view::npos)
         << "错误信息要点出是哪条流没注册，否则只看到\"失败\"无从下手";
 
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        EXPECT_NE(packet.kind(), media::WpsRecMediaKind::Audio)
+        EXPECT_NE(packet.kind(), media::HydrocapMediaKind::Audio)
             << "没有音频轨时，音频包一个都不该进封装器";
     }
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed);
 }
 
 TEST(RecordingSessionTest, MuxFailureFailsTheSessionAndDropsThePartialFile)
@@ -2000,17 +2000,17 @@ TEST(RecordingSessionTest, MuxFailureFailsTheSessionAndDropsThePartialFile)
 
     harness.muxers.lastMuxer()->failOnWrite(true);
 
-    const WpsRecStatus written = harness.emit(0);
-    EXPECT_EQ(written.code(), WpsRecErrorCode::MuxFailed);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    const HydrocapStatus written = harness.emit(0);
+    EXPECT_EQ(written.code(), HydrocapErrorCode::MuxFailed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed);
     const auto errors = harness.observer.errors();
     ASSERT_EQ(errors.size(), 1U);
-    EXPECT_EQ(errors.front().code(), WpsRecErrorCode::MuxFailed);
+    EXPECT_EQ(errors.front().code(), HydrocapErrorCode::MuxFailed);
 
     // 失败后 stop 只清理并交回首个错误，不"复活"会话。
     const auto stopped = harness.session->stop();
     ASSERT_FALSE(stopped.ok());
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::MuxFailed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted());
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized());
 }
@@ -2028,8 +2028,8 @@ TEST(RecordingSessionTest, FinalizeFailureFailsTheSessionAndDiscardsTheFile)
 
     const auto stopped = harness.session->stop();
     ASSERT_FALSE(stopped.ok());
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::MuxFailed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed);
     EXPECT_EQ(harness.countOf("mux:finalize"), 0U) << "失败的 finalize 不该记成收尾成功";
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted()) << "收尾失败必须放弃半成品";
     EXPECT_FALSE(harness.muxers.lastMuxer()->finalized());
@@ -2077,7 +2077,7 @@ TEST(RecordingSessionTest, StopDoesNotInterleaveWithResume)
     resumer.join();
     stopper.join();
 
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
     EXPECT_FALSE(source->running())
         << "会话已完成，采集源却还绑着 sink：stop() 与 resume() 交错了";
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized());
@@ -2089,15 +2089,15 @@ TEST(RecordingSessionTest, SourceCreationFailureRemovesThePartialFile)
     // 然后采集源建不出来。此时必须 abort 掉文件、状态转 Failed，stop() 原样交回原因。
     Harness harness;
     ASSERT_TRUE(harness.create());
-    harness.sources.failWith(WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "no capture device"});
+    harness.sources.failWith(HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "no capture device"});
 
-    const WpsRecStatus started = harness.session->start();
-    EXPECT_EQ(started.code(), WpsRecErrorCode::DeviceUnavailable);
+    const HydrocapStatus started = harness.session->start();
+    EXPECT_EQ(started.code(), HydrocapErrorCode::DeviceUnavailable);
     EXPECT_NE(started.message().find("no capture device"), std::string_view::npos)
         << "原始错误说明不能被改写成别的";
     EXPECT_NE(started.message().find("video source"), std::string_view::npos)
         << "失败在哪一步要看得出来";
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed);
 
     // 文件是在源之前建的：这条断言保证"失败发生在 open 之后"，否则本用例等于没测。
     ASSERT_NE(harness.indexOf("mux:open"), harness.events.size()) << "封装器没有被打开过";
@@ -2106,7 +2106,7 @@ TEST(RecordingSessionTest, SourceCreationFailureRemovesThePartialFile)
 
     const auto stopped = harness.session->stop();
     EXPECT_FALSE(stopped.ok());
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::DeviceUnavailable);
 }
 
 TEST(RecordingSessionTest, StopFromErrorCallbackIsRejectedInsteadOfDeadlocking)
@@ -2121,19 +2121,19 @@ TEST(RecordingSessionTest, StopFromErrorCallbackIsRejectedInsteadOfDeadlocking)
     observer.stopOnFailed(true);
     harness.session->attach(&observer);
 
-    harness.sources.failWith(WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "no capture device"});
-    const WpsRecStatus started = harness.session->start();
-    EXPECT_EQ(started.code(), WpsRecErrorCode::DeviceUnavailable);
+    harness.sources.failWith(HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "no capture device"});
+    const HydrocapStatus started = harness.session->start();
+    EXPECT_EQ(started.code(), HydrocapErrorCode::DeviceUnavailable);
 
     ASSERT_EQ(observer.stopCalls(), 2) << "onError 与 onStateChanged(Failed) 都应该被触发";
-    EXPECT_EQ(observer.stopStatus().code(), WpsRecErrorCode::FailedPrecondition);
+    EXPECT_EQ(observer.stopStatus().code(), HydrocapErrorCode::FailedPrecondition);
     EXPECT_NE(observer.stopStatus().message().find("callback"), std::string_view::npos)
         << "错误说明要能直接告诉调用方：这是从回调里调的";
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed) << "重入被拒不该把状态搞乱";
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed) << "重入被拒不该把状态搞乱";
 
     // 回调返回之后，同一个调用既是合法的也是必要的：清理并交回首个错误。
     const auto stopped = harness.session->stop();
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::DeviceUnavailable);
     EXPECT_TRUE(harness.muxers.lastMuxer()->aborted());
 }
 
@@ -2154,8 +2154,8 @@ TEST(RecordingSessionTest, StopFromCompletedCallbackIsRejectedInsteadOfDeadlocki
     ASSERT_TRUE(stopped.ok()) << stopped.status().message()
                               << "回调里的重入调用不该影响本次收尾的结果";
     EXPECT_EQ(observer.stopCalls(), 1);
-    EXPECT_EQ(observer.stopStatus().code(), WpsRecErrorCode::FailedPrecondition);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(observer.stopStatus().code(), HydrocapErrorCode::FailedPrecondition);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
 }
 
 TEST(RecordingSessionTest, ObserverExceptionDuringStartFailureKeepsTheFirstErrorReachable)
@@ -2170,17 +2170,17 @@ TEST(RecordingSessionTest, ObserverExceptionDuringStartFailureKeepsTheFirstError
     observer.throwOnError(true);
     observer.throwOnState(true);
     harness.session->attach(&observer);
-    harness.sources.failWith(WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "no capture device"});
+    harness.sources.failWith(HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "no capture device"});
 
-    const WpsRecStatus started = harness.session->start();
-    EXPECT_EQ(started.code(), WpsRecErrorCode::DeviceUnavailable)
+    const HydrocapStatus started = harness.session->start();
+    EXPECT_EQ(started.code(), HydrocapErrorCode::DeviceUnavailable)
         << "回调异常不能被当成启动结果交给调用方";
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed)
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed)
         << "onError 抛异常不能让状态机停在 Preparing";
 
     const auto stopped = harness.session->stop();
     ASSERT_FALSE(stopped.ok());
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::DeviceUnavailable)
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::DeviceUnavailable)
         << "首个错误既不能被回调异常覆盖，也不能因为状态没推进而丢掉";
     EXPECT_NE(stopped.status().message().find("no capture device"), std::string_view::npos);
     EXPECT_TRUE(harness.observerThrew()) << "异常应该被记成诊断信息，而不是无声消失";
@@ -2206,7 +2206,7 @@ TEST(RecordingSessionTest, ObserverExceptionDoesNotTurnASuccessfulRecordingIntoA
 
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
     EXPECT_EQ(stopped.value().frameCount, 3U);
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Completed);
     EXPECT_TRUE(harness.muxers.lastMuxer()->finalized()) << "收尾不能被回调异常打断";
     EXPECT_TRUE(harness.observerThrew());
 }
@@ -2236,7 +2236,7 @@ TEST(RecordingSessionTest, ObserverExceptionOnTheCaptureThreadDoesNotTerminate)
     capture.join();
 
     EXPECT_FALSE(escaped) << "回调异常穿出了帧入口；真实的采集线程上这就是 std::terminate";
-    EXPECT_EQ(harness.session->state(), WpsRecSessionState::Failed)
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed)
         << "写盘失败本身仍须让会话失败，挡异常不是吞错误";
     EXPECT_TRUE(harness.observerThrew());
 }
@@ -2257,7 +2257,7 @@ TEST(RecordingSessionTest, CallbackGuardOnlyBlocksTheSessionThatIsCalling)
     ASSERT_TRUE(a.session->start().ok());
     EXPECT_TRUE(observer.status().ok())
         << "A 的回调里停 B 被拒了：" << observer.status().message();
-    EXPECT_EQ(b.session->state(), WpsRecSessionState::Completed) << "B 应该被正常收尾";
+    EXPECT_EQ(b.session->state(), HydrocapSessionState::Completed) << "B 应该被正常收尾";
 }
 
 TEST(RecordingSessionTest, WritesGoThroughOneWriterThread)
@@ -2271,7 +2271,7 @@ TEST(RecordingSessionTest, WritesGoThroughOneWriterThread)
     ASSERT_TRUE(harness.session->start().ok());
 
     ASSERT_TRUE(harness.emit(0).ok());
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
     ASSERT_TRUE(harness.emit(1).ok());
 
     ASSERT_TRUE(harness.session->stop().ok());
@@ -2294,7 +2294,7 @@ TEST(RecordingSessionTest, StopFlushesAndClosesTheAudioEncoderToo)
     ASSERT_TRUE(harness.session->start().ok());
 
     ASSERT_TRUE(harness.emit(0).ok());
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
@@ -2331,10 +2331,10 @@ TEST(RecordingSessionTest, AudioOnlySessionWritesOneStream)
 
     EXPECT_EQ(harness.sources.createdVideoSources(), 0) << "视频没启用就不该去建源";
     ASSERT_EQ(harness.muxers.lastMuxer()->streams().size(), 1U);
-    EXPECT_EQ(harness.muxers.lastMuxer()->streams().front().kind, media::WpsRecMediaKind::Audio);
+    EXPECT_EQ(harness.muxers.lastMuxer()->streams().front().kind, media::HydrocapMediaKind::Audio);
 
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{0}).ok());
-    ASSERT_TRUE(harness.emitAudio(480, WpsRecMediaTime{10'000'000}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{0}).ok());
+    ASSERT_TRUE(harness.emitAudio(480, HydrocapMediaTime{10'000'000}).ok());
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
@@ -2343,7 +2343,7 @@ TEST(RecordingSessionTest, AudioOnlySessionWritesOneStream)
     EXPECT_EQ(harness.session->stats().frameCount, 0U) << "帧数是视频包数，音频包不能计进去";
 
     for (const auto& packet : harness.muxers.lastMuxer()->packets()) {
-        EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Audio);
+        EXPECT_EQ(packet.kind(), media::HydrocapMediaKind::Audio);
         EXPECT_EQ(packet.streamIndex(), 0);
     }
 }
@@ -2357,7 +2357,7 @@ TEST(RecordingSessionTest, StatsDescribeTheEncodedPackets)
         ASSERT_TRUE(harness.emit(index).ok());
     }
 
-    const port::WpsRecSessionStats stats = harness.session->stats();
+    const port::HydrocapSessionStats stats = harness.session->stats();
     EXPECT_EQ(stats.bytesWritten, 4U * 32U) << "每个假包 32 字节";
     EXPECT_EQ(stats.frameCount, 4U) << "4 帧就报 4，不按时间轴推算";
     EXPECT_GT(stats.fps, 0.0);
@@ -2444,7 +2444,7 @@ TEST(RecordingSessionTest, RemuxFailureKeepsThePartAndFailsTheStop)
 
     const auto stopped = harness.session->stop();
     EXPECT_FALSE(stopped.ok()) << "收尾失败不能报成功：那会让调用方以为成品已经在了";
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::MuxFailed);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::MuxFailed);
 
     const std::filesystem::path part =
         std::filesystem::path{harness.muxers.lastConfig().path};
@@ -2467,7 +2467,7 @@ TEST(RecordingSessionTest, RemuxFailureDoesNotDeleteAFileTheSessionDidNotCreate)
     const auto stopped = harness.session->stop();
     // ASSERT：下面要读 status()，结果成功时读它是空 variant 访问。
     ASSERT_FALSE(stopped.ok()) << "目标被占用时收尾不该报成功";
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::AlreadyExists);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::AlreadyExists);
 
     const std::filesystem::path target = harness.muxers.remuxReport().config.target;
     ASSERT_FALSE(target.empty()) << "重封装器必须被调用过，否则这条用例什么也没验";
@@ -2504,7 +2504,7 @@ TEST(RecordingSessionTest, MkvTargetDoesNotOverwriteAFileThatAppearedMeanwhile)
     // 用 ASSERT 而不是 EXPECT：后面要读 status()，结果成功时读它等于访问空 variant，
     // 失败信息会变成"bad variant access"，看不出真正的问题是什么。
     ASSERT_FALSE(stopped.ok()) << "成品名已被占用时不该报成功：那意味着别人的文件被换掉了";
-    EXPECT_EQ(stopped.status().code(), WpsRecErrorCode::AlreadyExists);
+    EXPECT_EQ(stopped.status().code(), HydrocapErrorCode::AlreadyExists);
 
     std::ifstream in{target};
     const std::string content{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -2532,4 +2532,4 @@ TEST(RecordingSessionTest, MkvTargetRenamesThePartInsteadOfRemuxing)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

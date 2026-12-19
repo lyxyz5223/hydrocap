@@ -9,7 +9,7 @@
  * 消除这个窗口，替身没有线程可 join，只能自己把窗口堵上。
  */
 
-#include "wpsrec/port/iwpsrecmediasource.h"
+#include "hydrocap/port/ihydrocapmediasource.h"
 
 #include <array>
 #include <atomic>
@@ -21,18 +21,18 @@
 #include <thread>
 #include <utility>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 视频源替身：由测试主动驱动 emitFrame()，不启动任何线程。
  */
-class WpsRecFakeVideoSource final : public port::IWpsRecVideoSource {
+class HydrocapFakeVideoSource final : public port::IHydrocapVideoSource {
 public:
     /**
      * @brief 用指定格式构造。
      * @param[in] format 推帧时使用的格式。
      */
-    explicit WpsRecFakeVideoSource(media::WpsRecVideoFormat format)
+    explicit HydrocapFakeVideoSource(media::HydrocapVideoFormat format)
         : m_format(format)
     {
     }
@@ -59,25 +59,25 @@ public:
      * @note start hook 在绑定之前执行：此时会话已经改完状态、采集源还没真正起来，
      *       正是"状态与动作之间"那个窗口——测试用它把窗口拉长到可以稳定复现。
      */
-    WpsRecStatus start(port::IWpsRecVideoFrameSink& sink) override
+    HydrocapStatus start(port::IHydrocapVideoFrameSink& sink) override
     {
         if (m_startHook) {
             m_startHook();
         }
-        port::IWpsRecVideoFrameSink* expected = nullptr;
+        port::IHydrocapVideoFrameSink* expected = nullptr;
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source already started"};
         }
-        m_lastError = WpsRecStatus{}; // 与真实源一致：每一轮从"没有错误"开始
+        m_lastError = HydrocapStatus{}; // 与真实源一致：每一轮从"没有错误"开始
         m_emittedSamples = 0;         // 计数也跟着从 0 开始，否则 resumed 之后会累加两段
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
      * @brief 解绑 sink。
      * @return 恒为 ok（幂等），返回后不再触碰 sink。
      */
-    WpsRecStatus stop() override
+    HydrocapStatus stop() override
     {
         // 钩子先跑、sink 后解绑：钩子里塞进来的帧走的就是真源那条路径——
         // 采集线程在 stop 生效之前把手上那一帧交给 sink。
@@ -85,22 +85,22 @@ public:
             m_stopHook();
         }
         m_sink.store(nullptr, std::memory_order_release); // 约定：返回后不再触碰 sink
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
      * @brief 取当前格式。
      * @return 构造时传入的格式。
      */
-    [[nodiscard]] media::WpsRecVideoFormat format() const override { return m_format; }
+    [[nodiscard]] media::HydrocapVideoFormat format() const override { return m_format; }
 
     /**
      * @brief 取能力声明。
      * @return 支持区域抓取、最高 60fps 的假能力。
      */
-    [[nodiscard]] port::WpsRecVideoSourceCaps capabilities() const noexcept override
+    [[nodiscard]] port::HydrocapVideoSourceCaps capabilities() const noexcept override
     {
-        port::WpsRecVideoSourceCaps caps;
+        port::HydrocapVideoSourceCaps caps;
         caps.supportsRegion = true;
         caps.maxFps = 60;
         return caps;
@@ -111,27 +111,27 @@ public:
      * @param[in] pts 该帧的时间戳。
      * @return 未 start 返回 failedPrecondition；否则原样返回下游的返回值。
      */
-    WpsRecStatus emitFrame(media::WpsRecMediaTime pts)
+    HydrocapStatus emitFrame(media::HydrocapMediaTime pts)
     {
         // 先取局部：stop() 可能在两行之间把成员置空，直接用成员就会踩空指针。
-        port::IWpsRecVideoFrameSink* sink = m_sink.load(std::memory_order_acquire);
+        port::IHydrocapVideoFrameSink* sink = m_sink.load(std::memory_order_acquire);
         if (sink == nullptr) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source not started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source not started"};
         }
 
         const auto stride = static_cast<std::size_t>(m_format.width) * 4U;
-        auto buffer = media::WpsRecFrameBuffer::allocate(stride
+        auto buffer = media::HydrocapFrameBuffer::allocate(stride
                                                          * static_cast<std::size_t>(m_format.height));
         std::memset(buffer->data(), 0x20, buffer->size());
 
-        std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-        planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(stride)};
+        std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+        planes[0] = media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(stride)};
 
-        const media::WpsRecVideoFrame frame(m_format, pts, buffer, planes, 1,
+        const media::HydrocapVideoFrame frame(m_format, pts, buffer, planes, 1,
                                             media::frameInterval(m_format.frameRate));
         ++m_emitted;
         ++m_emittedSamples;
-        const WpsRecStatus status = sink->onVideoFrame(frame);
+        const HydrocapStatus status = sink->onVideoFrame(frame);
         // 真源的 runLoop 这么做：下游拒绝就记进 lastError() 并停下，等调用方 stop() 收线程。
         // 默认关着，需要复现"采集线程里的失败"时由用例打开——不打开时返回给调用方即可。
         if (m_recordSinkErrors.load(std::memory_order_relaxed) && !status.ok()) {
@@ -161,7 +161,7 @@ public:
      * @note 会话测试靠它验证一件事：即使采集源已经停了，只要有人还拿着 sink 塞帧，
      *       会话也必须挡住（这正是 flush 之后"不再喂帧"那条约定的另一半）。
      */
-    [[nodiscard]] port::IWpsRecVideoFrameSink* sink() const noexcept
+    [[nodiscard]] port::IHydrocapVideoFrameSink* sink() const noexcept
     {
         return m_sink.load(std::memory_order_acquire);
     }
@@ -199,23 +199,23 @@ public:
      * @note 替身没有采集线程，所以由测试直接把结果放到 lastError() 上；这正好对应真实源
      *       的行为：stop() 仍返回 Ok，失败只在这个读数里。start() 会清零，与真实源一致。
      */
-    void setLastError(WpsRecStatus status) { m_lastError = std::move(status); }
+    void setLastError(HydrocapStatus status) { m_lastError = std::move(status); }
 
     /**
      * @brief 取采集线程里的失败。
      * @return 由 setLastError() 摆出的状态；没摆过时返回 Ok。
      */
-    [[nodiscard]] WpsRecStatus lastError() const override { return m_lastError; }
+    [[nodiscard]] HydrocapStatus lastError() const override { return m_lastError; }
 
 private:
-    media::WpsRecVideoFormat m_format;
-    std::atomic<port::IWpsRecVideoFrameSink*> m_sink{nullptr};
+    media::HydrocapVideoFormat m_format;
+    std::atomic<port::IHydrocapVideoFrameSink*> m_sink{nullptr};
     std::function<void()> m_startHook; /**< 可为空的 start 钩子。 */
     std::function<void()> m_stopHook;  /**< 可为空的 stop 钩子。 */
     std::atomic<bool> m_recordSinkErrors{false}; /**< 是否把下游拒绝记进 lastError。 */
     int m_emitted{0};
     std::int64_t m_emittedSamples{0}; /**< 视频源按帧计数，与 m_emitted 同步。 */
-    WpsRecStatus m_lastError{}; /**< 由测试摆出的异步失败，start() 清零。 */
+    HydrocapStatus m_lastError{}; /**< 由测试摆出的异步失败，start() 清零。 */
 };
 
 /**
@@ -224,7 +224,7 @@ private:
  *       会话的音频预热等的正是它。不这样做的话，每条带音频的用例都要白等一次 300 ms 超时，
  *       既慢又测不到"等到了首块"这条路径。需要精确控制时间轴的用例可以关掉它。
  */
-class WpsRecFakeAudioSource final : public port::IWpsRecAudioSource {
+class HydrocapFakeAudioSource final : public port::IHydrocapAudioSource {
 public:
     /** @brief start() 自动交出的那块音频的采样数（48 kHz 下正好 10 ms）。 */
     static constexpr std::int64_t kPreheatFrames = 480;
@@ -233,7 +233,7 @@ public:
      * @brief 用指定格式构造。
      * @param[in] format 推帧时使用的格式。
      */
-    explicit WpsRecFakeAudioSource(media::WpsRecAudioFormat format)
+    explicit HydrocapFakeAudioSource(media::HydrocapAudioFormat format)
         : m_format(format)
     {
     }
@@ -262,40 +262,40 @@ public:
      *       毫秒才送到。若在 start() 里同步睡够再交，那段时间会落在会话"记音频起点"
      *       之前，等于没有延迟（会话算出来的起点差恒为 0）。
      */
-    WpsRecStatus start(port::IWpsRecAudioFrameSink& sink) override
+    HydrocapStatus start(port::IHydrocapAudioFrameSink& sink) override
     {
-        port::IWpsRecAudioFrameSink* expected = nullptr;
+        port::IHydrocapAudioFrameSink* expected = nullptr;
         if (!m_sink.compare_exchange_strong(expected, &sink, std::memory_order_acq_rel)) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source already started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source already started"};
         }
         m_emittedSamples = 0; // 与真源一致：每次 start 重新计数
         if (!m_emitOnStart) {
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
         if (m_startDelay.count() > 0) {
             m_thread = std::thread([this, delay = m_startDelay] {
                 std::this_thread::sleep_for(delay);
-                (void)emitFrames(kPreheatFrames, media::WpsRecMediaTime{0});
+                (void)emitFrames(kPreheatFrames, media::HydrocapMediaTime{0});
             });
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
-        return emitFrames(kPreheatFrames, media::WpsRecMediaTime{0});
+        return emitFrames(kPreheatFrames, media::HydrocapMediaTime{0});
     }
 
     /**
      * @brief 解绑 sink，幂等；返回前把延迟出块的那条线程收回来。
      * @return 恒为 ok。
      */
-    WpsRecStatus stop() override
+    HydrocapStatus stop() override
     {
         m_sink.store(nullptr, std::memory_order_release);
         if (m_thread.joinable()) {
             m_thread.join();
         }
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    ~WpsRecFakeAudioSource() override
+    ~HydrocapFakeAudioSource() override
     {
         m_sink.store(nullptr, std::memory_order_release);
         if (m_thread.joinable()) {
@@ -307,15 +307,15 @@ public:
      * @brief 取当前格式。
      * @return 构造时传入的格式。
      */
-    [[nodiscard]] media::WpsRecAudioFormat format() const override { return m_format; }
+    [[nodiscard]] media::HydrocapAudioFormat format() const override { return m_format; }
 
     /**
      * @brief 取能力声明。
      * @return 标记为回环设备，采样率与通道数取自格式。
      */
-    [[nodiscard]] port::WpsRecAudioSourceCaps capabilities() const noexcept override
+    [[nodiscard]] port::HydrocapAudioSourceCaps capabilities() const noexcept override
     {
-        port::WpsRecAudioSourceCaps caps;
+        port::HydrocapAudioSourceCaps caps;
         caps.isLoopback = true;
         caps.nativeSampleRate = m_format.sampleRate;
         caps.nativeChannels = m_format.channels;
@@ -328,18 +328,18 @@ public:
      * @param[in] pts         该段起始时间戳。
      * @return 未 start 返回 failedPrecondition；否则原样返回下游的返回值。
      */
-    WpsRecStatus emitFrames(std::int64_t frameCount, media::WpsRecMediaTime pts)
+    HydrocapStatus emitFrames(std::int64_t frameCount, media::HydrocapMediaTime pts)
     {
         // 先取局部：延迟出块的那条线程可能与 stop() 并发，直接用成员会踩空指针。
-        port::IWpsRecAudioFrameSink* sink = m_sink.load(std::memory_order_acquire);
+        port::IHydrocapAudioFrameSink* sink = m_sink.load(std::memory_order_acquire);
         if (sink == nullptr) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "source not started"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "source not started"};
         }
-        auto buffer = media::WpsRecFrameBuffer::allocate(
+        auto buffer = media::HydrocapFrameBuffer::allocate(
             static_cast<std::size_t>(frameCount) * m_format.bytesPerFrame());
         std::memset(buffer->data(), 0x00, buffer->size());
 
-        const media::WpsRecAudioFrame frame(m_format, pts, buffer, frameCount);
+        const media::HydrocapAudioFrame frame(m_format, pts, buffer, frameCount);
         ++m_emitted;
         m_emittedSamples += frameCount;
         return sink->onAudioFrame(frame);
@@ -364,7 +364,7 @@ public:
      * @brief 取当前绑定的下游出口。
      * @return 未 start 或已 stop 时为空。
      */
-    [[nodiscard]] port::IWpsRecAudioFrameSink* sink() const noexcept
+    [[nodiscard]] port::IHydrocapAudioFrameSink* sink() const noexcept
     {
         return m_sink.load(std::memory_order_acquire);
     }
@@ -383,8 +383,8 @@ public:
     void setStartDelay(std::chrono::milliseconds delay) noexcept { m_startDelay = delay; }
 
 private:
-    media::WpsRecAudioFormat m_format;
-    std::atomic<port::IWpsRecAudioFrameSink*> m_sink{nullptr};
+    media::HydrocapAudioFormat m_format;
+    std::atomic<port::IHydrocapAudioFrameSink*> m_sink{nullptr};
     bool m_emitOnStart{true}; /**< start 时是否自动出一块。 */
     std::chrono::milliseconds m_startDelay{0}; /**< start 里过多久才出首块（0 表示同步出）。 */
     std::thread m_thread;     /**< 延迟出首块用的线程，仅 startDelay > 0 时创建。 */
@@ -392,4 +392,4 @@ private:
     std::int64_t m_emittedSamples{0}; /**< 累计交付的采样帧数，每次 start 归零。 */
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

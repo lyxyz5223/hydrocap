@@ -1,71 +1,71 @@
-#include "wpsrec/config/wpsrecrecordingconfig.h"
-#include "wpsrec/media/wpsrecaudioformat.h"
-#include "wpsrec/media/wpsreccodecparameters.h"
-#include "wpsrec/media/wpsrecvideoformat.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
+#include "hydrocap/media/hydrocapaudioformat.h"
+#include "hydrocap/media/hydrocapcodecparameters.h"
+#include "hydrocap/media/hydrocapvideoformat.h"
 
 #include <gtest/gtest.h>
 
 #include <filesystem>
 #include <string>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
-using media::WpsRecAudioFormat;
-using media::WpsRecPixelFormat;
-using media::WpsRecSampleFormat;
-using media::WpsRecVideoFormat;
+using media::HydrocapAudioFormat;
+using media::HydrocapPixelFormat;
+using media::HydrocapSampleFormat;
+using media::HydrocapVideoFormat;
 
 TEST(VideoFormatTest, PlaneCountMatchesPixelFormat)
 {
-    WpsRecVideoFormat format{1920, 1080, WpsRecPixelFormat::Bgra, {30, 1}};
+    HydrocapVideoFormat format{1920, 1080, HydrocapPixelFormat::Bgra, {30, 1}};
     EXPECT_EQ(format.planeCount(), 1U);
     EXPECT_TRUE(format.hasAlpha());
 
-    format.pixelFormat = WpsRecPixelFormat::Nv12;
+    format.pixelFormat = HydrocapPixelFormat::Nv12;
     EXPECT_EQ(format.planeCount(), 2U);
     EXPECT_FALSE(format.hasAlpha());
 
-    format.pixelFormat = WpsRecPixelFormat::Yuv420p;
+    format.pixelFormat = HydrocapPixelFormat::Yuv420p;
     EXPECT_EQ(format.planeCount(), 3U);
 
-    format.pixelFormat = WpsRecPixelFormat::Yuv444p;
+    format.pixelFormat = HydrocapPixelFormat::Yuv444p;
     EXPECT_EQ(format.planeCount(), 3U);
 }
 
 TEST(VideoFormatTest, ValidityRejectsDegenerateValues)
 {
-    EXPECT_TRUE((WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Bgra, {30, 1}}.valid()));
-    EXPECT_FALSE((WpsRecVideoFormat{0, 1080, WpsRecPixelFormat::Bgra, {30, 1}}.valid()));
-    EXPECT_FALSE((WpsRecVideoFormat{1920, 0, WpsRecPixelFormat::Bgra, {30, 1}}.valid()));
-    EXPECT_FALSE((WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Bgra, {0, 1}}.valid()));
-    EXPECT_TRUE((WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Bgra, {30000, 1001}}.valid()));
+    EXPECT_TRUE((HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Bgra, {30, 1}}.valid()));
+    EXPECT_FALSE((HydrocapVideoFormat{0, 1080, HydrocapPixelFormat::Bgra, {30, 1}}.valid()));
+    EXPECT_FALSE((HydrocapVideoFormat{1920, 0, HydrocapPixelFormat::Bgra, {30, 1}}.valid()));
+    EXPECT_FALSE((HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Bgra, {0, 1}}.valid()));
+    EXPECT_TRUE((HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Bgra, {30000, 1001}}.valid()));
 }
 
 TEST(VideoFormatTest, EvenDimensionHelper)
 {
-    EXPECT_TRUE((isEvenDimension(WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Bgra, {30, 1}})));
-    EXPECT_FALSE((isEvenDimension(WpsRecVideoFormat{1921, 1080, WpsRecPixelFormat::Bgra, {30, 1}})));
+    EXPECT_TRUE((isEvenDimension(HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Bgra, {30, 1}})));
+    EXPECT_FALSE((isEvenDimension(HydrocapVideoFormat{1921, 1080, HydrocapPixelFormat::Bgra, {30, 1}})));
 }
 
 TEST(AudioFormatTest, ByteAccounting)
 {
-    WpsRecAudioFormat format{48000, 2, WpsRecSampleFormat::S16, media::WpsRecChannelLayout::Stereo};
+    HydrocapAudioFormat format{48000, 2, HydrocapSampleFormat::S16, media::HydrocapChannelLayout::Stereo};
     EXPECT_EQ(format.bytesPerSample(), 2U);
     EXPECT_EQ(format.bytesPerFrame(), 4U);
     EXPECT_TRUE(format.valid());
 
-    format.sampleFormat = WpsRecSampleFormat::F32;
+    format.sampleFormat = HydrocapSampleFormat::F32;
     EXPECT_EQ(format.bytesPerSample(), 4U);
     EXPECT_EQ(format.bytesPerFrame(), 8U);
 
-    format.sampleFormat = WpsRecSampleFormat::S24;
+    format.sampleFormat = HydrocapSampleFormat::S24;
     EXPECT_EQ(format.bytesPerSample(), 3U);
 }
 
 TEST(AudioFormatTest, RejectsInvalidChannelCount)
 {
-    WpsRecAudioFormat format{48000, 0, WpsRecSampleFormat::S16, media::WpsRecChannelLayout::Mono};
+    HydrocapAudioFormat format{48000, 0, HydrocapSampleFormat::S16, media::HydrocapChannelLayout::Mono};
     EXPECT_FALSE(format.valid());
 
     format.channels = 2;
@@ -75,29 +75,29 @@ TEST(AudioFormatTest, RejectsInvalidChannelCount)
 
 TEST(ChannelLayoutTest, ChannelCountMapping)
 {
-    EXPECT_EQ(media::channelCount(media::WpsRecChannelLayout::Mono), 1);
-    EXPECT_EQ(media::channelCount(media::WpsRecChannelLayout::Stereo), 2);
-    EXPECT_EQ(media::channelCount(media::WpsRecChannelLayout::Surround51), 6);
-    EXPECT_EQ(media::channelCount(media::WpsRecChannelLayout::Surround71), 8);
+    EXPECT_EQ(media::channelCount(media::HydrocapChannelLayout::Mono), 1);
+    EXPECT_EQ(media::channelCount(media::HydrocapChannelLayout::Stereo), 2);
+    EXPECT_EQ(media::channelCount(media::HydrocapChannelLayout::Surround51), 6);
+    EXPECT_EQ(media::channelCount(media::HydrocapChannelLayout::Surround71), 8);
 }
 
 TEST(CodecParametersTest, ValidityDependsOnModality)
 {
-    media::WpsRecCodecParameters video;
-    video.kind = media::WpsRecMediaKind::Video;
+    media::HydrocapCodecParameters video;
+    video.kind = media::HydrocapMediaKind::Video;
     video.codecId = "h264";
-    video.videoFormat = WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Yuv420p, {30, 1}};
+    video.videoFormat = HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Yuv420p, {30, 1}};
     video.timebase = media::g_millisecondTimebase;
     EXPECT_TRUE(video.valid());
 
     video.codecId.clear();
     EXPECT_FALSE(video.valid());
 
-    media::WpsRecCodecParameters audio;
-    audio.kind = media::WpsRecMediaKind::Audio;
+    media::HydrocapCodecParameters audio;
+    audio.kind = media::HydrocapMediaKind::Audio;
     audio.codecId = "aac";
-    audio.audioFormat = WpsRecAudioFormat{48000, 2, WpsRecSampleFormat::F32,
-                                           media::WpsRecChannelLayout::Stereo};
+    audio.audioFormat = HydrocapAudioFormat{48000, 2, HydrocapSampleFormat::F32,
+                                           media::HydrocapChannelLayout::Stereo};
     audio.timebase = media::g_millisecondTimebase;
     EXPECT_TRUE(audio.valid());
 
@@ -107,9 +107,9 @@ TEST(CodecParametersTest, ValidityDependsOnModality)
 
 TEST(RecordingConfigTest, AcceptsMinimalValidConfig)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
-    cfg.video.format = WpsRecVideoFormat{1920, 1080, WpsRecPixelFormat::Bgra, {30, 1}};
+    cfg.video.format = HydrocapVideoFormat{1920, 1080, HydrocapPixelFormat::Bgra, {30, 1}};
 
     std::string reason;
     EXPECT_TRUE(config::validate(cfg, &reason)) << reason;
@@ -117,7 +117,7 @@ TEST(RecordingConfigTest, AcceptsMinimalValidConfig)
 
 TEST(RecordingConfigTest, RejectsNoTrack)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
     cfg.video.enabled = false;
     cfg.audio.enabled = false;
@@ -129,7 +129,7 @@ TEST(RecordingConfigTest, RejectsNoTrack)
 
 TEST(RecordingConfigTest, RejectsEmptyOutputDirectory)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     std::string reason;
     EXPECT_FALSE(config::validate(cfg, &reason));
     EXPECT_NE(reason.find("目录"), std::string::npos);
@@ -137,7 +137,7 @@ TEST(RecordingConfigTest, RejectsEmptyOutputDirectory)
 
 TEST(RecordingConfigTest, RejectsUnsupportedContainer)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
     // 原来填 "avi"；avi 现在已支持，换一个真正不认识的名字当反例。
     cfg.output.container = "3gp";
@@ -149,7 +149,7 @@ TEST(RecordingConfigTest, RejectsUnsupportedContainer)
 
 TEST(RecordingConfigTest, RejectsInvalidRegionAndVolume)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
 
     cfg.video.regionEnabled = true;
@@ -163,7 +163,7 @@ TEST(RecordingConfigTest, RejectsInvalidRegionAndVolume)
 
 TEST(RecordingConfigTest, AudioOnlyIsAllowed)
 {
-    config::WpsRecRecordingConfig cfg;
+    config::HydrocapRecordingConfig cfg;
     cfg.output.directory = std::filesystem::temp_directory_path();
     cfg.video.enabled = false;
     cfg.audio.enabled = true;
@@ -173,4 +173,4 @@ TEST(RecordingConfigTest, AudioOnlyIsAllowed)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

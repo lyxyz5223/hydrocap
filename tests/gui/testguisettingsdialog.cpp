@@ -1,7 +1,7 @@
-#include "gui/wpsrecsettingsdialog.h"
-#include "gui/wpsrecwindowband.h"
+#include "gui/hydrocapsettingsdialog.h"
+#include "gui/hydrocapwindowband.h"
 
-#include "runtime/wpsrecruntime.h"
+#include "runtime/hydrocapruntime.h"
 
 #include <gtest/gtest.h>
 
@@ -19,7 +19,7 @@
 #include <QStyleOptionSpinBox>
 #include <QTimer>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
 /** @brief 在 spin 的指定位置送一次左键按下/抬起。 */
@@ -33,13 +33,13 @@ void clickSpinBox(QSpinBox* spin, const QPoint& position)
     QApplication::sendEvent(spin, &release);
 }
 
-TEST(WpsRecSettingsDialogTest, ClickRingAppearanceUpdatesThePreview)
+TEST(HydrocapSettingsDialogTest, ClickRingAppearanceUpdatesThePreview)
 {
-    runtime::WpsRecRuntime runtime;
-    WpsRecRecordingSettings initial;
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
     initial.clickHighlight = true;
-    WpsRecSettingsDialog dialog(runtime, initial);
-    dialog.showModule(WpsRecSettingsDialog::Module::Click);
+    HydrocapSettingsDialog dialog(runtime, initial);
+    dialog.showModule(HydrocapSettingsDialog::Module::Click);
     dialog.show();
     auto* radius = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickRadiusSpin"));
     auto* width = dialog.findChild<QSpinBox*>(QStringLiteral("settingsClickWidthSpin"));
@@ -75,10 +75,10 @@ TEST(WpsRecSettingsDialogTest, ClickRingAppearanceUpdatesThePreview)
     EXPECT_EQ(edited.toConfig().video.clickHighlightWidth, 4u);
 }
 
-TEST(WpsRecSettingsDialogTest, LoadsEveryFieldIntoTheControls)
+TEST(HydrocapSettingsDialogTest, LoadsEveryFieldIntoTheControls)
 {
-    runtime::WpsRecRuntime runtime; // 设备枚举为空也能构造：下拉里只剩"系统默认"。
-    WpsRecRecordingSettings initial;
+    runtime::HydrocapRuntime runtime; // 设备枚举为空也能构造：下拉里只剩"系统默认"。
+    HydrocapRecordingSettings initial;
     initial.frameRate = 60;
     initial.resolutionWidth = 1920;
     initial.resolutionHeight = 1080;
@@ -87,12 +87,12 @@ TEST(WpsRecSettingsDialogTest, LoadsEveryFieldIntoTheControls)
     initial.countdownSeconds = 5;
     initial.countdownBackground = QColor(90, 40, 70);
     initial.container = QStringLiteral("mkv");
-    initial.minimizeMode = WpsRecMinimizeMode::Taskbar;
+    initial.minimizeMode = HydrocapMinimizeMode::Taskbar;
     initial.drawCursor = false;
-    initial.encoderPreference = port::WpsRecEncoderPreference::Hardware;
+    initial.encoderPreference = port::HydrocapEncoderPreference::Hardware;
 
-    WpsRecSettingsDialog dialog(runtime, initial);
-    const WpsRecRecordingSettings loaded = dialog.settings();
+    HydrocapSettingsDialog dialog(runtime, initial);
+    const HydrocapRecordingSettings loaded = dialog.settings();
 
     EXPECT_EQ(loaded.frameRate, 60);
     EXPECT_EQ(loaded.resolutionWidth, 1920);
@@ -102,16 +102,16 @@ TEST(WpsRecSettingsDialogTest, LoadsEveryFieldIntoTheControls)
     EXPECT_EQ(loaded.countdownSeconds, 5);
     EXPECT_EQ(loaded.countdownBackground, QColor(90, 40, 70));
     EXPECT_EQ(loaded.container, QStringLiteral("mkv"));
-    EXPECT_EQ(loaded.minimizeMode, WpsRecMinimizeMode::Taskbar);
+    EXPECT_EQ(loaded.minimizeMode, HydrocapMinimizeMode::Taskbar);
     EXPECT_FALSE(loaded.drawCursor);
-    EXPECT_EQ(loaded.encoderPreference, port::WpsRecEncoderPreference::Hardware);
+    EXPECT_EQ(loaded.encoderPreference, port::HydrocapEncoderPreference::Hardware);
 }
 
-TEST(WpsRecSettingsDialogTest, EditsAreCollectedBack)
+TEST(HydrocapSettingsDialogTest, EditsAreCollectedBack)
 {
-    runtime::WpsRecRuntime runtime;
-    WpsRecRecordingSettings initial;
-    WpsRecSettingsDialog dialog(runtime, initial);
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
+    HydrocapSettingsDialog dialog(runtime, initial);
 
     auto* fps = dialog.findChild<QComboBox*>(QStringLiteral("settingsFpsCombo"));
     auto* minimize = dialog.findChild<QComboBox*>(QStringLiteral("settingsMinimizeCombo"));
@@ -123,27 +123,27 @@ TEST(WpsRecSettingsDialogTest, EditsAreCollectedBack)
     ASSERT_NE(snapping, nullptr);
 
     fps->setCurrentIndex(fps->findData(60));
-    minimize->setCurrentIndex(minimize->findData(static_cast<int>(WpsRecMinimizeMode::None)));
+    minimize->setCurrentIndex(minimize->findData(static_cast<int>(HydrocapMinimizeMode::None)));
     volume->setValue(80);
     EXPECT_TRUE(snapping->isChecked());
     snapping->setChecked(false);
 
-    const WpsRecRecordingSettings edited = dialog.settings();
+    const HydrocapRecordingSettings edited = dialog.settings();
     EXPECT_EQ(edited.frameRate, 60);
-    EXPECT_EQ(edited.minimizeMode, WpsRecMinimizeMode::None);
+    EXPECT_EQ(edited.minimizeMode, HydrocapMinimizeMode::None);
     EXPECT_EQ(edited.clickHighlightRadius, 80);
     EXPECT_FALSE(edited.previewSnapping);
 }
 
-TEST(WpsRecSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)
+TEST(HydrocapSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)
 {
-    runtime::WpsRecRuntime runtime;
-    WpsRecRecordingSettings initial;
-    initial.audioMode = WpsRecAudioMode::Mix;
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
+    initial.audioMode = HydrocapAudioMode::Mix;
     initial.audioDeviceId = QStringLiteral("{0.0.1.00000000}.{mic}");
     initial.audioDeviceId2 = QStringLiteral("{0.0.0.00000000}.{speaker}");
 
-    WpsRecSettingsDialog dialog(runtime, initial);
+    HydrocapSettingsDialog dialog(runtime, initial);
 
     auto* mode = dialog.findChild<QComboBox*>(QStringLiteral("settingsAudioModeCombo"));
     auto* device2 = dialog.findChild<QComboBox*>(QStringLiteral("settingsAudioDevice2Combo"));
@@ -151,29 +151,29 @@ TEST(WpsRecSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)
     ASSERT_NE(device2, nullptr);
 
     // 混音这一档必须真的在下拉里，否则用户永远选不到（这就是最初报的那个问题）。
-    ASSERT_GE(mode->findData(static_cast<int>(WpsRecAudioMode::Mix)), 0);
-    EXPECT_EQ(mode->currentData().toInt(), static_cast<int>(WpsRecAudioMode::Mix));
+    ASSERT_GE(mode->findData(static_cast<int>(HydrocapAudioMode::Mix)), 0);
+    EXPECT_EQ(mode->currentData().toInt(), static_cast<int>(HydrocapAudioMode::Mix));
     EXPECT_FALSE(device2->isHidden()) << "混音模式下要露出系统声设备";
     EXPECT_TRUE(device2->isEnabled());
 
     // 设备表是空的（没接真设备），第二路只能停在"默认系统输出"；但取值不能被抹掉，
     // 否则用户每开一次设置框就把选好的设备弄丢了。
-    const WpsRecRecordingSettings collected = dialog.settings();
-    EXPECT_EQ(collected.audioMode, WpsRecAudioMode::Mix);
+    const HydrocapRecordingSettings collected = dialog.settings();
+    EXPECT_EQ(collected.audioMode, HydrocapAudioMode::Mix);
 
     // 切回麦克风：第二路收起，残留的取值不进配置。
-    mode->setCurrentIndex(mode->findData(static_cast<int>(WpsRecAudioMode::Microphone)));
+    mode->setCurrentIndex(mode->findData(static_cast<int>(HydrocapAudioMode::Microphone)));
     EXPECT_TRUE(device2->isHidden()) << "单路时不该显示系统声设备";
     EXPECT_FALSE(dialog.settings().toConfig().isMixedAudio());
 }
 
-TEST(WpsRecSettingsDialogTest, ControlsAreWideEnoughToReadTheirContent)
+TEST(HydrocapSettingsDialogTest, ControlsAreWideEnoughToReadTheirContent)
 {
-    runtime::WpsRecRuntime runtime;
-    WpsRecRecordingSettings initial;
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
     initial.directory = QStringLiteral("C:\\very\\long\\recordings\\directory\\that\\must\\stay\\readable");
 
-    WpsRecSettingsDialog dialog(runtime, initial);
+    HydrocapSettingsDialog dialog(runtime, initial);
     dialog.show();
 
     EXPECT_GE(dialog.minimumWidth(), 760);
@@ -189,7 +189,7 @@ TEST(WpsRecSettingsDialogTest, ControlsAreWideEnoughToReadTheirContent)
     EXPECT_GE(bitrate->minimumWidth(), 96);
 }
 
-TEST(WpsRecSettingsDialogTest, MillisecondSpinBoxIsEditableAndItsArrowsWork)
+TEST(HydrocapSettingsDialogTest, MillisecondSpinBoxIsEditableAndItsArrowsWork)
 {
     // 用真实入口里那份全局样式表，才能复现"样式表把编辑框撑到箭头上"的布局。
     qApp->setStyleSheet(QStringLiteral(
@@ -199,8 +199,8 @@ TEST(WpsRecSettingsDialogTest, MillisecondSpinBoxIsEditableAndItsArrowsWork)
         "QSpinBox, QDoubleSpinBox { min-width: 96px; }"
         "QPushButton { min-height: 28px; }"));
 
-    runtime::WpsRecRuntime runtime;
-    WpsRecSettingsDialog dialog(runtime, WpsRecRecordingSettings{});
+    runtime::HydrocapRuntime runtime;
+    HydrocapSettingsDialog dialog(runtime, HydrocapRecordingSettings{});
     dialog.show();
 
     auto* highlight = dialog.findChild<QCheckBox*>(QStringLiteral("settingsClickHighlightCheck"));
@@ -246,13 +246,13 @@ TEST(WpsRecSettingsDialogTest, MillisecondSpinBoxIsEditableAndItsArrowsWork)
     qApp->setStyleSheet(QString());
 }
 
-TEST(WpsRecSettingsDialogTest, HighBandOptionIsDisabledWhenTheSystemLacksSupport)
+TEST(HydrocapSettingsDialogTest, HighBandOptionIsDisabledWhenTheSystemLacksSupport)
 {
-    runtime::WpsRecRuntime runtime;
-    WpsRecRecordingSettings initial;
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
     initial.floatingBarHighBand = true;
 
-    WpsRecSettingsDialog dialog(runtime, initial);
+    HydrocapSettingsDialog dialog(runtime, initial);
     auto* check = dialog.findChild<QCheckBox*>(QStringLiteral("settingsHighBandCheck"));
     ASSERT_NE(check, nullptr);
 
@@ -266,4 +266,4 @@ TEST(WpsRecSettingsDialogTest, HighBandOptionIsDisabledWhenTheSystemLacksSupport
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

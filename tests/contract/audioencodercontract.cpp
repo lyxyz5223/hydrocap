@@ -5,26 +5,26 @@
 #include <cstdint>
 #include <vector>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 namespace {
 
 /**
  * @brief 把收到的包原样存起来的收集器。
  */
-class WpsRecCollectingAudioSink final : public port::IWpsRecPacketSink {
+class HydrocapCollectingAudioSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 收集一个包。
      * @param[in] packet 编码包，被拷贝进列表。
      * @return 恒为 ok。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         packets.push_back(packet);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    std::vector<media::WpsRecEncodedPacket> packets; /**< 已收到的包。 */
+    std::vector<media::HydrocapEncodedPacket> packets; /**< 已收到的包。 */
 };
 
 /**
@@ -36,15 +36,15 @@ public:
  * @note 内容全是 0，但缓冲区容量严格按 samples × bytesPerFrame 给：真实编码器会按
  *       nb_samples 读满，少给一个字节就是越界。
  */
-media::WpsRecAudioFrame makeFrame(const media::WpsRecAudioFormat& format,
-                                  media::WpsRecMediaTime pts,
+media::HydrocapAudioFrame makeFrame(const media::HydrocapAudioFormat& format,
+                                  media::HydrocapMediaTime pts,
                                   std::int64_t samples)
 {
     const auto bytes = static_cast<std::size_t>(samples) * format.bytesPerFrame();
-    auto buffer = media::WpsRecFrameBuffer::allocate(bytes);
-    const auto duration = media::WpsRecMediaTime{static_cast<std::int64_t>(
+    auto buffer = media::HydrocapFrameBuffer::allocate(bytes);
+    const auto duration = media::HydrocapMediaTime{static_cast<std::int64_t>(
         1'000'000'000.0 * static_cast<double>(samples) / static_cast<double>(format.sampleRate))};
-    return media::WpsRecAudioFrame(format, pts, buffer, samples, duration);
+    return media::HydrocapAudioFrame(format, pts, buffer, samples, duration);
 }
 
 /** @brief 契约允许的时长误差：一个 AAC 帧（1024 采样）在 48k 下约 21ms，留一倍余量。 */
@@ -53,8 +53,8 @@ constexpr std::int64_t g_toleranceNs = 50'000'000;
 } // namespace
 
 void runAudioEncoderContract(const std::string& label,
-                             const WpsRecAudioEncoderFactory& factory,
-                             const media::WpsRecAudioFormat& format)
+                             const HydrocapAudioEncoderFactory& factory,
+                             const media::HydrocapAudioFormat& format)
 {
     SCOPED_TRACE(label);
 
@@ -64,12 +64,12 @@ void runAudioEncoderContract(const std::string& label,
         ASSERT_NE(encoder, nullptr);
         EXPECT_FALSE(encoder->isOpen());
         EXPECT_FALSE(encoder->isDrained()) << "未 open 时不应报告已冲刷";
-        EXPECT_EQ(encoder->kind(), media::WpsRecMediaKind::Audio);
+        EXPECT_EQ(encoder->kind(), media::HydrocapMediaKind::Audio);
         EXPECT_FALSE(encoder->codecId().empty());
 
-        WpsRecCollectingAudioSink sink;
-        const WpsRecStatus status = encoder->encode(makeFrame(format, media::WpsRecMediaTime{0}, 480), sink);
-        EXPECT_EQ(status.code(), WpsRecErrorCode::FailedPrecondition)
+        HydrocapCollectingAudioSink sink;
+        const HydrocapStatus status = encoder->encode(makeFrame(format, media::HydrocapMediaTime{0}, 480), sink);
+        EXPECT_EQ(status.code(), HydrocapErrorCode::FailedPrecondition)
             << "未 open 就 encode 必须返回 failedPrecondition";
         EXPECT_TRUE(sink.packets.empty());
     }
@@ -79,16 +79,16 @@ void runAudioEncoderContract(const std::string& label,
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
 
-        media::WpsRecAudioFormat noRate = format;
+        media::HydrocapAudioFormat noRate = format;
         noRate.sampleRate = 0;
-        EXPECT_EQ(encoder->open(noRate, port::WpsRecEncoderConfig{}).code(),
-                  WpsRecErrorCode::InvalidArgument);
+        EXPECT_EQ(encoder->open(noRate, port::HydrocapEncoderConfig{}).code(),
+                  HydrocapErrorCode::InvalidArgument);
         EXPECT_FALSE(encoder->isOpen());
 
-        media::WpsRecAudioFormat tooManyChannels = format;
+        media::HydrocapAudioFormat tooManyChannels = format;
         tooManyChannels.channels = 9;
-        EXPECT_EQ(encoder->open(tooManyChannels, port::WpsRecEncoderConfig{}).code(),
-                  WpsRecErrorCode::InvalidArgument);
+        EXPECT_EQ(encoder->open(tooManyChannels, port::HydrocapEncoderConfig{}).code(),
+                  HydrocapErrorCode::InvalidArgument);
         EXPECT_FALSE(encoder->isOpen()) << "被拒绝的 open 不得留下半开状态";
     }
 
@@ -97,7 +97,7 @@ void runAudioEncoderContract(const std::string& label,
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
 
-        port::WpsRecEncoderConfig config;
+        port::HydrocapEncoderConfig config;
         config.bitrateKbps = 128;
 
         ASSERT_TRUE(encoder->open(format, config).ok());
@@ -105,29 +105,29 @@ void runAudioEncoderContract(const std::string& label,
 
         const auto& params = encoder->parameters();
         EXPECT_TRUE(params.valid()) << "open 成功后 parameters() 必须自洽";
-        EXPECT_EQ(params.kind, media::WpsRecMediaKind::Audio);
+        EXPECT_EQ(params.kind, media::HydrocapMediaKind::Audio);
         EXPECT_FALSE(params.codecId.empty());
         EXPECT_TRUE(params.timebase.valid());
         EXPECT_GT(params.audioFormat.sampleRate, 0);
         EXPECT_GT(params.audioFormat.channels, 0);
 
         // 重复 open 是调用方 bug，必须显式报错而不是静默重置
-        EXPECT_EQ(encoder->open(format, config).code(), WpsRecErrorCode::AlreadyExists);
+        EXPECT_EQ(encoder->open(format, config).code(), HydrocapErrorCode::AlreadyExists);
     }
 
     // ── 4. 切分语义：输完、冲刷后时长不丢，pts 单调且落在输入时间轴上 ──
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
         constexpr int kSegments = 5;
         constexpr std::int64_t kSamplesPerSegment = 480; // 48k 下正好 10ms，凑不满一个 AAC 帧
-        const auto segmentDuration = media::WpsRecMediaTime{
+        const auto segmentDuration = media::HydrocapMediaTime{
             static_cast<std::int64_t>(1'000'000'000.0 * static_cast<double>(kSamplesPerSegment)
                                       / static_cast<double>(format.sampleRate))};
 
-        WpsRecCollectingAudioSink sink;
+        HydrocapCollectingAudioSink sink;
         for (int i = 0; i < kSegments; ++i) {
             const auto pts = segmentDuration * i;
             ASSERT_TRUE(encoder->encode(makeFrame(format, pts, kSamplesPerSegment), sink).ok())
@@ -141,15 +141,15 @@ void runAudioEncoderContract(const std::string& label,
             << "全部输入被吞掉：切分实现没有把缓冲里的数据交出来";
 
         const std::int64_t inputNs = segmentDuration.count() * kSegments;
-        media::WpsRecMediaTime previous{-1'000'000'000};
+        media::HydrocapMediaTime previous{-1'000'000'000};
         for (const auto& packet : sink.packets) {
             EXPECT_TRUE(packet.valid());
-            EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Audio);
+            EXPECT_EQ(packet.kind(), media::HydrocapMediaKind::Audio);
             EXPECT_GE(packet.pts().count(), previous.count()) << "pts 必须单调不减";
             previous = packet.pts();
         }
 
-        EXPECT_EQ(sink.packets.front().pts(), media::WpsRecMediaTime{0})
+        EXPECT_EQ(sink.packets.front().pts(), media::HydrocapMediaTime{0})
             << "首包必须从输入时间轴起点开始，不能被编码器内部帧序号顶替";
 
         const auto& last = sink.packets.back();
@@ -167,15 +167,15 @@ void runAudioEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
         // 中途换采样率会让下游收到与流描述不符的音频，必须由编码器拒绝。
-        media::WpsRecAudioFormat other = format;
+        media::HydrocapAudioFormat other = format;
         other.sampleRate = format.sampleRate == 44100 ? 48000 : 44100;
 
-        WpsRecCollectingAudioSink sink;
-        EXPECT_EQ(encoder->encode(makeFrame(other, media::WpsRecMediaTime{0}, 480), sink).code(),
-                  WpsRecErrorCode::InvalidArgument)
+        HydrocapCollectingAudioSink sink;
+        EXPECT_EQ(encoder->encode(makeFrame(other, media::HydrocapMediaTime{0}, 480), sink).code(),
+                  HydrocapErrorCode::InvalidArgument)
             << "与 open() 不一致的帧格式必须返回 invalidArgument";
         EXPECT_TRUE(sink.packets.empty());
     }
@@ -184,9 +184,9 @@ void runAudioEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
-        WpsRecCollectingAudioSink sink;
+        HydrocapCollectingAudioSink sink;
         ASSERT_FALSE(encoder->isDrained()) << "刚 open 的编码器不应报告已冲刷";
         ASSERT_TRUE(encoder->flush(sink).ok());
         EXPECT_TRUE(encoder->isOpen()) << "flush 只结束编码会话，不释放资源";
@@ -195,8 +195,8 @@ void runAudioEncoderContract(const std::string& label,
         EXPECT_TRUE(encoder->parameters().valid()) << "flush 之后参数集仍须可读（收尾建流要用）";
 
         const std::size_t packetsAfterFlush = sink.packets.size();
-        EXPECT_EQ(encoder->encode(makeFrame(format, media::WpsRecMediaTime{0}, 480), sink).code(),
-                  WpsRecErrorCode::FailedPrecondition)
+        EXPECT_EQ(encoder->encode(makeFrame(format, media::HydrocapMediaTime{0}, 480), sink).code(),
+                  HydrocapErrorCode::FailedPrecondition)
             << "flush 之后 encode 必须返回 failedPrecondition，而不是静默吞帧或崩溃";
         EXPECT_EQ(sink.packets.size(), packetsAfterFlush) << "被拒绝的帧不得产出任何包";
 
@@ -209,16 +209,16 @@ void runAudioEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
         encoder->close();
         EXPECT_FALSE(encoder->isOpen());
         EXPECT_FALSE(encoder->isDrained()) << "close 之后应回到初始状态";
         encoder->close(); // 幂等：不崩、不抛
 
-        WpsRecCollectingAudioSink sink;
-        EXPECT_EQ(encoder->encode(makeFrame(format, media::WpsRecMediaTime{0}, 480), sink).code(),
-                  WpsRecErrorCode::FailedPrecondition);
+        HydrocapCollectingAudioSink sink;
+        EXPECT_EQ(encoder->encode(makeFrame(format, media::HydrocapMediaTime{0}, 480), sink).code(),
+                  HydrocapErrorCode::FailedPrecondition);
     }
 }
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

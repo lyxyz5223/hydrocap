@@ -5,37 +5,37 @@
  * @brief 可控时钟：让"录制时长 / 超时"这类逻辑不依赖真实时间，测试可以瞬间跑完。
  */
 
-#include "wpsrec/port/iwpsrecclock.h"
+#include "hydrocap/port/ihydrocapclock.h"
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 手动推进的时钟替身。
  */
-class WpsRecFakeClock final : public port::IWpsRecClock {
+class HydrocapFakeClock final : public port::IHydrocapClock {
 public:
-    WpsRecFakeClock() = default;
+    HydrocapFakeClock() = default;
 
     /**
      * @brief 取当前时间。
      * @return 上次 advance()/set() 后的值。
      */
-    [[nodiscard]] media::WpsRecMediaTime now() const noexcept override { return m_now; }
+    [[nodiscard]] media::HydrocapMediaTime now() const noexcept override { return m_now; }
 
     /**
      * @brief 让时间前进。
      * @param[in] delta 增量，可为负以模拟时间回退的异常场景。
      */
-    void advance(media::WpsRecMediaTime delta) { m_now += delta; }
+    void advance(media::HydrocapMediaTime delta) { m_now += delta; }
 
     /**
      * @brief 直接设定当前时间。
      * @param[in] value 目标时间。
      */
-    void set(media::WpsRecMediaTime value) { m_now = value; }
+    void set(media::HydrocapMediaTime value) { m_now = value; }
 
 private:
-    media::WpsRecMediaTime m_now{0};
+    media::HydrocapMediaTime m_now{0};
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

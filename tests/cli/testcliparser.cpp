@@ -2,11 +2,11 @@
 //
 // 这一层不碰设备、不碰 FFmpeg，所以"参数写错返回 2"这条需求可以完整钉住。
 // 重点两条：
-//   ① `--res` 必须同时落到采集区域上（只写 format 的话输出仍是整屏，见 wpsrecliparser.cpp
+//   ① `--res` 必须同时落到采集区域上（只写 format 的话输出仍是整屏，见 hydrocapliparser.cpp
 //      里 applyResolution 的注释）；
 //   ② 认不出来的参数一律报错——静默忽略会产出"命令成功但结果不是要的"。
 
-#include "cli/wpsrecliparser.h"
+#include "cli/hydrocapliparser.h"
 
 #include <gtest/gtest.h>
 
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::cli {
+namespace hydrocap::cli {
 namespace {
 
 /**
@@ -22,10 +22,10 @@ namespace {
  * @param[in] args 不含程序名的参数。
  * @return 解析结果。
  */
-WpsRecResult<WpsRecCliRequest> parse(const std::vector<std::string>& args)
+HydrocapResult<HydrocapCliRequest> parse(const std::vector<std::string>& args)
 {
     std::vector<std::string> full;
-    full.emplace_back("wpsrecorder_cli.exe");
+    full.emplace_back("hydrocap_cli.exe");
     full.insert(full.end(), args.begin(), args.end());
     return parseArguments(full);
 }
@@ -35,7 +35,7 @@ WpsRecResult<WpsRecCliRequest> parse(const std::vector<std::string>& args)
  * @param[in] result 解析结果。
  * @param[in] code   期望的错误码。
  */
-void expectRejected(const WpsRecResult<WpsRecCliRequest>& result, WpsRecErrorCode code)
+void expectRejected(const HydrocapResult<HydrocapCliRequest>& result, HydrocapErrorCode code)
 {
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.status().code(), code) << result.status().message();
@@ -45,40 +45,40 @@ TEST(CliParserTest, VersionIsItsOwnCommand)
 {
     const auto parsed = parse({"--version"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    EXPECT_EQ(parsed.value().command, WpsRecCliCommand::Version);
+    EXPECT_EQ(parsed.value().command, HydrocapCliCommand::Version);
 }
 
 TEST(CliParserTest, EmptyArgumentsReportMissingCommand)
 {
-    expectRejected(parse({}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, TwoCommandsAreRejected)
 {
     expectRejected(parse({"--record", "--status", "--duration", "3"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, RecordRequiresDuration)
 {
-    expectRejected(parse({"--record", "--output", "a.mp4"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--record", "--output", "a.mp4"}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, StartRejectsDuration)
 {
-    expectRejected(parse({"--start", "--duration", "3"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--start", "--duration", "3"}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, UnknownOptionIsAnError)
 {
     // 静默忽略会让脚本以为设置生效了，所以这里必须是错误。
     expectRejected(parse({"--record", "--duration", "3", "--codec", "h265"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, SwitchOptionsRejectInlineValues)
 {
-    expectRejected(parse({"--status=1"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--status=1"}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, RecordDefaultsMatchTheRequirement)
@@ -104,38 +104,38 @@ TEST(CliParserTest, EncoderPreferenceIsExplicitAndValidated)
     const auto defaults = parse({"--record", "--duration", "3"});
     ASSERT_TRUE(defaults.ok()) << defaults.status().message();
     EXPECT_EQ(defaults.value().config.video.encoder.preference,
-              port::WpsRecEncoderPreference::Auto);
+              port::HydrocapEncoderPreference::Auto);
 
     const auto software = parse({"--record", "--duration", "3", "--encoder", "software"});
     ASSERT_TRUE(software.ok()) << software.status().message();
     EXPECT_EQ(software.value().config.video.encoder.preference,
-              port::WpsRecEncoderPreference::Software);
+              port::HydrocapEncoderPreference::Software);
 
     // 也支持 --key=value，和别的参数一致。
     const auto hardware = parse({"--record", "--duration", "3", "--encoder=hardware"});
     ASSERT_TRUE(hardware.ok()) << hardware.status().message();
     EXPECT_EQ(hardware.value().config.video.encoder.preference,
-              port::WpsRecEncoderPreference::Hardware);
+              port::HydrocapEncoderPreference::Hardware);
 
     // 与 --backend 一致，大小写不敏感：Windows 用户习惯把枚举写成 AUTO/HW。
     const auto upper = parse({"--record", "--duration", "3", "--encoder", "AUTO"});
     ASSERT_TRUE(upper.ok()) << upper.status().message();
     EXPECT_EQ(upper.value().config.video.encoder.preference,
-              port::WpsRecEncoderPreference::Auto);
+              port::HydrocapEncoderPreference::Auto);
     const auto mixed = parse({"--record", "--duration", "3", "--encoder", "HardWare"});
     ASSERT_TRUE(mixed.ok()) << mixed.status().message();
     EXPECT_EQ(mixed.value().config.video.encoder.preference,
-              port::WpsRecEncoderPreference::Hardware);
+              port::HydrocapEncoderPreference::Hardware);
 
     for (const std::string& value : {"gpu", "fast", ""}) {
         expectRejected(parse({"--record", "--duration", "3", "--encoder", value}),
-                       WpsRecErrorCode::InvalidArgument);
+                       HydrocapErrorCode::InvalidArgument);
     }
 
     // 录制参数只对 --record/--start 有意义；`--status --encoder software` 说明
     // 调用方以为它能改正在录的那一场，必须报错而不是安静忽略。
     expectRejected(parse({"--status", "--encoder", "software"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, ResolutionIsAScaleTargetNotACaptureRegion)
@@ -173,7 +173,7 @@ TEST(CliParserTest, OddOrZeroResolutionIsRejected)
 {
     for (const std::string& value : {"1281x720", "1280x721", "0x720", "1280", "abc", "1280x720x2"}) {
         expectRejected(parse({"--record", "--duration", "3", "--res", value}),
-                       WpsRecErrorCode::InvalidArgument);
+                       HydrocapErrorCode::InvalidArgument);
     }
 }
 
@@ -189,11 +189,11 @@ TEST(CliParserTest, FpsAndBitrateAreValidated)
 {
     for (const std::string& value : {"0", "121", "abc"}) {
         expectRejected(parse({"--record", "--duration", "3", "--fps", value}),
-                       WpsRecErrorCode::InvalidArgument);
+                       HydrocapErrorCode::InvalidArgument);
     }
     for (const std::string& value : {"499", "50001", "abc"}) {
         expectRejected(parse({"--record", "--duration", "3", "--bitrate", value}),
-                       WpsRecErrorCode::InvalidArgument);
+                       HydrocapErrorCode::InvalidArgument);
     }
 
     const auto parsed = parse({"--record", "--duration", "3", "--bitrate", "4000"});
@@ -220,7 +220,7 @@ TEST(CliParserTest, AudioSourcesMapToFlags)
     EXPECT_TRUE(system.value().config.audio.loopback);
 
     expectRejected(parse({"--record", "--duration", "3", "--audio", "foo"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, MixMapsToMicrophonePlusSystemLoopback)
@@ -289,7 +289,7 @@ TEST(CliParserTest, OutputExtensionDecidesContainer)
 
     // 不认识的扩展名仍然是"不支持"（退出码 4），不是"参数写错"（2）。
     expectRejected(parse({"--record", "--duration", "3", "--output", "c.3gp"}),
-                   WpsRecErrorCode::NotSupported);
+                   HydrocapErrorCode::NotSupported);
 }
 
 TEST(CliParserTest, BareOutputNameLandsInWorkingDirectory)
@@ -305,7 +305,7 @@ TEST(CliParserTest, RecordingOptionsAreRejectedOnOtherCommands)
          {std::vector<std::string>{"--status", "--res", "1280x720"},
           std::vector<std::string>{"--stop", "--output", "a.mp4"},
           std::vector<std::string>{"--version", "--duration", "3"}}) {
-        expectRejected(parse(args), WpsRecErrorCode::InvalidArgument);
+        expectRejected(parse(args), HydrocapErrorCode::InvalidArgument);
     }
 }
 
@@ -313,22 +313,22 @@ TEST(CliParserTest, WorkerNeedsStartAndPipe)
 {
     // 手敲出来的 --worker 会变成一个没人能停的录制进程，所以两条约束都要在。
     expectRejected(parse({"--record", "--duration", "3", "--worker", "--pipe", "p"}),
-                   WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--start", "--worker"}), WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--start", "--worker"}), HydrocapErrorCode::InvalidArgument);
 
-    const auto parsed = parse({"--start", "--worker", "--pipe", "\\\\.\\pipe\\wpsrecorder.1.1"});
+    const auto parsed = parse({"--start", "--worker", "--pipe", "\\\\.\\pipe\\hydrocap.1.1"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
     EXPECT_TRUE(parsed.value().worker);
-    EXPECT_EQ(parsed.value().pipeName, "\\\\.\\pipe\\wpsrecorder.1.1");
+    EXPECT_EQ(parsed.value().pipeName, "\\\\.\\pipe\\hydrocap.1.1");
 }
 
 TEST(CliParserTest, RecoverDefaultsToKeepInWorkingDirectory)
 {
     const auto parsed = parse({"--recover"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    EXPECT_EQ(parsed.value().command, WpsRecCliCommand::Recover);
+    EXPECT_EQ(parsed.value().command, HydrocapCliCommand::Recover);
     // 默认必须是不动手：启动流程也用这个策略，程序不替用户决定冲突怎么处理。
-    EXPECT_EQ(parsed.value().recoveryPolicy, WpsRecRecoveryPolicy::Keep);
+    EXPECT_EQ(parsed.value().recoveryPolicy, HydrocapRecoveryPolicy::Keep);
     EXPECT_EQ(parsed.value().recoveryDirectory, std::filesystem::path{"."});
 }
 
@@ -336,12 +336,12 @@ TEST(CliParserTest, RecoverAcceptsEachPolicyAndDirectory)
 {
     struct Case {
         std::string flag;
-        WpsRecRecoveryPolicy expected;
+        HydrocapRecoveryPolicy expected;
     };
-    for (const Case& item : {Case{"--keep", WpsRecRecoveryPolicy::Keep},
-                             Case{"--rename", WpsRecRecoveryPolicy::Rename},
-                             Case{"--overwrite", WpsRecRecoveryPolicy::Overwrite},
-                             Case{"--discard", WpsRecRecoveryPolicy::Discard}}) {
+    for (const Case& item : {Case{"--keep", HydrocapRecoveryPolicy::Keep},
+                             Case{"--rename", HydrocapRecoveryPolicy::Rename},
+                             Case{"--overwrite", HydrocapRecoveryPolicy::Overwrite},
+                             Case{"--discard", HydrocapRecoveryPolicy::Discard}}) {
         const auto parsed =
             parse({"--recover", item.flag, "--dir", "E:\\out"});
         ASSERT_TRUE(parsed.ok()) << item.flag << "：" << parsed.status().message();
@@ -353,27 +353,27 @@ TEST(CliParserTest, RecoverAcceptsEachPolicyAndDirectory)
 TEST(CliParserTest, RecoveryPoliciesAreMutuallyExclusive)
 {
     expectRejected(parse({"--recover", "--rename", "--discard"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, RecoveryOptionsBelongToRecoverOnly)
 {
     // 装到别的子命令上等于"以为设置生效了"，必须报错而不是安静忽略。
     expectRejected(parse({"--record", "--duration", "3", "--rename"}),
-                   WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--status", "--dir", "."}), WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--status", "--dir", "."}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, RecoverRejectsRecordingOptions)
 {
-    expectRejected(parse({"--recover", "--output", "a.mp4"}), WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--recover", "--duration", "3"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--output", "a.mp4"}), HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--duration", "3"}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, RecoveryDirectoryRequiresValue)
 {
-    expectRejected(parse({"--recover", "--dir"}), WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--recover", "--dir="}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--dir"}), HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--dir="}), HydrocapErrorCode::InvalidArgument);
 }
 
 // ── 剪辑组（--trim / --split / --join） ────────────────────────────────────
@@ -386,8 +386,8 @@ TEST(CliParserTest, TrimAcceptsBeginEndAndOutput)
     const auto parsed = parse({"--trim", "--input", "a.mp4", "--begin", "1:30", "--end",
                                "0:02:00.500", "--output", "b.mp4"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    const WpsRecCliRequest& request = parsed.value();
-    EXPECT_EQ(request.command, WpsRecCliCommand::Trim);
+    const HydrocapCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, HydrocapCliCommand::Trim);
     ASSERT_EQ(request.inputs.size(), 1u);
     EXPECT_EQ(request.inputs.front(), std::filesystem::path{"a.mp4"});
     EXPECT_EQ(request.editOutput, std::filesystem::path{"b.mp4"});
@@ -420,7 +420,7 @@ TEST(CliParserTest, MalformedTimeIsRejected)
         const auto parsed =
             parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
         ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
-        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+        EXPECT_EQ(parsed.status().code(), HydrocapErrorCode::InvalidArgument) << text;
     }
 }
 
@@ -433,7 +433,7 @@ TEST(CliParserTest, MinusSignInAnyTimeFieldIsRejected)
         const auto parsed =
             parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
         ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
-        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+        EXPECT_EQ(parsed.status().code(), HydrocapErrorCode::InvalidArgument) << text;
     }
 }
 
@@ -447,7 +447,7 @@ TEST(CliParserTest, AbsurdlyLargeTimeIsRejectedInsteadOfOverflowing)
         const auto parsed =
             parse({"--trim", "--input", "a.mp4", "--begin", text, "--output", "b.mp4"});
         ASSERT_FALSE(parsed.ok()) << "应当拒绝：" << text;
-        EXPECT_EQ(parsed.status().code(), WpsRecErrorCode::InvalidArgument) << text;
+        EXPECT_EQ(parsed.status().code(), HydrocapErrorCode::InvalidArgument) << text;
     }
     // 边界内侧仍然要能过：11 年的时长上限，课堂录制用不到但也不该误伤。
     const auto accepted = parse(
@@ -461,10 +461,10 @@ TEST(CliParserTest, TrimRejectsEmptySpan)
     // --end 早于或等于 --begin 得到的是空片段，不该写出一个零长文件。
     expectRejected(parse({"--trim", "--input", "a.mp4", "--begin", "5", "--end", "5", "--output",
                           "b.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--trim", "--input", "a.mp4", "--begin", "5", "--end", "3", "--output",
                           "b.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, TrimWithoutEndMeansToTheTail)
@@ -477,19 +477,19 @@ TEST(CliParserTest, TrimWithoutEndMeansToTheTail)
 
 TEST(CliParserTest, TrimRequiresExactlyOneInputAndAnOutput)
 {
-    expectRejected(parse({"--trim", "--output", "b.mp4"}), WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--trim", "--input", "a.mp4"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--output", "b.mp4"}), HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--input", "a.mp4"}), HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--trim", "--input", "a.mp4", "--input", "c.mp4", "--output", "b.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, TrimRejectsUnsupportedOutputExtension)
 {
     // 扩展名决定容器，不认的扩展名必须现在拒，不能等到转码器里才失败。
     expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.txt"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "noext"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, SplitSortsPointsAndKeepsDirectory)
@@ -497,8 +497,8 @@ TEST(CliParserTest, SplitSortsPointsAndKeepsDirectory)
     const auto parsed = parse({"--split", "--input", "a.mp4", "--at", "6", "--at", "2",
                                "--out-dir", "E:\\parts"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    const WpsRecCliRequest& request = parsed.value();
-    EXPECT_EQ(request.command, WpsRecCliCommand::Split);
+    const HydrocapCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, HydrocapCliCommand::Split);
     EXPECT_EQ(request.splitDirectory, std::filesystem::path{"E:\\parts"});
     // 刀口顺序不该取决于命令行里的书写顺序。
     ASSERT_EQ(request.splitPoints.size(), 2u);
@@ -509,14 +509,14 @@ TEST(CliParserTest, SplitSortsPointsAndKeepsDirectory)
 TEST(CliParserTest, SplitRequiresPointsDirectoryAndSingleInput)
 {
     expectRejected(parse({"--split", "--input", "a.mp4", "--out-dir", "d"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--split", "--out-dir", "d", "--at", "2"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(
         parse({"--split", "--input", "a.mp4", "--input", "b.mp4", "--at", "2", "--out-dir", "d"}),
-        WpsRecErrorCode::InvalidArgument);
+        HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, SplitRejectsDuplicateAndZeroPoints)
@@ -524,9 +524,9 @@ TEST(CliParserTest, SplitRejectsDuplicateAndZeroPoints)
     // 重复刀口会切出一个零长片段；0 位置没有可切的东西。
     expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--at", "2", "--out-dir",
                           "d"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--split", "--input", "a.mp4", "--at", "0", "--out-dir", "d"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, SplitRejectsOutputAndTrimOptions)
@@ -534,10 +534,10 @@ TEST(CliParserTest, SplitRejectsOutputAndTrimOptions)
     // 拆产出多个文件，单个 --output 只能说明其中一段的去处。
     expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--out-dir", "d",
                           "--output", "b.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--split", "--input", "a.mp4", "--at", "2", "--out-dir", "d",
                           "--begin", "1"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, JoinKeepsInputOrder)
@@ -545,8 +545,8 @@ TEST(CliParserTest, JoinKeepsInputOrder)
     const auto parsed =
         parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4"});
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    const WpsRecCliRequest& request = parsed.value();
-    EXPECT_EQ(request.command, WpsRecCliCommand::Join);
+    const HydrocapCliRequest& request = parsed.value();
+    EXPECT_EQ(request.command, HydrocapCliCommand::Join);
     ASSERT_EQ(request.inputs.size(), 2u);
     // 顺序即拼接顺序，不能被排序或去重。
     EXPECT_EQ(request.inputs[0], std::filesystem::path{"a.mp4"});
@@ -557,47 +557,47 @@ TEST(CliParserTest, JoinKeepsInputOrder)
 TEST(CliParserTest, JoinNeedsTwoInputsAndAnOutput)
 {
     expectRejected(parse({"--join", "--input", "a.mp4", "--output", "c.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, JoinRejectsTrimAndSplitOptions)
 {
     expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
                           "--begin", "1"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
                           "--at", "2"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, EditOptionsBelongToEditCommandsOnly)
 {
     // `--record --input a.mp4` 看起来像"录进这个文件"，实际 --record 只会新建文件。
     expectRejected(parse({"--record", "--duration", "3", "--input", "a.mp4"}),
-                   WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--status", "--at", "2"}), WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--recover", "--begin", "1"}), WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--status", "--at", "2"}), HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--recover", "--begin", "1"}), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, EditCommandsRejectRecordingAndRecoveryOptions)
 {
     expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.mp4", "--fps", "30"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--trim", "--input", "a.mp4", "--output", "b.mp4", "--rename"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
     expectRejected(parse({"--join", "--input", "a.mp4", "--input", "b.mp4", "--output", "c.mp4",
                           "--duration", "3"}),
-                   WpsRecErrorCode::InvalidArgument);
+                   HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(CliParserTest, EachEditCommandIsItsOwnCommand)
 {
     // 三个剪辑子命令之间也互斥，和录制组一样。
-    expectRejected(parse({"--trim", "--split"}), WpsRecErrorCode::InvalidArgument);
-    expectRejected(parse({"--join", "--trim"}), WpsRecErrorCode::InvalidArgument);
+    expectRejected(parse({"--trim", "--split"}), HydrocapErrorCode::InvalidArgument);
+    expectRejected(parse({"--join", "--trim"}), HydrocapErrorCode::InvalidArgument);
 }
 
 } // namespace
-} // namespace wpsrec::cli
+} // namespace hydrocap::cli

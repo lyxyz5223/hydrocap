@@ -8,11 +8,11 @@
 // 为什么不用真设备：真麦克风 + 真回环在 CI 与沙箱里不保证存在，而且"两路差 80 ms"
 // 这件事在真设备上无法精确构造。真设备那一条留给真机手动验（见 docs 的混音小节）。
 
-#include "codec/wpsreclibavaudiomixer.h"
+#include "codec/hydrocaplibavaudiomixer.h"
 
 #include <gtest/gtest.h>
 
-#include "wpsrec/media/wpsrecframebuffer.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +21,7 @@
 #include <memory>
 #include <vector>
 
-namespace wpsrec::codec {
+namespace hydrocap::codec {
 namespace {
 
 /**
@@ -40,30 +40,30 @@ constexpr std::int32_t g_rate = 48000;
  * @param[in] value       每个样本的值。
  * @return 音频帧。
  */
-media::WpsRecAudioFrame makeBlock(std::int64_t startSample, std::int64_t count,
+media::HydrocapAudioFrame makeBlock(std::int64_t startSample, std::int64_t count,
                                   std::int16_t value)
 {
-    media::WpsRecAudioFormat format;
+    media::HydrocapAudioFormat format;
     format.sampleRate = g_rate;
     format.channels = 1;
-    format.sampleFormat = media::WpsRecSampleFormat::S16;
-    format.layout = media::WpsRecChannelLayout::Mono;
+    format.sampleFormat = media::HydrocapSampleFormat::S16;
+    format.layout = media::HydrocapChannelLayout::Mono;
 
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(
         static_cast<std::size_t>(count) * sizeof(std::int16_t));
     auto* samples = reinterpret_cast<std::int16_t*>(buffer->data());
     std::fill_n(samples, static_cast<std::size_t>(count), value);
 
     const std::int64_t ptsNs = startSample * 1'000'000'000LL / g_rate;
-    return media::WpsRecAudioFrame(format, media::WpsRecMediaTime{ptsNs}, buffer, count);
+    return media::HydrocapAudioFrame(format, media::HydrocapMediaTime{ptsNs}, buffer, count);
 }
 
 /**
  * @brief 收集混音输出的 sink。
  */
-class CollectingSink final : public port::IWpsRecAudioFrameSink {
+class CollectingSink final : public port::IHydrocapAudioFrameSink {
 public:
-    WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    HydrocapStatus onAudioFrame(const media::HydrocapAudioFrame& frame) override
     {
         // 输出是立体声：每帧 2 个样本，这里只取**左声道**（两声道在混音器里永远相同，
         // 取一个就够断言）。早先按"一个样本一帧"读，立体声下会只读到前一半数据，
@@ -76,7 +76,7 @@ public:
         }
         m_ptsNs.push_back(frame.pts().count());
         m_samples.push_back(std::move(samples));
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     [[nodiscard]] std::size_t blocks() const noexcept { return m_samples.size(); }
@@ -123,13 +123,13 @@ constexpr double g_monoToStereo = 0.7071067811865476;
  *       所以凡是"不关心启动差"的用例都得在这里显式声明一次。
  *       需要启动差的用例自己再造 mixer 并传不同时刻。
  */
-std::unique_ptr<WpsRecLibavAudioMixer> makeMixer(double firstGain = 1.0,
+std::unique_ptr<HydrocapLibavAudioMixer> makeMixer(double firstGain = 1.0,
                                                  double secondGain = 1.0)
 {
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{firstGain, "a"});
-    inputs.push_back(port::WpsRecMixerInput{secondGain, "b"});
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{firstGain, "a"});
+    inputs.push_back(port::HydrocapMixerInput{secondGain, "b"});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(std::move(inputs));
     mixer->setInputStartTimes({0, 0});
     return mixer;
 }
@@ -138,15 +138,15 @@ std::unique_ptr<WpsRecLibavAudioMixer> makeMixer(double firstGain = 1.0,
 
 TEST(LibavAudioMixerTest, OutputFormatIsFixedRegardlessOfInput)
 {
-    const WpsRecLibavAudioMixer mixer({});
+    const HydrocapLibavAudioMixer mixer({});
 
-    media::WpsRecAudioFormat mono44;
+    media::HydrocapAudioFormat mono44;
     mono44.sampleRate = 44100;
     mono44.channels = 1;
     EXPECT_EQ(mixer.outputFormat(mono44).sampleRate, 48000);
     EXPECT_EQ(mixer.outputFormat(mono44).channels, 2);
 
-    media::WpsRecAudioFormat stereo96;
+    media::HydrocapAudioFormat stereo96;
     stereo96.sampleRate = 96000;
     stereo96.channels = 2;
     // 输入怎么变，输出都是同一份：会话层靠这一点把编码器参数写死。
@@ -296,12 +296,12 @@ TEST(LibavAudioMixerTest, MonoInputIsUpmixedToStereo)
     ASSERT_TRUE(mixer->process(makeBlock(0, 10, 1000), sink).ok());
 
     // 换一个能记录格式的 sink 来断言声道数——上面那个只记样本值。
-    struct FormatSink final : public port::IWpsRecAudioFrameSink {
-        media::WpsRecAudioFormat format{};
-        WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    struct FormatSink final : public port::IHydrocapAudioFrameSink {
+        media::HydrocapAudioFormat format{};
+        HydrocapStatus onAudioFrame(const media::HydrocapAudioFrame& frame) override
         {
             format = frame.format();
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
     } formatSink;
 
@@ -321,19 +321,19 @@ TEST(LibavAudioMixerTest, ResamplingKeepsTheDuration)
     auto mixer = makeMixer();
     CollectingSink sink;
 
-    media::WpsRecAudioFormat in44;
+    media::HydrocapAudioFormat in44;
     in44.sampleRate = 44100;
     in44.channels = 1;
-    in44.sampleFormat = media::WpsRecSampleFormat::S16;
-    in44.layout = media::WpsRecChannelLayout::Mono;
+    in44.sampleFormat = media::HydrocapSampleFormat::S16;
+    in44.layout = media::HydrocapChannelLayout::Mono;
 
     // 4410 个样本 = 100 ms @ 44.1 kHz。
     constexpr std::int64_t g_inCount = 4410;
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(
         static_cast<std::size_t>(g_inCount) * sizeof(std::int16_t));
     auto* samples = reinterpret_cast<std::int16_t*>(buffer->data());
     std::fill_n(samples, static_cast<std::size_t>(g_inCount), std::int16_t{1000});
-    const media::WpsRecAudioFrame block(in44, media::WpsRecMediaTime{0}, buffer, g_inCount);
+    const media::HydrocapAudioFrame block(in44, media::HydrocapMediaTime{0}, buffer, g_inCount);
 
     mixer->setCurrentInput(0);
     ASSERT_TRUE(mixer->process(block, sink).ok());
@@ -369,10 +369,10 @@ TEST(LibavAudioMixerTest, StartTimeDifferenceAlignsTwoZeroBasedInputs)
     // P0-2 的回归：两路采集源的 pts 都从 0 起算（真实 WASAPI 源就是这样），
     // 但第二路实际晚启动 50 ms。只靠 pts 对齐会算出偏移 0，两路声音恒错 50 ms。
     // 混音器必须用"启动时刻差"补上这一段。
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "mic", 0});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "system", 50'000'000}); // 晚 50 ms
-    WpsRecLibavAudioMixer mixer(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "mic", 0});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "system", 50'000'000}); // 晚 50 ms
+    HydrocapLibavAudioMixer mixer(std::move(inputs));
     // 构造参数不再算"已声明"：必须显式补一次时刻。这也正是真实链路的样子。
     mixer.setInputStartTimes({0, 50'000'000});
     CollectingSink sink;
@@ -402,10 +402,10 @@ TEST(LibavAudioMixerTest, StartTimeDifferenceAlignsTwoZeroBasedInputs)
 TEST(LibavAudioMixerTest, SetInputStartTimesOverridesTheConstructorValue)
 {
     // 构造参数里的 startedAtNs 只是预置值，真正生效的是 setInputStartTimes() 补进去的。
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "a", 0});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "b", 0}); // 构造时说"同时开始"
-    WpsRecLibavAudioMixer mixer(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "a", 0});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "b", 0}); // 构造时说"同时开始"
+    HydrocapLibavAudioMixer mixer(std::move(inputs));
     mixer.setInputStartTimes({0, 20'000'000}); // 补进去：第二路晚 20 ms
     CollectingSink sink;
 
@@ -427,7 +427,7 @@ TEST(LibavAudioMixerTest, DataArrivingBeforeStartTimesKeepsItsAlignment)
 {
     // P0「启动时刻时序」的回归：**先灌数据、后给时刻**，这才是真实链路的顺序。
     //
-    // 真实会话层（wpsrecrecordingsession.cpp）做不到接口契约要求的"首块之前给时刻"：
+    // 真实会话层（hydrocaprecordingsession.cpp）做不到接口契约要求的"首块之前给时刻"：
     //   ① start() 第一路音频 → 采集线程立即交付 → 等首块编码完才继续；
     //   ② start() 第二路 → 采集线程同样立即交付（WASAPI 回环通常带预缓冲包）；
     //   ③ 取时刻、setInputStartTimes()。
@@ -437,10 +437,10 @@ TEST(LibavAudioMixerTest, DataArrivingBeforeStartTimesKeepsItsAlignment)
     //
     // 现在混音器在时刻到齐前只攒数据、不定位、不输出，所以这个顺序必须给出
     // 与"先给时刻再灌数据"完全相同的结果。
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(
-        std::vector<port::WpsRecMixerInput>{
-            port::WpsRecMixerInput{1.0, "mic"},
-            port::WpsRecMixerInput{1.0, "system"}});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(
+        std::vector<port::HydrocapMixerInput>{
+            port::HydrocapMixerInput{1.0, "mic"},
+            port::HydrocapMixerInput{1.0, "system"}});
     CollectingSink sink;
 
     // 两路都先把首块灌进去——此刻混音器还不知道两路各从几点开始。
@@ -488,17 +488,17 @@ TEST(LibavAudioMixerTest, MonoUpmixGainIsTheSameAtAnyInputRate)
         auto mixer = makeMixer();
         CollectingSink sink;
 
-        media::WpsRecAudioFormat format;
+        media::HydrocapAudioFormat format;
         format.sampleRate = rate;
         format.channels = 1;
-        format.sampleFormat = media::WpsRecSampleFormat::S16;
-        format.layout = media::WpsRecChannelLayout::Mono;
+        format.sampleFormat = media::HydrocapSampleFormat::S16;
+        format.layout = media::HydrocapChannelLayout::Mono;
 
-        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(
+        auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(
             static_cast<std::size_t>(samples) * sizeof(std::int16_t));
         auto* data = reinterpret_cast<std::int16_t*>(buffer->data());
         std::fill_n(data, static_cast<std::size_t>(samples), std::int16_t{10000});
-        const media::WpsRecAudioFrame block(format, media::WpsRecMediaTime{0}, buffer, samples);
+        const media::HydrocapAudioFrame block(format, media::HydrocapMediaTime{0}, buffer, samples);
 
         mixer->setCurrentInput(0);
         mixer->process(block, sink);
@@ -532,9 +532,9 @@ TEST(LibavAudioMixerTest, RejectsInvalidFrame)
 {
     auto mixer = makeMixer();
     CollectingSink sink;
-    const media::WpsRecAudioFrame empty(media::WpsRecAudioFormat{}, media::WpsRecMediaTime{0},
+    const media::HydrocapAudioFrame empty(media::HydrocapAudioFormat{}, media::HydrocapMediaTime{0},
                                         nullptr, 0);
-    EXPECT_EQ(mixer->process(empty, sink).code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_EQ(mixer->process(empty, sink).code(), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(LibavAudioMixerTest, OneSilentInputEventuallyTripsThePendingLimit)
@@ -557,10 +557,10 @@ TEST(LibavAudioMixerTest, OneSilentInputEventuallyTripsThePendingLimit)
     constexpr int g_maxBlocks = 200;
 
     bool tripped = false;
-    WpsRecStatus failure;
+    HydrocapStatus failure;
     mixer->setCurrentInput(0);
     for (int block = 0; block < g_maxBlocks; ++block) {
-        const WpsRecStatus status =
+        const HydrocapStatus status =
             mixer->process(makeBlock(static_cast<std::int64_t>(block) * g_blockSamples,
                                      g_blockSamples, 1000),
                            sink);
@@ -597,9 +597,9 @@ TEST(LibavAudioMixerTest, ResetForResumeMakesTheMixerAcceptAZeroBasedRestart)
     auto pushBoth = [&mixer, &sink](std::int64_t startSample, std::int16_t first,
                                     std::int16_t second) {
         mixer->setCurrentInput(0);
-        const WpsRecStatus s0 = mixer->process(makeBlock(startSample, g_block, first), sink);
+        const HydrocapStatus s0 = mixer->process(makeBlock(startSample, g_block, first), sink);
         mixer->setCurrentInput(1);
-        const WpsRecStatus s1 = mixer->process(makeBlock(startSample, g_block, second), sink);
+        const HydrocapStatus s1 = mixer->process(makeBlock(startSample, g_block, second), sink);
         return s0.ok() && s1.ok();
     };
 
@@ -650,7 +650,7 @@ TEST(LibavAudioMixerTest, FlushEmitsTheTailOneInputStillHolds)
 TEST(LibavAudioMixerTest, FlushSplitsALargeTailIntoSeveralFrames)
 {
     // 收尾时的尾巴可能很大：第二路"很慢但不是零"时 pending 会攒出好几秒。
-    // 一次全塞进一个 WpsRecAudioFrame 交给编码器，既不是它预期的工作单元，
+    // 一次全塞进一个 HydrocapAudioFrame 交给编码器，既不是它预期的工作单元，
     // 也让下游的内存与延迟统计失真。零帧检查挡不住"慢"这一档，所以必须自己分块。
     auto mixer = makeMixer();
     CollectingSink sink;
@@ -702,11 +702,11 @@ TEST(LibavAudioMixerTest, FlushSplitsALargeTailIntoSeveralFrames)
 
 TEST(LibavAudioMixerTest, ThreeAlignedBlocksAreSummed)
 {
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "a"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "b"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(std::move(inputs));
     mixer->setInputStartTimes({0, 0, 0});
     CollectingSink sink;
 
@@ -732,11 +732,11 @@ TEST(LibavAudioMixerTest, ThreeAlignedBlocksAreSummed)
 
 TEST(LibavAudioMixerTest, ThreeInputsHonourTheirStartTimes)
 {
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "a"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "b"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(std::move(inputs));
     // 第 1 路晚 50 ms（2400 采样），第 2 路晚 100 ms（4800 采样）。
     mixer->setInputStartTimes({0, 50'000'000, 100'000'000});
     CollectingSink sink;
@@ -764,11 +764,11 @@ TEST(LibavAudioMixerTest, ThreeInputsHonourTheirStartTimes)
 
 TEST(LibavAudioMixerTest, FlushEmitsTheTailOfTheThirdInputToo)
 {
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "a"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "b"});
-    inputs.push_back(port::WpsRecMixerInput{1.0, "c"});
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "a"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "b"});
+    inputs.push_back(port::HydrocapMixerInput{1.0, "c"});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(std::move(inputs));
     mixer->setInputStartTimes({0, 0, 0});
     CollectingSink sink;
 
@@ -796,9 +796,9 @@ TEST(LibavAudioMixerTest, FlushEmitsTheTailOfTheThirdInputToo)
 
 TEST(LibavAudioMixerTest, SingleInputProcessesAndFlushesWithoutWaiting)
 {
-    std::vector<port::WpsRecMixerInput> inputs;
-    inputs.push_back(port::WpsRecMixerInput{1.0, "only"});
-    auto mixer = std::make_unique<WpsRecLibavAudioMixer>(std::move(inputs));
+    std::vector<port::HydrocapMixerInput> inputs;
+    inputs.push_back(port::HydrocapMixerInput{1.0, "only"});
+    auto mixer = std::make_unique<HydrocapLibavAudioMixer>(std::move(inputs));
     mixer->setInputStartTimes({0});
     CollectingSink sink;
 
@@ -819,12 +819,12 @@ TEST(LibavAudioMixerTest, SingleInputProcessesAndFlushesWithoutWaiting)
 
 TEST(LibavAudioMixerTest, ZeroInputsIsRejectedByProcess)
 {
-    WpsRecLibavAudioMixer mixer({});
+    HydrocapLibavAudioMixer mixer({});
     CollectingSink sink;
     mixer.setCurrentInput(0);
-    const WpsRecStatus status = mixer.process(makeBlock(0, 10, 1000), sink);
+    const HydrocapStatus status = mixer.process(makeBlock(0, 10, 1000), sink);
     EXPECT_FALSE(status.ok()) << "0 路混音器不该假装处理成功";
     EXPECT_EQ(sink.blocks(), 0U);
 }
 
-} // namespace wpsrec::codec
+} // namespace hydrocap::codec

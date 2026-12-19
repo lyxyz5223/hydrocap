@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 namespace fs = std::filesystem;
@@ -32,7 +32,7 @@ struct HeaderFile {
  */
 std::vector<HeaderFile> loadPublicHeaders()
 {
-    const fs::path root{WPSREC_PUBLIC_INCLUDE_DIR};
+    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
     std::vector<fs::path> paths;
 
     if (!fs::exists(root)) {
@@ -85,13 +85,13 @@ std::vector<std::string> includeLines(const std::string& text)
 TEST(HeaderHygieneTest, PublicHeadersExist)
 {
     const auto headers = loadPublicHeaders();
-    EXPECT_FALSE(headers.empty()) << "未找到公共头文件，检查 WPSREC_PUBLIC_INCLUDE_DIR="
-                                  << WPSREC_PUBLIC_INCLUDE_DIR;
+    EXPECT_FALSE(headers.empty()) << "未找到公共头文件，检查 HYDROCAP_PUBLIC_INCLUDE_DIR="
+                                  << HYDROCAP_PUBLIC_INCLUDE_DIR;
 }
 
 TEST(HeaderHygieneTest, EveryHeaderIsSelfContained)
 {
-    // 真正的"自包含"由 CMake 里的 wpsrec_header_check 目标保证（每个头单独编译一次）。
+    // 真正的"自包含"由 CMake 里的 hydrocap_header_check 目标保证（每个头单独编译一次）。
     // 这里做补充检查：每个头都必须有 #pragma once，防止重复包含导致的重复定义。
     for (const auto& header : loadPublicHeaders()) {
         EXPECT_NE(header.text.find("#pragma once"), std::string::npos)
@@ -122,7 +122,7 @@ TEST(HeaderHygieneTest, NoThirdPartyIncludesLeakIntoInterfaces)
 
 TEST(HeaderHygieneTest, InterfacesDoNotUseStdio)
 {
-    // 抽象层不做 I/O：日志走 IWpsRecLogger，错误走 WpsRecStatus
+    // 抽象层不做 I/O：日志走 IHydrocapLogger，错误走 HydrocapStatus
     for (const auto& header : loadPublicHeaders()) {
         for (const auto& line : includeLines(header.text)) {
             EXPECT_EQ(line.find("<cstdio>"), std::string::npos)
@@ -134,4 +134,4 @@ TEST(HeaderHygieneTest, InterfacesDoNotUseStdio)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

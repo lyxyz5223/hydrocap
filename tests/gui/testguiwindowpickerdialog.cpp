@@ -1,7 +1,7 @@
-#include "gui/wpsrecwindowpickerdialog.h"
-#include "gui/wpsrecwindowpickeroverlay.h"
-#include "gui/wpsrecwindowcandidates.h"
-#include "gui/wpsrecscreengeometry.h"
+#include "gui/hydrocapwindowpickerdialog.h"
+#include "gui/hydrocapwindowpickeroverlay.h"
+#include "gui/hydrocapwindowcandidates.h"
+#include "gui/hydrocapscreengeometry.h"
 
 #include <gtest/gtest.h>
 
@@ -14,10 +14,10 @@
 #include <QPushButton>
 #include <QScreen>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
-TEST(WpsRecWindowPickerTest, VisibilityDetectsCompleteCoverageAndHiddenWindows)
+TEST(HydrocapWindowPickerTest, VisibilityDetectsCompleteCoverageAndHiddenWindows)
 {
     if (QGuiApplication::platformName() != QStringLiteral("windows")) {
         GTEST_SKIP() << "Requires native Windows window ordering";
@@ -44,9 +44,9 @@ TEST(WpsRecWindowPickerTest, VisibilityDetectsCompleteCoverageAndHiddenWindows)
     EXPECT_FALSE(hasVisibleWindowArea(handle));
 }
 
-TEST(WpsRecWindowPickerTest, RequiresAnExplicitSelection)
+TEST(HydrocapWindowPickerTest, RequiresAnExplicitSelection)
 {
-    WpsRecWindowPickerDialog dialog;
+    HydrocapWindowPickerDialog dialog;
     auto* list = dialog.findChild<QListWidget*>(QStringLiteral("windowPickerList"));
     auto* ok = dialog.findChild<QPushButton*>(QStringLiteral("windowPickerOkButton"));
     ASSERT_NE(list, nullptr);
@@ -68,29 +68,29 @@ TEST(WpsRecWindowPickerTest, RequiresAnExplicitSelection)
     EXPECT_EQ(dialog.selectedHandle(), 0u);
 }
 
-TEST(WpsRecWindowPickerTest, ClickPickButtonAsksForTheScreenOverlay)
+TEST(HydrocapWindowPickerTest, ClickPickButtonAsksForTheScreenOverlay)
 {
-    WpsRecWindowPickerDialog dialog;
+    HydrocapWindowPickerDialog dialog;
     auto* button = dialog.findChild<QPushButton*>(QStringLiteral("windowPickerClickPickButton"));
     ASSERT_NE(button, nullptr);
 
     bool requested = false;
-    QObject::connect(&dialog, &WpsRecWindowPickerDialog::clickPickRequested, &dialog,
+    QObject::connect(&dialog, &HydrocapWindowPickerDialog::clickPickRequested, &dialog,
                      [&requested] { requested = true; });
     button->click();
     EXPECT_TRUE(requested) << "列表里的「点击选择…」应请求主窗口打开屏幕点选浮层";
 }
 
-TEST(WpsRecWindowPickerTest, HideCurrentCheckboxLivesInTheListAndEmits)
+TEST(HydrocapWindowPickerTest, HideCurrentCheckboxLivesInTheListAndEmits)
 {
-    WpsRecWindowPickerDialog dialog;
+    HydrocapWindowPickerDialog dialog;
     auto* check = dialog.findChild<QCheckBox*>(QStringLiteral("windowPickerHideCurrentCheck"));
     ASSERT_NE(check, nullptr) << "隐藏本程序应该在窗口列表里";
     EXPECT_FALSE(check->isChecked());
 
     bool emitted = false;
     bool value = false;
-    QObject::connect(&dialog, &WpsRecWindowPickerDialog::hideCurrentChanged, &dialog,
+    QObject::connect(&dialog, &HydrocapWindowPickerDialog::hideCurrentChanged, &dialog,
                      [&](bool hide) {
                          emitted = true;
                          value = hide;
@@ -104,9 +104,9 @@ TEST(WpsRecWindowPickerTest, HideCurrentCheckboxLivesInTheListAndEmits)
     EXPECT_FALSE(dialog.hideCurrentWindow());
 }
 
-TEST(WpsRecWindowPickerTest, OverlayShowsFullScreenAndCancelsWithoutSelection)
+TEST(HydrocapWindowPickerTest, OverlayShowsFullScreenAndCancelsWithoutSelection)
 {
-    WpsRecWindowPickerOverlay overlay({});
+    HydrocapWindowPickerOverlay overlay({});
     overlay.show();
     QCoreApplication::processEvents();
     EXPECT_TRUE(overlay.isVisible());
@@ -115,9 +115,9 @@ TEST(WpsRecWindowPickerTest, OverlayShowsFullScreenAndCancelsWithoutSelection)
     // 高亮区必须不是全透明：分层窗口里 alpha=0 的像素会被 Windows 鼠标穿透，
     // 用户点下去会点到目标窗口而不是浮层。把鼠标移到一个真实候选窗口上，再抓浮层
     // 图像检查该点 alpha。
-    const QVector<WpsRecScreenMap> maps = screenMaps();
+    const QVector<HydrocapScreenMap> maps = screenMaps();
     bool checked = false;
-    for (const WpsRecWindowCandidate& candidate : enumerateWindowCandidates()) {
+    for (const HydrocapWindowCandidate& candidate : enumerateWindowCandidates()) {
         if (candidate.minimized) {
             continue;
         }
@@ -148,4 +148,4 @@ TEST(WpsRecWindowPickerTest, OverlayShowsFullScreenAndCancelsWithoutSelection)
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

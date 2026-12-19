@@ -20,19 +20,19 @@ Hydrocap, Light. Smooth. Instant.
 ## 运行要求
 
 - Windows 10 1809 或更高版本、Windows 11，64 位系统。
-- 图形界面程序为 `wpsrecorder.exe`，命令行程序为 `wpsrecorder_cli.exe`。
+- 图形界面程序为 `hydrocap.exe`，命令行程序为 `hydrocap_cli.exe`。
 
 ## 使用方法
 
 ### 图形界面
 
-1. 启动 `wpsrecorder.exe`。默认为简洁模式，可以在「设置」中选择录制模式、分辨率、倒计时和视频格式等，也可以切换到高级模式调整录制源、帧率、码率、音源、光标、编码方式、点击高亮和输出模板等参数。
+1. 启动 `hydrocap.exe`。默认为简洁模式，可以在「设置」中选择录制模式、分辨率、倒计时和视频格式等，也可以切换到高级模式调整录制源、帧率、码率、音源、光标、编码方式、点击高亮和输出模板等参数。
 2. 区域或窗口录制时，先点「选择」框选录制区域或选择窗口；整屏录制不需要选择。
 3. 点「开始录制」。倒计时结束并完成准备后开始录制，录制过程中可以暂停、继续、截图或打开标注工具。
-4. 点「停止」后，程序在后台完成文件收尾。成品默认保存在系统视频目录下的 `wpsrecorder` 文件夹中，保存目录可以在设置中修改。
+4. 点「停止」后，程序在后台完成文件收尾。成品默认保存在系统视频目录下的 `hydrocap` 文件夹中，保存目录可以在设置中修改。
 5. 点「录制历史」打开播放器，双击列表中的文件即可播放。播放器中可以打开「字幕」和「剪辑」面板完成相应操作。
 
-界面设置保存在 `%LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini`，这是一个标准 INI 文件。
+界面设置保存在 `%LOCALAPPDATA%\hydrocap\hydrocap\settings.ini`，这是一个标准 INI 文件。
 
 ### 命令行
 
@@ -50,14 +50,14 @@ Hydrocap, Light. Smooth. Instant.
 常用示例：
 
 ```bat
-wpsrecorder_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30 --encoder auto
-wpsrecorder_cli.exe --start --output bg.mp4
-wpsrecorder_cli.exe --status
-wpsrecorder_cli.exe --stop
-wpsrecorder_cli.exe --recover --dir out
-wpsrecorder_cli.exe --trim --input a.mp4 --begin 1:30 --end 2:00 --output b.mp4
-wpsrecorder_cli.exe --split --input a.mp4 --at 2:00 --at 4:00 --out-dir parts
-wpsrecorder_cli.exe --join --input parts/a_part1.mp4 --input parts/a_part2.mp4 --output c.mp4
+hydrocap_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30 --encoder auto
+hydrocap_cli.exe --start --output bg.mp4
+hydrocap_cli.exe --status
+hydrocap_cli.exe --stop
+hydrocap_cli.exe --recover --dir out
+hydrocap_cli.exe --trim --input a.mp4 --begin 1:30 --end 2:00 --output b.mp4
+hydrocap_cli.exe --split --input a.mp4 --at 2:00 --at 4:00 --out-dir parts
+hydrocap_cli.exe --join --input parts/a_part1.mp4 --input parts/a_part2.mp4 --output c.mp4
 ```
 
 说明：
@@ -89,7 +89,7 @@ wpsrecorder_cli.exe --join --input parts/a_part1.mp4 --input parts/a_part2.mp4 -
 ### 项目结构
 
 ```
-include/wpsrec/   公共接口（C++20 头文件，不依赖第三方库）
+include/hydrocap/   公共接口（C++20 头文件，不依赖第三方库）
 src/capture/      屏幕、系统声音和麦克风采集
 src/codec/        音视频编码
 src/mux/          容器封装、重封装，以及剪辑和转码后端
@@ -102,7 +102,7 @@ scripts/          构建与打包脚本
 docs/             设计与实现文档
 ```
 
-公共接口位于 `include/wpsrec/`，不包含 Qt、FFmpeg 或 Windows 头文件。录制、编码、封装等模块通过抽象接口连接，时间统一使用纳秒，错误通过 `WpsRecStatus` 和 `WpsRecResult` 返回。
+公共接口位于 `include/hydrocap/`，不包含 Qt、FFmpeg 或 Windows 头文件。录制、编码、封装等模块通过抽象接口连接，时间统一使用纳秒，错误通过 `HydrocapStatus` 和 `HydrocapResult` 返回。
 
 ### 构建
 
@@ -112,7 +112,7 @@ docs/             设计与实现文档
 - CMake 3.20 或更高版本，以及 Ninja。
 - FFmpeg 开发包，包含头文件、库文件；使用共享版时还需要 DLL。
 - Qt6，包含 Widgets、Multimedia、MultimediaWidgets 和 Svg 组件。
-- GoogleTest。配置时可使用 `-DWPSREC_FETCH_GTEST=ON` 下载，或使用本地的 `third_party/googletest-1.15.2`。
+- GoogleTest。配置时可使用 `-DHYDROCAP_FETCH_GTEST=ON` 下载，或使用本地的 `third_party/googletest-1.15.2`。
 
 在 Windows 上，构建脚本会自动加载 Visual Studio 环境：
 
@@ -122,16 +122,16 @@ scripts\build.bat Release
 scripts\build.bat Debug --no-gui
 ```
 
-默认构建包含 FFmpeg 支持、命令行程序、图形界面和全部测试。`--no-gui` 只构建内核和测试。FFmpeg 和 Qt6 的目录可以通过 `--ffmpeg <目录>`、`--qt <目录>` 传入，也可以通过环境变量 `WPSREC_FFMPEG_ROOT`、`WPSREC_QT_ROOT` 指定；未指定时依次查找项目内的 `third_party\ffmpeg` 和 `third_party\Qt6`。
+默认构建包含 FFmpeg 支持、命令行程序、图形界面和全部测试。`--no-gui` 只构建内核和测试。FFmpeg 和 Qt6 的目录可以通过 `--ffmpeg <目录>`、`--qt <目录>` 传入，也可以通过环境变量 `HYDROCAP_FFMPEG_ROOT`、`HYDROCAP_QT_ROOT` 指定；未指定时依次查找项目内的 `third_party\ffmpeg` 和 `third_party\Qt6`。
 
-构建产物位于 `build` 目录，图形界面程序为 `build\src\gui\wpsrecorder.exe`，命令行程序为 `build\src\cli\wpsrecorder_cli.exe`。运行测试：
+构建产物位于 `build` 目录，图形界面程序为 `build\src\gui\hydrocap.exe`，命令行程序为 `build\src\cli\hydrocap_cli.exe`。运行测试：
 
 ```bat
 cd build
 ctest --output-on-failure
 ```
 
-测试需要串行运行，不要添加 `-j`。手工配置 CMake 时，`WPSREC_WITH_FFMPEG` 和 `WPSREC_BUILD_GUI` 默认关闭，需要显式开启；使用 `scripts\build.bat` 时会自动开启。
+测试需要串行运行，不要添加 `-j`。手工配置 CMake 时，`HYDROCAP_WITH_FFMPEG` 和 `HYDROCAP_BUILD_GUI` 默认关闭，需要显式开启；使用 `scripts\build.bat` 时会自动开启。
 
 ### 打包
 

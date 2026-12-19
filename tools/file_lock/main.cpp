@@ -16,7 +16,7 @@
  * 在"占用中"做事，做完一关管道占用就消失，不靠 sleep 也不靠超时。
  *
  * 用法：
- *   wpsrec_file_lock <文件>
+ *   hydrocap_file_lock <文件>
  *
  * 退出码：0 正常放开；2 参数或打开失败。
  */
@@ -79,7 +79,7 @@ int wmain(int argc, wchar_t** argv)
     ::SetConsoleOutputCP(CP_UTF8);
 
     if (argc != 2) {
-        std::fprintf(stderr, "usage: wpsrec_file_lock <file>\n");
+        std::fprintf(stderr, "usage: hydrocap_file_lock <file>\n");
         return 2;
     }
 

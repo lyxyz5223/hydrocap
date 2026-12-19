@@ -1,9 +1,9 @@
-// 进程内媒体引擎（src/media/wpsrecmediaengine.*）的测试。
+// 进程内媒体引擎（src/media/hydrocapmediaengine.*）的测试。
 //
-// 素材不落库：用 WpsRecMediaExportSession 现场编码一个小 MP4（libopenh264 + AAC），
-// 再用 WpsRecMediaDecoder 读回来；音频则直接回读产物里的 AAC 轨。
+// 素材不落库：用 HydrocapMediaExportSession 现场编码一个小 MP4（libopenh264 + AAC），
+// 再用 HydrocapMediaDecoder 读回来；音频则直接回读产物里的 AAC 轨。
 
-#include "media/wpsrecmediaengine.h"
+#include "media/hydrocapmediaengine.h"
 
 #include <gtest/gtest.h>
 
@@ -30,34 +30,34 @@ extern "C" {
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace media = wpsrec::media;
+namespace media = hydrocap::media;
 
 namespace {
 
 /** @brief 每次用例一个独立临时目录，析构时整棵删掉。 */
-class WpsRecTempDir final {
+class HydrocapTempDir final {
 public:
-    WpsRecTempDir()
+    HydrocapTempDir()
     {
         static int counter = 0;
         ++counter;
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         m_path = fs::temp_directory_path()
-               / ("wpsrec_media_" + std::to_string(static_cast<long long>(ticks)) + "_"
+               / ("hydrocap_media_" + std::to_string(static_cast<long long>(ticks)) + "_"
                   + std::to_string(counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path);
     }
 
-    ~WpsRecTempDir()
+    ~HydrocapTempDir()
     {
         std::error_code error;
         fs::remove_all(m_path, error);
     }
 
-    WpsRecTempDir(const WpsRecTempDir&) = delete;
-    WpsRecTempDir& operator=(const WpsRecTempDir&) = delete;
+    HydrocapTempDir(const HydrocapTempDir&) = delete;
+    HydrocapTempDir& operator=(const HydrocapTempDir&) = delete;
 
     [[nodiscard]] fs::path file(const char* name) const { return m_path / name; }
 
@@ -66,9 +66,9 @@ private:
 };
 
 /** @brief 一帧纯色 BGRA；相邻帧颜色不同，便于分辨读回来的到底是哪一帧。 */
-media::WpsRecBgraFrame coloredFrame(int width, int height, int index)
+media::HydrocapBgraFrame coloredFrame(int width, int height, int index)
 {
-    media::WpsRecBgraFrame frame;
+    media::HydrocapBgraFrame frame;
     frame.width = width;
     frame.height = height;
     frame.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
@@ -87,11 +87,11 @@ media::WpsRecBgraFrame coloredFrame(int width, int height, int index)
 
 /** @brief 用导出会话现场编码一个 MP4；audioSlices 为空就是一条静音轨。 */
 bool writeVideo(const std::string& path, int width, int height, int fps, int frames,
-                const std::vector<media::WpsRecAudioSlice>& audioSlices = {})
+                const std::vector<media::HydrocapAudioSlice>& audioSlices = {})
 {
-    media::WpsRecMediaExportSession session;
+    media::HydrocapMediaExportSession session;
     std::string error;
-    if (!session.open(path, media::WpsRecExportFormat::Mp4, width, height, fps, audioSlices,
+    if (!session.open(path, media::HydrocapExportFormat::Mp4, width, height, fps, audioSlices,
                       &error)) {
         ADD_FAILURE() << "导出会话打开失败: " << error;
         return false;
@@ -368,24 +368,24 @@ bool remuxVideoWithDurations(const std::string& source, const std::string& desti
  * 修复前：只要出过一帧，haveCurrent 就一直是 true，read() 永远返回 Frame，
  * ReadResult::End 实际不可达，导出超长片段会静默定格在最后一帧。
  */
-TEST(WpsRecMediaDecoderTest, StopsWithEndAfterTheLastFrame)
+TEST(HydrocapMediaDecoderTest, StopsWithEndAfterTheLastFrame)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const std::string source = dir.file("ten.mp4").string();
     ASSERT_TRUE(writeVideo(source, 64, 48, 10, 10));
 
-    media::WpsRecMediaDecoder decoder;
+    media::HydrocapMediaDecoder decoder;
     std::string error;
     ASSERT_TRUE(decoder.open(source, 64, 48, 10, 0.0, &error)) << error;
 
     int frames = 0;
-    media::WpsRecBgraFrame frame;
+    media::HydrocapBgraFrame frame;
     while (frames < 50) {
         const auto result = decoder.read(frame, &error);
-        if (result == media::WpsRecMediaDecoder::ReadResult::Error) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::Error) {
             FAIL() << "解码失败: " << error;
         }
-        if (result == media::WpsRecMediaDecoder::ReadResult::End) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::End) {
             break;
         }
         ASSERT_EQ(frame.width, 64);
@@ -397,31 +397,31 @@ TEST(WpsRecMediaDecoderTest, StopsWithEndAfterTheLastFrame)
 
     // End 之后再读仍然是 End（不要求传 error）。
     for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(decoder.read(frame, nullptr), media::WpsRecMediaDecoder::ReadResult::End);
+        EXPECT_EQ(decoder.read(frame, nullptr), media::HydrocapMediaDecoder::ReadResult::End);
     }
 }
 
 /**
  * @brief 输出帧率是素材两倍时，每帧只在它自己的显示时段内被重复，过后返回 End。
  */
-TEST(WpsRecMediaDecoderTest, HoldsAFrameOnlyForItsDisplayInterval)
+TEST(HydrocapMediaDecoderTest, HoldsAFrameOnlyForItsDisplayInterval)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const std::string source = dir.file("ten.mp4").string();
     ASSERT_TRUE(writeVideo(source, 64, 48, 10, 10));
 
-    media::WpsRecMediaDecoder decoder;
+    media::HydrocapMediaDecoder decoder;
     std::string error;
     ASSERT_TRUE(decoder.open(source, 64, 48, 20, 0.0, &error)) << error;
 
-    std::vector<media::WpsRecBgraFrame> frames;
+    std::vector<media::HydrocapBgraFrame> frames;
     while (frames.size() < 60) {
-        media::WpsRecBgraFrame frame;
+        media::HydrocapBgraFrame frame;
         const auto result = decoder.read(frame, &error);
-        if (result == media::WpsRecMediaDecoder::ReadResult::Error) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::Error) {
             FAIL() << "解码失败: " << error;
         }
-        if (result == media::WpsRecMediaDecoder::ReadResult::End) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::End) {
             break;
         }
         frames.push_back(std::move(frame));
@@ -437,25 +437,25 @@ TEST(WpsRecMediaDecoderTest, HoldsAFrameOnlyForItsDisplayInterval)
 }
 
 /** @brief close() 之后再 open() 仍能完整解码（close 不能把还活着的东西放坏）。 */
-TEST(WpsRecMediaDecoderTest, CloseThenReopenDecodesAgain)
+TEST(HydrocapMediaDecoderTest, CloseThenReopenDecodesAgain)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const std::string source = dir.file("ten.mp4").string();
     ASSERT_TRUE(writeVideo(source, 64, 48, 10, 10));
 
-    media::WpsRecMediaDecoder decoder;
+    media::HydrocapMediaDecoder decoder;
     std::string error;
     ASSERT_TRUE(decoder.open(source, 64, 48, 10, 0.0, &error)) << error;
-    media::WpsRecBgraFrame frame;
-    ASSERT_EQ(decoder.read(frame, &error), media::WpsRecMediaDecoder::ReadResult::Frame);
+    media::HydrocapBgraFrame frame;
+    ASSERT_EQ(decoder.read(frame, &error), media::HydrocapMediaDecoder::ReadResult::Frame);
     decoder.close();
-    EXPECT_EQ(decoder.read(frame, &error), media::WpsRecMediaDecoder::ReadResult::End)
+    EXPECT_EQ(decoder.read(frame, &error), media::HydrocapMediaDecoder::ReadResult::End)
         << "closed 解码器没有可给的帧（实现里是空指针早退，不应崩溃）";
 
     for (int round = 0; round < 2; ++round) {
         ASSERT_TRUE(decoder.open(source, 64, 48, 10, 0.0, &error)) << error;
         int frames = 0;
-        while (decoder.read(frame, &error) == media::WpsRecMediaDecoder::ReadResult::Frame) {
+        while (decoder.read(frame, &error) == media::HydrocapMediaDecoder::ReadResult::Frame) {
             ++frames;
         }
         EXPECT_EQ(frames, 10) << "第 " << round << " 次重开";
@@ -467,14 +467,14 @@ TEST(WpsRecMediaDecoderTest, CloseThenReopenDecodesAgain)
  *
  * 这一条走的是导出会话的音频路径（AudioSliceReader 解码 WAV → 重采样 → AAC 编码 → 封装）。
  */
-TEST(WpsRecMediaExportTest, WritesAudioSliceFromWav)
+TEST(HydrocapMediaExportTest, WritesAudioSliceFromWav)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path wav = dir.file("tone.wav");
     ASSERT_TRUE(writeToneWav(wav, 48000, 440.0, 0.5));
     const std::string video = dir.file("tone.mp4").string();
     ASSERT_TRUE(writeVideo(video, 64, 48, 10, 10,
-                           {media::WpsRecAudioSlice{wav.string(), 0.0, 1.0}}));
+                           {media::HydrocapAudioSlice{wav.string(), 0.0, 1.0}}));
 
     const std::vector<std::int16_t> pcm = decodeAudio(video);
     const size_t frames = pcm.size() / 2;
@@ -497,9 +497,9 @@ TEST(WpsRecMediaExportTest, WritesAudioSliceFromWav)
  *
  * 修复前 libopenh264 的包没有 duration，MP4 轨道被记成 0.9 s，末帧还会被标 discard。
  */
-TEST(WpsRecMediaExportTest, RecordsFullVideoTrackDuration)
+TEST(HydrocapMediaExportTest, RecordsFullVideoTrackDuration)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const std::string video = dir.file("ten.mp4").string();
     ASSERT_TRUE(writeVideo(video, 64, 48, 10, 10));
 
@@ -519,9 +519,9 @@ TEST(WpsRecMediaExportTest, RecordsFullVideoTrackDuration)
  * 输出到 1.1 s 就报 End（约 11 帧）。正确结果应是 0.0~1.4 s 共 15 帧，末 6 帧都是
  * 源第 10 帧，且与源第 9 帧（第 9 个输出）不同。
  */
-TEST(WpsRecMediaDecoderTest, HoldsLastFrameForItsContainerDuration)
+TEST(HydrocapMediaDecoderTest, HoldsLastFrameForItsContainerDuration)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const std::string source = dir.file("cfr.mp4").string();
     const std::string vfr = dir.file("vfr.mp4").string();
     ASSERT_TRUE(writeVideo(source, 64, 48, 10, 10));
@@ -532,17 +532,17 @@ TEST(WpsRecMediaDecoderTest, HoldsLastFrameForItsContainerDuration)
     ASSERT_EQ(info.packets, 10);
     ASSERT_NEAR(info.streamDuration, 1.5, 0.05) << "构造的 VFR 轨道时长应为 1.5 s";
 
-    media::WpsRecMediaDecoder decoder;
+    media::HydrocapMediaDecoder decoder;
     std::string error;
     ASSERT_TRUE(decoder.open(vfr, 64, 48, 10, 0.0, &error)) << error;
-    std::vector<media::WpsRecBgraFrame> frames;
+    std::vector<media::HydrocapBgraFrame> frames;
     while (frames.size() < 60) {
-        media::WpsRecBgraFrame frame;
+        media::HydrocapBgraFrame frame;
         const auto result = decoder.read(frame, &error);
-        if (result == media::WpsRecMediaDecoder::ReadResult::Error) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::Error) {
             FAIL() << "解码失败: " << error;
         }
-        if (result == media::WpsRecMediaDecoder::ReadResult::End) {
+        if (result == media::HydrocapMediaDecoder::ReadResult::End) {
             break;
         }
         frames.push_back(std::move(frame));
@@ -558,17 +558,17 @@ TEST(WpsRecMediaDecoderTest, HoldsLastFrameForItsContainerDuration)
 /**
  * @brief 音频分片的素材本身又是压缩音频（带解码延迟的 AAC）时，切片尾段不能变成静音。
  */
-TEST(WpsRecMediaExportTest, KeepsAudioTailWhenSliceSourceIsCompressed)
+TEST(HydrocapMediaExportTest, KeepsAudioTailWhenSliceSourceIsCompressed)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path wav = dir.file("tone.wav");
     ASSERT_TRUE(writeToneWav(wav, 48000, 440.0, 0.5));
     const std::string compressed = dir.file("compressed.mp4").string();
     ASSERT_TRUE(writeVideo(compressed, 64, 48, 10, 10,
-                           {media::WpsRecAudioSlice{wav.string(), 0.0, 1.0}}));
+                           {media::HydrocapAudioSlice{wav.string(), 0.0, 1.0}}));
     const std::string finalVideo = dir.file("final.mp4").string();
     ASSERT_TRUE(writeVideo(finalVideo, 64, 48, 10, 10,
-                           {media::WpsRecAudioSlice{compressed, 0.0, 1.0}}));
+                           {media::HydrocapAudioSlice{compressed, 0.0, 1.0}}));
 
     const std::vector<std::int16_t> pcm = decodeAudio(finalVideo);
     const size_t frames = pcm.size() / 2;

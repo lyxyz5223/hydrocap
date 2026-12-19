@@ -3,8 +3,8 @@
 // 这一层是跨进程唯一的锚点：--start 写、--status / --stop 读、worker 每 200 ms 刷新。
 // 读侧口径错一次，表现是"录制在跑但 --status 报 idle"，脚本会当成没录上。
 
-#include "ipc/wpsreclijson.h"
-#include "ipc/wpsreclisessionfile.h"
+#include "ipc/hydrocaplijson.h"
+#include "ipc/hydrocaplisessionfile.h"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +17,7 @@
 #include <string>
 #include <system_error>
 
-namespace wpsrec::ipc {
+namespace hydrocap::ipc {
 namespace {
 
 namespace fs = std::filesystem;
@@ -31,7 +31,7 @@ public:
     {
         static int s_counter = 0;
         m_path = fs::temp_directory_path()
-            / ("wpsrec-cli-session-" + std::to_string(::GetCurrentProcessId()) + "-"
+            / ("hydrocap-cli-session-" + std::to_string(::GetCurrentProcessId()) + "-"
                + std::to_string(++s_counter));
         std::error_code error;
         fs::remove_all(m_path, error);
@@ -83,16 +83,16 @@ TEST(SessionFileTest, WorkerRecordSurvivesARoundTrip)
     TempDirectory dir;
     const fs::path path = dir.path() / "session.json";
 
-    WpsRecSessionRecord written;
+    HydrocapSessionRecord written;
     written.pid = 4321;
-    written.pipeName = "\\\\.\\pipe\\wpsrecorder.4321.7";
+    written.pipeName = "\\\\.\\pipe\\hydrocap.4321.7";
     written.output = fs::path{dir.path() / "out.mp4"};
     written.startedAt = "2026-11-26T10:00:00";
     written.state = "recording";
 
     ASSERT_TRUE(writeSessionRecord(path, written).ok());
 
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     ASSERT_TRUE(readSessionRecord(path, read));
     EXPECT_EQ(read.pid, 4321U);
     EXPECT_EQ(read.pipeName, written.pipeName);
@@ -108,7 +108,7 @@ TEST(SessionFileTest, ForegroundRecordIsAcceptedWithoutAControlPipe)
     TempDirectory dir;
     const fs::path path = dir.path() / "session.json";
 
-    WpsRecSessionRecord written;
+    HydrocapSessionRecord written;
     written.pid = 1234;
     written.output = dir.path() / "fg.mp4";
     written.state = "recording";
@@ -118,7 +118,7 @@ TEST(SessionFileTest, ForegroundRecordIsAcceptedWithoutAControlPipe)
     // 字段必须真的落到盘上：读侧只认这个显式标记。
     EXPECT_NE(readAll(path).find("\"foreground\":true"), std::string::npos);
 
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     ASSERT_TRUE(readSessionRecord(path, read));
     EXPECT_TRUE(read.foreground);
     EXPECT_TRUE(read.pipeName.empty());
@@ -132,7 +132,7 @@ TEST(SessionFileTest, MissingPipeWithoutTheForegroundMarkIsTreatedAsCorrupt)
     const fs::path path = dir.path() / "session.json";
     writeRaw(path, R"({"pid":99,"pipe":"","output":"out.mp4","state":"recording"})");
 
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     EXPECT_FALSE(readSessionRecord(path, read));
 }
 
@@ -142,7 +142,7 @@ TEST(SessionFileTest, ForegroundRecordStillRequiresAnOutputPath)
     const fs::path path = dir.path() / "session.json";
     writeRaw(path, R"({"pid":99,"pipe":"","output":"","foreground":true})");
 
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     EXPECT_FALSE(readSessionRecord(path, read));
 }
 
@@ -151,7 +151,7 @@ TEST(SessionFileTest, BrokenPidIsRejected)
     TempDirectory dir;
     const fs::path path = dir.path() / "session.json";
 
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     writeRaw(path, R"({"pid":0,"pipe":"p","output":"o.mp4"})");
     EXPECT_FALSE(readSessionRecord(path, read));
 
@@ -170,7 +170,7 @@ TEST(SessionFileTest, BrokenPidIsRejected)
 TEST(SessionFileTest, MissingFileReadsAsNoRecording)
 {
     TempDirectory dir;
-    WpsRecSessionRecord read;
+    HydrocapSessionRecord read;
     EXPECT_FALSE(readSessionRecord(dir.path() / "nope.json", read));
 }
 
@@ -204,4 +204,4 @@ TEST(JsonTest, IntegerOverflowIsRejectedInsteadOfWrapping)
 }
 
 } // namespace
-} // namespace wpsrec::cli
+} // namespace hydrocap::cli

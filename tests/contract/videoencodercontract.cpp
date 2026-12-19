@@ -5,26 +5,26 @@
 #include <array>
 #include <vector>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 namespace {
 
 /**
  * @brief 把收到的包原样存起来的收集器。
  */
-class WpsRecCollectingPacketSink final : public port::IWpsRecPacketSink {
+class HydrocapCollectingPacketSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 收集一个包。
      * @param[in] packet 编码包，被拷贝进列表。
      * @return 恒为 ok。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         packets.push_back(packet);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    std::vector<media::WpsRecEncodedPacket> packets; /**< 已收到的包。 */
+    std::vector<media::HydrocapEncodedPacket> packets; /**< 已收到的包。 */
 };
 
 /**
@@ -35,22 +35,22 @@ public:
  * @note 缓冲区按 stride x 高度分配，而不是给个固定的小尺寸：契约要能跑在真实编码器上，
  *       而真实编码器会老老实实按 stride 读满每一行——只给 1KB 会直接越界读。
  */
-media::WpsRecVideoFrame makeFrame(const media::WpsRecVideoFormat& format,
-                                   media::WpsRecMediaTime pts)
+media::HydrocapVideoFrame makeFrame(const media::HydrocapVideoFormat& format,
+                                   media::HydrocapMediaTime pts)
 {
     const auto stride = static_cast<std::ptrdiff_t>(format.width) * 4;
     const auto bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(format.height);
-    auto buffer = media::WpsRecFrameBuffer::allocate(bytes);
-    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{buffer->data(), stride};
-    return media::WpsRecVideoFrame(format, pts, buffer, planes, 1);
+    auto buffer = media::HydrocapFrameBuffer::allocate(bytes);
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::HydrocapPlaneView{buffer->data(), stride};
+    return media::HydrocapVideoFrame(format, pts, buffer, planes, 1);
 }
 
 } // namespace
 
 void runVideoEncoderContract(const std::string& label,
-                                const WpsRecVideoEncoderFactory& factory,
-                                const media::WpsRecVideoFormat& format)
+                                const HydrocapVideoEncoderFactory& factory,
+                                const media::HydrocapVideoFormat& format)
 {
     SCOPED_TRACE(label);
 
@@ -60,13 +60,13 @@ void runVideoEncoderContract(const std::string& label,
         ASSERT_NE(encoder, nullptr);
         EXPECT_FALSE(encoder->isOpen());
         EXPECT_FALSE(encoder->isDrained()) << "未 open 时不应报告已冲刷";
-        EXPECT_EQ(encoder->kind(), media::WpsRecMediaKind::Video);
+        EXPECT_EQ(encoder->kind(), media::HydrocapMediaKind::Video);
         EXPECT_FALSE(encoder->codecId().empty());
 
-        WpsRecCollectingPacketSink sink;
-        auto frame = makeFrame(format, media::WpsRecMediaTime{0});
-        const WpsRecStatus status = encoder->encode(frame, sink);
-        EXPECT_EQ(status.code(), WpsRecErrorCode::FailedPrecondition)
+        HydrocapCollectingPacketSink sink;
+        auto frame = makeFrame(format, media::HydrocapMediaTime{0});
+        const HydrocapStatus status = encoder->encode(frame, sink);
+        EXPECT_EQ(status.code(), HydrocapErrorCode::FailedPrecondition)
             << "未 open 就 encode 必须返回 failedPrecondition";
         EXPECT_TRUE(sink.packets.empty());
     }
@@ -75,9 +75,9 @@ void runVideoEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        const media::WpsRecVideoFormat bad{0, 0, media::WpsRecPixelFormat::Bgra, {0, 1}};
-        const WpsRecStatus status = encoder->open(bad, port::WpsRecEncoderConfig{});
-        EXPECT_EQ(status.code(), WpsRecErrorCode::InvalidArgument);
+        const media::HydrocapVideoFormat bad{0, 0, media::HydrocapPixelFormat::Bgra, {0, 1}};
+        const HydrocapStatus status = encoder->open(bad, port::HydrocapEncoderConfig{});
+        EXPECT_EQ(status.code(), HydrocapErrorCode::InvalidArgument);
         EXPECT_FALSE(encoder->isOpen());
     }
 
@@ -86,7 +86,7 @@ void runVideoEncoderContract(const std::string& label,
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
 
-        port::WpsRecEncoderConfig config;
+        port::HydrocapEncoderConfig config;
         config.bitrateKbps = 4000;
         config.preset = "veryfast";
         config.zeroLatency = true;
@@ -96,25 +96,25 @@ void runVideoEncoderContract(const std::string& label,
 
         const auto& params = encoder->parameters();
         EXPECT_TRUE(params.valid()) << "open 成功后 parameters() 必须自洽";
-        EXPECT_EQ(params.kind, media::WpsRecMediaKind::Video);
+        EXPECT_EQ(params.kind, media::HydrocapMediaKind::Video);
         EXPECT_FALSE(params.codecId.empty());
         EXPECT_TRUE(params.timebase.valid());
 
         // 重复 open 是调用方 bug，必须显式报错而不是静默重置
-        const WpsRecStatus again = encoder->open(format, config);
-        EXPECT_EQ(again.code(), WpsRecErrorCode::AlreadyExists);
+        const HydrocapStatus again = encoder->open(format, config);
+        EXPECT_EQ(again.code(), HydrocapErrorCode::AlreadyExists);
     }
 
     // ── 4. encode 一帧至少产出一个包，pts 与输入一致、不倒退 ─────────
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
-        WpsRecCollectingPacketSink sink;
-        std::vector<media::WpsRecMediaTime> inputs;
+        HydrocapCollectingPacketSink sink;
+        std::vector<media::HydrocapMediaTime> inputs;
         for (int i = 0; i < 5; ++i) {
-            const media::WpsRecMediaTime pts{static_cast<std::int64_t>(i) * 33'000'000};
+            const media::HydrocapMediaTime pts{static_cast<std::int64_t>(i) * 33'000'000};
             inputs.push_back(pts);
             ASSERT_TRUE(encoder->encode(makeFrame(format, pts), sink).ok())
                 << "合法帧不应被拒绝";
@@ -125,10 +125,10 @@ void runVideoEncoderContract(const std::string& label,
         ASSERT_TRUE(encoder->flush(sink).ok());
         ASSERT_EQ(sink.packets.size(), 5U)
             << "5 帧输入必须产出 5 个包；少了的帧就是被实现吞掉了";
-        media::WpsRecMediaTime previous{-1'000'000'000};
+        media::HydrocapMediaTime previous{-1'000'000'000};
         for (const auto& packet : sink.packets) {
             EXPECT_TRUE(packet.valid());
-            EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Video);
+            EXPECT_EQ(packet.kind(), media::HydrocapMediaKind::Video);
             EXPECT_GE(packet.pts().count(), previous.count()) << "pts 必须单调不减";
             previous = packet.pts();
         }
@@ -139,15 +139,15 @@ void runVideoEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
         // 宽度差 2：中途换分辨率会让下游收到与流描述不符的画面，必须由编码器拒绝。
-        media::WpsRecVideoFormat other = format;
+        media::HydrocapVideoFormat other = format;
         other.width = format.width + 2;
 
-        WpsRecCollectingPacketSink sink;
-        EXPECT_EQ(encoder->encode(makeFrame(other, media::WpsRecMediaTime{0}), sink).code(),
-                  WpsRecErrorCode::InvalidArgument)
+        HydrocapCollectingPacketSink sink;
+        EXPECT_EQ(encoder->encode(makeFrame(other, media::HydrocapMediaTime{0}), sink).code(),
+                  HydrocapErrorCode::InvalidArgument)
             << "与 open() 不一致的帧格式必须返回 invalidArgument";
         EXPECT_TRUE(sink.packets.empty());
     }
@@ -156,9 +156,9 @@ void runVideoEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
 
-        WpsRecCollectingPacketSink sink;
+        HydrocapCollectingPacketSink sink;
         ASSERT_FALSE(encoder->isDrained()) << "刚 open 的编码器不应报告已冲刷";
         ASSERT_TRUE(encoder->flush(sink).ok());
         EXPECT_TRUE(encoder->isOpen()) << "flush 只结束编码会话，不释放资源";
@@ -167,8 +167,8 @@ void runVideoEncoderContract(const std::string& label,
         EXPECT_TRUE(encoder->parameters().valid()) << "flush 之后参数集仍须可读（收尾建流要用）";
 
         const std::size_t packetsAfterFlush = sink.packets.size();
-        auto frame = makeFrame(format, media::WpsRecMediaTime{0});
-        EXPECT_EQ(encoder->encode(frame, sink).code(), WpsRecErrorCode::FailedPrecondition)
+        auto frame = makeFrame(format, media::HydrocapMediaTime{0});
+        EXPECT_EQ(encoder->encode(frame, sink).code(), HydrocapErrorCode::FailedPrecondition)
             << "flush 之后 encode 必须返回 failedPrecondition，而不是静默吞帧或崩溃";
         EXPECT_EQ(sink.packets.size(), packetsAfterFlush) << "被拒绝的帧不得产出任何包";
 
@@ -181,16 +181,16 @@ void runVideoEncoderContract(const std::string& label,
     {
         auto encoder = factory();
         ASSERT_NE(encoder, nullptr);
-        ASSERT_TRUE(encoder->open(format, port::WpsRecEncoderConfig{}).ok());
+        ASSERT_TRUE(encoder->open(format, port::HydrocapEncoderConfig{}).ok());
         encoder->close();
         EXPECT_FALSE(encoder->isOpen());
         EXPECT_FALSE(encoder->isDrained()) << "close 之后应回到初始状态";
         encoder->close(); // 幂等：不崩、不抛
 
-        WpsRecCollectingPacketSink sink;
-        auto frame = makeFrame(format, media::WpsRecMediaTime{0});
-        EXPECT_EQ(encoder->encode(frame, sink).code(), WpsRecErrorCode::FailedPrecondition);
+        HydrocapCollectingPacketSink sink;
+        auto frame = makeFrame(format, media::HydrocapMediaTime{0});
+        EXPECT_EQ(encoder->encode(frame, sink).code(), HydrocapErrorCode::FailedPrecondition);
     }
 }
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

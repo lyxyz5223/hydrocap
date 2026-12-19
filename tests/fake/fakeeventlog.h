@@ -26,12 +26,12 @@
 #include <string_view>
 #include <vector>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 线程安全的事件日志：追加事件、按下标/名字查询。
  */
-class WpsRecEventLog {
+class HydrocapEventLog {
 public:
     /**
      * @brief 追加一条事件，可从任意线程调用。
@@ -135,4 +135,4 @@ private:
     std::vector<std::string> m_events; /**< 按发生顺序排列的事件名。 */
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

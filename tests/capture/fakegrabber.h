@@ -5,36 +5,36 @@
  * @brief 假抓屏后端：不碰屏幕，也能把采集源的节奏、pts、错误传播全部测到。
  */
 
-#include "capture/wpsrecscreengrabber.h"
+#include "capture/hydrocapscreengrabber.h"
 
 #include <cstring>
 #include <functional>
 #include <string_view>
 #include <utility>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 可编程的抓屏替身。
  */
-class WpsRecFakeScreenGrabber final : public capture::WpsRecScreenGrabber {
+class HydrocapFakeScreenGrabber final : public capture::HydrocapScreenGrabber {
 public:
     [[nodiscard]] std::string_view backendId() const noexcept override { return "fake"; }
 
-    WpsRecStatus prepare(const capture::WpsRecGrabRegion& region) override
+    HydrocapStatus prepare(const capture::HydrocapGrabRegion& region) override
     {
         ++m_prepareCalls;
         if (m_failPrepare) {
-            return {WpsRecErrorCode::DeviceUnavailable, "假后端：准备失败"};
+            return {HydrocapErrorCode::DeviceUnavailable, "假后端：准备失败"};
         }
         if (!region.valid()) {
-            return {WpsRecErrorCode::InvalidArgument, "假后端：区域非法"};
+            return {HydrocapErrorCode::InvalidArgument, "假后端：区域非法"};
         }
         m_region = region;
         return {};
     }
 
-    WpsRecStatus grab(const capture::WpsRecGrabRegion& region, capture::WpsRecGrabResult& result) override
+    HydrocapStatus grab(const capture::HydrocapGrabRegion& region, capture::HydrocapGrabResult& result) override
     {
         ++m_grabCalls;
         // 第一次 grab 的钩子：模拟 DDA "等桌面真的出画面"的那段预热。测试在里面睡
@@ -46,11 +46,11 @@ public:
             hook();
         }
         if (m_failGrab) {
-            return {WpsRecErrorCode::DeviceUnavailable, "假后端：抓屏失败"};
+            return {HydrocapErrorCode::DeviceUnavailable, "假后端：抓屏失败"};
         }
         const std::size_t rowBytes = static_cast<std::size_t>(region.width) * 4U;
         const std::size_t totalBytes = rowBytes * static_cast<std::size_t>(region.height);
-        result.buffer = media::WpsRecFrameBuffer::allocate(totalBytes);
+        result.buffer = media::HydrocapFrameBuffer::allocate(totalBytes);
         if (result.buffer != nullptr && result.buffer->size() > 0) {
             // 填一个可识别的字节模式，顺带证明"写进去的确实是我们的缓冲"
             std::memset(result.buffer->data(), m_fillByte, result.buffer->size());
@@ -85,7 +85,7 @@ private:
     int m_grabCalls{0};          /**< grab 调用次数。 */
     int m_prepareCalls{0};       /**< prepare 调用次数。 */
     int m_releaseCalls{0};       /**< release 调用次数。 */
-    capture::WpsRecGrabRegion m_region{}; /**< 最近一次准备成功的区域。 */
+    capture::HydrocapGrabRegion m_region{}; /**< 最近一次准备成功的区域。 */
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

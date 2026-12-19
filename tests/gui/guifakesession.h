@@ -9,15 +9,15 @@
  * UI 线程的队列里。"start 失败后界面倒回准备中、再弹第二个窗"这个缺陷只有把
  * 回调顺序复现出来才测得到。
  *
- * 剧本与 `src/session/wpsrecrecordingsession.cpp` 对齐：
+ * 剧本与 `src/session/hydrocaprecordingsession.cpp` 对齐：
  *   * 成功：Preparing → Recording；
  *   * start 失败：Preparing → onError → Failed，`start()` 返回错误；
  *   * 停止：Finalizing → Completed + onCompleted，`stop()` 返回产物；
  *   * 已经失败后 stop()：只清理并原样交回首个错误（不发新状态）。
  */
 
-#include "wpsrec/port/iwpsrecfactories.h"
-#include "wpsrec/port/iwpsrecsession.h"
+#include "hydrocap/port/ihydrocapfactories.h"
+#include "hydrocap/port/ihydrocapsession.h"
 
 #include <atomic>
 #include <chrono>
@@ -29,12 +29,12 @@
 #include <thread>
 #include <utility>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 可编排的录制会话替身。
  */
-class WpsRecFakeGuiSession final : public port::IWpsRecRecordingSession {
+class HydrocapFakeGuiSession final : public port::IHydrocapRecordingSession {
 public:
     /** @brief 本次会话的剧本。 */
     enum class Mode {
@@ -48,84 +48,84 @@ public:
      * @brief 构造。
      * @param[in] mode 剧本。
      */
-    explicit WpsRecFakeGuiSession(Mode mode) noexcept
+    explicit HydrocapFakeGuiSession(Mode mode) noexcept
         : m_mode(mode)
     {
     }
 
-    void attach(port::IWpsRecSessionObserver* observer) override
+    void attach(port::IHydrocapSessionObserver* observer) override
     {
         m_observer.store(observer, std::memory_order_release);
     }
 
-    WpsRecStatus prepare() override
+    HydrocapStatus prepare() override
     {
         ++m_prepareCalls;
         if (m_mode == Mode::FailOnPrepare) {
-            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable,
+            return HydrocapStatus{HydrocapErrorCode::DeviceUnavailable,
                                 "fake: 编码器不可用（prepare 阶段失败）"};
         }
         if (m_mode == Mode::SlowPrepare) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
         }
-        m_state.store(port::WpsRecSessionState::Preparing, std::memory_order_release);
+        m_state.store(port::HydrocapSessionState::Preparing, std::memory_order_release);
         return {};
     }
 
-    WpsRecStatus start() override
+    HydrocapStatus start() override
     {
         ++m_startCalls;
-        m_state.store(port::WpsRecSessionState::Preparing, std::memory_order_release);
-        notify(port::WpsRecSessionState::Preparing);
+        m_state.store(port::HydrocapSessionState::Preparing, std::memory_order_release);
+        notify(port::HydrocapSessionState::Preparing);
 
         if (m_mode == Mode::FailOnStart) {
-            const WpsRecStatus failure{WpsRecErrorCode::IoError,
+            const HydrocapStatus failure{HydrocapErrorCode::IoError,
                                        "fake: 输出目录不可写（start 阶段失败）"};
             fail(failure);
             return failure;
         }
 
-        m_state.store(port::WpsRecSessionState::Recording, std::memory_order_release);
-        notify(port::WpsRecSessionState::Recording);
+        m_state.store(port::HydrocapSessionState::Recording, std::memory_order_release);
+        notify(port::HydrocapSessionState::Recording);
         return {};
     }
 
-    WpsRecStatus pause() override
+    HydrocapStatus pause() override
     {
         const auto current = m_state.load(std::memory_order_acquire);
-        if (current != port::WpsRecSessionState::Recording) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+        if (current != port::HydrocapSessionState::Recording) {
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "fake: pause() requires Recording"};
         }
-        m_state.store(port::WpsRecSessionState::Paused, std::memory_order_release);
-        notify(port::WpsRecSessionState::Paused);
+        m_state.store(port::HydrocapSessionState::Paused, std::memory_order_release);
+        notify(port::HydrocapSessionState::Paused);
         return {};
     }
 
-    WpsRecStatus resume() override
+    HydrocapStatus resume() override
     {
         const auto current = m_state.load(std::memory_order_acquire);
-        if (current != port::WpsRecSessionState::Paused) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+        if (current != port::HydrocapSessionState::Paused) {
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "fake: resume() requires Paused"};
         }
         // 与真内核一致：恢复发的是 Recording 这一跳，界面正是靠它把"已暂停"改回来。
-        m_state.store(port::WpsRecSessionState::Recording, std::memory_order_release);
-        notify(port::WpsRecSessionState::Recording);
+        m_state.store(port::HydrocapSessionState::Recording, std::memory_order_release);
+        notify(port::HydrocapSessionState::Recording);
         return {};
     }
 
-    WpsRecResult<port::WpsRecSessionResult> stop() override
+    HydrocapResult<port::HydrocapSessionResult> stop() override
     {
-        const port::WpsRecSessionState current = m_state.load(std::memory_order_acquire);
-        if (current == port::WpsRecSessionState::Completed
-            || current == port::WpsRecSessionState::Idle) {
+        const port::HydrocapSessionState current = m_state.load(std::memory_order_acquire);
+        if (current == port::HydrocapSessionState::Completed
+            || current == port::HydrocapSessionState::Idle) {
             // 与真内核的 default 分支一致：没有活动会话时不重跑一遍保存，直接报状态错误。
             // 关窗路径（shutdown）会对着已经收完的会话再调一次 stop()，靠的就是这一条。
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "fake: stop() requires an active session"};
         }
-        if (current == port::WpsRecSessionState::Failed) {
+        if (current == port::HydrocapSessionState::Failed) {
             // 契约：已经失败时 stop() 只清理，原样交回首个错误，不发新状态。
             // 但"只清理"在真内核里是 teardown()：join 两条采集线程、关两个编码器、
             // abort 封装器，全是同步等待。这里照样能按住，用来验它在哪个线程上跑。
@@ -133,8 +133,8 @@ public:
             return m_firstError;
         }
 
-        m_state.store(port::WpsRecSessionState::Finalizing, std::memory_order_release);
-        notify(port::WpsRecSessionState::Finalizing);
+        m_state.store(port::HydrocapSessionState::Finalizing, std::memory_order_release);
+        notify(port::HydrocapSessionState::Finalizing);
 
         // 真内核在 Finalizing 上要待几百毫秒到数秒（flush + finalize + 换封装），
         // 需要观察这一段的用例把闸门设成 StopHold::AtFinalizing。
@@ -144,8 +144,8 @@ public:
 
         // 内核发完 Finalizing 紧接着就 transition(Completed)，两个事件几乎同时入队；
         // `stop()` 还要做完换封装才返回结果。这里照同样的顺序走，不故意把它拉长。
-        m_state.store(port::WpsRecSessionState::Completed, std::memory_order_release);
-        notify(port::WpsRecSessionState::Completed);
+        m_state.store(port::HydrocapSessionState::Completed, std::memory_order_release);
+        notify(port::HydrocapSessionState::Completed);
 
         // 按在"已经 Completed、但还没返回结果"这里：此刻 UI 一条事件都还没处理，
         // 而会话状态已经是 Completed。这正是"保存很快"的真实时序。
@@ -153,7 +153,7 @@ public:
             waitAtStopGate();
         }
 
-        port::WpsRecSessionResult result;
+        port::HydrocapSessionResult result;
         result.outputPath = m_outputPath;
         if (auto* observer = m_observer.load(std::memory_order_acquire)) {
             observer->onCompleted(result);
@@ -161,12 +161,12 @@ public:
         return result;
     }
 
-    [[nodiscard]] port::WpsRecSessionState state() const noexcept override
+    [[nodiscard]] port::HydrocapSessionState state() const noexcept override
     {
         return m_state.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] port::WpsRecSessionStats stats() const noexcept override { return m_stats; }
+    [[nodiscard]] port::HydrocapSessionStats stats() const noexcept override { return m_stats; }
 
     /**
      * @brief 让之后的 stats() 返回这组值。
@@ -174,7 +174,7 @@ public:
      * @note 不加锁：`stats()` 由控制器的 `poll()` 在 UI 线程调用，测试也在同一个线程
      *       写它（QTimer 回调不会与测试代码并发）。
      */
-    void setStats(const port::WpsRecSessionStats& stats) noexcept { m_stats = stats; }
+    void setStats(const port::HydrocapSessionStats& stats) noexcept { m_stats = stats; }
 
     [[nodiscard]] std::filesystem::path outputPath() const override { return m_outputPath; }
 
@@ -234,15 +234,15 @@ public:
      * @param[in] reportError 是否发 onError；传 false 模拟"onError 没送到"，
      *                        用来验证控制器会退回去用 stop() 的返回值。
      */
-    void failNow(const WpsRecStatus& status, bool reportError = true)
+    void failNow(const HydrocapStatus& status, bool reportError = true)
     {
         if (reportError) {
             fail(status);
             return;
         }
         m_firstError = status;
-        m_state.store(port::WpsRecSessionState::Failed, std::memory_order_release);
-        notify(port::WpsRecSessionState::Failed);
+        m_state.store(port::HydrocapSessionState::Failed, std::memory_order_release);
+        notify(port::HydrocapSessionState::Failed);
     }
 
 private:
@@ -260,17 +260,17 @@ private:
                           [this] { return m_stopGateOpen; });
     }
 
-    void fail(const WpsRecStatus& status)
+    void fail(const HydrocapStatus& status)
     {
         m_firstError = status;
         if (auto* observer = m_observer.load(std::memory_order_acquire)) {
             observer->onError(status);
         }
-        m_state.store(port::WpsRecSessionState::Failed, std::memory_order_release);
-        notify(port::WpsRecSessionState::Failed);
+        m_state.store(port::HydrocapSessionState::Failed, std::memory_order_release);
+        notify(port::HydrocapSessionState::Failed);
     }
 
-    void notify(port::WpsRecSessionState state)
+    void notify(port::HydrocapSessionState state)
     {
         if (auto* observer = m_observer.load(std::memory_order_acquire)) {
             observer->onStateChanged(state);
@@ -280,10 +280,10 @@ private:
     Mode m_mode;
     int m_prepareCalls{0};             /**< prepare() 调用次数，验证倒计时前预初始化。 */
     int m_startCalls{0};               /**< start() 调用次数，验证 start 没有重复装配。 */
-    std::atomic<port::WpsRecSessionState> m_state{port::WpsRecSessionState::Idle};
-    std::atomic<port::IWpsRecSessionObserver*> m_observer{nullptr};
-    WpsRecStatus m_firstError{};
-    port::WpsRecSessionStats m_stats{};
+    std::atomic<port::HydrocapSessionState> m_state{port::HydrocapSessionState::Idle};
+    std::atomic<port::IHydrocapSessionObserver*> m_observer{nullptr};
+    HydrocapStatus m_firstError{};
+    port::HydrocapSessionStats m_stats{};
     std::filesystem::path m_outputPath{L"fake-output.mp4"};
     std::mutex m_stopGate;             /**< 保护下面三个标志。 */
     std::condition_variable m_stopCv;  /**< 保存暂停/放行与"已进入保存"的通知。 */
@@ -293,44 +293,44 @@ private:
 };
 
 /**
- * @brief 造 WpsRecFakeGuiSession 的工厂替身。
+ * @brief 造 HydrocapFakeGuiSession 的工厂替身。
  */
-class WpsRecFakeGuiSessionFactory final : public port::IWpsRecSessionFactory {
+class HydrocapFakeGuiSessionFactory final : public port::IHydrocapSessionFactory {
 public:
     /**
      * @brief 构造。
      * @param[in] mode 之后每个会话都用这个剧本。
      */
-    explicit WpsRecFakeGuiSessionFactory(WpsRecFakeGuiSession::Mode mode) noexcept
+    explicit HydrocapFakeGuiSessionFactory(HydrocapFakeGuiSession::Mode mode) noexcept
         : m_mode(mode)
     {
     }
 
-    WpsRecResult<std::unique_ptr<port::IWpsRecRecordingSession>> create(
-        const config::WpsRecRecordingConfig& /*config*/) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapRecordingSession>> create(
+        const config::HydrocapRecordingConfig& /*config*/) override
     {
         ++m_created;
-        auto session = std::make_unique<WpsRecFakeGuiSession>(m_mode);
+        auto session = std::make_unique<HydrocapFakeGuiSession>(m_mode);
         m_last = session.get();
-        return std::unique_ptr<port::IWpsRecRecordingSession>{std::move(session)};
+        return std::unique_ptr<port::IHydrocapRecordingSession>{std::move(session)};
     }
 
     /** @brief 被创建过几次会话。 */
     [[nodiscard]] int created() const noexcept { return m_created; }
 
     /** @brief 之后的会话改用另一种剧本；用来在同一个 harness 里制造 prepare 失败。 */
-    void setMode(WpsRecFakeGuiSession::Mode mode) noexcept { m_mode = mode; }
+    void setMode(HydrocapFakeGuiSession::Mode mode) noexcept { m_mode = mode; }
 
     /**
      * @brief 最近造出来的那个会话。
      * @return 裸指针；**只在控制器还持有它时有效**（保存完成之前）。
      */
-    [[nodiscard]] WpsRecFakeGuiSession* last() const noexcept { return m_last; }
+    [[nodiscard]] HydrocapFakeGuiSession* last() const noexcept { return m_last; }
 
 private:
-    WpsRecFakeGuiSession::Mode m_mode;
+    HydrocapFakeGuiSession::Mode m_mode;
     int m_created{0};
-    WpsRecFakeGuiSession* m_last{nullptr};
+    HydrocapFakeGuiSession* m_last{nullptr};
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

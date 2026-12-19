@@ -1,4 +1,4 @@
-#include "capture/wpsrecdesktopvideosource.h"
+#include "capture/hydrocapdesktopvideosource.h"
 
 #include "capture/fakegrabber.h"
 #include "fake/fakeclock.h"
@@ -11,11 +11,11 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec::capture {
+namespace hydrocap::capture {
 namespace {
 
-using media::WpsRecMediaTime;
-using media::WpsRecRational;
+using media::HydrocapMediaTime;
+using media::HydrocapRational;
 
 /** @brief 测试用的小区域：16×8，避免频繁分配几 MB 的缓冲。 */
 constexpr std::int32_t g_testWidth = 16;
@@ -26,21 +26,21 @@ constexpr std::int64_t g_thirtyFpsInterval = 33'333'333;
  * @brief 采集视频帧的替身。
  * @note 线程安全：onVideoFrame 在采集线程上被调用，断言在主线程读。
  */
-class WpsRecCollectingSink final : public port::IWpsRecVideoFrameSink {
+class HydrocapCollectingSink final : public port::IHydrocapVideoFrameSink {
 public:
     /**
      * @brief 构造收集器。
      * @param[in] stopAfter 收满这么多帧后开始拒绝；0 表示永不拒绝。
      * @param[in] rejectCode 拒绝时返回的错误码。
      */
-    explicit WpsRecCollectingSink(std::size_t stopAfter = 0,
-                                  WpsRecErrorCode rejectCode = WpsRecErrorCode::Cancelled)
+    explicit HydrocapCollectingSink(std::size_t stopAfter = 0,
+                                  HydrocapErrorCode rejectCode = HydrocapErrorCode::Cancelled)
         : m_stopAfter(stopAfter)
         , m_rejectCode(rejectCode)
     {
     }
 
-    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         ++m_total;
@@ -60,7 +60,7 @@ public:
         return m_total;
     }
 
-    [[nodiscard]] std::vector<WpsRecMediaTime> pts() const
+    [[nodiscard]] std::vector<HydrocapMediaTime> pts() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         return m_pts;
@@ -86,10 +86,10 @@ public:
 
 private:
     std::size_t m_stopAfter{0};                     /**< 收满多少帧后开始拒绝。 */
-    WpsRecErrorCode m_rejectCode{WpsRecErrorCode::Cancelled}; /**< 拒绝时返回的错误码。 */
+    HydrocapErrorCode m_rejectCode{HydrocapErrorCode::Cancelled}; /**< 拒绝时返回的错误码。 */
     mutable std::mutex m_mutex;                     /**< 保护下面所有字段。 */
     std::size_t m_total{0};                         /**< 已收到帧数。 */
-    std::vector<WpsRecMediaTime> m_pts;             /**< 每帧 pts。 */
+    std::vector<HydrocapMediaTime> m_pts;             /**< 每帧 pts。 */
     std::vector<bool> m_valid;                      /**< 每帧结构性自检结果。 */
     std::vector<std::int32_t> m_widths;             /**< 每帧宽度。 */
     std::vector<std::ptrdiff_t> m_strides;          /**< 每帧行跨度。 */
@@ -130,7 +130,7 @@ protected:
 
         m_options.sourceId = "fake:desktop";
         m_options.region = m_region;
-        m_options.frameRate = WpsRecRational{30, 1};
+        m_options.frameRate = HydrocapRational{30, 1};
     }
 
     /**
@@ -138,21 +138,21 @@ protected:
      * @param[in] grabber 后端；为空时创建一个新的假后端。
      * @return 采集源，所有权归调用方。
      */
-    std::unique_ptr<WpsRecDesktopVideoSource> makeSource(
-        std::unique_ptr<WpsRecScreenGrabber> grabber = nullptr)
+    std::unique_ptr<HydrocapDesktopVideoSource> makeSource(
+        std::unique_ptr<HydrocapScreenGrabber> grabber = nullptr)
     {
         if (grabber == nullptr) {
-            auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+            auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
             grabber = std::move(fake);
         }
-        return std::make_unique<WpsRecDesktopVideoSource>(
+        return std::make_unique<HydrocapDesktopVideoSource>(
             std::move(grabber), m_clock, m_options,
-            [this](WpsRecMediaTime delta) { m_clock.advance(delta); });
+            [this](HydrocapMediaTime delta) { m_clock.advance(delta); });
     }
 
-    test::WpsRecFakeClock m_clock;      /**< 手动时钟。 */
-    WpsRecGrabRegion m_region{};        /**< 测试区域。 */
-    WpsRecDesktopSourceOptions m_options; /**< 采集参数。 */
+    test::HydrocapFakeClock m_clock;      /**< 手动时钟。 */
+    HydrocapGrabRegion m_region{};        /**< 测试区域。 */
+    HydrocapDesktopSourceOptions m_options; /**< 采集参数。 */
 };
 
 TEST_F(DesktopVideoSourceTest, ReportsFormatAndCapabilitiesBeforeStart)
@@ -162,8 +162,8 @@ TEST_F(DesktopVideoSourceTest, ReportsFormatAndCapabilitiesBeforeStart)
     const auto format = source->format();
     EXPECT_EQ(format.width, g_testWidth);
     EXPECT_EQ(format.height, g_testHeight);
-    EXPECT_EQ(format.pixelFormat, media::WpsRecPixelFormat::Bgra);
-    EXPECT_EQ(format.frameRate, (WpsRecRational{30, 1}));
+    EXPECT_EQ(format.pixelFormat, media::HydrocapPixelFormat::Bgra);
+    EXPECT_EQ(format.frameRate, (HydrocapRational{30, 1}));
 
     const auto caps = source->capabilities();
     EXPECT_TRUE(caps.supportsRegion);
@@ -178,24 +178,24 @@ TEST_F(DesktopVideoSourceTest, ReportsFormatAndCapabilitiesBeforeStart)
 
 TEST_F(DesktopVideoSourceTest, RejectsMissingGrabberAndInvalidRegion)
 {
-    auto noGrabber = std::make_unique<WpsRecDesktopVideoSource>(
-        nullptr, m_clock, m_options, [this](WpsRecMediaTime delta) { m_clock.advance(delta); });
-    WpsRecCollectingSink sink;
-    EXPECT_EQ(noGrabber->start(sink).code(), WpsRecErrorCode::InvalidArgument);
+    auto noGrabber = std::make_unique<HydrocapDesktopVideoSource>(
+        nullptr, m_clock, m_options, [this](HydrocapMediaTime delta) { m_clock.advance(delta); });
+    HydrocapCollectingSink sink;
+    EXPECT_EQ(noGrabber->start(sink).code(), HydrocapErrorCode::InvalidArgument);
 
     m_options.region.width = 0;
     auto emptyRegion = makeSource();
-    EXPECT_EQ(emptyRegion->start(sink).code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_EQ(emptyRegion->start(sink).code(), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST_F(DesktopVideoSourceTest, StartTwiceFailsWithFailedPrecondition)
 {
     auto source = makeSource();
-    WpsRecCollectingSink sink; // 永不拒绝，一直录
+    HydrocapCollectingSink sink; // 永不拒绝，一直录
 
     ASSERT_TRUE(source->start(sink).ok());
     EXPECT_TRUE(source->running());
-    EXPECT_EQ(source->start(sink).code(), WpsRecErrorCode::FailedPrecondition);
+    EXPECT_EQ(source->start(sink).code(), HydrocapErrorCode::FailedPrecondition);
 
     EXPECT_TRUE(source->stop().ok());
 }
@@ -203,7 +203,7 @@ TEST_F(DesktopVideoSourceTest, StartTwiceFailsWithFailedPrecondition)
 TEST_F(DesktopVideoSourceTest, StopIsIdempotent)
 {
     auto source = makeSource();
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
 
     EXPECT_TRUE(source->stop().ok()) << "未启动时 stop 应幂等成功";
     ASSERT_TRUE(source->start(sink).ok());
@@ -215,7 +215,7 @@ TEST_F(DesktopVideoSourceTest, StopIsIdempotent)
 TEST_F(DesktopVideoSourceTest, FramesCarryNormalizedPtsAndValidFormat)
 {
     auto source = makeSource();
-    WpsRecCollectingSink sink(5); // 收 5 帧后拒绝，循环自然结束
+    HydrocapCollectingSink sink(5); // 收 5 帧后拒绝，循环自然结束
 
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); })) << "采集线程没有按时退出";
@@ -224,10 +224,10 @@ TEST_F(DesktopVideoSourceTest, FramesCarryNormalizedPtsAndValidFormat)
     ASSERT_EQ(pts.size(), 5U);
     // 首帧 pts = start() 里的预热耗时（假后端几乎为 0，但不是 0）：每帧都带同一个
     // startupOffset，所以第 n 帧是 startup + n × 间隔。
-    const auto startup = WpsRecMediaTime{source->startupDelayNs()};
+    const auto startup = HydrocapMediaTime{source->startupDelayNs()};
     for (std::size_t index = 0; index < pts.size(); ++index) {
         const auto expected =
-            startup + WpsRecMediaTime{static_cast<std::int64_t>(index) * g_thirtyFpsInterval};
+            startup + HydrocapMediaTime{static_cast<std::int64_t>(index) * g_thirtyFpsInterval};
         EXPECT_EQ(pts[index], expected) << "第 " << index << " 帧的 pts 应为预热耗时 + n × 间隔";
     }
     for (const bool ok : sink.validFlags()) {
@@ -240,7 +240,7 @@ TEST_F(DesktopVideoSourceTest, FramesCarryNormalizedPtsAndValidFormat)
         EXPECT_EQ(stride, static_cast<std::ptrdiff_t>(g_testWidth) * 4);
     }
     EXPECT_EQ(source->emittedFrames(), 5);
-    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::Cancelled)
+    EXPECT_EQ(source->lastError().code(), HydrocapErrorCode::Cancelled)
         << "收满 5 帧后 sink 拒绝，这是预期终止路径";
 }
 
@@ -250,15 +250,15 @@ TEST_F(DesktopVideoSourceTest, StartupDelayIsCountedIntoTheFrameTimestamps)
     // 出现在这段等待**之后**，所以 pts 必须从"start() 被调用"那一刻起算：首帧 pts =
     // 预热耗时，后续帧在它上面加 n × 间隔。旧实现把 pacer 零点往前挪，首帧 pts=0、
     // 第二帧直接跳到预热之后——开头冻住一整段，画面还整体比声音超前同样的量。
-    auto grabber = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto grabber = std::make_unique<test::HydrocapFakeScreenGrabber>();
     grabber->setFirstGrabHook([this] {
         // 真实睡眠让 start() 量到非零预热；假时钟推同样多，保证 pacer 的"现在"
         // 与真实经过的时间一致（否则测出来的是测试时钟的假象）。
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
-        m_clock.advance(WpsRecMediaTime{std::chrono::milliseconds{100}});
+        m_clock.advance(HydrocapMediaTime{std::chrono::milliseconds{100}});
     });
     auto source = makeSource(std::move(grabber));
-    WpsRecCollectingSink sink(3); // 3 帧足够看出节拍
+    HydrocapCollectingSink sink(3); // 3 帧足够看出节拍
 
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); }));
@@ -267,51 +267,51 @@ TEST_F(DesktopVideoSourceTest, StartupDelayIsCountedIntoTheFrameTimestamps)
     EXPECT_GE(startupNs, 90'000'000) << "第一次 grab 睡了 100 ms，预热耗时不该是 0";
     const auto pts = sink.pts();
     ASSERT_GE(pts.size(), 2U);
-    EXPECT_EQ(pts[0], WpsRecMediaTime{startupNs})
+    EXPECT_EQ(pts[0], HydrocapMediaTime{startupNs})
         << "首帧 pts 应为预热耗时（内容出现在预热之后），不是 0";
-    EXPECT_EQ(pts[1], WpsRecMediaTime{startupNs + g_thirtyFpsInterval})
+    EXPECT_EQ(pts[1], HydrocapMediaTime{startupNs + g_thirtyFpsInterval})
         << "第二帧应与首帧隔一个帧间隔；跳一大格说明 pacer 零点被前移、开头冻住了";
 }
 
 TEST_F(DesktopVideoSourceTest, DownstreamRejectionIsReportedVerbatim)
 {
     auto source = makeSource();
-    WpsRecCollectingSink sink(3, WpsRecErrorCode::IoError);
+    HydrocapCollectingSink sink(3, HydrocapErrorCode::IoError);
 
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); }));
 
     EXPECT_EQ(sink.count(), 3U) << "拒绝之后不得再交付数据";
-    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::IoError)
+    EXPECT_EQ(source->lastError().code(), HydrocapErrorCode::IoError)
         << "错误码必须原样上报，不能被转义成别的码";
     EXPECT_EQ(source->emittedFrames(), 3) << "被拒的那一帧确实产出过，计入产出数";
 }
 
 TEST_F(DesktopVideoSourceTest, PrepareFailureIsReportedSynchronously)
 {
-    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
     fake->failPrepare(true);
     auto source = makeSource(std::move(fake));
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     const auto status = source->start(sink);
-    EXPECT_EQ(status.code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::DeviceUnavailable);
     EXPECT_FALSE(source->running());
     EXPECT_EQ(sink.count(), 0U);
 }
 
 TEST_F(DesktopVideoSourceTest, GrabFailureStopsTheLoop)
 {
-    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
     fake->failGrab(true);
     auto* raw = fake.get();
     auto source = makeSource(std::move(fake));
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); })) << "抓屏持续失败时必须自行停止";
 
-    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(source->lastError().code(), HydrocapErrorCode::DeviceUnavailable);
     EXPECT_EQ(sink.count(), 0U);
     EXPECT_EQ(raw->grabCalls(), 1) << "失败一次就该停，不该空转刷屏";
 
@@ -321,7 +321,7 @@ TEST_F(DesktopVideoSourceTest, GrabFailureStopsTheLoop)
 TEST_F(DesktopVideoSourceTest, NoCallbacksAfterStopReturns)
 {
     auto source = makeSource();
-    WpsRecCollectingSink sink; // 永不拒绝
+    HydrocapCollectingSink sink; // 永不拒绝
 
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return sink.count() >= 2; }));
@@ -339,30 +339,30 @@ TEST_F(DesktopVideoSourceTest, StartAgainAfterTheLoopExitedOnItsOwn)
     // 此时直接再 start() 而不先 stop()，如果 start() 不回收旧线程，就会对 joinable 的
     // std::thread 赋值 → std::terminate，整个进程带走。这条用例的存在本身就是那个断言。
     auto source = makeSource();
-    WpsRecCollectingSink first(2, WpsRecErrorCode::Cancelled);
+    HydrocapCollectingSink first(2, HydrocapErrorCode::Cancelled);
     ASSERT_TRUE(source->start(first).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); })) << "采集线程没有按时退出";
-    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::Cancelled);
+    EXPECT_EQ(source->lastError().code(), HydrocapErrorCode::Cancelled);
 
-    WpsRecCollectingSink second(3, WpsRecErrorCode::IoError);
+    HydrocapCollectingSink second(3, HydrocapErrorCode::IoError);
     ASSERT_TRUE(source->start(second).ok()) << "自行退出之后必须能重新启动";
     EXPECT_TRUE(source->running());
     ASSERT_TRUE(waitFor([&] { return !source->running(); }));
 
     EXPECT_EQ(second.count(), 3U);
     EXPECT_EQ(source->emittedFrames(), 3) << "重新启动要从 0 重新计数";
-    EXPECT_EQ(source->lastError().code(), WpsRecErrorCode::IoError)
+    EXPECT_EQ(source->lastError().code(), HydrocapErrorCode::IoError)
         << "这一轮的终止原因必须是这一轮的，不能还留着上一轮的 Cancelled";
     EXPECT_TRUE(source->stop().ok());
 }
 
 TEST_F(DesktopVideoSourceTest, ReleasesBackendOnStop)
 {
-    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
     auto* raw = fake.get();
     auto source = makeSource(std::move(fake));
 
-    WpsRecCollectingSink sink(2);
+    HydrocapCollectingSink sink(2);
     ASSERT_TRUE(source->start(sink).ok());
     ASSERT_TRUE(waitFor([&] { return !source->running(); }));
     ASSERT_TRUE(source->stop().ok());
@@ -373,20 +373,20 @@ TEST_F(DesktopVideoSourceTest, ReleasesBackendOnStop)
 
 TEST_F(DesktopVideoSourceTest, StartAndStopHooksBracketTheRun)
 {
-    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
     auto* raw = fake.get();
     // 后端要声明"我自己画点击高亮"，采集源才会把热点表挂到区域上。
     auto counts = std::make_shared<std::pair<int, int>>(0, 0);
-    WpsRecClickHotspot hotspotSeen;
+    HydrocapClickHotspot hotspotSeen;
 
-    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+    auto source = std::make_unique<HydrocapDesktopVideoSource>(
         std::move(fake), m_clock, m_options,
-        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
-        [&counts](WpsRecClickHotspot&) -> WpsRecStatus {
+        [this](HydrocapMediaTime delta) { m_clock.advance(delta); },
+        [&counts](HydrocapClickHotspot&) -> HydrocapStatus {
             ++counts->first;
             return {};
         },
-        [counts](std::int64_t) -> WpsRecStopFn {
+        [counts](std::int64_t) -> HydrocapStopFn {
             // 计数写在返回的终点钩子里，不写在这个"造钩子"的函数里：后者在 start()
             // 里就会被调用，旧实现（生成器里直接执行 onStop、返回空函数）会让两种
             // 写法都在 start() 后读到 1，用例就再也抓不到那个 bug。
@@ -395,7 +395,7 @@ TEST_F(DesktopVideoSourceTest, StartAndStopHooksBracketTheRun)
     (void)raw;
     (void)hotspotSeen;
 
-    WpsRecCollectingSink sink(2);
+    HydrocapCollectingSink sink(2);
     ASSERT_TRUE(source->start(sink).ok());
     EXPECT_EQ(counts->first, 1) << "起点钩子要在开抓之前跑，否则前面几百毫秒的点击会丢";
     EXPECT_EQ(counts->second, 0) << "停止回调在 start() 里只能被造出来，不能被调用";
@@ -409,25 +409,25 @@ TEST_F(DesktopVideoSourceTest, StartAndStopHooksBracketTheRun)
 TEST_F(DesktopVideoSourceTest, FailedStartStillRunsTheStopHook)
 {
     // 起点挂上的东西（鼠标钩子）必须在 start 失败时被摘掉，否则它一直留在系统里。
-    auto fake = std::make_unique<test::WpsRecFakeScreenGrabber>();
+    auto fake = std::make_unique<test::HydrocapFakeScreenGrabber>();
     fake->failPrepare(true);
 
     int started = 0;
     int stopped = 0;
-    auto source = std::make_unique<WpsRecDesktopVideoSource>(
+    auto source = std::make_unique<HydrocapDesktopVideoSource>(
         std::move(fake), m_clock, m_options,
-        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
-        [&started](WpsRecClickHotspot&) -> WpsRecStatus {
+        [this](HydrocapMediaTime delta) { m_clock.advance(delta); },
+        [&started](HydrocapClickHotspot&) -> HydrocapStatus {
             ++started;
             return {};
         },
-        [&stopped](std::int64_t) -> WpsRecStopFn {
+        [&stopped](std::int64_t) -> HydrocapStopFn {
             // 同上：计数放进返回的钩子，生成器里只造不执行。旧实现若在这里就
             // ++stopped，本用例照样会读到 1。
             return [&stopped](std::int64_t) { ++stopped; };
         });
 
-    WpsRecCollectingSink sink(1);
+    HydrocapCollectingSink sink(1);
     EXPECT_FALSE(source->start(sink).ok());
     EXPECT_EQ(started, 1);
     EXPECT_EQ(stopped, 1) << "准备失败之后没人会调 stop()，这里必须自己收拾";
@@ -439,15 +439,15 @@ TEST_F(DesktopVideoSourceTest, StopHookRunsOncePerStart)
     // 中间没有新的 start()。终点回调是"把起点挂上的东西摘掉"（鼠标钩子），
     // 同一个回调跑两遍就是把同一个钩子卸两遍。这里钉住"每个 start 的终点回调只跑一次"。
     int stops = 0;
-    auto source = std::make_unique<WpsRecDesktopVideoSource>(
-        std::make_unique<test::WpsRecFakeScreenGrabber>(), m_clock, m_options,
-        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
-        [](WpsRecClickHotspot&) -> WpsRecStatus { return {}; },
-        [&stops](std::int64_t) -> WpsRecStopFn {
+    auto source = std::make_unique<HydrocapDesktopVideoSource>(
+        std::make_unique<test::HydrocapFakeScreenGrabber>(), m_clock, m_options,
+        [this](HydrocapMediaTime delta) { m_clock.advance(delta); },
+        [](HydrocapClickHotspot&) -> HydrocapStatus { return {}; },
+        [&stops](std::int64_t) -> HydrocapStopFn {
             return [&stops](std::int64_t) { ++stops; };
         });
 
-    WpsRecCollectingSink sink(1);
+    HydrocapCollectingSink sink(1);
     for (int round = 1; round <= 2; ++round) {
         ASSERT_TRUE(source->start(sink).ok()) << "第 " << round << " 次 start";
         ASSERT_TRUE(waitFor([&] { return !source->running(); })) << "采集线程没有自己退出";
@@ -464,17 +464,17 @@ TEST_F(DesktopVideoSourceTest, StopHookRunsOncePerStart)
 
 TEST_F(DesktopVideoSourceTest, FailingStartHookAbortsTheStart)
 {
-    auto source = std::make_unique<WpsRecDesktopVideoSource>(
-        std::make_unique<test::WpsRecFakeScreenGrabber>(), m_clock, m_options,
-        [this](WpsRecMediaTime delta) { m_clock.advance(delta); },
-        [](WpsRecClickHotspot&) -> WpsRecStatus {
-            return {WpsRecErrorCode::PermissionDenied, "假钩子安装失败"};
+    auto source = std::make_unique<HydrocapDesktopVideoSource>(
+        std::make_unique<test::HydrocapFakeScreenGrabber>(), m_clock, m_options,
+        [this](HydrocapMediaTime delta) { m_clock.advance(delta); },
+        [](HydrocapClickHotspot&) -> HydrocapStatus {
+            return {HydrocapErrorCode::PermissionDenied, "假钩子安装失败"};
         },
-        [](std::int64_t) -> WpsRecStopFn { return {}; });
+        [](std::int64_t) -> HydrocapStopFn { return {}; });
 
-    WpsRecCollectingSink sink(1);
+    HydrocapCollectingSink sink(1);
     const auto status = source->start(sink);
-    EXPECT_EQ(status.code(), WpsRecErrorCode::PermissionDenied) << "起点钩子的失败要原样上报";
+    EXPECT_EQ(status.code(), HydrocapErrorCode::PermissionDenied) << "起点钩子的失败要原样上报";
     EXPECT_FALSE(source->running());
     EXPECT_EQ(sink.count(), 0U);
 }
@@ -483,13 +483,13 @@ TEST_F(DesktopVideoSourceTest, ExternalHotspotReplacesTheInternalOne)
 {
     // 两张表并存是最隐蔽的一种坏：钩子往 A 表里写得没问题，渲染读的是 B 表，
     // 表现就是"钩子装成功了、画面里一个圈都没有"。这里钉住"只有一张表"。
-    wpsrec::capture::WpsRecClickHotspot external;
+    hydrocap::capture::HydrocapClickHotspot external;
 
     m_options.region.clickHighlight.enabled = true;
-    auto source = std::make_unique<WpsRecDesktopVideoSource>(
-        std::make_unique<test::WpsRecFakeScreenGrabber>(), m_clock, m_options,
-        [this](WpsRecMediaTime delta) { m_clock.advance(delta); }, WpsRecStartFn{},
-        WpsRecMakeStopFn{}, WpsRecSourceClickWiring{&external});
+    auto source = std::make_unique<HydrocapDesktopVideoSource>(
+        std::make_unique<test::HydrocapFakeScreenGrabber>(), m_clock, m_options,
+        [this](HydrocapMediaTime delta) { m_clock.advance(delta); }, HydrocapStartFn{},
+        HydrocapMakeStopFn{}, HydrocapSourceClickWiring{&external});
 
     EXPECT_EQ(&source->clickHotspot(), &external) << "外部给了表就必须用外部的";
 }
@@ -503,4 +503,4 @@ TEST_F(DesktopVideoSourceTest, InternalHotspotIsUsedWhenNoExternalOneIsGiven)
 }
 
 } // namespace
-} // namespace wpsrec::capture
+} // namespace hydrocap::capture

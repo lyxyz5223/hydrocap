@@ -9,10 +9,10 @@
  * 注意：这个测试需要真实桌面。CI 上没有交互桌面时会跳过。
  */
 
-#include "gui/wpsrecframegrabber.h"
+#include "gui/hydrocapframegrabber.h"
 
-#include "runtime/wpsrecruntime.h"
-#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "runtime/hydrocapruntime.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
 
 #include <gtest/gtest.h>
 
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
 /**
@@ -58,21 +58,21 @@ bool hasInteractiveDesktop()
     return GetSystemMetrics(SM_CXSCREEN) > 0 && GetSystemMetrics(SM_CYSCREEN) > 0;
 }
 
-TEST(WpsRecGuiFrameGrab, PreviewIsNotBlack)
+TEST(HydrocapGuiFrameGrab, PreviewIsNotBlack)
 {
     if (!hasInteractiveDesktop()) {
         GTEST_SKIP() << "没有可抓的桌面";
     }
 
     // 用默认运行时（与 GUI 启动时同一套装配）。
-    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    auto created = runtime::createRuntime(capture::HydrocapClickHighlightHooks{});
     ASSERT_TRUE(created.ok());
 
-    config::WpsRecVideoTrackConfig video;
+    config::HydrocapVideoTrackConfig video;
     video.enabled = true;
     video.drawCursor = false;
 
-    const WpsRecGrabbedFrame grabbed = grabSingleFrame(*created.value(), video, 1500);
+    const HydrocapGrabbedFrame grabbed = grabSingleFrame(*created.value(), video, 1500);
     ASSERT_TRUE(grabbed.error.isEmpty()) << grabbed.error.toStdString();
     ASSERT_FALSE(grabbed.image.isNull());
 
@@ -81,35 +81,35 @@ TEST(WpsRecGuiFrameGrab, PreviewIsNotBlack)
         << "预览抓到的第一帧是纯黑（DXGI 空首帧没有被跳过？）";
 }
 
-TEST(WpsRecGuiFrameGrab, ScreenshotFallsBackWhenAutomaticCaptureFails)
+TEST(HydrocapGuiFrameGrab, ScreenshotFallsBackWhenAutomaticCaptureFails)
 {
     if (!hasInteractiveDesktop()) {
         GTEST_SKIP() << "没有可抓的桌面";
     }
 
-    class FallbackSourceFactory final : public port::IWpsRecSourceFactory {
+    class FallbackSourceFactory final : public port::IHydrocapSourceFactory {
     public:
-        WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
-            const config::WpsRecVideoTrackConfig& video) override
+        HydrocapResult<std::unique_ptr<port::IHydrocapVideoSource>> createVideoSource(
+            const config::HydrocapVideoTrackConfig& video) override
         {
             attempts.push_back(video.captureBackend);
-            if (video.captureBackend == config::WpsRecCaptureBackend::Gdi) {
+            if (video.captureBackend == config::HydrocapCaptureBackend::Gdi) {
                 return real->createVideoSource(video);
             }
-            return WpsRecStatus{WpsRecErrorCode::DeviceUnavailable, "capture unavailable"};
+            return HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "capture unavailable"};
         }
 
-        WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
-            const config::WpsRecAudioTrackConfig&) override
+        HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> createAudioSource(
+            const config::HydrocapAudioTrackConfig&) override
         {
-            return WpsRecStatus{WpsRecErrorCode::NotSupported, "no audio needed"};
+            return HydrocapStatus{HydrocapErrorCode::NotSupported, "no audio needed"};
         }
 
-        std::unique_ptr<port::IWpsRecSourceFactory> real;
-        std::vector<config::WpsRecCaptureBackend> attempts;
+        std::unique_ptr<port::IHydrocapSourceFactory> real;
+        std::vector<config::HydrocapCaptureBackend> attempts;
     };
 
-    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    auto created = runtime::createRuntime(capture::HydrocapClickHighlightHooks{});
     ASSERT_TRUE(created.ok());
     auto& runtime = *created.value();
     auto factory = std::make_unique<FallbackSourceFactory>();
@@ -117,8 +117,8 @@ TEST(WpsRecGuiFrameGrab, ScreenshotFallsBackWhenAutomaticCaptureFails)
     auto* observed = factory.get();
     runtime.sources = std::move(factory);
 
-    using Backend = config::WpsRecCaptureBackend;
-    config::WpsRecVideoTrackConfig video;
+    using Backend = config::HydrocapCaptureBackend;
+    config::HydrocapVideoTrackConfig video;
     video.captureBackend = Backend::Auto;
     const auto screenshot = grabScreenshotFrame(runtime, video);
     EXPECT_TRUE(screenshot.error.isEmpty()) << screenshot.error.toStdString();
@@ -135,16 +135,16 @@ TEST(WpsRecGuiFrameGrab, ScreenshotFallsBackWhenAutomaticCaptureFails)
     EXPECT_EQ(observed->attempts, strict);
 }
 
-TEST(WpsRecGuiFrameGrab, ExplicitDxgiScreenshotUsesDesktopDuplication)
+TEST(HydrocapGuiFrameGrab, ExplicitDxgiScreenshotUsesDesktopDuplication)
 {
     if (!hasInteractiveDesktop()) {
         GTEST_SKIP() << "没有可抓的桌面";
     }
 
-    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    auto created = runtime::createRuntime(capture::HydrocapClickHighlightHooks{});
     ASSERT_TRUE(created.ok());
-    config::WpsRecVideoTrackConfig video;
-    video.captureBackend = config::WpsRecCaptureBackend::Dxgi;
+    config::HydrocapVideoTrackConfig video;
+    video.captureBackend = config::HydrocapCaptureBackend::Dxgi;
     const auto screenshot = grabScreenshotFrame(*created.value(), video);
     if (!screenshot.error.isEmpty()) {
         GTEST_SKIP() << screenshot.error.toStdString();
@@ -153,25 +153,25 @@ TEST(WpsRecGuiFrameGrab, ExplicitDxgiScreenshotUsesDesktopDuplication)
     EXPECT_FALSE(looksBlack(screenshot.image));
 }
 
-TEST(WpsRecGuiFrameGrab, GdiBackendPreviewIsNotBlack)
+TEST(HydrocapGuiFrameGrab, GdiBackendPreviewIsNotBlack)
 {
     if (!hasInteractiveDesktop()) {
         GTEST_SKIP() << "没有可抓的桌面";
     }
 
-    auto created = runtime::createRuntime(capture::WpsRecClickHighlightHooks{});
+    auto created = runtime::createRuntime(capture::HydrocapClickHighlightHooks{});
     ASSERT_TRUE(created.ok());
 
-    config::WpsRecVideoTrackConfig video;
+    config::HydrocapVideoTrackConfig video;
     video.enabled = true;
     video.drawCursor = false;
     // 强制 GDI：两条后端路径都要能出画面，不能只验证默认那条。
-    video.captureBackend = config::WpsRecCaptureBackend::Gdi;
+    video.captureBackend = config::HydrocapCaptureBackend::Gdi;
 
-    const WpsRecGrabbedFrame grabbed = grabSingleFrame(*created.value(), video, 1500);
+    const HydrocapGrabbedFrame grabbed = grabSingleFrame(*created.value(), video, 1500);
     ASSERT_TRUE(grabbed.error.isEmpty()) << grabbed.error.toStdString();
     EXPECT_FALSE(looksBlack(grabbed.image));
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

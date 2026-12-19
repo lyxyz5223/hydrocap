@@ -7,11 +7,11 @@
 // 同时放进 writePacket，"同一线程按 DTS 交错写"的契约就静默失效了；而这种失效在
 // 小文件上往往看不出来，只在长录制里偶发花屏/音画错位。
 
-#include "session/wpsrecpacketwriter.h"
+#include "session/hydrocappacketwriter.h"
 
-#include "wpsrec/media/wpsrecencodedpacket.h"
-#include "wpsrec/media/wpsrecframebuffer.h"
-#include "wpsrec/port/iwpsrecmuxer.h"
+#include "hydrocap/media/hydrocapencodedpacket.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
+#include "hydrocap/port/ihydrocapmuxer.h"
 
 #include <gtest/gtest.h>
 
@@ -24,41 +24,41 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 /**
  * @brief 记账用的封装器替身：记录调用它的线程、包序号，并能按需失败。
  */
-class RecordingMuxer final : public port::IWpsRecMuxer {
+class RecordingMuxer final : public port::IHydrocapMuxer {
 public:
-    WpsRecStatus open(const port::WpsRecMuxerConfig& /*config*/) override { return {}; }
+    HydrocapStatus open(const port::HydrocapMuxerConfig& /*config*/) override { return {}; }
 
-    WpsRecResult<int> addStream(const media::WpsRecCodecParameters& /*parameters*/) override
+    HydrocapResult<int> addStream(const media::HydrocapCodecParameters& /*parameters*/) override
     {
         return 0;
     }
 
-    WpsRecStatus writeHeader() override { return {}; }
+    HydrocapStatus writeHeader() override { return {}; }
 
-    WpsRecStatus writePacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus writePacket(const media::HydrocapEncodedPacket& packet) override
     {
         std::lock_guard lock(m_mutex);
         m_writeThreads.insert(std::this_thread::get_id());
         m_writes.push_back(packet.pts().count());
         if (m_failOnWrite) {
-            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated mux failure"};
+            return HydrocapStatus{HydrocapErrorCode::MuxFailed, "simulated mux failure"};
         }
         return {};
     }
 
-    WpsRecStatus finalize() override
+    HydrocapStatus finalize() override
     {
         std::lock_guard lock(m_mutex);
         m_finalizeThreads.insert(std::this_thread::get_id());
         m_finalizeCount += 1;
         if (m_failOnFinalize) {
-            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "simulated trailer failure"};
+            return HydrocapStatus{HydrocapErrorCode::MuxFailed, "simulated trailer failure"};
         }
         return {};
     }
@@ -127,19 +127,19 @@ private:
  * @param[in] pts 时间戳（ns）。
  * @return 携带 4 字节载荷的包。
  */
-media::WpsRecEncodedPacket makePacket(std::int64_t pts)
+media::HydrocapEncodedPacket makePacket(std::int64_t pts)
 {
-    auto buffer = media::WpsRecFrameBuffer::allocate(4);
+    auto buffer = media::HydrocapFrameBuffer::allocate(4);
     std::memset(buffer->data(), 0x5A, buffer->size());
-    return media::WpsRecEncodedPacket{media::WpsRecMediaKind::Video, 0, buffer, buffer->size(),
-                                      media::WpsRecMediaTime{pts}, media::WpsRecMediaTime{pts},
-                                      media::WpsRecMediaTime{33'333'333}, pts == 0};
+    return media::HydrocapEncodedPacket{media::HydrocapMediaKind::Video, 0, buffer, buffer->size(),
+                                      media::HydrocapMediaTime{pts}, media::HydrocapMediaTime{pts},
+                                      media::HydrocapMediaTime{33'333'333}, pts == 0};
 }
 
 TEST(PacketWriterTest, WritesOnASingleThreadOtherThanTheCaller)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
 
     for (int index = 0; index < 4; ++index) {
@@ -158,12 +158,12 @@ TEST(PacketWriterTest, WritesOnASingleThreadOtherThanTheCaller)
 TEST(PacketWriterTest, WriteReturnsTheMuxerStatusAndHasAlreadyFinishedTheWrite)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
 
     muxer.failOnWrite(true);
-    const WpsRecStatus status = writer.write(makePacket(0));
-    EXPECT_EQ(status.code(), WpsRecErrorCode::MuxFailed)
+    const HydrocapStatus status = writer.write(makePacket(0));
+    EXPECT_EQ(status.code(), HydrocapErrorCode::MuxFailed)
         << "写盘失败必须同步回到调用方，否则 encode() 会以为这一帧已经落盘";
 
     // 同步交接的含义是"返回时已经写完"：计数必须在 write() 返回之后就等于 1。
@@ -174,28 +174,28 @@ TEST(PacketWriterTest, WriteReturnsTheMuxerStatusAndHasAlreadyFinishedTheWrite)
 TEST(PacketWriterTest, StopsTouchingTheMuxerAfterTheFirstFailure)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
 
     muxer.failOnWrite(true);
-    ASSERT_EQ(writer.write(makePacket(0)).code(), WpsRecErrorCode::MuxFailed);
+    ASSERT_EQ(writer.write(makePacket(0)).code(), HydrocapErrorCode::MuxFailed);
     muxer.failOnWrite(false); // 封装器"恢复了"也不该被再次调用
 
-    const WpsRecStatus second = writer.write(makePacket(1));
-    EXPECT_EQ(second.code(), WpsRecErrorCode::MuxFailed) << "失败状态必须粘住，不能时好时坏";
+    const HydrocapStatus second = writer.write(makePacket(1));
+    EXPECT_EQ(second.code(), HydrocapErrorCode::MuxFailed) << "失败状态必须粘住，不能时好时坏";
     EXPECT_EQ(muxer.writeCount(), 1U) << "失败之后仍然往封装器里塞包，第一条错误就会被淹没";
-    EXPECT_EQ(writer.failure().code(), WpsRecErrorCode::MuxFailed);
+    EXPECT_EQ(writer.failure().code(), HydrocapErrorCode::MuxFailed);
     writer.abort();
 }
 
 TEST(PacketWriterTest, AbortRunsOnTheWriterThreadEvenAfterAFailure)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
 
     muxer.failOnWrite(true);
-    ASSERT_EQ(writer.write(makePacket(0)).code(), WpsRecErrorCode::MuxFailed);
+    ASSERT_EQ(writer.write(makePacket(0)).code(), HydrocapErrorCode::MuxFailed);
 
     writer.abort();
     EXPECT_EQ(muxer.abortCount(), 1) << "写盘失败后也必须真的放弃文件，否则半成品留在磁盘上";
@@ -207,40 +207,40 @@ TEST(PacketWriterTest, AbortRunsOnTheWriterThreadEvenAfterAFailure)
 TEST(PacketWriterTest, FinalizeFailureIsReportedAndThreadStops)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
     ASSERT_TRUE(writer.write(makePacket(0)).ok());
 
     muxer.failOnFinalize(true);
-    const WpsRecStatus status = writer.finalize();
-    EXPECT_EQ(status.code(), WpsRecErrorCode::MuxFailed);
+    const HydrocapStatus status = writer.finalize();
+    EXPECT_EQ(status.code(), HydrocapErrorCode::MuxFailed);
     EXPECT_FALSE(writer.running());
 
     // 线程退出之后再写：明确拒绝，而不是静默丢弃。
-    EXPECT_EQ(writer.write(makePacket(1)).code(), WpsRecErrorCode::FailedPrecondition);
+    EXPECT_EQ(writer.write(makePacket(1)).code(), HydrocapErrorCode::FailedPrecondition);
 }
 
 TEST(PacketWriterTest, RejectsWritesBeforeStart)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
-    EXPECT_EQ(writer.write(makePacket(0)).code(), WpsRecErrorCode::FailedPrecondition);
-    EXPECT_EQ(writer.finalize().code(), WpsRecErrorCode::FailedPrecondition);
+    session::HydrocapPacketWriter writer{muxer};
+    EXPECT_EQ(writer.write(makePacket(0)).code(), HydrocapErrorCode::FailedPrecondition);
+    EXPECT_EQ(writer.finalize().code(), HydrocapErrorCode::FailedPrecondition);
     EXPECT_EQ(muxer.writeCount(), 0U);
 }
 
 TEST(PacketWriterTest, TwoProducersNeverWriteConcurrently)
 {
     RecordingMuxer muxer;
-    session::WpsRecPacketWriter writer{muxer};
+    session::HydrocapPacketWriter writer{muxer};
     ASSERT_TRUE(writer.start().ok());
 
     // 两路采集线程：各写 50 个包，交错进行。
     std::mutex errorMutex;
-    std::vector<WpsRecErrorCode> errors;
+    std::vector<HydrocapErrorCode> errors;
     const auto produce = [&](int base) {
         for (int index = 0; index < 50; ++index) {
-            const WpsRecStatus status = writer.write(makePacket(base + index));
+            const HydrocapStatus status = writer.write(makePacket(base + index));
             if (!status.ok()) {
                 std::lock_guard lock(errorMutex);
                 errors.push_back(status.code());
@@ -259,4 +259,4 @@ TEST(PacketWriterTest, TwoProducersNeverWriteConcurrently)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

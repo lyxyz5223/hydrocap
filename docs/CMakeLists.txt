@@ -5,10 +5,10 @@
 # 一个纯拷贝目标而不是 `add_subdirectory` 里的自定义命令链，是为了让 `cmake --build build`
 # 只多出一件"把 md 复制到 build/docs"的可选动作——没装任何工具、没有额外依赖时它也能跑。
 #
-# 注意：本文件**不参与编译**，也没有链接任何东西；它只声明一个 `wpsrec_docs` 目标。默认不
-# 编进 `ALL`（文档不是构建产物），需要时 `cmake --build build --target wpsrec_docs`。
+# 注意：本文件**不参与编译**，也没有链接任何东西；它只声明一个 `hydrocap_docs` 目标。默认不
+# 编进 `ALL`（文档不是构建产物），需要时 `cmake --build build --target hydrocap_docs`。
 
-set(WPSREC_DOCS_SOURCES
+set(HYDROCAP_DOCS_SOURCES
     01-需求分析.md
     02-设计思路.md
     03-接口与模块设计.md
@@ -21,14 +21,14 @@ set(WPSREC_DOCS_SOURCES
 
 # 落到 build/docs 而不是 build/docs/docs：CMAKE_CURRENT_BINARY_DIR 本身就是构建树里的
 # docs 目录，再拼一层会变成"复制到一个叫 docs 的子目录"，找起来别扭。
-set(WPSREC_DOCS_DESTINATION "${CMAKE_BINARY_DIR}/docs")
+set(HYDROCAP_DOCS_DESTINATION "${CMAKE_BINARY_DIR}/docs")
 
 # 每个文档一个 copy_if_different：内容没变就不改时间戳，这样 `docs/` 的改动不会把增量构建
 # 搅成"每次都复制一遍"。
-set(WPSREC_DOCS_OUTPUTS "")
-foreach(doc IN LISTS WPSREC_DOCS_SOURCES)
+set(HYDROCAP_DOCS_OUTPUTS "")
+foreach(doc IN LISTS HYDROCAP_DOCS_SOURCES)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${doc}")
-        set(output "${WPSREC_DOCS_DESTINATION}/${doc}")
+        set(output "${HYDROCAP_DOCS_DESTINATION}/${doc}")
         add_custom_command(
             OUTPUT "${output}"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -37,17 +37,17 @@ foreach(doc IN LISTS WPSREC_DOCS_SOURCES)
             COMMENT "复制文档 ${doc}"
             VERBATIM
         )
-        list(APPEND WPSREC_DOCS_OUTPUTS "${output}")
+        list(APPEND HYDROCAP_DOCS_OUTPUTS "${output}")
     endif()
 endforeach()
 
-if(WPSREC_DOCS_OUTPUTS)
-    add_custom_target(wpsrec_docs
-        DEPENDS ${WPSREC_DOCS_OUTPUTS}
+if(HYDROCAP_DOCS_OUTPUTS)
+    add_custom_target(hydrocap_docs
+        DEPENDS ${HYDROCAP_DOCS_OUTPUTS}
         COMMENT "把 docs/ 复制到构建树（可选目标，不进 ALL）"
     )
-    set_target_properties(wpsrec_docs PROPERTIES FOLDER "docs")
+    set_target_properties(hydrocap_docs PROPERTIES FOLDER "docs")
 else()
     # 文档被移走时不要静默生成一个空目标——构建脚本引用它就会失败，得让人看见原因。
-    message(WARNING "docs/ 下没有找到任何需求/设计文档，wpsrec_docs 目标未生成")
+    message(WARNING "docs/ 下没有找到任何需求/设计文档，hydrocap_docs 目标未生成")
 endif()

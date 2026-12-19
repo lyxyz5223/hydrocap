@@ -9,22 +9,22 @@
  *   2) 给"流水线"测试一个最小可运行的装配样例。
  */
 
-#include "wpsrec/port/iwpsrecencoder.h"
-#include "wpsrec/port/iwpsrecframesink.h"
-#include "wpsrec/port/iwpsrecmuxer.h"
+#include "hydrocap/port/ihydrocapencoder.h"
+#include "hydrocap/port/ihydrocapframesink.h"
+#include "hydrocap/port/ihydrocapmuxer.h"
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
- * @brief 包 → 封装器的桥接：把 IWpsRecPacketSink 的调用直接转给 IWpsRecMuxer。
+ * @brief 包 → 封装器的桥接：把 IHydrocapPacketSink 的调用直接转给 IHydrocapMuxer。
  */
-class WpsRecPacketToMuxerSink final : public port::IWpsRecPacketSink {
+class HydrocapPacketToMuxerSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 绑定目标封装器。
      * @param[in] muxer 封装器引用，生命周期由调用方保证。
      */
-    explicit WpsRecPacketToMuxerSink(port::IWpsRecMuxer& muxer)
+    explicit HydrocapPacketToMuxerSink(port::IHydrocapMuxer& muxer)
         : m_muxer(muxer)
     {
     }
@@ -34,26 +34,26 @@ public:
      * @param[in] packet 编码包。
      * @return 封装器返回的状态，原样透传。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         return m_muxer.writePacket(packet);
     }
 
 private:
-    port::IWpsRecMuxer& m_muxer;
+    port::IHydrocapMuxer& m_muxer;
 };
 
 /**
- * @brief 帧 → 编码器：采集源只认识 IWpsRecVideoFrameSink，看不到编码器的存在。
+ * @brief 帧 → 编码器：采集源只认识 IHydrocapVideoFrameSink，看不到编码器的存在。
  */
-class WpsRecVideoEncodeStage final : public port::IWpsRecVideoFrameSink {
+class HydrocapVideoEncodeStage final : public port::IHydrocapVideoFrameSink {
 public:
     /**
      * @brief 绑定编码器与包出口。
      * @param[in] encoder 视频编码器。
      * @param[in] packets 包出口。
      */
-    WpsRecVideoEncodeStage(port::IWpsRecVideoEncoder& encoder, port::IWpsRecPacketSink& packets)
+    HydrocapVideoEncodeStage(port::IHydrocapVideoEncoder& encoder, port::IHydrocapPacketSink& packets)
         : m_encoder(encoder)
         , m_packets(packets)
     {
@@ -64,27 +64,27 @@ public:
      * @param[in] frame 输入帧。
      * @return 编码器返回的状态，原样透传（含失败码）。
      */
-    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
     {
         return m_encoder.encode(frame, m_packets);
     }
 
 private:
-    port::IWpsRecVideoEncoder& m_encoder;
-    port::IWpsRecPacketSink& m_packets;
+    port::IHydrocapVideoEncoder& m_encoder;
+    port::IHydrocapPacketSink& m_packets;
 };
 
 /**
  * @brief 音频帧 → 编码器。
  */
-class WpsRecAudioEncodeStage final : public port::IWpsRecAudioFrameSink {
+class HydrocapAudioEncodeStage final : public port::IHydrocapAudioFrameSink {
 public:
     /**
      * @brief 绑定编码器与包出口。
      * @param[in] encoder 音频编码器。
      * @param[in] packets 包出口。
      */
-    WpsRecAudioEncodeStage(port::IWpsRecAudioEncoder& encoder, port::IWpsRecPacketSink& packets)
+    HydrocapAudioEncodeStage(port::IHydrocapAudioEncoder& encoder, port::IHydrocapPacketSink& packets)
         : m_encoder(encoder)
         , m_packets(packets)
     {
@@ -95,14 +95,14 @@ public:
      * @param[in] frame 输入帧。
      * @return 编码器返回的状态，原样透传。
      */
-    WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    HydrocapStatus onAudioFrame(const media::HydrocapAudioFrame& frame) override
     {
         return m_encoder.encode(frame, m_packets);
     }
 
 private:
-    port::IWpsRecAudioEncoder& m_encoder;
-    port::IWpsRecPacketSink& m_packets;
+    port::IHydrocapAudioEncoder& m_encoder;
+    port::IHydrocapPacketSink& m_packets;
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

@@ -12,12 +12,12 @@
  * 像素正确性因此由真机目视保证（见 `docs/02` §9.3），这里只钉不依赖 `PrintWindow` 的部分。
  */
 
-#include "capture/wpsrecsteadyclock.h"
-#include "capture/wpsrecwindowgrabber.h"
-#include "capture/wpsrecwindowssourcefactory.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "capture/hydrocapwindowgrabber.h"
+#include "capture/hydrocapwindowssourcefactory.h"
 
-#include "wpsrec/config/wpsrecrecordingconfig.h"
-#include "wpsrec/port/iwpsrecfactories.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
+#include "hydrocap/port/ihydrocapfactories.h"
 
 #include <windows.h>
 
@@ -28,19 +28,19 @@
 #include <memory>
 #include <string>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 /**
  * @brief 只丢弃帧的测试出口：本用例只关心停止回调，不检查像素。
  */
-class DiscardingVideoSink final : public port::IWpsRecVideoFrameSink {
+class DiscardingVideoSink final : public port::IHydrocapVideoFrameSink {
 public:
     /**
      * @brief 丢弃一帧。
      * @return 恒为成功。
      */
-    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame&) override { return {}; }
+    HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame&) override { return {}; }
 };
 
 /**
@@ -103,16 +103,16 @@ TEST(WindowCapture, PrepareRejectsAnInvalidRegion)
         static_cast<std::uintptr_t>(1)));
     ASSERT_NE(grabber, nullptr);
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.width = 0;
     region.height = 100;
-    EXPECT_EQ(grabber->prepare(region).code(), WpsRecErrorCode::InvalidArgument)
+    EXPECT_EQ(grabber->prepare(region).code(), HydrocapErrorCode::InvalidArgument)
         << "宽为 0 是调用方的错，不该报成设备不可用";
 }
 
 TEST(WindowCapture, PrepareReportsADeadWindow)
 {
-    const std::string deadId = makeDeadWindowId(L"wpsrec-dead-window");
+    const std::string deadId = makeDeadWindowId(L"hydrocap-dead-window");
     if (deadId.empty()) {
         GTEST_SKIP() << "当前会话建不出窗口（没有窗口站）";
     }
@@ -121,10 +121,10 @@ TEST(WindowCapture, PrepareReportsADeadWindow)
         static_cast<std::uintptr_t>(std::stoull(deadId))));
     ASSERT_NE(grabber, nullptr) << "后端本身照常造得出来，失效是运行时事实";
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.width = 80;
     region.height = 60;
-    EXPECT_EQ(grabber->prepare(region).code(), WpsRecErrorCode::DeviceUnavailable)
+    EXPECT_EQ(grabber->prepare(region).code(), HydrocapErrorCode::DeviceUnavailable)
         << "要录的窗口没了，含义是设备不可用，不是参数写错";
 }
 
@@ -136,7 +136,7 @@ TEST(WindowCapture, FactoryUsesTheClientArea)
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"wpsrec-client-area-window";
+    wc.lpszClassName = L"hydrocap-client-area-window";
     (void)RegisterClassExW(&wc);
 
     const HWND window = CreateWindowExW(0, wc.lpszClassName, L"client", WS_OVERLAPPEDWINDOW,
@@ -162,7 +162,7 @@ TEST(WindowCapture, FactoryUsesTheClientArea)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecVideoTrackConfig track;
+    config::HydrocapVideoTrackConfig track;
     track.windowId = windowIdOf(window);
     const auto created = factory->createVideoSource(track);
     ASSERT_TRUE(created.ok()) << created.status().message();
@@ -179,10 +179,10 @@ TEST(WindowCapture, StopForwarderWaitsForStop)
     // 这里提前卸掉，点击高亮会在录制开始前就失效；必须等 stop() 才调用。
     int startCalls = 0;
     int stopCalls = 0;
-    capture::WpsRecClickHighlightHooks hooks;
-    hooks.onStart = [&startCalls](capture::WpsRecClickHotspot&) {
+    capture::HydrocapClickHighlightHooks hooks;
+    hooks.onStart = [&startCalls](capture::HydrocapClickHotspot&) {
         ++startCalls;
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     };
     hooks.onStop = [&stopCalls] { ++stopCalls; };
 
@@ -190,7 +190,7 @@ TEST(WindowCapture, StopForwarderWaitsForStop)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock, hooks);
 
-    config::WpsRecVideoTrackConfig track;
+    config::HydrocapVideoTrackConfig track;
     auto created = factory->createVideoSource(track);
     ASSERT_TRUE(created.ok()) << created.status().message();
 
@@ -207,7 +207,7 @@ TEST(WindowCapture, StopForwarderWaitsForStop)
 
 TEST(WindowCapture, FactoryRejectsADeadWindow)
 {
-    const std::string deadId = makeDeadWindowId(L"wpsrec-dead-window-factory");
+    const std::string deadId = makeDeadWindowId(L"hydrocap-dead-window-factory");
     if (deadId.empty()) {
         GTEST_SKIP() << "当前会话建不出窗口（没有窗口站）";
     }
@@ -216,12 +216,12 @@ TEST(WindowCapture, FactoryRejectsADeadWindow)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecVideoTrackConfig track;
+    config::HydrocapVideoTrackConfig track;
     track.windowId = deadId;
 
     const auto created = factory->createVideoSource(track);
     ASSERT_FALSE(created.ok()) << "窗口没了还造出采集源，只会录到一片黑";
-    EXPECT_EQ(created.status().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(created.status().code(), HydrocapErrorCode::DeviceUnavailable);
 }
 
 TEST(WindowCapture, FactoryRejectsAMalformedWindowId)
@@ -231,11 +231,11 @@ TEST(WindowCapture, FactoryRejectsAMalformedWindowId)
     const auto factory = capture::createWin32SourceFactory(*clock);
 
     for (const char* bad : {"not-a-handle", "0", "123abc"}) {
-        config::WpsRecVideoTrackConfig track;
+        config::HydrocapVideoTrackConfig track;
         track.windowId = bad;
         const auto created = factory->createVideoSource(track);
         ASSERT_FALSE(created.ok()) << "坏句柄 " << bad << " 不该被当成一个窗口";
-        EXPECT_EQ(created.status().code(), WpsRecErrorCode::DeviceUnavailable);
+        EXPECT_EQ(created.status().code(), HydrocapErrorCode::DeviceUnavailable);
     }
 }
 
@@ -243,7 +243,7 @@ TEST(WindowCapture, WindowTargetWinsOverScreenAndRegion)
 {
     // 窗口优先：同时配了显示器与区域，只要 windowId 非空就以窗口为准。
     // 用一个已失效的句柄来区分两条路——退化成整屏的话会成功，走窗口这条路才会报错。
-    const std::string deadId = makeDeadWindowId(L"wpsrec-dead-window-priority");
+    const std::string deadId = makeDeadWindowId(L"hydrocap-dead-window-priority");
     if (deadId.empty()) {
         GTEST_SKIP() << "当前会话建不出窗口（没有窗口站）";
     }
@@ -252,7 +252,7 @@ TEST(WindowCapture, WindowTargetWinsOverScreenAndRegion)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecVideoTrackConfig track;
+    config::HydrocapVideoTrackConfig track;
     track.deviceId = "monitor:0";
     track.regionEnabled = true;
     track.regionX = 0;
@@ -263,13 +263,13 @@ TEST(WindowCapture, WindowTargetWinsOverScreenAndRegion)
 
     const auto created = factory->createVideoSource(track);
     ASSERT_FALSE(created.ok()) << "配了窗口还退化成区域，录出来的就不是用户点的那个窗口";
-    EXPECT_EQ(created.status().code(), WpsRecErrorCode::DeviceUnavailable);
+    EXPECT_EQ(created.status().code(), HydrocapErrorCode::DeviceUnavailable);
 }
 
 TEST(WindowCapture, ClickHighlightIsValidatedOnlyWhenEnabled)
 {
     std::string reason;
-    config::WpsRecRecordingConfig config;
+    config::HydrocapRecordingConfig config;
     config.output.directory = "C:/Temp";
 
     // 关着的时候半径/时长为 0 不该拦住录制。
@@ -328,4 +328,4 @@ TEST(WindowCapture, WindowIdTextRejectsGarbage)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

@@ -1,24 +1,24 @@
-#include "gui/wpsrecresolutionrow.h"
+#include "gui/hydrocapresolutionrow.h"
 
 #include <gtest/gtest.h>
 
 #include <QComboBox>
 #include <QSpinBox>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
-TEST(WpsRecResolutionRowTest, OriginalPresetMapsToZero)
+TEST(HydrocapResolutionRowTest, OriginalPresetMapsToZero)
 {
-    WpsRecResolutionRow row;
+    HydrocapResolutionRow row;
     row.setResolution(0, 0);
     EXPECT_EQ(row.resolutionWidth(), 0);
     EXPECT_EQ(row.resolutionHeight(), 0);
 }
 
-TEST(WpsRecResolutionRowTest, PresetAndCustomBothRoundTrip)
+TEST(HydrocapResolutionRowTest, PresetAndCustomBothRoundTrip)
 {
-    WpsRecResolutionRow row;
+    HydrocapResolutionRow row;
 
     row.setResolution(1920, 1080);
     EXPECT_EQ(row.resolutionWidth(), 1920);
@@ -51,4 +51,4 @@ TEST(WpsRecResolutionRowTest, PresetAndCustomBothRoundTrip)
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

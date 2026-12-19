@@ -8,10 +8,10 @@
 // 断言的落点：**码流没被解过码**。所以不比字节，也不看像素——只验"流还在、参数一致、
 // 包数不变、时间轴单调"。时间戳精度是已知代价（MKV 固定 1/1000），单独一条用例钉住它。
 
-#include "codec/wpsreclibavvideoencoder.h"
-#include "mux/wpsreclibavmuxer.h"
-#include "mux/wpsreclibavmuxerfactory.h"
-#include "mux/wpsreclibavremuxer.h"
+#include "codec/hydrocaplibavvideoencoder.h"
+#include "mux/hydrocaplibavmuxer.h"
+#include "mux/hydrocaplibavmuxerfactory.h"
+#include "mux/hydrocaplibavremuxer.h"
 
 #include <gtest/gtest.h>
 
@@ -28,7 +28,7 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
-#include "wpsrec/media/wpsrecframebuffer.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
 
 #include <algorithm>
 #include <array>
@@ -42,7 +42,7 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-namespace wpsrec::mux {
+namespace hydrocap::mux {
 namespace {
 
 namespace fs = std::filesystem;
@@ -51,29 +51,29 @@ using namespace std::chrono_literals;
 /**
  * @brief 每个用例一个独立临时目录，析构时整棵删掉。
  */
-class WpsRecTempDir final {
+class HydrocapTempDir final {
 public:
-    WpsRecTempDir()
+    HydrocapTempDir()
     {
         static int counter = 0;
         ++counter;
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         m_path = fs::temp_directory_path()
-               / ("wpsrec_remux_" + std::to_string(static_cast<long long>(ticks)) + "_"
+               / ("hydrocap_remux_" + std::to_string(static_cast<long long>(ticks)) + "_"
                   + std::to_string(counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path);
     }
 
-    ~WpsRecTempDir()
+    ~HydrocapTempDir()
     {
         std::error_code error;
         fs::remove_all(m_path, error);
     }
 
-    WpsRecTempDir(const WpsRecTempDir&) = delete;
-    WpsRecTempDir& operator=(const WpsRecTempDir&) = delete;
+    HydrocapTempDir(const HydrocapTempDir&) = delete;
+    HydrocapTempDir& operator=(const HydrocapTempDir&) = delete;
 
     /**
      * @brief 目录下的一个文件路径。
@@ -89,7 +89,7 @@ private:
 /**
  * @brief 回读出来的一条流。
  */
-struct WpsRecProbeStream {
+struct HydrocapProbeStream {
     int type{0};        /**< AVMEDIA_TYPE_*。 */
     int width{0};       /**< 视频宽。 */
     int height{0};      /**< 视频高。 */
@@ -102,9 +102,9 @@ struct WpsRecProbeStream {
 /**
  * @brief 回读结果。
  */
-struct WpsRecProbeFile {
+struct HydrocapProbeFile {
     bool ok{false};                          /**< 是否成功打开。 */
-    std::vector<WpsRecProbeStream> streams;  /**< 流描述。 */
+    std::vector<HydrocapProbeStream> streams;  /**< 流描述。 */
     std::vector<int> packetStreamIndexes;    /**< 每个包属于哪条流。 */
     std::vector<std::int64_t> packetPtsMs;   /**< 每个包的 pts，已换算成毫秒。 */
     std::size_t packetBytes{0};              /**< 所有包的负载字节合计。 */
@@ -126,9 +126,9 @@ std::string toUtf8(const fs::path& path)
  * @param[in] path 文件路径。
  * @return 流描述与包列表；打不开时 ok 为 false。
  */
-WpsRecProbeFile probeFile(const fs::path& path)
+HydrocapProbeFile probeFile(const fs::path& path)
 {
-    WpsRecProbeFile result;
+    HydrocapProbeFile result;
 
     AVFormatContext* context = nullptr;
     const std::string utf8 = toUtf8(path);
@@ -139,7 +139,7 @@ WpsRecProbeFile probeFile(const fs::path& path)
     for (unsigned int i = 0; i < context->nb_streams; ++i) {
         const AVStream* stream = context->streams[i];
         const AVCodecParameters* codecpar = stream->codecpar;
-        WpsRecProbeStream description;
+        HydrocapProbeStream description;
         description.type = static_cast<int>(codecpar->codec_type);
         description.width = codecpar->width;
         description.height = codecpar->height;
@@ -179,13 +179,13 @@ WpsRecProbeFile probeFile(const fs::path& path)
  * @param[in] timebase 声明的流时间基。
  * @return 参数集。
  */
-media::WpsRecCodecParameters videoParameters(media::WpsRecTimebase timebase)
+media::HydrocapCodecParameters videoParameters(media::HydrocapTimebase timebase)
 {
-    media::WpsRecCodecParameters parameters;
-    parameters.kind = media::WpsRecMediaKind::Video;
+    media::HydrocapCodecParameters parameters;
+    parameters.kind = media::HydrocapMediaKind::Video;
     parameters.codecId = "mpeg4";
     parameters.videoFormat =
-        media::WpsRecVideoFormat{320, 240, media::WpsRecPixelFormat::Yuv420p, {30, 1}};
+        media::HydrocapVideoFormat{320, 240, media::HydrocapPixelFormat::Yuv420p, {30, 1}};
     parameters.timebase = timebase;
     return parameters;
 }
@@ -194,14 +194,14 @@ media::WpsRecCodecParameters videoParameters(media::WpsRecTimebase timebase)
  * @brief 造一条音频参数集（AAC-LC 44.1 kHz 立体声）。
  * @return 参数集，extraData 为合法的 AudioSpecificConfig。
  */
-media::WpsRecCodecParameters audioParameters()
+media::HydrocapCodecParameters audioParameters()
 {
-    media::WpsRecCodecParameters parameters;
-    parameters.kind = media::WpsRecMediaKind::Audio;
+    media::HydrocapCodecParameters parameters;
+    parameters.kind = media::HydrocapMediaKind::Audio;
     parameters.codecId = "aac";
     parameters.audioFormat =
-        media::WpsRecAudioFormat{44100, 2, media::WpsRecSampleFormat::S16,
-                                 media::WpsRecChannelLayout::Stereo};
+        media::HydrocapAudioFormat{44100, 2, media::HydrocapSampleFormat::S16,
+                                 media::HydrocapChannelLayout::Stereo};
     parameters.extraData = {std::byte{0x12}, std::byte{0x10}};
     parameters.timebase = media::g_millisecondTimebase;
     return parameters;
@@ -218,16 +218,16 @@ media::WpsRecCodecParameters audioParameters()
  * @note 时间戳用微秒而不是毫秒：29.97 fps 的帧间隔是 33367 µs，用毫秒整数表达不了，
  *       而那正是"MKV 把时间基压到 1/1000 之后会怎样"唯一值得测的点。
  */
-media::WpsRecEncodedPacket makePacket(media::WpsRecMediaKind kind, int streamIndex, int ptsMicros,
+media::HydrocapEncodedPacket makePacket(media::HydrocapMediaKind kind, int streamIndex, int ptsMicros,
                                       int durationUs, std::size_t size)
 {
-    auto buffer = media::WpsRecFrameBuffer::allocate(size);
+    auto buffer = media::HydrocapFrameBuffer::allocate(size);
     std::fill_n(buffer->data(), size, std::uint8_t{0x5a});
-    return media::WpsRecEncodedPacket{
+    return media::HydrocapEncodedPacket{
         kind, streamIndex, buffer, size,
-        media::WpsRecMediaTime{std::chrono::microseconds{ptsMicros}},
-        media::WpsRecMediaTime{std::chrono::microseconds{ptsMicros}},
-        media::WpsRecMediaTime{std::chrono::microseconds{durationUs}},
+        media::HydrocapMediaTime{std::chrono::microseconds{ptsMicros}},
+        media::HydrocapMediaTime{std::chrono::microseconds{ptsMicros}},
+        media::HydrocapMediaTime{std::chrono::microseconds{durationUs}},
         true};
 }
 
@@ -240,19 +240,19 @@ media::WpsRecEncodedPacket makePacket(media::WpsRecMediaKind kind, int streamInd
  * @param[in] stepMicros 帧间隔（微秒）。
  * @return 成功返回 Ok。
  */
-WpsRecStatus writeVideoFile(const fs::path& path, std::string_view container,
-                            media::WpsRecTimebase timebase, int frames, int stepMicros)
+HydrocapStatus writeVideoFile(const fs::path& path, std::string_view container,
+                            media::HydrocapTimebase timebase, int frames, int stepMicros)
 {
-    port::WpsRecMuxerConfig config;
+    port::HydrocapMuxerConfig config;
     config.path = path;
     config.container = std::string(container);
 
-    WpsRecLibavMuxer muxer;
-    WpsRecStatus status = muxer.open(config);
+    HydrocapLibavMuxer muxer;
+    HydrocapStatus status = muxer.open(config);
     if (!status.ok()) {
         return status;
     }
-    const WpsRecResult<int> index = muxer.addStream(videoParameters(timebase));
+    const HydrocapResult<int> index = muxer.addStream(videoParameters(timebase));
     if (!index.ok()) {
         return index.status();
     }
@@ -262,7 +262,7 @@ WpsRecStatus writeVideoFile(const fs::path& path, std::string_view container,
     }
     for (int i = 0; i < frames; ++i) {
         status = muxer.writePacket(
-            makePacket(media::WpsRecMediaKind::Video, index.value(), i * stepMicros, stepMicros, 128));
+            makePacket(media::HydrocapMediaKind::Video, index.value(), i * stepMicros, stepMicros, 128));
         if (!status.ok()) {
             return status;
         }
@@ -275,22 +275,22 @@ WpsRecStatus writeVideoFile(const fs::path& path, std::string_view container,
  * @param[in] path 输出路径。
  * @return 成功返回 Ok。
  */
-WpsRecStatus writeAvFile(const fs::path& path)
+HydrocapStatus writeAvFile(const fs::path& path)
 {
-    port::WpsRecMuxerConfig config;
+    port::HydrocapMuxerConfig config;
     config.path = path;
     config.container = "mkv";
 
-    WpsRecLibavMuxer muxer;
-    WpsRecStatus status = muxer.open(config);
+    HydrocapLibavMuxer muxer;
+    HydrocapStatus status = muxer.open(config);
     if (!status.ok()) {
         return status;
     }
-    const WpsRecResult<int> video = muxer.addStream(videoParameters(media::g_millisecondTimebase));
+    const HydrocapResult<int> video = muxer.addStream(videoParameters(media::g_millisecondTimebase));
     if (!video.ok()) {
         return video.status();
     }
-    const WpsRecResult<int> audio = muxer.addStream(audioParameters());
+    const HydrocapResult<int> audio = muxer.addStream(audioParameters());
     if (!audio.ok()) {
         return audio.status();
     }
@@ -300,12 +300,12 @@ WpsRecStatus writeAvFile(const fs::path& path)
     }
     for (int i = 0; i < 6; ++i) {
         status = muxer.writePacket(
-            makePacket(media::WpsRecMediaKind::Video, video.value(), i * 33'000, 33'000, 128));
+            makePacket(media::HydrocapMediaKind::Video, video.value(), i * 33'000, 33'000, 128));
         if (!status.ok()) {
             return status;
         }
         status = muxer.writePacket(
-            makePacket(media::WpsRecMediaKind::Audio, audio.value(), i * 23'000, 23'000, 512));
+            makePacket(media::HydrocapMediaKind::Audio, audio.value(), i * 23'000, 23'000, 512));
         if (!status.ok()) {
             return status;
         }
@@ -320,10 +320,10 @@ WpsRecStatus writeAvFile(const fs::path& path)
  * @param[in] container 目标容器。
  * @return 请求。
  */
-port::WpsRecRemuxConfig makeRequest(const fs::path& source, const fs::path& target,
+port::HydrocapRemuxConfig makeRequest(const fs::path& source, const fs::path& target,
                                     std::string container = "mp4")
 {
-    port::WpsRecRemuxConfig config;
+    port::HydrocapRemuxConfig config;
     config.source = source;
     config.target = target;
     config.container = std::move(container);
@@ -339,13 +339,13 @@ port::WpsRecRemuxConfig makeRequest(const fs::path& source, const fs::path& targ
  * @note 与 tests/codec 里那台编码器用例的素材同款：有运动才有 P 帧，
  *       码流才不是"每帧都是 I 帧"的假货。
  */
-media::WpsRecVideoFrame makeMotionFrame(const media::WpsRecVideoFormat& format, int index)
+media::HydrocapVideoFrame makeMotionFrame(const media::HydrocapVideoFormat& format, int index)
 {
     const auto width = static_cast<std::size_t>(format.width);
     const auto height = static_cast<std::size_t>(format.height);
     const std::size_t stride = width * 4;
 
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(stride * height);
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(stride * height);
     std::uint8_t* pixels = buffer->data();
     for (std::size_t y = 0; y < height; ++y) {
         std::uint8_t* row = pixels + y * stride;
@@ -365,33 +365,33 @@ media::WpsRecVideoFrame makeMotionFrame(const media::WpsRecVideoFormat& format, 
         std::memset(pixels + y * stride + left * 4, 0xFF, box * 4);
     }
 
-    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{pixels, static_cast<std::ptrdiff_t>(stride)};
-    return media::WpsRecVideoFrame(
-        format, media::WpsRecMediaTime{std::chrono::milliseconds{index * 33}}, buffer, planes, 1);
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::HydrocapPlaneView{pixels, static_cast<std::ptrdiff_t>(stride)};
+    return media::HydrocapVideoFrame(
+        format, media::HydrocapMediaTime{std::chrono::milliseconds{index * 33}}, buffer, planes, 1);
 }
 
 /**
  * @brief 把编码包原样写进封装器的包出口。
  */
-class WpsRecWritingSink final : public port::IWpsRecPacketSink {
+class HydrocapWritingSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 构造。
      * @param[in] muxer 已写头的封装器。
      */
-    explicit WpsRecWritingSink(port::IWpsRecMuxer& muxer)
+    explicit HydrocapWritingSink(port::IHydrocapMuxer& muxer)
         : m_muxer(muxer)
     {
     }
 
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         return m_muxer.writePacket(packet);
     }
 
 private:
-    port::IWpsRecMuxer& m_muxer;
+    port::IHydrocapMuxer& m_muxer;
 };
 
 /**
@@ -402,27 +402,27 @@ private:
  * @note 必须用真编码器：avi 的 annexb 转换只对 H.264 生效，而 H.264 的
  *       extradata 得是真正的 avcC，假码流造不出来。
  */
-WpsRecStatus writeH264File(const fs::path& path, int frames)
+HydrocapStatus writeH264File(const fs::path& path, int frames)
 {
-    const media::WpsRecVideoFormat format{320, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
+    const media::HydrocapVideoFormat format{320, 240, media::HydrocapPixelFormat::Bgra, {30, 1}};
     // 只有一路流，addStream 必然返回 0，编码器的 streamIndex 用默认值即可。
-    codec::WpsRecLibavVideoEncoder encoder{"h264"};
-    port::WpsRecEncoderConfig encoderConfig;
+    codec::HydrocapLibavVideoEncoder encoder{"h264"};
+    port::HydrocapEncoderConfig encoderConfig;
     encoderConfig.zeroLatency = true; // 一帧一包，包数才能和帧数对上
-    WpsRecStatus status = encoder.open(format, encoderConfig);
+    HydrocapStatus status = encoder.open(format, encoderConfig);
     if (!status.ok()) {
         return status;
     }
 
-    port::WpsRecMuxerConfig muxerConfig;
+    port::HydrocapMuxerConfig muxerConfig;
     muxerConfig.path = path;
     muxerConfig.container = "mkv";
-    WpsRecLibavMuxer muxer;
+    HydrocapLibavMuxer muxer;
     status = muxer.open(muxerConfig);
     if (!status.ok()) {
         return status;
     }
-    const WpsRecResult<int> index = muxer.addStream(encoder.parameters());
+    const HydrocapResult<int> index = muxer.addStream(encoder.parameters());
     if (!index.ok()) {
         return index.status();
     }
@@ -431,7 +431,7 @@ WpsRecStatus writeH264File(const fs::path& path, int frames)
         return status;
     }
 
-    WpsRecWritingSink sink{muxer};
+    HydrocapWritingSink sink{muxer};
     for (int i = 0; i < frames; ++i) {
         status = encoder.encode(makeMotionFrame(format, i), sink);
         if (!status.ok()) {
@@ -459,25 +459,25 @@ WpsRecStatus writeH264File(const fs::path& path, int frames)
  *       这里必须关掉 faststart：开着时同一条路径会写出 mdat 为空的文件，
  *       解复用端一个包都读不到，用例就退化成"什么都没发生"。
  */
-WpsRecStatus writeGarbageH264File(const fs::path& path, int frames)
+HydrocapStatus writeGarbageH264File(const fs::path& path, int frames)
 {
-    const media::WpsRecVideoFormat format{320, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
-    codec::WpsRecLibavVideoEncoder encoder{"h264"};
-    WpsRecStatus status = encoder.open(format, {});
+    const media::HydrocapVideoFormat format{320, 240, media::HydrocapPixelFormat::Bgra, {30, 1}};
+    codec::HydrocapLibavVideoEncoder encoder{"h264"};
+    HydrocapStatus status = encoder.open(format, {});
     if (!status.ok()) {
         return status;
     }
 
-    port::WpsRecMuxerConfig muxerConfig;
+    port::HydrocapMuxerConfig muxerConfig;
     muxerConfig.path = path;
     muxerConfig.container = "mp4";
     muxerConfig.fastStart = false;
-    WpsRecLibavMuxer muxer;
+    HydrocapLibavMuxer muxer;
     status = muxer.open(muxerConfig);
     if (!status.ok()) {
         return status;
     }
-    const WpsRecResult<int> index = muxer.addStream(encoder.parameters());
+    const HydrocapResult<int> index = muxer.addStream(encoder.parameters());
     if (!index.ok()) {
         return index.status();
     }
@@ -487,7 +487,7 @@ WpsRecStatus writeGarbageH264File(const fs::path& path, int frames)
     }
     for (int i = 0; i < frames; ++i) {
         status = muxer.writePacket(
-            makePacket(media::WpsRecMediaKind::Video, index.value(), i * 33'000, 33'000, 256));
+            makePacket(media::HydrocapMediaKind::Video, index.value(), i * 33'000, 33'000, 256));
         if (!status.ok()) {
             return status;
         }
@@ -515,7 +515,7 @@ bool startsWithStartCode(const std::uint8_t* data, std::size_t size)
 /**
  * @brief 回读目标 avi 的 H.264 流形态。
  */
-struct WpsRecAviProbe {
+struct HydrocapAviProbe {
     bool ok{false};                             /**< 是否成功打开。 */
     std::string codecName;                      /**< 视频流的编码名（FFmpeg 口径）。 */
     std::vector<std::uint8_t> extradata;        /**< 视频流的 extradata。 */
@@ -528,9 +528,9 @@ struct WpsRecAviProbe {
  * @param[in] path 文件路径。
  * @return 探测结果；打不开时 ok 为 false。
  */
-WpsRecAviProbe probeAnnexb(const fs::path& path)
+HydrocapAviProbe probeAnnexb(const fs::path& path)
 {
-    WpsRecAviProbe result;
+    HydrocapAviProbe result;
 
     AVFormatContext* context = nullptr;
     const std::string utf8 = toUtf8(path);
@@ -635,17 +635,17 @@ int decodeFrameCount(const fs::path& path)
 
 TEST(RemuxTest, MkvToMp4KeepsEveryPacketAndTheSource)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("a.mp4.part");
     ASSERT_TRUE(writeVideoFile(source, "mkv", media::g_millisecondTimebase, 10, 33'000).ok());
 
     const auto sourceSize = fs::file_size(source);
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     const fs::path target = dir.file("a.mp4");
     ASSERT_TRUE(remuxer.remux(makeRequest(source, target)).ok());
 
-    const WpsRecProbeFile probe = probeFile(target);
+    const HydrocapProbeFile probe = probeFile(target);
     ASSERT_TRUE(probe.ok);
     ASSERT_EQ(probe.streams.size(), 1U);
     EXPECT_EQ(probe.streams[0].type, AVMEDIA_TYPE_VIDEO);
@@ -665,15 +665,15 @@ TEST(RemuxTest, MkvToMp4KeepsEveryPacketAndTheSource)
 
 TEST(RemuxTest, KeepsBothTracksWithTheirParameters)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("av.mp4.part");
     ASSERT_TRUE(writeAvFile(source).ok());
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     const fs::path target = dir.file("av.mp4");
     ASSERT_TRUE(remuxer.remux(makeRequest(source, target)).ok());
 
-    const WpsRecProbeFile probe = probeFile(target);
+    const HydrocapProbeFile probe = probeFile(target);
     ASSERT_TRUE(probe.ok);
     ASSERT_EQ(probe.streams.size(), 2U);
 
@@ -691,15 +691,15 @@ TEST(RemuxTest, MillisecondRoundingIsTheOnlyTimelineCost)
     // D2 的已知代价，钉在这里防止将来误以为"无损"也包括时间戳。
     // 源用 1/1'000'000 的时间基写 29.97 fps（33367 µs 一帧），进 MKV 时被压到 1/1000，
     // 再 remux 出来的间隔只能是 33 或 34 毫秒。偏差有界（<0.5 ms）且不累积。
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("r.mp4.part");
-    ASSERT_TRUE(writeVideoFile(source, "mkv", media::WpsRecTimebase{1, 1'000'000}, 6, 33'367).ok());
+    ASSERT_TRUE(writeVideoFile(source, "mkv", media::HydrocapTimebase{1, 1'000'000}, 6, 33'367).ok());
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     const fs::path target = dir.file("r.mp4");
     ASSERT_TRUE(remuxer.remux(makeRequest(source, target)).ok());
 
-    const WpsRecProbeFile probe = probeFile(target);
+    const HydrocapProbeFile probe = probeFile(target);
     ASSERT_TRUE(probe.ok);
     ASSERT_EQ(probe.packetPtsMs.size(), 6U);
     // 每帧都必须落在真实时间的 ±0.5 ms 内：33.367 ms 四舍五入到整数毫秒的最大误差就是
@@ -717,17 +717,17 @@ TEST(RemuxTest, MillisecondRoundingIsTheOnlyTimelineCost)
 
 TEST(RemuxTest, RejectsMissingSource)
 {
-    WpsRecTempDir dir;
-    WpsRecLibavRemuxer remuxer;
-    const WpsRecStatus status =
+    HydrocapTempDir dir;
+    HydrocapLibavRemuxer remuxer;
+    const HydrocapStatus status =
         remuxer.remux(makeRequest(dir.file("nope.mp4.part"), dir.file("out.mp4")));
-    EXPECT_EQ(status.code(), WpsRecErrorCode::IoError);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::IoError);
     EXPECT_FALSE(fs::exists(dir.file("out.mp4"))) << "失败不许留下目标文件";
 }
 
 TEST(RemuxTest, RejectsExistingTargetInsteadOfOverwriting)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("a.mp4.part");
     ASSERT_TRUE(writeVideoFile(source, "mkv", media::g_millisecondTimebase, 3, 33'000).ok());
 
@@ -737,9 +737,9 @@ TEST(RemuxTest, RejectsExistingTargetInsteadOfOverwriting)
         existing << "user's previous recording";
     }
 
-    WpsRecLibavRemuxer remuxer;
-    const WpsRecStatus status = remuxer.remux(makeRequest(source, target));
-    EXPECT_EQ(status.code(), WpsRecErrorCode::AlreadyExists);
+    HydrocapLibavRemuxer remuxer;
+    const HydrocapStatus status = remuxer.remux(makeRequest(source, target));
+    EXPECT_EQ(status.code(), HydrocapErrorCode::AlreadyExists);
 
     // 已存在的文件必须原样不动：覆盖别人的成品是最坏的一种失败。
     std::ifstream in{target};
@@ -749,31 +749,31 @@ TEST(RemuxTest, RejectsExistingTargetInsteadOfOverwriting)
 
 TEST(RemuxTest, RejectsUnknownContainer)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("a.mp4.part");
     ASSERT_TRUE(writeVideoFile(source, "mkv", media::g_millisecondTimebase, 3, 33'000).ok());
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     // 原来用 "avi" 当未知容器；avi 现已支持（且 remux 到 avi 会自动加
     // h264_mp4toannexb），换成真正不认识的名字。
-    const WpsRecStatus status =
+    const HydrocapStatus status =
         remuxer.remux(makeRequest(source, dir.file("a.3gp"), "3gp"));
-    EXPECT_EQ(status.code(), WpsRecErrorCode::NotSupported);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::NotSupported);
 }
 
 TEST(RemuxTest, RejectsANonMediaSource)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("junk.part");
     {
         std::ofstream junk{source};
         junk << "this is not a container, it is a note";
     }
 
-    WpsRecLibavRemuxer remuxer;
-    const WpsRecStatus status = remuxer.remux(makeRequest(source, dir.file("junk.mp4")));
+    HydrocapLibavRemuxer remuxer;
+    const HydrocapStatus status = remuxer.remux(makeRequest(source, dir.file("junk.mp4")));
     // libavformat 认不出格式时返回 Invalid data，归类为 IoError（"这个文件读不了"）。
-    EXPECT_EQ(status.code(), WpsRecErrorCode::IoError);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::IoError);
     EXPECT_FALSE(fs::exists(dir.file("junk.mp4")));
 }
 
@@ -781,15 +781,15 @@ TEST(RemuxTest, MkvToMkvIsARegularRemux)
 {
     // 目标也是 mkv 时，会话层走的是"改名"而不是 remux；但 remux 本身也要能处理这种组合，
     // 事后修复（用户手动指定 mkv 目标）就会走到这条路。
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("a.mp4.part");
     ASSERT_TRUE(writeVideoFile(source, "mkv", media::g_millisecondTimebase, 4, 33'000).ok());
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     const fs::path target = dir.file("a.mkv");
     ASSERT_TRUE(remuxer.remux(makeRequest(source, target, "mkv")).ok());
 
-    const WpsRecProbeFile probe = probeFile(target);
+    const HydrocapProbeFile probe = probeFile(target);
     ASSERT_TRUE(probe.ok);
     EXPECT_EQ(probe.streams.size(), 1U);
     EXPECT_EQ(probe.packetPtsMs.size(), 4U);
@@ -797,8 +797,8 @@ TEST(RemuxTest, MkvToMkvIsARegularRemux)
 
 TEST(RemuxTest, FactoryCreatesARemuxer)
 {
-    WpsRecLibavMuxerFactory factory;
-    const WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> remuxer = factory.createRemuxer();
+    HydrocapLibavMuxerFactory factory;
+    const HydrocapResult<std::unique_ptr<port::IHydrocapRemuxer>> remuxer = factory.createRemuxer();
     ASSERT_TRUE(remuxer.ok());
     EXPECT_NE(remuxer.value(), nullptr);
 }
@@ -808,21 +808,21 @@ TEST(RemuxTest, H264ToAviIsAnnexbAndStaysDecodable)
     // avi 的 H.264 必须两条腿一起走：包负载过 h264_mp4toannexb，extradata 也转成 annexb。
     // 只做前一半时文件写得出来、ffprobe 也能读，但解不出画面——所以这里不看"能不能打开"，
     // 而是直接解码数帧，并且逐包检查起始码。
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("h264.mkv");
     const fs::path target = dir.file("h264.avi");
     ASSERT_TRUE(writeH264File(source, 12).ok());
 
-    const WpsRecProbeFile before = probeFile(source);
+    const HydrocapProbeFile before = probeFile(source);
     ASSERT_TRUE(before.ok) << "源文件自己就读不回来，后面的断言没有意义";
     ASSERT_EQ(before.streams.size(), 1U);
     const auto sourcePackets = before.packetPtsMs.size();
     ASSERT_EQ(sourcePackets, 12U) << "零延迟编码应是一帧一包，否则包数断言没有可比性";
 
-    WpsRecLibavRemuxer remuxer;
+    HydrocapLibavRemuxer remuxer;
     ASSERT_TRUE(remuxer.remux(makeRequest(source, target, "avi")).ok());
 
-    const WpsRecAviProbe after = probeAnnexb(target);
+    const HydrocapAviProbe after = probeAnnexb(target);
     ASSERT_TRUE(after.ok) << "目标 avi 打不开";
     EXPECT_EQ(after.codecName, "h264") << "重封装不许改编码";
 
@@ -849,17 +849,17 @@ TEST(RemuxTest, FilterStageFailureIsReportedAndRemovesTheTarget)
     //
     // 说明：泄漏本身在没有内存检测工具时不可断言；本用例钉的是这条分支的外部行为
     // （错误归类、错误信息、目标清理），fail 出口里那三次释放正是这段代码的执行路径。
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path source = dir.file("broken.mp4");
     const fs::path target = dir.file("broken.avi");
     ASSERT_TRUE(writeGarbageH264File(source, 4).ok());
 
-    WpsRecLibavRemuxer remuxer;
-    const WpsRecStatus status = remuxer.remux(makeRequest(source, target, "avi"));
-    EXPECT_EQ(status.code(), WpsRecErrorCode::MuxFailed);
+    HydrocapLibavRemuxer remuxer;
+    const HydrocapStatus status = remuxer.remux(makeRequest(source, target, "avi"));
+    EXPECT_EQ(status.code(), HydrocapErrorCode::MuxFailed);
     EXPECT_NE(std::string(status.message()).find("h264_mp4toannexb"), std::string::npos)
         << "错误信息必须指出是哪个过滤器，否则分不清失败发生在头部还是 bsf：" << status.message();
     EXPECT_FALSE(fs::exists(target)) << "失败必须删掉自己创建的半成品";
 }
 
-} // namespace wpsrec::mux
+} // namespace hydrocap::mux

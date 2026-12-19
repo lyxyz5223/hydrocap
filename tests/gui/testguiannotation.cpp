@@ -3,16 +3,16 @@
  * @brief 画笔标注：绘制、归一化坐标、处理器合成与"没开标注时原样放行"。
  */
 
-#include "gui/wpsrecannotation.h"
-#include "gui/wpsrecclickoverlay.h"
-#include "gui/wpsrecicons.h"
-#include "gui/wpsrecprocessorchain.h"
-#include "gui/wpsrecscreengeometry.h"
+#include "gui/hydrocapannotation.h"
+#include "gui/hydrocapclickoverlay.h"
+#include "gui/hydrocapicons.h"
+#include "gui/hydrocapprocessorchain.h"
+#include "gui/hydrocapscreengeometry.h"
 #include "guieventpump.h"
 
-#include "wpsrec/media/wpsrecframebuffer.h"
-#include "wpsrec/media/wpsrecvideoframe.h"
-#include "wpsrec/port/iwpsrecframesink.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
+#include "hydrocap/media/hydrocapvideoframe.h"
+#include "hydrocap/port/ihydrocapframesink.h"
 
 #include <gtest/gtest.h>
 
@@ -41,30 +41,30 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
-using media::WpsRecFrameBuffer;
-using media::WpsRecPlaneView;
-using media::WpsRecPixelFormat;
-using media::WpsRecVideoFormat;
-using media::WpsRecVideoFrame;
+using media::HydrocapFrameBuffer;
+using media::HydrocapPlaneView;
+using media::HydrocapPixelFormat;
+using media::HydrocapVideoFormat;
+using media::HydrocapVideoFrame;
 
-class CollectingSink final : public port::IWpsRecVideoFrameSink {
+class CollectingSink final : public port::IHydrocapVideoFrameSink {
 public:
-    WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
     {
         frames.push_back(frame);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    std::vector<WpsRecVideoFrame> frames;
+    std::vector<HydrocapVideoFrame> frames;
 };
 
-WpsRecVideoFrame makeSolidBgra(int width, int height, std::uint8_t b, std::uint8_t g,
+HydrocapVideoFrame makeSolidBgra(int width, int height, std::uint8_t b, std::uint8_t g,
                                std::uint8_t r)
 {
-    auto buffer = WpsRecFrameBuffer::allocate(static_cast<std::size_t>(width) * height * 4);
+    auto buffer = HydrocapFrameBuffer::allocate(static_cast<std::size_t>(width) * height * 4);
     for (int y = 0; y < height; ++y) {
         auto* row = buffer->data() + static_cast<std::ptrdiff_t>(y) * width * 4;
         for (int x = 0; x < width; ++x) {
@@ -74,21 +74,21 @@ WpsRecVideoFrame makeSolidBgra(int width, int height, std::uint8_t b, std::uint8
             row[x * 4 + 3] = 255;
         }
     }
-    std::array<WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(width) * 4};
-    const WpsRecVideoFormat format{width, height, WpsRecPixelFormat::Bgra, {30, 1}};
-    return WpsRecVideoFrame{format, media::WpsRecMediaTime{0}, buffer, planes, 1,
-                            media::WpsRecMediaTime::zero()};
+    std::array<HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(width) * 4};
+    const HydrocapVideoFormat format{width, height, HydrocapPixelFormat::Bgra, {30, 1}};
+    return HydrocapVideoFrame{format, media::HydrocapMediaTime{0}, buffer, planes, 1,
+                            media::HydrocapMediaTime::zero()};
 }
 
-std::array<std::uint8_t, 4> pixelAt(const WpsRecVideoFrame& frame, int x, int y)
+std::array<std::uint8_t, 4> pixelAt(const HydrocapVideoFrame& frame, int x, int y)
 {
     const auto& plane = frame.planes()[0];
     const auto* pixel = plane.data + static_cast<std::ptrdiff_t>(y) * plane.stride + x * 4;
     return {pixel[0], pixel[1], pixel[2], pixel[3]};
 }
 
-void drawWithMouse(WpsRecAnnotationOverlay& overlay, const QPoint& from, const QPoint& to)
+void drawWithMouse(HydrocapAnnotationOverlay& overlay, const QPoint& from, const QPoint& to)
 {
     const QPointF start(from);
     const QPointF end(to);
@@ -107,12 +107,12 @@ TEST(AnnotationPainting, DrawsAPenLineIntoAnArgbImage)
     QImage image(200, 100, QImage::Format_ARGB32);
     image.fill(Qt::transparent);
 
-    WpsRecAnnotationStroke stroke;
-    stroke.tool = WpsRecAnnotationTool::Pen;
+    HydrocapAnnotationStroke stroke;
+    stroke.tool = HydrocapAnnotationTool::Pen;
     stroke.color = QColor(255, 0, 0);
     stroke.widthRatio = 0.02;
     stroke.points = {QPointF(0.1, 0.5), QPointF(0.9, 0.5)};
-    const std::vector<WpsRecAnnotationStroke> strokes{stroke};
+    const std::vector<HydrocapAnnotationStroke> strokes{stroke};
 
     {
         QPainter painter(&image);
@@ -127,7 +127,7 @@ TEST(AnnotationPainting, DrawsAPenLineIntoAnArgbImage)
 
 TEST(AnnotationPainting, NormalizedPointsSurviveDifferentFrameSizes)
 {
-    WpsRecAnnotationStroke stroke;
+    HydrocapAnnotationStroke stroke;
     stroke.points = {QPointF(0.25, 0.25), QPointF(0.75, 0.25)};
 
     const QRect small = annotationDirtyRect({stroke}, QSize(200, 100));
@@ -141,7 +141,7 @@ TEST(AnnotationPainting, NormalizedPointsSurviveDifferentFrameSizes)
 TEST(AnnotationOverlay, RedrawsASmallWindowStrokeAtTheNewSizeAndInTheRecording)
 {
     QWidget owner;
-    WpsRecAnnotationOverlay overlay(&owner);
+    HydrocapAnnotationOverlay overlay(&owner);
     overlay.resize(200, 100);
     overlay.begin();
     overlay.setWidthPixels(12);
@@ -181,7 +181,7 @@ TEST(AnnotationOverlay, RedrawsASmallWindowStrokeAtTheNewSizeAndInTheRecording)
 TEST(AnnotationPainting, AStairSteppedMouseTraceDoesNotWobbleWhenEnlarged)
 {
     const QSize canvas(1600, 800);
-    WpsRecAnnotationStroke stroke;
+    HydrocapAnnotationStroke stroke;
     stroke.widthRatio = 0.006;
     stroke.samplingSize = QSize(200, 100);
     for (int x = 0; x <= 80; ++x) {
@@ -213,7 +213,7 @@ TEST(AnnotationPainting, AStairSteppedMouseTraceDoesNotWobbleWhenEnlarged)
 
 TEST(AnnotationPainting, ResizingDrawingKeepsTheOriginalSamplingPrecision)
 {
-    WpsRecAnnotationStroke stroke;
+    HydrocapAnnotationStroke stroke;
     stroke.samplingSize = QSize(200, 100);
     stroke.widthRatio = 0.008;
     constexpr std::array<int, 4> jitter{0, 1, -1, 0};
@@ -260,8 +260,8 @@ TEST(AnnotationPainting, HighDpiRasterKeepsTheTipOfASharpCorner)
     EXPECT_EQ(image.size(), QSize(1200, 600));
     EXPECT_EQ(image.devicePixelRatio(), 1.5);
     EXPECT_FALSE(annotationImageMatches(image, canvas, 1.0));
-    WpsRecAnnotationStroke stroke;
-    stroke.tool = WpsRecAnnotationTool::Highlighter;
+    HydrocapAnnotationStroke stroke;
+    stroke.tool = HydrocapAnnotationTool::Highlighter;
     stroke.widthRatio = 0.012;
     stroke.points = {{0.3, 0.7}, {0.5, 0.25}, {0.7, 0.7}};
     {
@@ -278,10 +278,10 @@ TEST(AnnotationPainting, HighDpiRasterKeepsTheTipOfASharpCorner)
 
 TEST(AnnotationOverlay, PassesFramesThroughWhileNoStrokeIsComposited)
 {
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(320, 240);
     overlay.begin();
-    const WpsRecVideoFrame input = makeSolidBgra(320, 240, 32, 32, 32);
+    const HydrocapVideoFrame input = makeSolidBgra(320, 240, 32, 32, 32);
 
     CollectingSink sink;
     ASSERT_TRUE(overlay.process(input, sink).ok());
@@ -292,9 +292,9 @@ TEST(AnnotationOverlay, PassesFramesThroughWhileNoStrokeIsComposited)
 
 TEST(AnnotationOverlay, CompositesARotatedRectangleUsingItsFourCorners)
 {
-    WpsRecAnnotationOverlay overlay;
-    WpsRecAnnotationStroke stroke;
-    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    HydrocapAnnotationOverlay overlay;
+    HydrocapAnnotationStroke stroke;
+    stroke.tool = HydrocapAnnotationTool::Rectangle;
     stroke.color = Qt::red;
     stroke.widthRatio = 0.03;
     stroke.points = {{0.5, 0.2}, {0.8, 0.5}, {0.5, 0.8}, {0.2, 0.5}};
@@ -310,8 +310,8 @@ TEST(AnnotationOverlay, CompositesARotatedRectangleUsingItsFourCorners)
 TEST(AnnotationOverlay, EnlargedRectangleMatchesTheOriginalRectangleRendering)
 {
     const QSize canvas(640, 360);
-    WpsRecAnnotationStroke stroke;
-    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    HydrocapAnnotationStroke stroke;
+    stroke.tool = HydrocapAnnotationTool::Rectangle;
     stroke.color = QColor(255, 82, 82);
     stroke.widthRatio = 0.007;
     stroke.points = {{0.127, 0.203}, {0.873, 0.797}};
@@ -340,8 +340,8 @@ TEST(AnnotationOverlay, EnlargedRotatedRectangleKeepsSmoothEdges)
 {
     const QSize canvas(400, 400);
     QImage image = makeAnnotationImage(canvas, 1.5);
-    WpsRecAnnotationStroke stroke;
-    stroke.tool = WpsRecAnnotationTool::Rectangle;
+    HydrocapAnnotationStroke stroke;
+    stroke.tool = HydrocapAnnotationTool::Rectangle;
     stroke.widthRatio = 0.013;
     stroke.points = {{0.5, 0.1}, {0.9, 0.5}, {0.5, 0.9}, {0.1, 0.5}};
     {
@@ -361,16 +361,16 @@ TEST(AnnotationOverlay, EnlargedRotatedRectangleKeepsSmoothEdges)
 
 TEST(AnnotationOverlay, DrawsAMouseStrokeIntoTheCompositedFrame)
 {
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(320, 240);
     overlay.begin();
-    overlay.setTool(WpsRecAnnotationTool::Pen);
+    overlay.setTool(HydrocapAnnotationTool::Pen);
     overlay.setColor(QColor(255, 0, 0));
     overlay.setWidthPixels(8);
     drawWithMouse(overlay, QPoint(40, 120), QPoint(280, 120));
     ASSERT_EQ(overlay.strokeCount(), 1u);
 
-    const WpsRecVideoFrame input = makeSolidBgra(320, 240, 32, 32, 32);
+    const HydrocapVideoFrame input = makeSolidBgra(320, 240, 32, 32, 32);
     CollectingSink sink;
     ASSERT_TRUE(overlay.process(input, sink).ok());
     ASSERT_EQ(sink.frames.size(), 1u);
@@ -392,7 +392,7 @@ TEST(AnnotationOverlay, EmptyCanvasReceivesNativeMouseHits)
     // 覆盖层是分层窗口：如果整块画布 alpha 全为 0，Windows 的命中测试会直接
     // 把鼠标交给下层窗口，用户一笔都画不出来。这里用 WindowFromPoint 复现
     // 真实的系统命中测试，而不是 QTest 直接投递事件。
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(360, 240);
     overlay.move(40, 40);
     overlay.begin();
@@ -413,7 +413,7 @@ TEST(AnnotationOverlay, EmptyCanvasReceivesNativeMouseHits)
 
 TEST(AnnotationToolbar, IsAnIndependentWindowWithIconOnlyButtons)
 {
-    WpsRecAnnotationToolbar toolbar(nullptr);
+    HydrocapAnnotationToolbar toolbar(nullptr);
 
     // 绘制工具必须和录制工具一样是独立顶层窗口：挂到画布下面拖动会卡，
     // 层次由主窗口的 raiseOverlayStack() 统一维护。
@@ -422,16 +422,16 @@ TEST(AnnotationToolbar, IsAnIndependentWindowWithIconOnlyButtons)
 
     struct ButtonCase {
         const char* name;
-        WpsRecIcon icon;
+        HydrocapIcon icon;
     };
     const ButtonCase cases[] = {
-        {"annotationPenButton", WpsRecIcon::Pen},
-        {"annotationHighlighterButton", WpsRecIcon::Highlighter},
-        {"annotationRectangleButton", WpsRecIcon::Rectangle},
-        {"annotationArrowButton", WpsRecIcon::Arrow},
-        {"annotationEraserButton", WpsRecIcon::Eraser},
-        {"annotationUndoButton", WpsRecIcon::Undo},
-        {"annotationClearButton", WpsRecIcon::Trash},
+        {"annotationPenButton", HydrocapIcon::Pen},
+        {"annotationHighlighterButton", HydrocapIcon::Highlighter},
+        {"annotationRectangleButton", HydrocapIcon::Rectangle},
+        {"annotationArrowButton", HydrocapIcon::Arrow},
+        {"annotationEraserButton", HydrocapIcon::Eraser},
+        {"annotationUndoButton", HydrocapIcon::Undo},
+        {"annotationClearButton", HydrocapIcon::Trash},
     };
     for (const ButtonCase& item : cases) {
         auto* button = toolbar.findChild<QToolButton*>(QString::fromLatin1(item.name));
@@ -448,7 +448,7 @@ TEST(AnnotationToolbar, IsAnIndependentWindowWithIconOnlyButtons)
 
 TEST(AnnotationOverlay, EndingAnnotationStopsCompositingAndReopeningKeepsTheDrawing)
 {
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(320, 240);
     overlay.begin();
     QMouseEvent press(QEvent::MouseButtonPress, QPointF(30, 120), QPointF(30, 120),
@@ -464,7 +464,7 @@ TEST(AnnotationOverlay, EndingAnnotationStopsCompositingAndReopeningKeepsTheDraw
 
     // 关闭标注后必须停止合成：否则处理器每帧还会克隆整帧重绘旧笔画，CPU 一直不降。
     overlay.end();
-    const WpsRecVideoFrame input = makeSolidBgra(320, 240, 20, 30, 40);
+    const HydrocapVideoFrame input = makeSolidBgra(320, 240, 20, 30, 40);
     CollectingSink afterEnd;
     ASSERT_TRUE(overlay.process(input, afterEnd).ok());
     ASSERT_EQ(afterEnd.frames.size(), 1u);
@@ -486,20 +486,20 @@ TEST(AnnotationOverlay, EndingWhileACompositeRunsDoesNotUseFreedBuffers)
 {
     // 回归：合成缓冲和输出帧复用池由编码线程使用，end() 在 GUI 线程清空它们。
     // 两者不加渲染锁时，关闭标注会在 QPainter 正在画的时候释放 QImage，直接闪退。
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(640, 480);
     overlay.begin();
-    overlay.setTool(WpsRecAnnotationTool::Pen);
+    overlay.setTool(HydrocapAnnotationTool::Pen);
     overlay.setColor(QColor(255, 0, 0));
     overlay.setWidthPixels(8);
     drawWithMouse(overlay, QPoint(40, 240), QPoint(600, 240));
 
-    const WpsRecVideoFrame input = makeSolidBgra(640, 480, 20, 30, 40);
-    struct CountingSink final : port::IWpsRecVideoFrameSink {
-        WpsRecStatus onVideoFrame(const WpsRecVideoFrame&) override
+    const HydrocapVideoFrame input = makeSolidBgra(640, 480, 20, 30, 40);
+    struct CountingSink final : port::IHydrocapVideoFrameSink {
+        HydrocapStatus onVideoFrame(const HydrocapVideoFrame&) override
         {
             count.fetch_add(1, std::memory_order_relaxed);
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
         std::atomic<int> count{0};
     } sink;
@@ -538,12 +538,12 @@ TEST(AnnotationToolbar, PreviewWindowMatchesRecordingSizeAndCentersTheWidthEdito
         "QSpinBox { min-width: 96px; }"));
     {
         QWidget owner;
-        WpsRecAnnotationToolbar recording;
-        WpsRecAnnotationToolbar preview(&owner, WpsRecAnnotationToolbar::Mode::PreviewWindow);
+        HydrocapAnnotationToolbar recording;
+        HydrocapAnnotationToolbar preview(&owner, HydrocapAnnotationToolbar::Mode::PreviewWindow);
         owner.show();
         recording.show();
         preview.show();
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
 
         EXPECT_EQ(preview.size(), recording.size());
         EXPECT_EQ(preview.height(), 52);
@@ -568,8 +568,8 @@ TEST(AnnotationToolbar, PreviewWindowMatchesRecordingSizeAndCentersTheWidthEdito
 
 TEST(AnnotationToolbar, PaintsAnOpaqueBackgroundSoIconsStayReadable)
 {
-    WpsRecAnnotationOverlay overlay;
-    WpsRecAnnotationToolbar toolbar(&overlay);
+    HydrocapAnnotationOverlay overlay;
+    HydrocapAnnotationToolbar toolbar(&overlay);
     toolbar.resize(340, 52);
 
     QImage image(toolbar.size(), QImage::Format_ARGB32);
@@ -581,10 +581,10 @@ TEST(AnnotationToolbar, PaintsAnOpaqueBackgroundSoIconsStayReadable)
 
 TEST(FrameTap, RemembersTheLatestFrameWithoutCopyingOrChangingIt)
 {
-    auto tap = std::make_shared<WpsRecFrameTap>();
+    auto tap = std::make_shared<HydrocapFrameTap>();
     CollectingSink sink;
-    const WpsRecVideoFrame first = makeSolidBgra(64, 48, 10, 20, 30);
-    const WpsRecVideoFrame second = makeSolidBgra(64, 48, 40, 50, 60);
+    const HydrocapVideoFrame first = makeSolidBgra(64, 48, 10, 20, 30);
+    const HydrocapVideoFrame second = makeSolidBgra(64, 48, 40, 50, 60);
 
     ASSERT_TRUE(tap->process(first, sink).ok());
     ASSERT_TRUE(tap->process(second, sink).ok());
@@ -608,14 +608,14 @@ TEST(AnnotationOverlay, ScreenClickRingShowsAndIsExcludedFromCapture)
     const auto screens = screenMaps();
     ASSERT_FALSE(screens.isEmpty());
     const QPoint center = screens.front().physical.center();
-    capture::WpsRecClickHotspot hotspot;
-    WpsRecClickOverlay overlay(hotspot);
+    capture::HydrocapClickHotspot hotspot;
+    HydrocapClickOverlay overlay(hotspot);
     overlay.start(clickRingStyle(36, 5, 1200, Qt::white, Qt::black));
     hotspot.noteClick({center.x(), center.y(),
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()});
     QWidget* ring = nullptr;
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         for (auto* window : QApplication::topLevelWidgets()) {
             if (window->objectName() == QStringLiteral("clickRingWindow") && window->isVisible()) {
                 ring = window;
@@ -640,7 +640,7 @@ TEST(AnnotationOverlay, SourceLayersAppearInPreviewAndRecording)
     secondSticker.fill(QColor(0, 0, 255, 128));
     QImage preview(100, 80, QImage::Format_ARGB32);
     preview.fill(Qt::black);
-    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.6, 0.5)},
+    const QList<HydrocapSourceLayerVisual> layers{{sticker, QPointF(0.6, 0.5)},
                                                 {secondSticker, QPointF(0.6, 0.5)}};
     QPainter painter(&preview);
     paintSourceLayers(painter, preview.rect(), layers);
@@ -665,7 +665,7 @@ TEST(AnnotationOverlay, ScaledTextLayerIsRerenderedInsteadOfUpscalingItsBitmap)
     const QColor color(Qt::white);
     const QImage base = renderSourceTextImage(text, QString(), color, true, true);
     ASSERT_FALSE(base.isNull());
-    WpsRecSourceLayerVisual visual;
+    HydrocapSourceLayerVisual visual;
     visual.image = base;
     visual.text = text;
     visual.textColor = color;
@@ -706,7 +706,7 @@ TEST(AnnotationOverlay, RotatedAndScaledLayersMatchRecordedPixels)
 {
     QImage sticker(20, 10, QImage::Format_ARGB32);
     sticker.fill(Qt::red);
-    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.45, 0.35), 1.5, 90.0}};
+    const QList<HydrocapSourceLayerVisual> layers{{sticker, QPointF(0.45, 0.35), 1.5, 90.0}};
     QImage preview(100, 80, QImage::Format_ARGB32);
     preview.fill(Qt::black);
     QPainter painter(&preview);
@@ -725,7 +725,7 @@ TEST(AnnotationOverlay, RecordingOmitsHiddenLayersAndBlanksTheScreenIndependentl
 {
     QImage sticker(20, 20, QImage::Format_ARGB32);
     sticker.fill(Qt::red);
-    const QList<WpsRecSourceLayerVisual> layers{{sticker, QPointF(0.1, 0.1), 1.0, 0.0, false},
+    const QList<HydrocapSourceLayerVisual> layers{{sticker, QPointF(0.1, 0.1), 1.0, 0.0, false},
                                                 {sticker, QPointF(0.6, 0.5)}};
     auto background = makeSourceLayers({}, true);
     auto overlays = makeSourceLayers(layers);
@@ -756,18 +756,18 @@ TEST(AnnotationOverlay, ScreenPlacementMovesTheCaptureWithinTheOriginalOutputSiz
 TEST(AnnotationOverlay, ScreenPlacementKeepsNv12ChromaPairsAligned)
 {
     const QSize size(8, 8);
-    auto buffer = WpsRecFrameBuffer::allocate(96);
+    auto buffer = HydrocapFrameBuffer::allocate(96);
     std::fill_n(buffer->data(), 64, 180);
     for (int i = 64; i < 96; i += 2) {
         buffer->data()[i] = 200;
         buffer->data()[i + 1] = 70;
     }
-    std::array<WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    std::array<HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
     planes[0] = {buffer->data(), 8};
     planes[1] = {buffer->data() + 64, 8};
-    const WpsRecVideoFormat format{size.width(), size.height(), WpsRecPixelFormat::Nv12, {30, 1}};
-    const WpsRecVideoFrame input{format, media::WpsRecMediaTime{0}, buffer, planes, 2,
-                                media::WpsRecMediaTime::zero()};
+    const HydrocapVideoFormat format{size.width(), size.height(), HydrocapPixelFormat::Nv12, {30, 1}};
+    const HydrocapVideoFrame input{format, media::HydrocapMediaTime{0}, buffer, planes, 2,
+                                media::HydrocapMediaTime::zero()};
     CollectingSink sink;
     auto processor = makeScreenPlacement(QRectF(0.25, 0.25, 0.5, 0.5));
     ASSERT_TRUE(processor->process(input, sink).ok());
@@ -782,7 +782,7 @@ TEST(AnnotationOverlay, ScreenPlacementKeepsNv12ChromaPairsAligned)
 
 TEST(AnnotationOverlay, SharedScreenLayersUseTheOriginalCaptureAndCropOverhang)
 {
-    const auto buffer = WpsRecFrameBuffer::allocate(32000);
+    const auto buffer = HydrocapFrameBuffer::allocate(32000);
     for (int y = 0; y < 80; ++y) {
         auto* row = buffer->data() + y * 400;
         for (int x = 0; x < 100; ++x) {
@@ -791,12 +791,12 @@ TEST(AnnotationOverlay, SharedScreenLayersUseTheOriginalCaptureAndCropOverhang)
             row[x * 4 + 3] = 255;
         }
     }
-    std::array<WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+    std::array<HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
     planes[0] = {buffer->data(), 400};
-    const WpsRecVideoFormat format{100, 80, WpsRecPixelFormat::Bgra, {30, 1}};
-    const WpsRecVideoFrame input{format, media::WpsRecMediaTime{0}, buffer, planes, 1,
-                                media::WpsRecMediaTime::zero()};
-    const QList<WpsRecSourceLayerVisual> layers{
+    const HydrocapVideoFormat format{100, 80, HydrocapPixelFormat::Bgra, {30, 1}};
+    const HydrocapVideoFrame input{format, media::HydrocapMediaTime{0}, buffer, planes, 1,
+                                media::HydrocapMediaTime::zero()};
+    const QList<HydrocapSourceLayerVisual> layers{
         {{}, QPointF(-0.10, 0.25), 1.0, 0.0, true, true},
         {{}, QPointF(0.70, 0.50), 1.0, 0.0, true, true}
     };
@@ -814,15 +814,15 @@ TEST(AnnotationOverlay, SharedScreenLayersUseTheOriginalCaptureAndCropOverhang)
 
 TEST(AnnotationOverlay, ProcessorsChainInOrderAndStopAtTheFinalSink)
 {
-    auto annotation = std::make_shared<WpsRecAnnotationOverlay>();
+    auto annotation = std::make_shared<HydrocapAnnotationOverlay>();
     annotation->resize(320, 240);
     annotation->setCompositing(false);
 
-    auto camera = std::make_shared<WpsRecAnnotationOverlay>();
+    auto camera = std::make_shared<HydrocapAnnotationOverlay>();
     camera->setCompositing(false);
 
-    WpsRecVideoProcessorChain chain({annotation, camera});
-    const WpsRecVideoFrame input = makeSolidBgra(320, 240, 1, 2, 3);
+    HydrocapVideoProcessorChain chain({annotation, camera});
+    const HydrocapVideoFrame input = makeSolidBgra(320, 240, 1, 2, 3);
     CollectingSink sink;
     ASSERT_TRUE(chain.process(input, sink).ok());
     ASSERT_EQ(sink.frames.size(), 1u);
@@ -837,10 +837,10 @@ TEST(AnnotationOverlay, CompositesA4kFrameWithoutBlendingTheWholeCanvas)
     constexpr int width = 3840;
     constexpr int height = 2160;
 
-    WpsRecAnnotationOverlay overlay;
+    HydrocapAnnotationOverlay overlay;
     overlay.resize(width, height);
     overlay.begin();
-    overlay.setTool(WpsRecAnnotationTool::Pen);
+    overlay.setTool(HydrocapAnnotationTool::Pen);
     overlay.setWidthPixels(8);
     overlay.setColor(QColor(255, 0, 0));
 
@@ -853,29 +853,29 @@ TEST(AnnotationOverlay, CompositesA4kFrameWithoutBlendingTheWholeCanvas)
     mouse(QEvent::MouseButtonRelease, QPointF(width - 40, height - 40), Qt::NoButton);
     ASSERT_EQ(overlay.strokeCount(), 1u);
 
-    const auto makeFrame = [&](WpsRecPixelFormat pixelFormat) {
-        const std::size_t bytes = pixelFormat == WpsRecPixelFormat::Bgra
+    const auto makeFrame = [&](HydrocapPixelFormat pixelFormat) {
+        const std::size_t bytes = pixelFormat == HydrocapPixelFormat::Bgra
                                       ? static_cast<std::size_t>(width) * height * 4
                                       : static_cast<std::size_t>(width) * height * 3 / 2;
-        auto buffer = WpsRecFrameBuffer::allocateUninitialized(bytes);
-        std::array<WpsRecPlaneView, 4> planes{};
-        if (pixelFormat == WpsRecPixelFormat::Bgra) {
-            planes[0] = WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(width) * 4};
+        auto buffer = HydrocapFrameBuffer::allocateUninitialized(bytes);
+        std::array<HydrocapPlaneView, 4> planes{};
+        if (pixelFormat == HydrocapPixelFormat::Bgra) {
+            planes[0] = HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(width) * 4};
         } else {
-            planes[0] = WpsRecPlaneView{buffer->data(), width};
-            planes[1] = WpsRecPlaneView{buffer->data() + static_cast<std::ptrdiff_t>(width) * height,
+            planes[0] = HydrocapPlaneView{buffer->data(), width};
+            planes[1] = HydrocapPlaneView{buffer->data() + static_cast<std::ptrdiff_t>(width) * height,
                                         width / 2};
-            planes[2] = WpsRecPlaneView{
+            planes[2] = HydrocapPlaneView{
                 buffer->data() + static_cast<std::ptrdiff_t>(width) * height * 5 / 4, width / 2};
         }
-        const WpsRecVideoFormat format{width, height, pixelFormat, {30, 1}};
-        return WpsRecVideoFrame{format, media::WpsRecMediaTime{0}, buffer, planes,
-                                pixelFormat == WpsRecPixelFormat::Bgra ? 1u : 3u,
-                                media::WpsRecMediaTime::zero()};
+        const HydrocapVideoFormat format{width, height, pixelFormat, {30, 1}};
+        return HydrocapVideoFrame{format, media::HydrocapMediaTime{0}, buffer, planes,
+                                pixelFormat == HydrocapPixelFormat::Bgra ? 1u : 3u,
+                                media::HydrocapMediaTime::zero()};
     };
 
-    for (const auto pixelFormat : {WpsRecPixelFormat::Bgra, WpsRecPixelFormat::Yuv420p}) {
-        const WpsRecVideoFrame input = makeFrame(pixelFormat);
+    for (const auto pixelFormat : {HydrocapPixelFormat::Bgra, HydrocapPixelFormat::Yuv420p}) {
+        const HydrocapVideoFrame input = makeFrame(pixelFormat);
         CollectingSink sink;
         ASSERT_TRUE(overlay.process(input, sink).ok());
         sink.frames.clear(); // 释放输出，允许复用缓冲
@@ -894,4 +894,4 @@ TEST(AnnotationOverlay, CompositesA4kFrameWithoutBlendingTheWholeCanvas)
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

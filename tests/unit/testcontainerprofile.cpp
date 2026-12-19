@@ -3,7 +3,7 @@
  * @brief 容器能力表、扩展名解析、抓取方式解析的单元测试。
  */
 
-#include "wpsrec/config/wpsrecrecordingconfig.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
 
 #include <gtest/gtest.h>
 
@@ -11,15 +11,15 @@
 #include <set>
 #include <string>
 
-namespace wpsrec::config {
+namespace hydrocap::config {
 namespace {
 
 TEST(ContainerProfileTest, TableIsWellFormed)
 {
     std::set<std::string> names;
     std::set<std::string> extensions;
-    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
-        const WpsRecContainerProfile& profile = **item;
+    for (const HydrocapContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+        const HydrocapContainerProfile& profile = **item;
         // 名字与扩展名都不能重复：重复说明有两行在抢同一个入口。
         EXPECT_TRUE(names.insert(profile.name).second) << "重复的容器名：" << profile.name;
         EXPECT_TRUE(extensions.insert(profile.extension).second)
@@ -41,7 +41,7 @@ TEST(ContainerProfileTest, TableIsWellFormed)
 
 TEST(ContainerProfileTest, FindContainerMatchesTable)
 {
-    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+    for (const HydrocapContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
         EXPECT_EQ(findContainer((*item)->name), *item);
     }
     EXPECT_EQ(findContainer("3gp"), nullptr);
@@ -105,8 +105,8 @@ TEST(ContainerProfileTest, ResolveAudioCodecSubstitutesUnsupported)
 
 TEST(ContainerProfileTest, ValidateAcceptsAllTableContainers)
 {
-    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
-        WpsRecRecordingConfig config;
+    for (const HydrocapContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+        HydrocapRecordingConfig config;
         config.output.directory = std::filesystem::path{"."};
         config.output.container = (*item)->name;
         config.video.enabled = (*item)->acceptsVideo;
@@ -120,7 +120,7 @@ TEST(ContainerProfileTest, ValidateAcceptsAllTableContainers)
 
 TEST(ContainerProfileTest, ValidateRejectsVideoIntoWav)
 {
-    WpsRecRecordingConfig config;
+    HydrocapRecordingConfig config;
     config.output.directory = std::filesystem::path{"."};
     config.output.container = "wav";
     config.video.enabled = true;
@@ -134,41 +134,41 @@ TEST(ContainerProfileTest, ValidateRejectsVideoIntoWav)
 
 TEST(ContainerProfileTest, ValidateErrorListsAllFormats)
 {
-    WpsRecRecordingConfig config;
+    HydrocapRecordingConfig config;
     config.output.directory = std::filesystem::path{"."};
     config.output.container = "3gp";
     std::string reason;
     EXPECT_FALSE(validate(config, &reason));
     // 报错清单与表同源：表里每个容器名都要出现在提示里。
-    for (const WpsRecContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
+    for (const HydrocapContainerProfile* const* item = allContainers(); *item != nullptr; ++item) {
         EXPECT_NE(reason.find((*item)->name), std::string::npos) << (*item)->name;
     }
 }
 
 TEST(CaptureBackendTest, ParseAcceptsKnownNames)
 {
-    WpsRecCaptureBackend backend{WpsRecCaptureBackend::Gdi};
+    HydrocapCaptureBackend backend{HydrocapCaptureBackend::Gdi};
     EXPECT_TRUE(parseCaptureBackend("auto", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Auto);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Auto);
     EXPECT_TRUE(parseCaptureBackend("GDI", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Gdi);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Gdi);
     EXPECT_TRUE(parseCaptureBackend("DxGi", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Dxgi);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Dxgi);
     // "dda" 是 Desktop Duplication 的另一种写法。
     EXPECT_TRUE(parseCaptureBackend("dda", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Dxgi);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Dxgi);
     EXPECT_TRUE(parseCaptureBackend("WGC", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Wgc);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Wgc);
     // "graphicscapture" 是 WGC 的全称写法。
     EXPECT_TRUE(parseCaptureBackend("graphicscapture", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Wgc);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Wgc);
     EXPECT_TRUE(parseCaptureBackend("", backend));
-    EXPECT_EQ(backend, WpsRecCaptureBackend::Auto);
+    EXPECT_EQ(backend, HydrocapCaptureBackend::Auto);
 }
 
 TEST(CaptureBackendTest, ParseRejectsUnknownNames)
 {
-    WpsRecCaptureBackend backend{WpsRecCaptureBackend::Auto};
+    HydrocapCaptureBackend backend{HydrocapCaptureBackend::Auto};
     EXPECT_FALSE(parseCaptureBackend("vulkan", backend));
     // 近似但不认识的写法也要拒：不能因为前缀像就猜成某个后端。
     EXPECT_FALSE(parseCaptureBackend("wgcc", backend));
@@ -177,15 +177,15 @@ TEST(CaptureBackendTest, ParseRejectsUnknownNames)
 
 TEST(CaptureBackendTest, NamesRoundTripWithParser)
 {
-    for (const WpsRecCaptureBackend expected : {WpsRecCaptureBackend::Auto,
-                                               WpsRecCaptureBackend::Gdi,
-                                               WpsRecCaptureBackend::Dxgi,
-                                               WpsRecCaptureBackend::Wgc}) {
-        WpsRecCaptureBackend parsed{};
+    for (const HydrocapCaptureBackend expected : {HydrocapCaptureBackend::Auto,
+                                               HydrocapCaptureBackend::Gdi,
+                                               HydrocapCaptureBackend::Dxgi,
+                                               HydrocapCaptureBackend::Wgc}) {
+        HydrocapCaptureBackend parsed{};
         ASSERT_TRUE(parseCaptureBackend(captureBackendName(expected), parsed));
         EXPECT_EQ(parsed, expected) << captureBackendName(expected);
     }
 }
 
 } // namespace
-} // namespace wpsrec::config
+} // namespace hydrocap::config

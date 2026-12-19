@@ -16,10 +16,10 @@
 #include "guieventpump.h"
 #include "guifakesession.h"
 
-#include "gui/wpsrecsessioncontroller.h"
-#include "ipc/wpsreclisessionfile.h"
-#include "ipc/wpsreclisessionlock.h"
-#include "runtime/wpsrecruntime.h"
+#include "gui/hydrocapsessioncontroller.h"
+#include "ipc/hydrocaplisessionfile.h"
+#include "ipc/hydrocaplisessionlock.h"
+#include "runtime/hydrocapruntime.h"
 
 #include <QApplication>
 #include <QString>
@@ -36,12 +36,12 @@
 
 namespace {
 
-using wpsrec::gui::WpsRecSessionController;
-using wpsrec::port::WpsRecSessionState;
-using wpsrec::test::pumpEvents;
-using wpsrec::test::spinUntil;
-using wpsrec::test::WpsRecFakeGuiSession;
-using wpsrec::test::WpsRecFakeGuiSessionFactory;
+using hydrocap::gui::HydrocapSessionController;
+using hydrocap::port::HydrocapSessionState;
+using hydrocap::test::pumpEvents;
+using hydrocap::test::spinUntil;
+using hydrocap::test::HydrocapFakeGuiSession;
+using hydrocap::test::HydrocapFakeGuiSessionFactory;
 
 /**
  * @brief 一个控制器 + 假工厂 + 信号记录器。
@@ -50,33 +50,33 @@ using wpsrec::test::WpsRecFakeGuiSessionFactory;
  * 所以 `runtime` 写在前面。
  */
 struct Harness {
-    explicit Harness(WpsRecFakeGuiSession::Mode mode)
-        : factory(new WpsRecFakeGuiSessionFactory(mode))
+    explicit Harness(HydrocapFakeGuiSession::Mode mode)
+        : factory(new HydrocapFakeGuiSessionFactory(mode))
     {
         runtime.sessions.reset(factory);
-        controller = std::make_unique<WpsRecSessionController>(runtime);
+        controller = std::make_unique<HydrocapSessionController>(runtime);
 
-        QObject::connect(controller.get(), &WpsRecSessionController::stateChanged,
-                         [this](WpsRecSessionState state) { states.push_back(state); });
-        QObject::connect(controller.get(), &WpsRecSessionController::failed,
+        QObject::connect(controller.get(), &HydrocapSessionController::stateChanged,
+                         [this](HydrocapSessionState state) { states.push_back(state); });
+        QObject::connect(controller.get(), &HydrocapSessionController::failed,
                          [this](const QString& message) { errors.push_back(message); });
-        QObject::connect(controller.get(), &WpsRecSessionController::finished,
+        QObject::connect(controller.get(), &HydrocapSessionController::finished,
                          [this](const QString& path) { outputs.push_back(path); });
     }
 
     /** @brief 一份最简配置；假会话不看它，只有真内核需要。 */
-    [[nodiscard]] wpsrec::config::WpsRecRecordingConfig config() const
+    [[nodiscard]] hydrocap::config::HydrocapRecordingConfig config() const
     {
-        wpsrec::config::WpsRecRecordingConfig value;
+        hydrocap::config::HydrocapRecordingConfig value;
         value.video.enabled = true;
         value.audio.enabled = false;
         return value;
     }
 
-    wpsrec::runtime::WpsRecRuntime runtime;
-    WpsRecFakeGuiSessionFactory* factory{nullptr}; /**< runtime 拥有，测试借用。 */
-    std::unique_ptr<WpsRecSessionController> controller;
-    std::vector<WpsRecSessionState> states;
+    hydrocap::runtime::HydrocapRuntime runtime;
+    HydrocapFakeGuiSessionFactory* factory{nullptr}; /**< runtime 拥有，测试借用。 */
+    std::unique_ptr<HydrocapSessionController> controller;
+    std::vector<HydrocapSessionState> states;
     std::vector<QString> errors;
     std::vector<QString> outputs;
 };
@@ -88,14 +88,14 @@ struct Harness {
 bool sessionRecordExists()
 {
     std::error_code error;
-    const bool exists = std::filesystem::exists(wpsrec::ipc::sessionFilePath(), error);
+    const bool exists = std::filesystem::exists(hydrocap::ipc::sessionFilePath(), error);
     return !error && exists;
 }
 
 // ── 1. prepare：倒计时前装配好，start 只负责起采集 ────────────────────
-TEST(WpsRecGuiController, PrepareThenStartDoesNotReopenThePipeline)
+TEST(HydrocapGuiController, PrepareThenStartDoesNotReopenThePipeline)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
 
     ASSERT_TRUE(harness.controller->prepare(harness.config()).isEmpty());
     EXPECT_TRUE(harness.controller->isBusy()) << "prepare 成功后设备/编码器已被占住";
@@ -111,22 +111,22 @@ TEST(WpsRecGuiController, PrepareThenStartDoesNotReopenThePipeline)
     EXPECT_TRUE(harness.controller->isBusy());
 }
 
-TEST(WpsRecGuiController, DiscardPreparedReleasesTheLockWithoutStarting)
+TEST(HydrocapGuiController, DiscardPreparedReleasesTheLockWithoutStarting)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
 
     ASSERT_TRUE(harness.controller->prepare(harness.config()).isEmpty());
     harness.controller->discardPrepared();
 
     EXPECT_FALSE(harness.controller->isBusy());
-    wpsrec::ipc::WpsRecSessionLock probe;
-    EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired)
+    hydrocap::ipc::HydrocapSessionLock probe;
+    EXPECT_EQ(probe.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired)
         << "取消倒计时后必须放掉录制锁，否则下一次开始会被自己挡住";
 }
 
-TEST(WpsRecGuiController, PreparedStartFailureRemovesThePartialFile)
+TEST(HydrocapGuiController, PreparedStartFailureRemovesThePartialFile)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::FailOnStart);
+    Harness harness(HydrocapFakeGuiSession::Mode::FailOnStart);
     const std::filesystem::path partial = "fake-output.mp4.part";
     {
         std::ofstream header(partial, std::ios::binary);
@@ -147,9 +147,9 @@ TEST(WpsRecGuiController, PreparedStartFailureRemovesThePartialFile)
 }
 
 // ── 2. start 失败：不许留下任何排队事件 ────────────────────────────────
-TEST(WpsRecGuiController, StartFailureLeavesNoQueuedEvents)
+TEST(HydrocapGuiController, StartFailureLeavesNoQueuedEvents)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::FailOnStart);
+    Harness harness(HydrocapFakeGuiSession::Mode::FailOnStart);
 
     const QString error = harness.controller->start(harness.config());
     pumpEvents();
@@ -161,29 +161,29 @@ TEST(WpsRecGuiController, StartFailureLeavesNoQueuedEvents)
     EXPECT_FALSE(harness.controller->isBusy());
 
     // 锁必须已经放掉，否则用户修好目录后再点"开始"会一直报"上一次录制还在保存，请稍候"。
-    wpsrec::ipc::WpsRecSessionLock probe;
-    EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired);
+    hydrocap::ipc::HydrocapSessionLock probe;
+    EXPECT_EQ(probe.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired);
 }
 
 // ── 2. 成功路径：Preparing → Recording，各一次且顺序正确 ──────────────
-TEST(WpsRecGuiController, StartEmitsPreparingThenRecordingExactlyOnce)
+TEST(HydrocapGuiController, StartEmitsPreparingThenRecordingExactlyOnce)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
 
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
     ASSERT_EQ(harness.states.size(), 2u) << "首次状态只由回调给出，控制器不该补发一次";
-    EXPECT_EQ(harness.states[0], WpsRecSessionState::Preparing);
-    EXPECT_EQ(harness.states[1], WpsRecSessionState::Recording);
+    EXPECT_EQ(harness.states[0], HydrocapSessionState::Preparing);
+    EXPECT_EQ(harness.states[1], HydrocapSessionState::Recording);
     EXPECT_TRUE(harness.controller->isBusy());
     EXPECT_TRUE(sessionRecordExists()) << "录制期间 --status 要能读到同一条记录";
 }
 
 // ── 3. 停止：Finalizing → Completed，发一次 finished，锁与记录都清掉 ──
-TEST(WpsRecGuiController, StopFinalizesEmitsOnceAndReleasesLock)
+TEST(HydrocapGuiController, StopFinalizesEmitsOnceAndReleasesLock)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
@@ -194,14 +194,14 @@ TEST(WpsRecGuiController, StopFinalizesEmitsOnceAndReleasesLock)
     ASSERT_EQ(harness.outputs.size(), 1u);
     EXPECT_TRUE(harness.errors.empty());
     ASSERT_GE(harness.states.size(), 4u);
-    EXPECT_EQ(harness.states[harness.states.size() - 2], WpsRecSessionState::Finalizing);
-    EXPECT_EQ(harness.states.back(), WpsRecSessionState::Completed);
+    EXPECT_EQ(harness.states[harness.states.size() - 2], HydrocapSessionState::Finalizing);
+    EXPECT_EQ(harness.states.back(), HydrocapSessionState::Completed);
     EXPECT_FALSE(harness.controller->isBusy());
     EXPECT_FALSE(sessionRecordExists());
 
     {
-        wpsrec::ipc::WpsRecSessionLock probe;
-        EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired)
+        hydrocap::ipc::HydrocapSessionLock probe;
+        EXPECT_EQ(probe.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired)
             << "空闲的 GUI 不能占着录制锁，否则 --record/--recover 全被挡死";
     }
 
@@ -213,12 +213,12 @@ TEST(WpsRecGuiController, StopFinalizesEmitsOnceAndReleasesLock)
 }
 
 // ── 4. 锁被占时根本不造会话 ───────────────────────────────────────────
-TEST(WpsRecGuiController, StartReportsBusyWithoutCreatingSession)
+TEST(HydrocapGuiController, StartReportsBusyWithoutCreatingSession)
 {
-    wpsrec::ipc::WpsRecSessionLock held;
-    ASSERT_EQ(held.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired);
+    hydrocap::ipc::HydrocapSessionLock held;
+    ASSERT_EQ(held.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired);
 
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     const QString error = harness.controller->start(harness.config());
     pumpEvents();
 
@@ -229,15 +229,15 @@ TEST(WpsRecGuiController, StartReportsBusyWithoutCreatingSession)
 }
 
 // ── 5. 录制期失败：只报一次，原因取 onError ───────────────────────────
-TEST(WpsRecGuiController, MidRecordingFailureReportsOnce)
+TEST(HydrocapGuiController, MidRecordingFailureReportsOnce)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
     ASSERT_NE(harness.factory->last(), nullptr);
     harness.factory->last()->failNow(
-        wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 磁盘写满"});
+        hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 磁盘写满"});
 
     // 失败后的 teardown 现在跑在后台线程，failed 要等它回来才发。
     ASSERT_TRUE(spinUntil([&] { return !harness.errors.empty(); })) << "失败没有报到界面";
@@ -247,20 +247,20 @@ TEST(WpsRecGuiController, MidRecordingFailureReportsOnce)
     EXPECT_FALSE(harness.controller->isBusy());
     EXPECT_FALSE(sessionRecordExists());
 
-    wpsrec::ipc::WpsRecSessionLock probe;
-    EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired);
+    hydrocap::ipc::HydrocapSessionLock probe;
+    EXPECT_EQ(probe.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired);
 }
 
 // ── 6. onError 没送到时，用 stop() 的首个错误补上原因 ─────────────────
-TEST(WpsRecGuiController, MidRecordingFailureFallsBackToStopStatus)
+TEST(HydrocapGuiController, MidRecordingFailureFallsBackToStopStatus)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
     ASSERT_NE(harness.factory->last(), nullptr);
     harness.factory->last()->failNow(
-        wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 首个错误在 stop() 里"},
+        hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 首个错误在 stop() 里"},
         /*reportError=*/false);
 
     ASSERT_TRUE(spinUntil([&] { return !harness.errors.empty(); }));
@@ -271,13 +271,13 @@ TEST(WpsRecGuiController, MidRecordingFailureFallsBackToStopStatus)
 }
 
 // ── 7. 保存很快时，记录取的是回调带来的状态，不是现读的会话状态 ──────────
-TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
+TEST(HydrocapGuiController, StopPublishesCallbackStateNotLiveSessionState)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
     session->blockNextStop();
 
@@ -286,12 +286,12 @@ TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
 
     // 前提：内核发完 Finalizing 就 transition(Completed)，此刻会话已经是 Completed，
     // 而 Finalizing 那条事件还压在 UI 队列里。记录若去读 state()，会写成 completed。
-    ASSERT_EQ(session->state(), WpsRecSessionState::Completed);
+    ASSERT_EQ(session->state(), HydrocapSessionState::Completed);
 
     // stop() 一进来就停了 poll 定时器，此后状态只能由状态回调写进记录。
     const bool published = spinUntil([&] {
-        wpsrec::ipc::WpsRecSessionRecord record;
-        return wpsrec::ipc::readSessionRecord(wpsrec::ipc::sessionFilePath(), record)
+        hydrocap::ipc::HydrocapSessionRecord record;
+        return hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), record)
                && record.state == "finalizing";
     });
     EXPECT_TRUE(published)
@@ -303,38 +303,38 @@ TEST(WpsRecGuiController, StopPublishesCallbackStateNotLiveSessionState)
 }
 
 // ── 8. 空闲的 GUI 关窗，不许删别人（CLI 前台录制）写的记录 ──────────────
-TEST(WpsRecGuiController, ShutdownLeavesForeignSessionRecordAlone)
+TEST(HydrocapGuiController, ShutdownLeavesForeignSessionRecordAlone)
 {
     // 模拟"CLI 前台正在录"：磁盘上有一条记录，而本进程一次录制都没开过。
-    wpsrec::ipc::WpsRecSessionRecord foreign;
-    foreign.pid = wpsrec::ipc::currentProcessId();
+    hydrocap::ipc::HydrocapSessionRecord foreign;
+    foreign.pid = hydrocap::ipc::currentProcessId();
     foreign.output = std::filesystem::path{L"cli-is-recording.mp4"};
     foreign.state = "recording";
     foreign.foreground = true;
-    ASSERT_TRUE(wpsrec::ipc::writeSessionRecord(wpsrec::ipc::sessionFilePath(), foreign).ok());
+    ASSERT_TRUE(hydrocap::ipc::writeSessionRecord(hydrocap::ipc::sessionFilePath(), foreign).ok());
 
     {
-        Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+        Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
         pumpEvents();
     } // 析构 → shutdown()，与用户直接关掉 GUI 走同一条路径
 
-    wpsrec::ipc::WpsRecSessionRecord after;
-    ASSERT_TRUE(wpsrec::ipc::readSessionRecord(wpsrec::ipc::sessionFilePath(), after))
+    hydrocap::ipc::HydrocapSessionRecord after;
+    ASSERT_TRUE(hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), after))
         << "没录过东西的 GUI 关窗，删掉了 CLI 正在用的 session.json";
     EXPECT_EQ(after.pid, foreign.pid);
     EXPECT_EQ(after.state, std::string("recording"));
 
-    wpsrec::ipc::removeSessionRecord(wpsrec::ipc::sessionFilePath());
+    hydrocap::ipc::removeSessionRecord(hydrocap::ipc::sessionFilePath());
 }
 
 // ── 9. 失败后的 teardown 不许压在 UI 线程上 ───────────────────────────
-TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
+TEST(HydrocapGuiController, FailureTeardownRunsOffUiThread)
 {
-    Harness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
     pumpEvents();
 
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
 
     // 真内核在失败态下的 stop() 走 teardown()：join 两条采集线程、关两个编码器、
@@ -342,7 +342,7 @@ TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
     // UI 线程一起拦住。
     session->blockNextStop();
     const auto began = std::chrono::steady_clock::now();
-    session->failNow(wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 磁盘写满"});
+    session->failNow(hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 磁盘写满"});
     pumpEvents(); // 处理 Failed 那条事件；如果 teardown 在 UI 线程上，这里会卡住
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - began);
@@ -358,8 +358,8 @@ TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
     EXPECT_EQ(harness.errors.front().toStdString(), std::string("fake: 磁盘写满"));
     EXPECT_FALSE(harness.controller->isBusy());
 
-    wpsrec::ipc::WpsRecSessionLock probe;
-    EXPECT_EQ(probe.acquire(), wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired)
+    hydrocap::ipc::HydrocapSessionLock probe;
+    EXPECT_EQ(probe.acquire(), hydrocap::ipc::HydrocapSessionLock::Outcome::Acquired)
         << "报完 failed 之后锁必须已经放掉";
 }
 
@@ -377,8 +377,8 @@ TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
 int main(int argc, char** argv)
 {
     // 界面测试默认离屏运行；需要验证 Win32 事件/真实窗口行为的用例可以显式
-    // 用 WPSREC_GUI_TEST_PLATFORM=windows 在桌面上单独跑（不要作为默认）。
-    const QByteArray platform = qgetenv("WPSREC_GUI_TEST_PLATFORM");
+    // 用 HYDROCAP_GUI_TEST_PLATFORM=windows 在桌面上单独跑（不要作为默认）。
+    const QByteArray platform = qgetenv("HYDROCAP_GUI_TEST_PLATFORM");
     qputenv("QT_QPA_PLATFORM",
             platform.isEmpty() ? QByteArrayLiteral("offscreen") : platform);
     // 离屏插件用 FreeType 字体库，Windows 上不会自己找系统字体；不指定目录时
@@ -398,7 +398,7 @@ int main(int argc, char** argv)
     if (GetTempPathW(MAX_PATH, tempRoot) > 0) {
         const std::filesystem::path directory =
             std::filesystem::path{tempRoot}
-            / (std::string{"wpsrec_gui_test_"} + std::to_string(GetCurrentProcessId()));
+            / (std::string{"hydrocap_gui_test_"} + std::to_string(GetCurrentProcessId()));
         std::error_code error;
         std::filesystem::create_directories(directory, error);
         if (!error) {

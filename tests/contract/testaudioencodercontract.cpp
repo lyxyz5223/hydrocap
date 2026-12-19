@@ -5,19 +5,19 @@
 
 #include <gtest/gtest.h>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 TEST(AudioEncoderContractTest, FakeEncoderSatisfiesContract)
 {
-    const media::WpsRecAudioFormat format{48000, 2, media::WpsRecSampleFormat::S16,
-                                          media::WpsRecChannelLayout::Stereo};
+    const media::HydrocapAudioFormat format{48000, 2, media::HydrocapSampleFormat::S16,
+                                          media::HydrocapChannelLayout::Stereo};
     test::runAudioEncoderContract(
-        "WpsRecFakeAudioEncoder", []() -> std::unique_ptr<port::IWpsRecAudioEncoder> {
-            return std::make_unique<test::WpsRecFakeAudioEncoder>();
+        "HydrocapFakeAudioEncoder", []() -> std::unique_ptr<port::IHydrocapAudioEncoder> {
+            return std::make_unique<test::HydrocapFakeAudioEncoder>();
         },
         format);
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

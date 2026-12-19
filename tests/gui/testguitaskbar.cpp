@@ -3,11 +3,11 @@
  * @brief 悬浮条工作区避让的纯布局测试。
  */
 
-#include "gui/wpsrectaskbar.h"
+#include "gui/hydrocaptaskbar.h"
 
 #include <gtest/gtest.h>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
 TEST(TaskbarPlacement, CentersInsideTheAvailableArea)
@@ -26,9 +26,9 @@ TEST(TaskbarPlacement, MovesAboveABottomTaskbar)
 {
     const QRect target(100, 860, 800, 220);
     const QRect available(0, 0, 1920, 1040);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Bottom;
+    taskbar.edge = HydrocapTaskbarEdge::Bottom;
     taskbar.rect = QRect(0, 1040, 1920, 40);
     taskbar.thickness = 40;
 
@@ -42,9 +42,9 @@ TEST(TaskbarPlacement, ReservesRoomForAnAutoHiddenBottomTaskbar)
 {
     const QRect target(0, 0, 1920, 1080);
     const QRect available(0, 0, 1920, 1080);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Bottom;
+    taskbar.edge = HydrocapTaskbarEdge::Bottom;
     taskbar.autoHide = true;
     taskbar.rect = QRect(0, 1078, 1920, 2);
     taskbar.thickness = 48;
@@ -58,9 +58,9 @@ TEST(TaskbarPlacement, NeverOverlapsATopTaskbar)
 {
     const QRect target(0, 0, 1920, 1080);
     const QRect available(0, 40, 1920, 1040);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Top;
+    taskbar.edge = HydrocapTaskbarEdge::Top;
     taskbar.rect = QRect(0, 0, 1920, 40);
     taskbar.thickness = 40;
 
@@ -73,9 +73,9 @@ TEST(TaskbarPlacement, NeverOverlapsALeftTaskbar)
 {
     const QRect target(0, 0, 1920, 1080);
     const QRect available(40, 0, 1880, 1080);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Left;
+    taskbar.edge = HydrocapTaskbarEdge::Left;
     taskbar.rect = QRect(0, 0, 40, 1080);
     taskbar.thickness = 40;
 
@@ -88,9 +88,9 @@ TEST(TaskbarPlacement, ReservesRoomForAnAutoHiddenTopTaskbar)
 {
     const QRect target(0, 0, 1920, 1080);
     const QRect available(0, 0, 1920, 1080);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Top;
+    taskbar.edge = HydrocapTaskbarEdge::Top;
     taskbar.autoHide = true;
     taskbar.rect = QRect(0, 0, 1920, 2);
     taskbar.thickness = 48;
@@ -120,9 +120,9 @@ TEST(TaskbarPlacement, DraggingClampsTheBarInsideTheWorkArea)
 TEST(TaskbarPlacement, DraggingKeepsRoomForAnAutoHiddenTaskbar)
 {
     const QRect available(0, 0, 1920, 1080);
-    WpsRecTaskbarInfo taskbar;
+    HydrocapTaskbarInfo taskbar;
     taskbar.valid = true;
-    taskbar.edge = WpsRecTaskbarEdge::Bottom;
+    taskbar.edge = HydrocapTaskbarEdge::Bottom;
     taskbar.autoHide = true;
     taskbar.rect = QRect(0, 1078, 1920, 2);
     taskbar.thickness = 48;
@@ -141,4 +141,4 @@ TEST(TaskbarPlacement, DraggingCannotMoveTheBarOffTheLeftEdge)
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

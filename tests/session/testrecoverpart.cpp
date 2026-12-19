@@ -32,7 +32,7 @@ extern "C" {
 #include <thread>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 namespace fs = std::filesystem;
@@ -40,29 +40,29 @@ namespace fs = std::filesystem;
 /**
  * @brief 每个用例一个独立临时目录。
  */
-class WpsRecTempDir final {
+class HydrocapTempDir final {
 public:
-    WpsRecTempDir()
+    HydrocapTempDir()
     {
         static int counter = 0;
         ++counter;
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         m_path = fs::temp_directory_path()
-               / ("wpsrec_recover_" + std::to_string(static_cast<long long>(ticks)) + "_"
+               / ("hydrocap_recover_" + std::to_string(static_cast<long long>(ticks)) + "_"
                   + std::to_string(counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path);
     }
 
-    ~WpsRecTempDir()
+    ~HydrocapTempDir()
     {
         std::error_code error;
         fs::remove_all(m_path, error);
     }
 
-    WpsRecTempDir(const WpsRecTempDir&) = delete;
-    WpsRecTempDir& operator=(const WpsRecTempDir&) = delete;
+    HydrocapTempDir(const HydrocapTempDir&) = delete;
+    HydrocapTempDir& operator=(const HydrocapTempDir&) = delete;
 
     [[nodiscard]] const fs::path& path() const noexcept { return m_path; }
 
@@ -157,7 +157,7 @@ constexpr DWORD kEnvironmentUnavailable = 3;
 /**
  * @brief 一个已启动的子进程，析构时确保不留下僵尸。
  */
-class WpsRecChildProcess final {
+class HydrocapChildProcess final {
 public:
     /**
      * @brief 启动一个进程。
@@ -222,7 +222,7 @@ public:
         return waited == WAIT_OBJECT_0;
     }
 
-    ~WpsRecChildProcess()
+    ~HydrocapChildProcess()
     {
         if (m_started) {
             if (running()) {
@@ -234,9 +234,9 @@ public:
         }
     }
 
-    WpsRecChildProcess() = default;
-    WpsRecChildProcess(const WpsRecChildProcess&) = delete;
-    WpsRecChildProcess& operator=(const WpsRecChildProcess&) = delete;
+    HydrocapChildProcess() = default;
+    HydrocapChildProcess(const HydrocapChildProcess&) = delete;
+    HydrocapChildProcess& operator=(const HydrocapChildProcess&) = delete;
 
 private:
     PROCESS_INFORMATION m_process{};
@@ -245,16 +245,16 @@ private:
 
 TEST(RecoverPartTest, AForceKilledRecordingLeavesAPlayablePart)
 {
-#if !defined(WPSREC_RECORD_PROBE_EXE)
-    GTEST_SKIP() << "构建时没有提供录制工具路径（WPSREC_RECORD_PROBE_EXE）";
+#if !defined(HYDROCAP_RECORD_PROBE_EXE)
+    GTEST_SKIP() << "构建时没有提供录制工具路径（HYDROCAP_RECORD_PROBE_EXE）";
 #else
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
 
     // 秒数给 60 只是兜底：测试会在一秒多之后强杀它，正常情况根本走不到 sleep 结束。
-    std::wstring commandLine = L"\"" + widen(WPSREC_RECORD_PROBE_EXE) + L"\" \""
+    std::wstring commandLine = L"\"" + widen(HYDROCAP_RECORD_PROBE_EXE) + L"\" \""
         + dir.path().wstring() + L"\" 60";
 
-    WpsRecChildProcess child;
+    HydrocapChildProcess child;
     ASSERT_TRUE(child.start(commandLine)) << "无法启动录制工具，GetLastError=" << GetLastError();
 
     // 等**至少一个包**写得出来再杀，而不是"睡 1.5 秒然后赌它已经写了"，也不是
@@ -338,4 +338,4 @@ TEST(RecoverPartTest, AForceKilledRecordingLeavesAPlayablePart)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

@@ -1,6 +1,6 @@
-// wpsrec_record_probe：最小录制程序，只为验证 AC-22（强杀后 `.part` 仍可播）。
+// hydrocap_record_probe：最小录制程序，只为验证 AC-22（强杀后 `.part` 仍可播）。
 //
-//   用法：wpsrec_record_probe <输出目录> <秒数>
+//   用法：hydrocap_record_probe <输出目录> <秒数>
 //
 // 它刻意什么都不做：不解析额外参数、不打进度、不装 Ctrl+C 处理。测试会启动它、
 // 等一小会儿直接 TerminateProcess，然后检查它留下的 `.part`。
@@ -16,11 +16,11 @@
 //   3  环境不可用：会话创建不出来或 start() 失败（没有桌面会话、抓屏/编码器起不来）。
 //      只有这一个码允许测试跳过：把它和"真失败"混成一个码，回归就会被伪装成 SKIP。
 
-#include "capture/wpsrecsteadyclock.h"
-#include "capture/wpsrecwindowssourcefactory.h"
-#include "codec/wpsreclibavencoderfactory.h"
-#include "mux/wpsreclibavmuxerfactory.h"
-#include "session/wpsrecdefaultsessionfactory.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "capture/hydrocapwindowssourcefactory.h"
+#include "codec/hydrocaplibavencoderfactory.h"
+#include "mux/hydrocaplibavmuxerfactory.h"
+#include "session/hydrocapdefaultsessionfactory.h"
 
 #include <chrono>
 #include <cstdio>
@@ -31,7 +31,7 @@
 int main(int argc, char** argv)
 {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: wpsrec_record_probe <output-directory> <seconds>\n");
+        std::fprintf(stderr, "usage: hydrocap_record_probe <output-directory> <seconds>\n");
         return 2;
     }
 
@@ -42,13 +42,13 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    auto clock = wpsrec::capture::createSteadyClock();
-    auto sources = wpsrec::capture::createWin32SourceFactory(*clock);
-    wpsrec::codec::WpsRecLibavEncoderFactory encoders;
-    wpsrec::mux::WpsRecLibavMuxerFactory muxers;
-    wpsrec::session::WpsRecDefaultSessionFactory factory{*sources, encoders, muxers};
+    auto clock = hydrocap::capture::createSteadyClock();
+    auto sources = hydrocap::capture::createWin32SourceFactory(*clock);
+    hydrocap::codec::HydrocapLibavEncoderFactory encoders;
+    hydrocap::mux::HydrocapLibavMuxerFactory muxers;
+    hydrocap::session::HydrocapDefaultSessionFactory factory{*sources, encoders, muxers};
 
-    wpsrec::config::WpsRecRecordingConfig config;
+    hydrocap::config::HydrocapRecordingConfig config;
     config.video.enabled = true;
     config.video.drawCursor = false;
     // 30 fps 是"看得见的写入速度"：太慢的话 1 秒时 `.part` 里可能一个包都没有，
@@ -70,7 +70,7 @@ int main(int argc, char** argv)
     }
     auto session = std::move(created).value();
 
-    const wpsrec::WpsRecStatus started = session->start();
+    const hydrocap::HydrocapStatus started = session->start();
     if (!started.ok()) {
         std::fprintf(stderr, "cannot start recording: %s\n",
                      std::string(started.message()).c_str());

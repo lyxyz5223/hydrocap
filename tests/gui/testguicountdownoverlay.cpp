@@ -1,4 +1,4 @@
-#include "gui/wpsreccountdownoverlay.h"
+#include "gui/hydrocapcountdownoverlay.h"
 
 #include <QGuiApplication>
 #include <QColor>
@@ -6,12 +6,12 @@
 
 #include <gtest/gtest.h>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
-TEST(WpsRecCountdownOverlayTest, ShowsTheRequestedSecondsAndTargetThenHides)
+TEST(HydrocapCountdownOverlayTest, ShowsTheRequestedSecondsAndTargetThenHides)
 {
-    WpsRecCountdownOverlay overlay;
+    HydrocapCountdownOverlay overlay;
     const QRect target(100, 80, 640, 480);
     overlay.start(target, 5);
 
@@ -27,9 +27,9 @@ TEST(WpsRecCountdownOverlayTest, ShowsTheRequestedSecondsAndTargetThenHides)
     EXPECT_FALSE(overlay.isVisible());
 }
 
-TEST(WpsRecCountdownOverlayTest, FollowsTheTargetRectWhileVisible)
+TEST(HydrocapCountdownOverlayTest, FollowsTheTargetRectWhileVisible)
 {
-    WpsRecCountdownOverlay overlay;
+    HydrocapCountdownOverlay overlay;
     const QRect area = QGuiApplication::primaryScreen()->availableGeometry();
     const QRect first = area.adjusted(60, 60, -60, -60);
     overlay.start(first, 5);
@@ -45,9 +45,9 @@ TEST(WpsRecCountdownOverlayTest, FollowsTheTargetRectWhileVisible)
     EXPECT_EQ(overlay.geometry().center(), second.center());
 }
 
-TEST(WpsRecCountdownOverlayTest, BackgroundColorCanBeChanged)
+TEST(HydrocapCountdownOverlayTest, BackgroundColorCanBeChanged)
 {
-    WpsRecCountdownOverlay overlay;
+    HydrocapCountdownOverlay overlay;
     overlay.setBackgroundColor(QColor(90, 40, 70));
     EXPECT_EQ(overlay.backgroundColor(), QColor(90, 40, 70));
 
@@ -55,13 +55,13 @@ TEST(WpsRecCountdownOverlayTest, BackgroundColorCanBeChanged)
     EXPECT_EQ(overlay.backgroundColor(), QColor(90, 40, 70)) << "无效颜色不该把背景擦掉";
 }
 
-TEST(WpsRecCountdownOverlayTest, ZeroSecondsDoesNotShow)
+TEST(HydrocapCountdownOverlayTest, ZeroSecondsDoesNotShow)
 {
-    WpsRecCountdownOverlay overlay;
+    HydrocapCountdownOverlay overlay;
     overlay.start(QRect(0, 0, 100, 100), 0);
     EXPECT_EQ(overlay.seconds(), 0);
     EXPECT_FALSE(overlay.isVisible());
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

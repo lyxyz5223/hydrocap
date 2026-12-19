@@ -8,21 +8,21 @@
 #include <filesystem>
 #include <memory>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 TEST(MuxerContractTest, FakeMuxerSatisfiesContract)
 {
     const std::filesystem::path path =
-        std::filesystem::temp_directory_path() / "wpsrec_fake_muxer_contract.mp4";
+        std::filesystem::temp_directory_path() / "hydrocap_fake_muxer_contract.mp4";
 
     test::runMuxerLifecycleContract(
-        "WpsRecFakeMuxer",
+        "HydrocapFakeMuxer",
         [] {
-            return std::unique_ptr<port::IWpsRecMuxer>{std::make_unique<test::WpsRecFakeMuxer>()};
+            return std::unique_ptr<port::IHydrocapMuxer>{std::make_unique<test::HydrocapFakeMuxer>()};
         },
         path);
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

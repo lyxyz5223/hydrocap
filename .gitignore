@@ -36,7 +36,7 @@ debug.log
 .workbuddy/
 
 # 打包脚本用来记住上次构建配置的标记文件
-.wpsrec_package_config
+.hydrocap_package_config
 
 # 历史遗留：一次 vcvars 调用写错路径时，报错被重定向到了叫 nul 的文件。
 # Win32 的 nul 是保留设备名，任何路径 API（含 \\?\ 前缀）都无法定位或删除

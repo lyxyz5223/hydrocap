@@ -16,7 +16,7 @@
 // 为什么用 3072x1920 而不是小图：接缝误差在小图上占比会被放大，也可能恰好被
 // 边缘处理吸收掉；2560x1440、3072x1920 正是本项目实际录制的一档。
 
-#include "codec/wpsrecbandscaler.h"
+#include "codec/hydrocapbandscaler.h"
 
 #include <gtest/gtest.h>
 
@@ -40,7 +40,7 @@ extern "C" {
 #include <utility>
 #include <vector>
 
-namespace wpsrec::codec {
+namespace hydrocap::codec {
 namespace {
 
 /**
@@ -226,7 +226,7 @@ void expectBandEqualsReference(int width, int height, AVPixelFormat targetFormat
     DstBuffer actual(targetFormat, width, height);
     ASSERT_TRUE(actual.valid());
 
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     ASSERT_TRUE(scaler.configure(width, height, AV_PIX_FMT_BGRA, targetFormat, threads))
         << width << "x" << height << " configure 失败";
     ASSERT_GE(scaler.bandCount(), 1);
@@ -240,27 +240,27 @@ void expectBandEqualsReference(int width, int height, AVPixelFormat targetFormat
 
 } // namespace
 
-TEST(WpsRecBandScaler, SupportsOnlySameSizeEvenHeight)
+TEST(HydrocapBandScaler, SupportsOnlySameSizeEvenHeight)
 {
-    EXPECT_TRUE(WpsRecBandScaler::supports(3072, 1920, 1920));
-    EXPECT_TRUE(WpsRecBandScaler::supports(1920, 1080, 1080));
+    EXPECT_TRUE(HydrocapBandScaler::supports(3072, 1920, 1920));
+    EXPECT_TRUE(HydrocapBandScaler::supports(1920, 1080, 1080));
 
     // 要缩放就不接：缩放时子上下文的垂直相位会重启，做不到逐字节一致。
-    EXPECT_FALSE(WpsRecBandScaler::supports(3072, 1920, 1080));
-    EXPECT_FALSE(WpsRecBandScaler::supports(3072, 1080, 1920));
+    EXPECT_FALSE(HydrocapBandScaler::supports(3072, 1920, 1080));
+    EXPECT_FALSE(HydrocapBandScaler::supports(3072, 1080, 1920));
 
     // 奇数高：色度是 2 行一组，切点落不到色度行上。
-    EXPECT_FALSE(WpsRecBandScaler::supports(1920, 1081, 1081));
+    EXPECT_FALSE(HydrocapBandScaler::supports(1920, 1081, 1081));
 
     // 太矮：切成两条带没有任何意义。
-    EXPECT_FALSE(WpsRecBandScaler::supports(64, 64, 64));
+    EXPECT_FALSE(HydrocapBandScaler::supports(64, 64, 64));
 
     // 非正数。
-    EXPECT_FALSE(WpsRecBandScaler::supports(0, 0, 0));
-    EXPECT_FALSE(WpsRecBandScaler::supports(-2, -2, -2));
+    EXPECT_FALSE(HydrocapBandScaler::supports(0, 0, 0));
+    EXPECT_FALSE(HydrocapBandScaler::supports(-2, -2, -2));
 }
 
-TEST(WpsRecBandScaler, MatchesSingleThreadedForNv12)
+TEST(HydrocapBandScaler, MatchesSingleThreadedForNv12)
 {
     // NV12 是 qsv 要的格式，也是原生分辨率路径上最常走的分支。
     expectBandEqualsReference(3072, 1920, AV_PIX_FMT_NV12, 8);
@@ -269,7 +269,7 @@ TEST(WpsRecBandScaler, MatchesSingleThreadedForNv12)
     expectBandEqualsReference(1280, 720, AV_PIX_FMT_NV12, 4);
 }
 
-TEST(WpsRecBandScaler, MatchesSingleThreadedForYuv420p)
+TEST(HydrocapBandScaler, MatchesSingleThreadedForYuv420p)
 {
     // yuv420p 是软件后端（h264_mf / libopenh264）要的格式。
     expectBandEqualsReference(3072, 1920, AV_PIX_FMT_YUV420P, 8);
@@ -278,7 +278,7 @@ TEST(WpsRecBandScaler, MatchesSingleThreadedForYuv420p)
     expectBandEqualsReference(1280, 720, AV_PIX_FMT_YUV420P, 4);
 }
 
-TEST(WpsRecBandScaler, MatchesSingleThreadedWithPaddedLinesize)
+TEST(HydrocapBandScaler, MatchesSingleThreadedWithPaddedLinesize)
 {
     // 宽不是 32 的倍数：av_image_alloc 给的行字节会大于平面宽，临时缓冲与目标帧的
     // 行字节因此不相等。回搬时用错 stride（拿目标的行字节当临时缓冲的行字节）会立刻错位。
@@ -286,21 +286,21 @@ TEST(WpsRecBandScaler, MatchesSingleThreadedWithPaddedLinesize)
     expectBandEqualsReference(1918, 1080, AV_PIX_FMT_NV12, 4);
 }
 
-TEST(WpsRecBandScaler, MatchesSingleThreadedWithNonDivisibleBandCount)
+TEST(HydrocapBandScaler, MatchesSingleThreadedWithNonDivisibleBandCount)
 {
     // 1082 高切 9 条带不整除，最后一条比其余短：切点对齐最容易在这里出错。
     expectBandEqualsReference(1920, 1082, AV_PIX_FMT_YUV420P, 9);
 }
 
-TEST(WpsRecBandScaler, MatchesSingleThreadedWithSingleBand)
+TEST(HydrocapBandScaler, MatchesSingleThreadedWithSingleBand)
 {
     // 带数降到 1 时等价于不分带，仍必须与基准一致。
     expectBandEqualsReference(640, 480, AV_PIX_FMT_YUV420P, 1);
 }
 
-TEST(WpsRecBandScaler, ReusesConfigurationWhenNothingChanged)
+TEST(HydrocapBandScaler, ReusesConfigurationWhenNothingChanged)
 {
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     ASSERT_TRUE(scaler.configure(1920, 1080, AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P, 4));
     const int bands = scaler.bandCount();
     ASSERT_GE(bands, 1);
@@ -310,9 +310,9 @@ TEST(WpsRecBandScaler, ReusesConfigurationWhenNothingChanged)
     EXPECT_EQ(scaler.bandCount(), bands);
 }
 
-TEST(WpsRecBandScaler, RebindsWhenGeometryChanges)
+TEST(HydrocapBandScaler, RebindsWhenGeometryChanges)
 {
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     ASSERT_TRUE(scaler.configure(1920, 1080, AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P, 4));
     ASSERT_TRUE(scaler.configure(3072, 1920, AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P, 8));
 
@@ -330,9 +330,9 @@ TEST(WpsRecBandScaler, RebindsWhenGeometryChanges)
     EXPECT_EQ(countDifferences(expected, actual), 0);
 }
 
-TEST(WpsRecBandScaler, ConfigureRejectsOddHeight)
+TEST(HydrocapBandScaler, ConfigureRejectsOddHeight)
 {
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     // 奇数高：切点落不到色度行上，必须干脆拒绝，让调用方回退单线程。
     EXPECT_FALSE(scaler.configure(1920, 1081, AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P, 8));
     EXPECT_EQ(scaler.bandCount(), 0);
@@ -346,9 +346,9 @@ TEST(WpsRecBandScaler, ConfigureRejectsOddHeight)
     EXPECT_FALSE(scaler.run(srcData, srcStride, dstData, dstStride));
 }
 
-TEST(WpsRecBandScaler, RunBeforeConfigureFails)
+TEST(HydrocapBandScaler, RunBeforeConfigureFails)
 {
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     std::uint8_t fake[64]{};
     const std::uint8_t* srcData[4]{fake, nullptr, nullptr, nullptr};
     const int srcStride[4]{64, 0, 0, 0};
@@ -360,11 +360,11 @@ TEST(WpsRecBandScaler, RunBeforeConfigureFails)
     EXPECT_EQ(scaler.bandCount(), 0);
 }
 
-TEST(WpsRecBandScaler, RejectsNullPointers)
+TEST(HydrocapBandScaler, RejectsNullPointers)
 {
-    WpsRecBandScaler scaler;
+    HydrocapBandScaler scaler;
     ASSERT_TRUE(scaler.configure(1920, 1080, AV_PIX_FMT_BGRA, AV_PIX_FMT_YUV420P, 4));
     EXPECT_FALSE(scaler.run(nullptr, nullptr, nullptr, nullptr));
 }
 
-} // namespace wpsrec::codec
+} // namespace hydrocap::codec

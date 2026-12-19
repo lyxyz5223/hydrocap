@@ -15,7 +15,7 @@
 #include "fake/fakemuxer.h"
 #include "fake/fakesources.h"
 
-#include "wpsrec/port/iwpsrecfactories.h"
+#include "hydrocap/port/ihydrocapfactories.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,28 +27,28 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
- * @brief 采集源工厂替身：造 WpsRecFakeVideoSource，并记住最后一个。
+ * @brief 采集源工厂替身：造 HydrocapFakeVideoSource，并记住最后一个。
  */
-class WpsRecFakeSourceFactory final : public port::IWpsRecSourceFactory {
+class HydrocapFakeSourceFactory final : public port::IHydrocapSourceFactory {
 public:
     /**
      * @brief 造一个假视频源。
      * @param[in] trackConfig 视频轨道配置；format 会被原样用作源格式。
      * @return 成功时携带源对象；设置过失败注入时返回注入的错误。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecVideoSource>> createVideoSource(
-        const config::WpsRecVideoTrackConfig& trackConfig) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapVideoSource>> createVideoSource(
+        const config::HydrocapVideoTrackConfig& trackConfig) override
     {
         if (!m_failure.ok()) {
             return m_failure;
         }
         ++m_created;
-        auto source = std::make_unique<WpsRecFakeVideoSource>(trackConfig.format);
+        auto source = std::make_unique<HydrocapFakeVideoSource>(trackConfig.format);
         m_last = source.get();
-        return std::unique_ptr<port::IWpsRecVideoSource>{std::move(source)};
+        return std::unique_ptr<port::IHydrocapVideoSource>{std::move(source)};
     }
 
     /**
@@ -56,14 +56,14 @@ public:
      * @param[in] trackConfig 音频轨道配置；format 会被原样用作源格式。
      * @return 成功时携带源对象；设置过音频失败注入时返回注入的错误。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> createAudioSource(
-        const config::WpsRecAudioTrackConfig& trackConfig) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> createAudioSource(
+        const config::HydrocapAudioTrackConfig& trackConfig) override
     {
         if (!m_audioFailure.ok()) {
             return m_audioFailure;
         }
         ++m_createdAudio;
-        auto source = std::make_unique<WpsRecFakeAudioSource>(trackConfig.format);
+        auto source = std::make_unique<HydrocapFakeAudioSource>(trackConfig.format);
         source->setEmitOnStart(m_audioEmitOnStart);
         source->setStartDelay(m_audioStartDelay);
         // 单独让"某一路"不预热：用来构造"两路里有一路始终不交帧"的场景。
@@ -73,20 +73,20 @@ public:
         }
         m_lastAudio = source.get();
         m_audioSources.push_back(source.get());
-        return std::unique_ptr<port::IWpsRecAudioSource>{std::move(source)};
+        return std::unique_ptr<port::IHydrocapAudioSource>{std::move(source)};
     }
 
     /**
      * @brief 让下一次 createVideoSource 失败。
      * @param[in] status 要返回的错误；传 Ok 取消注入。
      */
-    void failWith(const WpsRecStatus& status) { m_failure = status; }
+    void failWith(const HydrocapStatus& status) { m_failure = status; }
 
     /**
      * @brief 让下一次 createAudioSource 失败。
      * @param[in] status 要返回的错误；传 Ok 取消注入。
      */
-    void failAudioWith(const WpsRecStatus& status) { m_audioFailure = status; }
+    void failAudioWith(const HydrocapStatus& status) { m_audioFailure = status; }
 
     /**
      * @brief 造出来的音频源在 start() 时是否自动交出一块。
@@ -114,13 +114,13 @@ public:
      * @brief 最近一次造出的视频源。
      * @return 裸指针，仅供测试驱动；会话析构后失效。
      */
-    [[nodiscard]] WpsRecFakeVideoSource* lastVideoSource() const noexcept { return m_last; }
+    [[nodiscard]] HydrocapFakeVideoSource* lastVideoSource() const noexcept { return m_last; }
 
     /**
      * @brief 最近一次造出的音频源。
      * @return 裸指针，仅供测试驱动；会话析构后失效。
      */
-    [[nodiscard]] WpsRecFakeAudioSource* lastAudioSource() const noexcept { return m_lastAudio; }
+    [[nodiscard]] HydrocapFakeAudioSource* lastAudioSource() const noexcept { return m_lastAudio; }
 
     /**
      * @brief 按创建顺序取第几路音频源。
@@ -128,7 +128,7 @@ public:
      * @return 该路源的裸指针；没有这一路时返回 nullptr。
      * @note 混音要两路，只保留"最后一个"就不够了。
      */
-    [[nodiscard]] WpsRecFakeAudioSource* audioSourceAt(std::size_t index) const noexcept
+    [[nodiscard]] HydrocapFakeAudioSource* audioSourceAt(std::size_t index) const noexcept
     {
         return index < m_audioSources.size() ? m_audioSources[index] : nullptr;
     }
@@ -152,8 +152,8 @@ public:
     [[nodiscard]] int createdAudioSources() const noexcept { return m_createdAudio; }
 
 private:
-    WpsRecStatus m_failure;                    /**< 视频失败注入。 */
-    WpsRecStatus m_audioFailure;               /**< 音频失败注入。 */
+    HydrocapStatus m_failure;                    /**< 视频失败注入。 */
+    HydrocapStatus m_audioFailure;               /**< 音频失败注入。 */
     bool m_audioEmitOnStart{true};             /**< 音频源 start 时是否自动出一块。 */
     /**
      * @brief 第几路音频源不预热（始终不交帧）。
@@ -162,30 +162,30 @@ private:
      */
     std::size_t m_audioSilentIndex{static_cast<std::size_t>(-1)};
     std::chrono::milliseconds m_audioStartDelay{0}; /**< 音频源 start 里先等多久。 */
-    WpsRecFakeVideoSource* m_last{nullptr};    /**< 最近造出的视频源。 */
-    WpsRecFakeAudioSource* m_lastAudio{nullptr}; /**< 最近造出的音频源。 */
-    std::vector<WpsRecFakeAudioSource*> m_audioSources; /**< 造过的全部音频源（按创建顺序）。 */
+    HydrocapFakeVideoSource* m_last{nullptr};    /**< 最近造出的视频源。 */
+    HydrocapFakeAudioSource* m_lastAudio{nullptr}; /**< 最近造出的音频源。 */
+    std::vector<HydrocapFakeAudioSource*> m_audioSources; /**< 造过的全部音频源（按创建顺序）。 */
     int m_created{0};                          /**< 已创建的视频源数量。 */
     int m_createdAudio{0};                     /**< 已创建的音频源数量。 */
 };
 
 /**
- * @brief 编码器工厂替身：造 WpsRecFakeVideoEncoder，并把事件日志接上。
+ * @brief 编码器工厂替身：造 HydrocapFakeVideoEncoder，并把事件日志接上。
  */
-class WpsRecFakeEncoderFactory final : public port::IWpsRecEncoderFactory {
+class HydrocapFakeEncoderFactory final : public port::IHydrocapEncoderFactory {
 public:
     /**
      * @brief 造一个假视频编码器。
      * @param[in] codecId 编码标识，替身不区分。
      * @return 成功时携带编码器。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecVideoEncoder>> createVideoEncoder(
+    HydrocapResult<std::unique_ptr<port::IHydrocapVideoEncoder>> createVideoEncoder(
         std::string_view /*codecId*/) override
     {
-        auto encoder = std::make_unique<WpsRecFakeVideoEncoder>();
+        auto encoder = std::make_unique<HydrocapFakeVideoEncoder>();
         encoder->setEventLog(m_log);
         m_last = encoder.get();
-        return std::unique_ptr<port::IWpsRecVideoEncoder>{std::move(encoder)};
+        return std::unique_ptr<port::IHydrocapVideoEncoder>{std::move(encoder)};
     }
 
     /**
@@ -193,14 +193,14 @@ public:
      * @param[in] codecId 编码标识，替身不区分。
      * @return 成功时携带编码器。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>> createAudioEncoder(
+    HydrocapResult<std::unique_ptr<port::IHydrocapAudioEncoder>> createAudioEncoder(
         std::string_view /*codecId*/) override
     {
-        auto encoder = std::make_unique<WpsRecFakeAudioEncoder>();
+        auto encoder = std::make_unique<HydrocapFakeAudioEncoder>();
         encoder->setEventLog(m_log);
         encoder->setEncodeDelay(m_audioEncodeDelay);
         m_lastAudio = encoder.get();
-        return std::unique_ptr<port::IWpsRecAudioEncoder>{std::move(encoder)};
+        return std::unique_ptr<port::IHydrocapAudioEncoder>{std::move(encoder)};
     }
 
     /**
@@ -210,13 +210,13 @@ public:
      * @note 真实缩放（sws_scale）在 `tests/codec/testlibavscaler.cpp` 里用真像素验；
      *       这里只需要一个"能被插进管线、且输出尺寸确实变了"的替身。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecVideoProcessor>> createVideoProcessor(
-        const media::WpsRecVideoFormat& target) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapVideoProcessor>> createVideoProcessor(
+        const media::HydrocapVideoFormat& target) override
     {
         m_processorCreated.fetch_add(1, std::memory_order_relaxed);
         m_lastProcessorTarget = target;
-        return std::unique_ptr<port::IWpsRecVideoProcessor>{
-            std::make_unique<WpsRecFakeVideoProcessor>(target.width, target.height)};
+        return std::unique_ptr<port::IHydrocapVideoProcessor>{
+            std::make_unique<HydrocapFakeVideoProcessor>(target.width, target.height)};
     }
 
     /**
@@ -224,20 +224,20 @@ public:
      * @param[in] inputs 每路的增益与标签，长度必须是 2。
      * @return 成功时携带混音器；没有任何输入时返回 InvalidArgument。
      * @note 替身只做"逐样本相加再乘增益"，不做对齐——对齐逻辑在
-     *       `codec/wpsreclibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp`
+     *       `codec/hydrocaplibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp`
      *       用真数据验。这里需要它，是为了让会话层能跑通"多路 → 一个编码器"这条接线。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecAudioProcessor>> createAudioMixer(
-        std::vector<port::WpsRecMixerInput> inputs) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapAudioProcessor>> createAudioMixer(
+        std::vector<port::HydrocapMixerInput> inputs) override
     {
         if (inputs.empty()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument,
                                 "the mixer needs at least one input"};
         }
         m_mixerCreated.fetch_add(1, std::memory_order_relaxed);
-        auto mixer = std::make_unique<WpsRecFakeAudioMixer>(std::move(inputs));
+        auto mixer = std::make_unique<HydrocapFakeAudioMixer>(std::move(inputs));
         m_lastMixer = mixer.get();
-        return std::unique_ptr<port::IWpsRecAudioProcessor>{std::move(mixer)};
+        return std::unique_ptr<port::IHydrocapAudioProcessor>{std::move(mixer)};
     }
 
     /**
@@ -258,13 +258,13 @@ public:
      *       之前这个替身写好了 `startTimes()` 却没有任何用例读它，
      *       于是会话层把那行调用删掉，全部用例照样绿。
      */
-    [[nodiscard]] const WpsRecFakeAudioMixer* lastMixer() const noexcept { return m_lastMixer; }
+    [[nodiscard]] const HydrocapFakeAudioMixer* lastMixer() const noexcept { return m_lastMixer; }
 
     /**
      * @brief 设置事件日志。
      * @param[in] log 与封装器共用的日志，可为空。
      */
-    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+    void setEventLog(HydrocapEventLog* log) noexcept { m_log = log; }
 
     /**
      * @brief 造过几个处理器。
@@ -280,7 +280,7 @@ public:
      * @brief 最近一次要求的处理器目标格式。
      * @return 目标格式。
      */
-    [[nodiscard]] const media::WpsRecVideoFormat& lastProcessorTarget() const noexcept
+    [[nodiscard]] const media::HydrocapVideoFormat& lastProcessorTarget() const noexcept
     {
         return m_lastProcessorTarget;
     }
@@ -299,61 +299,61 @@ public:
      * @brief 最近一次造出的视频编码器。
      * @return 裸指针，仅供测试检查；会话析构后失效。
      */
-    [[nodiscard]] WpsRecFakeVideoEncoder* lastVideoEncoder() const noexcept { return m_last; }
+    [[nodiscard]] HydrocapFakeVideoEncoder* lastVideoEncoder() const noexcept { return m_last; }
 
     /**
      * @brief 最近一次造出的音频编码器。
      * @return 裸指针，仅供测试检查；会话析构后失效。
      */
-    [[nodiscard]] WpsRecFakeAudioEncoder* lastAudioEncoder() const noexcept { return m_lastAudio; }
+    [[nodiscard]] HydrocapFakeAudioEncoder* lastAudioEncoder() const noexcept { return m_lastAudio; }
 
 private:
-    WpsRecEventLog* m_log{nullptr};                  /**< 事件日志，线程安全由日志自己保证。 */
+    HydrocapEventLog* m_log{nullptr};                  /**< 事件日志，线程安全由日志自己保证。 */
     std::chrono::milliseconds m_audioEncodeDelay{0}; /**< 造音频编码器时套用的编码延迟。 */
     std::atomic<int> m_processorCreated{0};          /**< 造过的处理器数量。 */
     std::atomic<int> m_mixerCreated{0};              /**< 造过的混音器数量。 */
-    const WpsRecFakeAudioMixer* m_lastMixer{nullptr}; /**< 最后一次造出的混音器（不持有）。 */
-    media::WpsRecVideoFormat m_lastProcessorTarget{}; /**< 最近一次的目标格式。 */
-    WpsRecFakeVideoEncoder* m_last{nullptr};         /**< 最近造出的视频编码器。 */
-    WpsRecFakeAudioEncoder* m_lastAudio{nullptr};    /**< 最近造出的音频编码器。 */};
+    const HydrocapFakeAudioMixer* m_lastMixer{nullptr}; /**< 最后一次造出的混音器（不持有）。 */
+    media::HydrocapVideoFormat m_lastProcessorTarget{}; /**< 最近一次的目标格式。 */
+    HydrocapFakeVideoEncoder* m_last{nullptr};         /**< 最近造出的视频编码器。 */
+    HydrocapFakeAudioEncoder* m_lastAudio{nullptr};    /**< 最近造出的音频编码器。 */};
 
 /**
- * @brief 封装器工厂替身：造 WpsRecFakeMuxer，并把事件日志接上。
+ * @brief 封装器工厂替身：造 HydrocapFakeMuxer，并把事件日志接上。
  */
-class WpsRecFakeMuxerFactory final : public port::IWpsRecMuxerFactory {
+class HydrocapFakeMuxerFactory final : public port::IHydrocapMuxerFactory {
 public:
     /**
      * @brief 造一个假封装器。
      * @param[in] muxerConfig 封装参数，替身只留存不落盘。
      * @return 成功时携带封装器。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecMuxer>> createMuxer(
-        const port::WpsRecMuxerConfig& muxerConfig) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapMuxer>> createMuxer(
+        const port::HydrocapMuxerConfig& muxerConfig) override
     {
-        auto muxer = std::make_unique<WpsRecFakeMuxer>();
+        auto muxer = std::make_unique<HydrocapFakeMuxer>();
         muxer->setEventLog(m_log);
         muxer->setThreadLog(m_threads);
         m_last = muxer.get();
         m_lastConfig = muxerConfig;
         muxer->setCreateFileOnOpen(m_createFileOnOpen);
-        return std::unique_ptr<port::IWpsRecMuxer>{std::move(muxer)};
+        return std::unique_ptr<port::IHydrocapMuxer>{std::move(muxer)};
     }
 
     /**
      * @brief 造一个假重封装器。
      * @return 成功时携带重封装器；本替身恒成功，失败由 remuxer 自己的开关模拟。
      */
-    WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> createRemuxer() override
+    HydrocapResult<std::unique_ptr<port::IHydrocapRemuxer>> createRemuxer() override
     {
-        auto remuxer = std::make_unique<WpsRecFakeRemuxer>();
+        auto remuxer = std::make_unique<HydrocapFakeRemuxer>();
         remuxer->setEventLog(m_log);
         remuxer->failOnRemux(m_failRemux);
         if (m_rejectRemuxExisting) {
             remuxer->rejectWithExistingTarget(m_remuxOccupant);
         }
         remuxer->setReport(&m_remuxReport);
-        m_remuxReport = WpsRecRemuxReport{};
-        return std::unique_ptr<port::IWpsRecRemuxer>{std::move(remuxer)};
+        m_remuxReport = HydrocapRemuxReport{};
+        return std::unique_ptr<port::IHydrocapRemuxer>{std::move(remuxer)};
     }
 
     /**
@@ -386,7 +386,7 @@ public:
      * @brief 设置事件日志。
      * @param[in] log 与编码器共用的日志，可为空。
      */
-    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+    void setEventLog(HydrocapEventLog* log) noexcept { m_log = log; }
 
     /**
      * @brief 设置"写包线程"集合。
@@ -398,31 +398,31 @@ public:
      * @brief 最近一次造出的封装器。
      * @return 裸指针，仅供测试检查；会话析构后失效。
      */
-    [[nodiscard]] WpsRecFakeMuxer* lastMuxer() const noexcept { return m_last; }
+    [[nodiscard]] HydrocapFakeMuxer* lastMuxer() const noexcept { return m_last; }
 
     /**
      * @brief 最近一次收到的封装参数（会话解析出的路径在里面）。
      * @return 配置的常引用。
      */
-    [[nodiscard]] const port::WpsRecMuxerConfig& lastConfig() const noexcept { return m_lastConfig; }
+    [[nodiscard]] const port::HydrocapMuxerConfig& lastConfig() const noexcept { return m_lastConfig; }
 
     /**
      * @brief 最近一次重封装调用的记录。
      * @return 记录的常引用。
      * @note 不返回重封装器指针：会话收尾一结束就销毁它，指针立刻悬空。
      */
-    [[nodiscard]] const WpsRecRemuxReport& remuxReport() const noexcept { return m_remuxReport; }
+    [[nodiscard]] const HydrocapRemuxReport& remuxReport() const noexcept { return m_remuxReport; }
 
 private:
-    WpsRecEventLog* m_log{nullptr};            /**< 事件日志，线程安全由日志自己保证。 */
+    HydrocapEventLog* m_log{nullptr};            /**< 事件日志，线程安全由日志自己保证。 */
     std::set<std::thread::id>* m_threads{nullptr}; /**< 写包线程集合。 */
-    WpsRecFakeMuxer* m_last{nullptr};          /**< 最近造出的封装器。 */
-    WpsRecRemuxReport m_remuxReport{};         /**< 最近一次重封装调用记录。 */
+    HydrocapFakeMuxer* m_last{nullptr};          /**< 最近造出的封装器。 */
+    HydrocapRemuxReport m_remuxReport{};         /**< 最近一次重封装调用记录。 */
     bool m_failRemux{false};                   /**< 之后造出的重封装器是否失败。 */
     bool m_rejectRemuxExisting{false};         /**< 之后造出的重封装器是否报目标已占用。 */
     std::string m_remuxOccupant;               /**< 占用时先写进目标的内容。 */
     bool m_createFileOnOpen{false};            /**< 之后造出的封装器是否真的落盘。 */
-    port::WpsRecMuxerConfig m_lastConfig{};    /**< 最近一次封装参数。 */
+    port::HydrocapMuxerConfig m_lastConfig{};    /**< 最近一次封装参数。 */
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

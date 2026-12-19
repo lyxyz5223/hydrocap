@@ -1,7 +1,7 @@
-#include "gui/wpsrecffmpeg.h"
-#include "gui/wpsrecsubtitle.h"
-#include "wpsrectestffmpeg.h"
-#include "gui/wpsrecsubtitledialog.h"
+#include "gui/hydrocapffmpeg.h"
+#include "gui/hydrocapsubtitle.h"
+#include "hydrocaptestffmpeg.h"
+#include "gui/hydrocapsubtitledialog.h"
 
 #include <gtest/gtest.h>
 
@@ -16,7 +16,7 @@
 
 #include <functional>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 namespace {
 
 struct RunResult {
@@ -25,12 +25,12 @@ struct RunResult {
     QString error;
 };
 
-RunResult runAndWait(WpsRecFfmpegRunner& runner, const std::function<void()>& start,
+RunResult runAndWait(HydrocapFfmpegRunner& runner, const std::function<void()>& start,
                      int timeoutMs)
 {
     RunResult result;
     QEventLoop loop;
-    QObject::connect(&runner, &WpsRecFfmpegRunner::finished, &loop,
+    QObject::connect(&runner, &HydrocapFfmpegRunner::finished, &loop,
                      [&](bool success, const QString&, const QString& message) {
                          result.done = true;
                          result.ok = success;
@@ -83,7 +83,7 @@ TEST(SubtitleParsing, ReportsGarbageInsteadOfSilentlyReturningNothing)
 
 TEST(SubtitleRendering, SkipsEmptyAndReversedCuesAndRenumbers)
 {
-    const QVector<WpsRecSubtitleCue> cues{
+    const QVector<HydrocapSubtitleCue> cues{
         {0, 1000, QStringLiteral("一")},
         {1000, 900, QStringLiteral("倒着的")},
         {1200, 2000, QStringLiteral("   ")},
@@ -107,7 +107,7 @@ TEST(SubtitleDialog, TableRoundTripsCues)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    WpsRecSubtitleDialog dialog(dir.filePath(QStringLiteral("demo.mp4")));
+    HydrocapSubtitleDialog dialog(dir.filePath(QStringLiteral("demo.mp4")));
     dialog.setCues({{0, 1000, QStringLiteral("第一句")},
                     {1500, 3200, QStringLiteral("第二句")}});
     const auto cues = dialog.cues();
@@ -119,10 +119,10 @@ TEST(SubtitleDialog, TableRoundTripsCues)
 
 TEST(FfmpegRunner, SynthesizesVoiceoverWhenEnabled)
 {
-    if (qEnvironmentVariableIsEmpty("WPSREC_TEST_TTS")) {
-        GTEST_SKIP() << "设置 WPSREC_TEST_TTS=1 才跑系统语音集成测试";
+    if (qEnvironmentVariableIsEmpty("HYDROCAP_TEST_TTS")) {
+        GTEST_SKIP() << "设置 HYDROCAP_TEST_TTS=1 才跑系统语音集成测试";
     }
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上";
     }
@@ -144,12 +144,12 @@ TEST(FfmpegRunner, SynthesizesVoiceoverWhenEnabled)
     ASSERT_TRUE(make.waitForFinished(30000));
     ASSERT_EQ(make.exitCode(), 0) << make.readAllStandardError().toStdString();
 
-    WpsRecFfmpegRunner runner;
+    HydrocapFfmpegRunner runner;
     bool done = false;
     bool ok = false;
     QString error;
     QEventLoop loop;
-    QObject::connect(&runner, &WpsRecFfmpegRunner::finished, &loop,
+    QObject::connect(&runner, &HydrocapFfmpegRunner::finished, &loop,
                      [&](bool success, const QString&, const QString& message) {
                          done = true;
                          ok = success;
@@ -168,11 +168,11 @@ TEST(FfmpegRunner, SynthesizesVoiceoverWhenEnabled)
 
 TEST(FfmpegRunner, TranscribesSpeechWhenAModelIsProvided)
 {
-    const QString model = qEnvironmentVariable("WPSREC_WHISPER_MODEL");
+    const QString model = qEnvironmentVariable("HYDROCAP_WHISPER_MODEL");
     if (model.isEmpty() || !QFileInfo::exists(model)) {
-        GTEST_SKIP() << "设置 WPSREC_WHISPER_MODEL 指向 ggml 模型才跑识别集成测试";
+        GTEST_SKIP() << "设置 HYDROCAP_WHISPER_MODEL 指向 ggml 模型才跑识别集成测试";
     }
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上";
     }
@@ -195,7 +195,7 @@ TEST(FfmpegRunner, TranscribesSpeechWhenAModelIsProvided)
     ASSERT_TRUE(make.waitForFinished(30000));
     ASSERT_EQ(make.exitCode(), 0) << make.readAllStandardError().toStdString();
 
-    WpsRecFfmpegRunner runner;
+    HydrocapFfmpegRunner runner;
     const RunResult voice = runAndWait(
         runner,
         [&] {
@@ -223,7 +223,7 @@ TEST(FfmpegRunner, TranscribesSpeechWhenAModelIsProvided)
 
 TEST(FfmpegRunner, BurnsSubtitlesIntoANewFile)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上，跳过烧录集成测试";
     }
@@ -247,12 +247,12 @@ TEST(FfmpegRunner, BurnsSubtitlesIntoANewFile)
     ASSERT_EQ(make.exitCode(), 0) << make.readAllStandardError().toStdString();
     ASSERT_TRUE(QFileInfo::exists(input));
 
-    WpsRecFfmpegRunner runner;
+    HydrocapFfmpegRunner runner;
     bool done = false;
     bool ok = false;
     QString error;
     QEventLoop loop;
-    QObject::connect(&runner, &WpsRecFfmpegRunner::finished, &loop,
+    QObject::connect(&runner, &HydrocapFfmpegRunner::finished, &loop,
                      [&](bool success, const QString&, const QString& message) {
                          done = true;
                          ok = success;
@@ -270,4 +270,4 @@ TEST(FfmpegRunner, BurnsSubtitlesIntoANewFile)
 }
 
 } // namespace
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui

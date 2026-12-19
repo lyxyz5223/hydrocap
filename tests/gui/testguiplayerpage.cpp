@@ -22,14 +22,14 @@
  * 等它，不能睡死等。
  */
 
-#include "gui/wpsrecffmpeg.h"
-#include "wpsrectestffmpeg.h"
-#include "gui/wpsrecplayerpage.h"
-#include "gui/wpsreceditorwindow.h"
-#include "mux/wpsreclibavmuxerfactory.h"
+#include "gui/hydrocapffmpeg.h"
+#include "hydrocaptestffmpeg.h"
+#include "gui/hydrocapplayerpage.h"
+#include "gui/hydrocapeditorwindow.h"
+#include "mux/hydrocaplibavmuxerfactory.h"
 
 #include "guieventpump.h"
-#include "wpsrec/port/iwpsrecfactories.h"
+#include "hydrocap/port/ihydrocapfactories.h"
 
 #include <QApplication>
 #include <QAudioOutput>
@@ -89,17 +89,17 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec::gui {
+namespace hydrocap::gui {
 
 /**
  * @brief 测试接缝：直接驱动页面的私有方法。
  *
- * `wpsrecplayerpage.h` 里已经 `friend struct WpsRecPlayerPageTestAccess;`，但一直没有
+ * `hydrocapplayerpage.h` 里已经 `friend struct HydrocapPlayerPageTestAccess;`，但一直没有
  * 定义，等于白留。这里补上定义，只暴露确实需要绕过界面的那一个入口：`applyTrimRange()`
  * 是"媒体时长到达"的回调，测试里的假文件解析不出时长，只能自己把时长喂进去。
  */
-struct WpsRecPlayerPageTestAccess {
-    static void applyTrimRange(WpsRecPlayerPage& page, qint64 duration)
+struct HydrocapPlayerPageTestAccess {
+    static void applyTrimRange(HydrocapPlayerPage& page, qint64 duration)
     {
         page.applyTrimRange(duration);
     }
@@ -111,24 +111,24 @@ struct WpsRecPlayerPageTestAccess {
      * 测试里是可以精确构造出来的（见 `SwitchAfterTheExportFinishedKeepsItsResult`）。
      * 这个状态没有对应的公开查询接口，只能从接缝里读。
      */
-    static bool editFinished(WpsRecPlayerPage& page) { return page.m_editFinished.load(); }
+    static bool editFinished(HydrocapPlayerPage& page) { return page.m_editFinished.load(); }
 
     /** @brief 独立剪辑窗口不再挂在播放器的 QObject 树里，测试从这里取。 */
-    static wpsrec::gui::WpsRecEditorWindow* editorWindow(WpsRecPlayerPage& page)
+    static hydrocap::gui::HydrocapEditorWindow* editorWindow(HydrocapPlayerPage& page)
     {
         return page.m_editorWindow;
     }
 };
 
-} // namespace wpsrec::gui
+} // namespace hydrocap::gui
 
 namespace {
 
-using wpsrec::gui::WpsRecPlayerPage;
+using hydrocap::gui::HydrocapPlayerPage;
 
-TEST(WpsRecGuiPlayer, SpeedComboOffersTheFourRates)
+TEST(HydrocapGuiPlayer, SpeedComboOffersTheFourRates)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* speed = page.findChild<QComboBox*>(QStringLiteral("playerSpeedCombo"));
     ASSERT_NE(speed, nullptr);
 
@@ -140,9 +140,9 @@ TEST(WpsRecGuiPlayer, SpeedComboOffersTheFourRates)
     EXPECT_DOUBLE_EQ(speed->currentData().toDouble(), 1.0) << "默认应当是原速";
 }
 
-TEST(WpsRecGuiPlayer, VolumeSliderDrivesTheAudioOutput)
+TEST(HydrocapGuiPlayer, VolumeSliderDrivesTheAudioOutput)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* volume = page.findChild<QSlider*>(QStringLiteral("playerVolumeSlider"));
     auto* audio = page.findChild<QAudioOutput*>();
     ASSERT_NE(volume, nullptr);
@@ -162,9 +162,9 @@ TEST(WpsRecGuiPlayer, VolumeSliderDrivesTheAudioOutput)
     EXPECT_NEAR(audio->volume(), 1.0, 1e-6);
 }
 
-TEST(WpsRecGuiPlayer, VolumeSliderFollowsAPerceptualCurve)
+TEST(HydrocapGuiPlayer, VolumeSliderFollowsAPerceptualCurve)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* volume = page.findChild<QSlider*>(QStringLiteral("playerVolumeSlider"));
     auto* audio = page.findChild<QAudioOutput*>();
     ASSERT_NE(volume, nullptr);
@@ -186,9 +186,9 @@ TEST(WpsRecGuiPlayer, VolumeSliderFollowsAPerceptualCurve)
     EXPECT_GT(audio->volume(), half) << "滑块往上推，振幅必须单调增";
 }
 
-TEST(WpsRecGuiPlayer, NoControlStealsTheSpaceKey)
+TEST(HydrocapGuiPlayer, NoControlStealsTheSpaceKey)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* speed = page.findChild<QComboBox*>(QStringLiteral("playerSpeedCombo"));
     ASSERT_NE(speed, nullptr);
 
@@ -214,9 +214,9 @@ TEST(WpsRecGuiPlayer, NoControlStealsTheSpaceKey)
     }
 }
 
-TEST(WpsRecGuiPlayer, MuteButtonAndSliderAreOneState)
+TEST(HydrocapGuiPlayer, MuteButtonAndSliderAreOneState)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* volume = page.findChild<QSlider*>(QStringLiteral("playerVolumeSlider"));
     auto* mute = page.findChild<QPushButton*>(QStringLiteral("playerMuteButton"));
     auto* audio = page.findChild<QAudioOutput*>();
@@ -244,7 +244,7 @@ TEST(WpsRecGuiPlayer, MuteButtonAndSliderAreOneState)
     EXPECT_EQ(volume->value(), 60) << "拖到 0 之后再点取消静音，回到上一次的非零音量";
 }
 
-TEST(WpsRecGuiPlayer, RecordingsListIsInsideThePlayerAndStaysOpen)
+TEST(HydrocapGuiPlayer, RecordingsListIsInsideThePlayerAndStaysOpen)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -255,7 +255,7 @@ TEST(WpsRecGuiPlayer, RecordingsListIsInsideThePlayerAndStaysOpen)
         file.close();
     }
 
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     page.setRecordingsDirectory(dir.path());
 
     auto* list = page.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
@@ -280,9 +280,9 @@ TEST(WpsRecGuiPlayer, RecordingsListIsInsideThePlayerAndStaysOpen)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
+TEST(HydrocapGuiPlayer, FullscreenHidesTheChromeAndComesBack)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* fullscreen = page.findChild<QPushButton*>(QStringLiteral("playerFullscreenButton"));
     auto* path = page.findChild<QLabel*>(QStringLiteral("playerPathLabel"));
     auto* play = page.findChild<QPushButton*>(QStringLiteral("playerPlayButton"));
@@ -328,9 +328,9 @@ TEST(WpsRecGuiPlayer, FullscreenHidesTheChromeAndComesBack)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, LeavingFullscreenKeepsTheMaximizedState)
+TEST(HydrocapGuiPlayer, LeavingFullscreenKeepsTheMaximizedState)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* fullscreen = page.findChild<QPushButton*>(QStringLiteral("playerFullscreenButton"));
     ASSERT_NE(fullscreen, nullptr);
 
@@ -351,16 +351,16 @@ TEST(WpsRecGuiPlayer, LeavingFullscreenKeepsTheMaximizedState)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, EscapeClosesAndReleasesTheMedia)
+TEST(HydrocapGuiPlayer, EscapeClosesAndReleasesTheMedia)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     auto* player = page.findChild<QMediaPlayer*>();
     ASSERT_NE(player, nullptr) << "播放器必须是本页的子对象";
 
     // 不给真文件：这里钉的是"关掉之后播放器还攥着这份媒体"这条路径。真解码是
     // Qt Multimedia 的事；而且挂上源之后只要转一次事件循环，加载失败就会弹模态提示。
     const QUrl url =
-        QUrl::fromLocalFile(QDir::temp().filePath(QStringLiteral("wpsrec-escape-probe.mp4")));
+        QUrl::fromLocalFile(QDir::temp().filePath(QStringLiteral("hydrocap-escape-probe.mp4")));
     player->setSource(url);
     ASSERT_EQ(player->source(), url) << "前提：源已经挂上，否则下面的断言恒真";
 
@@ -397,9 +397,9 @@ TEST(WpsRecGuiPlayer, EscapeClosesAndReleasesTheMedia)
  * reject()，用户想退出全屏就会把播放器一起关掉、声音也断了。这里用 F11 进全屏
  * （和按钮是同一条 toggleFullscreen 路径），再发 Esc，断言窗口还在。
  */
-TEST(WpsRecGuiPlayer, EscapeLeavesFullscreenWithoutClosingTheWindow)
+TEST(HydrocapGuiPlayer, EscapeLeavesFullscreenWithoutClosingTheWindow)
 {
-    WpsRecPlayerPage page;
+    HydrocapPlayerPage page;
     page.show();
     QCoreApplication::processEvents();
     ASSERT_TRUE(page.isVisible());
@@ -428,7 +428,7 @@ TEST(WpsRecGuiPlayer, EscapeLeavesFullscreenWithoutClosingTheWindow)
  * @note 线程里填、主线程读。工厂用互斥量保护捕获列表；断言只在"已经看到调用标志"
  *       之后才碰它。
  */
-struct WpsRecTranscodeCapture {
+struct HydrocapTranscodeCapture {
     std::filesystem::path input;
     std::filesystem::path output;
     std::chrono::nanoseconds trimBegin{0};
@@ -442,51 +442,51 @@ struct WpsRecTranscodeCapture {
  *
  * 真转码器要读文件、写文件，测试里既慢又依赖解码器；这里只关心"界面把什么参数递下去了"。
  */
-class WpsRecFakePostProcessFactory;
+class HydrocapFakePostProcessFactory;
 
-class WpsRecFakeTranscoder final : public wpsrec::port::IWpsRecTranscoder {
+class HydrocapFakeTranscoder final : public hydrocap::port::IHydrocapTranscoder {
 public:
-    explicit WpsRecFakeTranscoder(WpsRecFakePostProcessFactory& factory);
+    explicit HydrocapFakeTranscoder(HydrocapFakePostProcessFactory& factory);
 
-    wpsrec::WpsRecStatus run(const wpsrec::port::WpsRecTranscodeRequest& request,
-                             wpsrec::port::IWpsRecProgressObserver& observer) override;
+    hydrocap::HydrocapStatus run(const hydrocap::port::HydrocapTranscodeRequest& request,
+                             hydrocap::port::IHydrocapProgressObserver& observer) override;
 
 private:
-    WpsRecFakePostProcessFactory& m_factory;
+    HydrocapFakePostProcessFactory& m_factory;
 };
 
 /** @brief 假拼接器：只记账，不做真正的拼接；用它可以钉住"清单顺序原样传下去"。 */
-class WpsRecFakeJoiner final : public wpsrec::port::IWpsRecSegmentJoiner {
+class HydrocapFakeJoiner final : public hydrocap::port::IHydrocapSegmentJoiner {
 public:
-    explicit WpsRecFakeJoiner(WpsRecFakePostProcessFactory& factory)
+    explicit HydrocapFakeJoiner(HydrocapFakePostProcessFactory& factory)
         : m_factory(factory)
     {
     }
 
-    wpsrec::WpsRecResult<std::filesystem::path> join(
+    hydrocap::HydrocapResult<std::filesystem::path> join(
         const std::vector<std::filesystem::path>& segments,
         const std::filesystem::path& output,
-        wpsrec::port::IWpsRecProgressObserver& observer) override;
+        hydrocap::port::IHydrocapProgressObserver& observer) override;
 
 private:
-    WpsRecFakePostProcessFactory& m_factory;
+    HydrocapFakePostProcessFactory& m_factory;
 };
 
 /** @brief 假工厂：给出上面的转码器/拼接器，并数一数它们被要过几次。 */
-class WpsRecFakePostProcessFactory final : public wpsrec::port::IWpsRecPostProcessFactory {
+class HydrocapFakePostProcessFactory final : public hydrocap::port::IHydrocapPostProcessFactory {
 public:
-    WpsRecFakePostProcessFactory() = default;
+    HydrocapFakePostProcessFactory() = default;
 
-    wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecTranscoder>> createTranscoder() override
+    hydrocap::HydrocapResult<std::unique_ptr<hydrocap::port::IHydrocapTranscoder>> createTranscoder() override
     {
         ++m_createCount;
-        return std::unique_ptr<wpsrec::port::IWpsRecTranscoder>(new WpsRecFakeTranscoder(*this));
+        return std::unique_ptr<hydrocap::port::IHydrocapTranscoder>(new HydrocapFakeTranscoder(*this));
     }
 
-    wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecSegmentJoiner>> createJoiner() override
+    hydrocap::HydrocapResult<std::unique_ptr<hydrocap::port::IHydrocapSegmentJoiner>> createJoiner() override
     {
         ++m_joinerCount;
-        return std::unique_ptr<wpsrec::port::IWpsRecSegmentJoiner>(new WpsRecFakeJoiner(*this));
+        return std::unique_ptr<hydrocap::port::IHydrocapSegmentJoiner>(new HydrocapFakeJoiner(*this));
     }
 
     /**
@@ -577,16 +577,16 @@ public:
      *       stream 0: …"），整句甩到状态栏上等于什么都没说，页面必须换成一句能指导
      *       下一步操作的中文。只有注入 InvalidArgument 才能走到那条替换逻辑。
      */
-    void setJoinError(wpsrec::WpsRecErrorCode code) noexcept { m_joinError.store(code); }
+    void setJoinError(hydrocap::HydrocapErrorCode code) noexcept { m_joinError.store(code); }
 
     /** @brief 假拼接器要返回的错误码；Ok 表示成功。 */
-    [[nodiscard]] wpsrec::WpsRecErrorCode joinError() const noexcept { return m_joinError.load(); }
+    [[nodiscard]] hydrocap::HydrocapErrorCode joinError() const noexcept { return m_joinError.load(); }
 
-    void recordTranscode(const wpsrec::port::WpsRecTranscodeRequest& request)
+    void recordTranscode(const hydrocap::port::HydrocapTranscodeRequest& request)
     {
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
-            WpsRecTranscodeCapture capture;
+            HydrocapTranscodeCapture capture;
             capture.input = request.input;
             capture.output = request.output;
             capture.trimBegin = request.trimBegin;
@@ -611,13 +611,13 @@ public:
     }
 
     /** @brief 最近一次转码请求（没有时返回默认值）。 */
-    [[nodiscard]] WpsRecTranscodeCapture capture() const
+    [[nodiscard]] HydrocapTranscodeCapture capture() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
-        return m_captures.empty() ? WpsRecTranscodeCapture{} : m_captures.back();
+        return m_captures.empty() ? HydrocapTranscodeCapture{} : m_captures.back();
     }
     /** @brief 所有转码请求，按调用顺序。 */
-    [[nodiscard]] std::vector<WpsRecTranscodeCapture> captures() const
+    [[nodiscard]] std::vector<HydrocapTranscodeCapture> captures() const
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         return m_captures;
@@ -645,7 +645,7 @@ public:
 
 private:
     mutable std::mutex m_mutex;
-    std::vector<WpsRecTranscodeCapture> m_captures;
+    std::vector<HydrocapTranscodeCapture> m_captures;
     std::vector<std::filesystem::path> m_joinSegments;
     std::filesystem::path m_joinOutput;
     std::atomic<bool> m_called{false};
@@ -655,26 +655,26 @@ private:
     std::atomic<bool> m_materializeTranscodeOutput{false};
     std::atomic<bool> m_blockJoinUntilCancelled{false};
     std::atomic<bool> m_joinReleased{false};
-    std::atomic<wpsrec::WpsRecErrorCode> m_joinError{wpsrec::WpsRecErrorCode::Ok};
+    std::atomic<hydrocap::HydrocapErrorCode> m_joinError{hydrocap::HydrocapErrorCode::Ok};
     std::atomic<int> m_failTranscodeCall{0};
     std::atomic<int> m_transcodeCalls{0};
     std::atomic<int> m_createCount{0};
     std::atomic<int> m_joinerCount{0};
 };
 
-WpsRecFakeTranscoder::WpsRecFakeTranscoder(WpsRecFakePostProcessFactory& factory)
+HydrocapFakeTranscoder::HydrocapFakeTranscoder(HydrocapFakePostProcessFactory& factory)
     : m_factory(factory)
 {
 }
 
-wpsrec::WpsRecStatus WpsRecFakeTranscoder::run(
-    const wpsrec::port::WpsRecTranscodeRequest& request,
-    wpsrec::port::IWpsRecProgressObserver& observer)
+hydrocap::HydrocapStatus HydrocapFakeTranscoder::run(
+    const hydrocap::port::HydrocapTranscodeRequest& request,
+    hydrocap::port::IHydrocapProgressObserver& observer)
 {
     m_factory.recordTranscode(request);
     if (m_factory.failTranscodeCall() == m_factory.noteTranscodeCall()) {
         // 注入点放在"已经记账"之后：断言仍能拿到失败那一次请求。
-        return wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "simulated io error"};
+        return hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "simulated io error"};
     }
     if (m_factory.blockUntilCancelled()) {
         // 关窗用例要的任务是"还在跑"：一直等到界面点亮取消位再返回，这样 releasePlayback()
@@ -682,7 +682,7 @@ wpsrec::WpsRecStatus WpsRecFakeTranscoder::run(
         while (!observer.cancelled()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::Cancelled, "cancelled"};
+        return hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::Cancelled, "cancelled"};
     }
     observer.onProgress(1.0);
     if (m_factory.materializeTranscodeOutput()) {
@@ -690,19 +690,19 @@ wpsrec::WpsRecStatus WpsRecFakeTranscoder::run(
         std::ofstream stream(request.output, std::ios::binary | std::ios::trunc);
         stream << "trimmed";
     }
-    return wpsrec::WpsRecStatus();
+    return hydrocap::HydrocapStatus();
 }
 
-wpsrec::WpsRecResult<std::filesystem::path> WpsRecFakeJoiner::join(
+hydrocap::HydrocapResult<std::filesystem::path> HydrocapFakeJoiner::join(
     const std::vector<std::filesystem::path>& segments,
     const std::filesystem::path& output,
-    wpsrec::port::IWpsRecProgressObserver& observer)
+    hydrocap::port::IHydrocapProgressObserver& observer)
 {
     m_factory.recordJoin(segments, output);
     // 错误注入放在记账之后：断言仍能拿到那一次请求。
     // 这条必须在阻塞分支之前判断，否则"注入失败"会被阻塞分支吞掉。
-    if (m_factory.joinError() != wpsrec::WpsRecErrorCode::Ok) {
-        return wpsrec::WpsRecStatus{m_factory.joinError(), "segment frame rate differs at stream 0"};
+    if (m_factory.joinError() != hydrocap::HydrocapErrorCode::Ok) {
+        return hydrocap::HydrocapStatus{m_factory.joinError(), "segment frame rate differs at stream 0"};
     }
     if (m_factory.blockJoinUntilCancelled()) {
         // 先落盘再阻塞，模拟"拼接器已经把产物写完、用户这时候点了取消"。
@@ -736,9 +736,9 @@ wpsrec::WpsRecResult<std::filesystem::path> WpsRecFakeJoiner::join(
  * 不像主窗口测试的辅助类那样记录正文、再点指定按钮：本页的模态框只有"无法播放"一种，
  * 没有需要选按钮的分支。顺带把关掉的标题/正文记下来，用例可以据此断言"没有弹意外模态框"。
  */
-class WpsRecAutoDismissModal final {
+class HydrocapAutoDismissModal final {
 public:
-    WpsRecAutoDismissModal()
+    HydrocapAutoDismissModal()
     {
         m_timer.setInterval(10);
         QObject::connect(&m_timer, &QTimer::timeout, [this] {
@@ -777,7 +777,7 @@ private:
  * @param[in] name 文件名。
  * @return 文件的绝对路径；写不出来时为空。
  */
-QString openFakeRecording(WpsRecPlayerPage& page, const QTemporaryDir& dir, const QString& name)
+QString openFakeRecording(HydrocapPlayerPage& page, const QTemporaryDir& dir, const QString& name)
 {
     const QString path = dir.filePath(name);
     QFile file(path);
@@ -790,7 +790,7 @@ QString openFakeRecording(WpsRecPlayerPage& page, const QTemporaryDir& dir, cons
     page.openFile(path);
     // 把加载失败那条投递过来的事件跑完：否则它会在后面某个 spinUntil 里才冒出来，
     // 顺带把 durationChanged(0) 一起送进来。
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     return path;
 }
 
@@ -823,13 +823,13 @@ bool waitWithoutPumping(Predicate done, int timeoutMs = 2000)
     return done();
 }
 
-TEST(WpsRecGuiPlayer, EditEntryOpensASeparateWindow)
+TEST(HydrocapGuiPlayer, EditEntryOpensASeparateWindow)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
-    WpsRecFakePostProcessFactory factory;
-    WpsRecPlayerPage page;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    HydrocapPlayerPage page;
     auto* entry = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     auto* panel = page.findChild<QWidget*>(QStringLiteral("playerEditPanel"));
     ASSERT_NE(entry, nullptr);
@@ -842,7 +842,7 @@ TEST(WpsRecGuiPlayer, EditEntryOpensASeparateWindow)
     ASSERT_FALSE(input.isEmpty());
 
     entry->click();
-    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(page);
+    auto* editor = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(page);
     ASSERT_NE(editor, nullptr);
     EXPECT_TRUE(editor->isWindow());
     for (const auto* window : {static_cast<QDialog*>(&page), static_cast<QDialog*>(editor)}) {
@@ -889,7 +889,7 @@ TEST(WpsRecGuiPlayer, EditEntryOpensASeparateWindow)
     EXPECT_EQ(transport->findChildren<QPushButton*>().size(), 3);
 }
 
-TEST(WpsRecGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
+TEST(HydrocapGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -899,8 +899,8 @@ TEST(WpsRecGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
     file.write("not a real video");
     file.close();
 
-    WpsRecFakePostProcessFactory factory;
-    WpsRecPlayerPage page;
+    HydrocapFakePostProcessFactory factory;
+    HydrocapPlayerPage page;
     page.setPostProcessFactory(&factory);
     page.setRecordingsDirectory(dir.path());
     auto* list = page.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
@@ -916,7 +916,7 @@ TEST(WpsRecGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
     auto* entry = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(page);
+    auto* editor = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(page);
     ASSERT_NE(editor, nullptr);
     auto* time = editor->findChild<QLabel*>(QStringLiteral("editorTime"));
     auto* assets = editor->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
@@ -929,16 +929,16 @@ TEST(WpsRecGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
     EXPECT_EQ(preview->text(), QStringLiteral("将素材拖到轨道开始剪辑"));
 }
 
-TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
+TEST(HydrocapGuiPlayer, TrimExportPassesTheCutPointsDown)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 真播放的文件加载失败会弹模态提示；下面要转事件循环等导出线程，先挂好自动点掉。
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     const QString input = openFakeRecording(page, dir, QStringLiteral("demo.mp4"));
     ASSERT_FALSE(input.isEmpty());
@@ -960,18 +960,18 @@ TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
     exportButton->click();
 
     // 导出在 std::thread 上跑，界面靠 100 ms 定时器收尾：这里转事件循环等它，不睡死等。
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
         << "点了导出，转码器应该被调起来";
     // 导出按钮在任务期间变成「取消导出」且保持可点（那是取消入口），所以不能用
     // "按钮恢复可用"当结束信号；结束信号是状态栏写出结论。
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已导出")); }, 3000))
         << "导出结束要把结论写进状态栏：" << status->text().toStdString();
 
-    const WpsRecTranscodeCapture& capture = factory.capture();
+    const HydrocapTranscodeCapture& capture = factory.capture();
     // 流拷贝：录制剪辑绝大多数只是掐头尾，重编码既慢又掉画质。
     EXPECT_TRUE(capture.copyStreams) << "剪辑应当走流拷贝";
-    // 按纳秒比：两边的类型都是 WpsRecMediaTime（std::chrono::nanoseconds），拿 count()
+    // 按纳秒比：两边的类型都是 HydrocapMediaTime（std::chrono::nanoseconds），拿 count()
     // 直接对 1000 比会因为单位不同而恒不相等。
     const auto millisecondsToNanos = [](int milliseconds) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -995,15 +995,15 @@ TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, TrimExportRejectsAnEmptyRange)
+TEST(HydrocapGuiPlayer, TrimExportRejectsAnEmptyRange)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("range.mp4")).isEmpty());
 
@@ -1021,7 +1021,7 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnEmptyRange)
     end->setValue(3000);
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.createCount(), 0) << "刀口不成立时不该去要转码器";
     EXPECT_FALSE(factory.transcodeCalled());
@@ -1032,15 +1032,15 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnEmptyRange)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, TrimExportRefusesToOverwrite)
+TEST(HydrocapGuiPlayer, TrimExportRefusesToOverwrite)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("taken.mp4")).isEmpty());
 
@@ -1064,7 +1064,7 @@ TEST(WpsRecGuiPlayer, TrimExportRefusesToOverwrite)
     end->setValue(2000);
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_FALSE(factory.transcodeCalled()) << "目标已存在时不该把活派下去";
     EXPECT_TRUE(status->text().contains(QStringLiteral("已存在"))) << status->text().toStdString();
@@ -1080,17 +1080,17 @@ TEST(WpsRecGuiPlayer, TrimExportRefusesToOverwrite)
  * 只在 `finishEditJob()` 里被调回 true、轮询定时器又已经停了——「剪辑」与三个导出按钮
  * 从此永远是灰的，状态栏也停在「导出中 x%」，只能重启程序。
  */
-TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
+TEST(HydrocapGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 让转码器停在任务中途：否则 cancel+join 发生在它跑完之后，测不到"中途关窗"。
     factory.setBlockUntilCancelled(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("interrupted.mp4")).isEmpty());
 
@@ -1110,7 +1110,7 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
     end->setValue(3000);
     exportButton->click();
 
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
         << "点了导出，转码器应该被调起来";
     EXPECT_EQ(exportButton->text(), QStringLiteral("取消导出"))
         << "前提：关窗必须发生在任务进行中";
@@ -1133,7 +1133,7 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
     begin->setValue(0);
     end->setValue(2000);
     exportButton->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已导出")); }, 3000))
         << "关窗之后复用的页面必须还能再导出一次：" << status->text().toStdString();
     EXPECT_EQ(factory.createCount(), 2) << "第二次导出应该重新要一个转码器";
@@ -1147,15 +1147,15 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
  * 输出名是 `<主名>_trim.<源扩展名>`，而转码器只按 `request.container` 选复用器、不看
  * 目标文件名。以前除了 `.mkv` 一律写 "mp4"，于是 foo.avi 会变成"avi 外壳里装 mp4"。
  */
-TEST(WpsRecGuiPlayer, TrimExportMapsTheSourceExtensionToItsContainer)
+TEST(HydrocapGuiPlayer, TrimExportMapsTheSourceExtensionToItsContainer)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
 
     auto* begin = page.findChild<QSpinBox*>(QStringLiteral("playerTrimBeginSpin"));
@@ -1182,14 +1182,14 @@ TEST(WpsRecGuiPlayer, TrimExportMapsTheSourceExtensionToItsContainer)
         end->setValue(2000);
         const std::size_t before = factory.captures().size();
         exportButton->click();
-        ASSERT_TRUE(wpsrec::test::spinUntil(
+        ASSERT_TRUE(hydrocap::test::spinUntil(
             [&factory, before] { return factory.captures().size() > before; }, 3000))
             << "点了导出，转码器应该被调起来";
-        ASSERT_TRUE(wpsrec::test::spinUntil(
+        ASSERT_TRUE(hydrocap::test::spinUntil(
             [&status] { return status->text().contains(QStringLiteral("已导出")); }, 3000))
             << "导出结束要把结论写进状态栏：" << status->text().toStdString();
 
-        const WpsRecTranscodeCapture capture = factory.capture();
+        const HydrocapTranscodeCapture capture = factory.capture();
         EXPECT_EQ(capture.container, std::string(testCase.container))
             << "容器名必须跟着源扩展名走，不能写死 mp4";
         EXPECT_EQ(QString::fromStdWString(capture.output.filename().wstring()),
@@ -1200,15 +1200,15 @@ TEST(WpsRecGuiPlayer, TrimExportMapsTheSourceExtensionToItsContainer)
 }
 
 /** @brief 后缀不支持时要在派活之前拒绝，不能做出扩展名与内容不符的文件。 */
-TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
+TEST(HydrocapGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("notes.txt")).isEmpty());
 
@@ -1225,7 +1225,7 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
     begin->setValue(0);
     end->setValue(2000);
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.createCount(), 0) << "后缀不支持时不该去要转码器";
     EXPECT_FALSE(factory.transcodeCalled()) << "更不能先派活、再让它在工作线程里失败";
@@ -1244,9 +1244,9 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
  * `playbackState()` 不会进入 PlayingState，硬造一个播放状态只会把与页面接线无关的
  * 噪声带进来；那条分支不在本文件里做自动化。
  */
-TEST(WpsRecGuiPlayer, EditControlsKeepFocusAwayFromSpace)
+TEST(HydrocapGuiPlayer, EditControlsKeepFocusAwayFromSpace)
 {
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
 
     // 这几个按钮都带文字，没法并进 NoControlStealsTheSpaceKey 那条"纯图标按钮"的循环，
     // 但空格同样不能落到它们身上：拿到焦点之后空格会去点最后一个用鼠标按过的按钮。
@@ -1265,7 +1265,7 @@ TEST(WpsRecGuiPlayer, EditControlsKeepFocusAwayFromSpace)
     }
 
     // 时间框要能点进去改数字，所以不能用 NoFocus（那样鼠标点进去也打不了字）；
-    // 空格由 WpsRecPlayerPage::eventFilter 转给播放/暂停。
+    // 空格由 HydrocapPlayerPage::eventFilter 转给播放/暂停。
     for (const char* name : {"playerTrimBeginSpin", "playerTrimEndSpin", "playerSplitPointSpin"}) {
         auto* spin = page.findChild<QSpinBox*>(QString::fromLatin1(name));
         ASSERT_NE(spin, nullptr) << name;
@@ -1284,7 +1284,7 @@ TEST(WpsRecGuiPlayer, EditControlsKeepFocusAwayFromSpace)
 // OutOfRangeSplitPointIsDroppedWhenDurationArrives（applyTrimRange 收紧量程）覆盖。
 
 /** @brief 在拆分页填一个切点并点「添加切点」。 */
-void addSplitPointAt(WpsRecPlayerPage& page, int milliseconds)
+void addSplitPointAt(HydrocapPlayerPage& page, int milliseconds)
 {
     auto* spin = page.findChild<QSpinBox*>(QStringLiteral("playerSplitPointSpin"));
     auto* add = page.findChild<QPushButton*>(QStringLiteral("playerSplitAddButton"));
@@ -1296,15 +1296,15 @@ void addSplitPointAt(WpsRecPlayerPage& page, int milliseconds)
     add->click();
 }
 
-TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
+TEST(HydrocapGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("clip.mp4")).isEmpty());
 
@@ -1329,7 +1329,7 @@ TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
     exportButton->click();
 
     // 拆分复用同一个转码器，所以不能按 createCount() 等；等三段落账 + 状态栏结论。
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&factory, &status] {
             return factory.captures().size() == 3
                 && status->text().contains(QStringLiteral("已导出 3 段"));
@@ -1337,7 +1337,7 @@ TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
         4000))
         << "三个刀口应该切出三段；结束后状态栏写出结论：" << status->text().toStdString();
 
-    const std::vector<WpsRecTranscodeCapture> captures = factory.captures();
+    const std::vector<HydrocapTranscodeCapture> captures = factory.captures();
     ASSERT_EQ(captures.size(), 3U);
     const auto millis = [](int value) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1351,7 +1351,7 @@ TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
     EXPECT_EQ(captures[1].trimEnd.count(), millis(4000));
     EXPECT_EQ(captures[2].trimBegin.count(), millis(4000));
     EXPECT_EQ(captures[2].trimEnd.count(), millis(0));
-    for (const WpsRecTranscodeCapture& capture : captures) {
+    for (const HydrocapTranscodeCapture& capture : captures) {
         EXPECT_TRUE(capture.copyStreams) << "拆分只是换刀口，不该重编码";
         EXPECT_EQ(capture.container, std::string("mp4"));
     }
@@ -1379,17 +1379,17 @@ TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
  * 还是与结论无关的多余产物。断言状态栏以"拆分失败"开头且不含"已导出"，同时按调用
  * 次数钉住"就停在第 2 段"。
  */
-TEST(WpsRecGuiPlayer, SplitStopsAtTheFailingSegment)
+TEST(HydrocapGuiPlayer, SplitStopsAtTheFailingSegment)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 第 2 次 run() 返回 I/O 错误：第 1 段成功、第 2 段失败。
     factory.setFailTranscodeCall(2);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("failing.mp4")).isEmpty());
 
@@ -1407,7 +1407,7 @@ TEST(WpsRecGuiPlayer, SplitStopsAtTheFailingSegment)
     ASSERT_EQ(list->count(), 2);
 
     exportButton->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().startsWith(QStringLiteral("拆分失败")); }, 4000))
         << "第 2 段失败后状态栏要报拆分失败：" << status->text().toStdString();
 
@@ -1428,15 +1428,15 @@ TEST(WpsRecGuiPlayer, SplitStopsAtTheFailingSegment)
  * `QDir::mkpath()` 的常见失败不是权限，而是同名路径上已经是一个普通文件。这里就造
  * 这个局面：状态栏必须说"无法创建输出目录"，而不是让转码器在工作线程里写失败。
  */
-TEST(WpsRecGuiPlayer, SplitReportsAnUncreatableOutputDirectory)
+TEST(HydrocapGuiPlayer, SplitReportsAnUncreatableOutputDirectory)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("blocked.mp4")).isEmpty());
     addSplitPointAt(page, 2000);
@@ -1453,7 +1453,7 @@ TEST(WpsRecGuiPlayer, SplitReportsAnUncreatableOutputDirectory)
     ASSERT_NE(status, nullptr);
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.createCount(), 0) << "目录都建不出来，不该去要转码器";
     EXPECT_TRUE(status->text().contains(QStringLiteral("无法创建输出目录")))
@@ -1470,15 +1470,15 @@ TEST(WpsRecGuiPlayer, SplitReportsAnUncreatableOutputDirectory)
  * 6 s 的话，留着它导出时必被"切点必须落在文件时长内"打回。`applyTrimRange()` 是"时长
  * 到达"的统一入口，这里直接调它——测试里的假文件不会自己发 durationChanged。
  */
-TEST(WpsRecGuiPlayer, OutOfRangeSplitPointIsDroppedWhenDurationArrives)
+TEST(HydrocapGuiPlayer, OutOfRangeSplitPointIsDroppedWhenDurationArrives)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("six.mp4")).isEmpty());
 
@@ -1498,7 +1498,7 @@ TEST(WpsRecGuiPlayer, OutOfRangeSplitPointIsDroppedWhenDurationArrives)
         << "前提：两个切点应预示 3 段：" << preview->text().toStdString();
 
     // 真实时长 6 s 到达：9 s 的切点已经没有意义，2000 必须原样留着。
-    wpsrec::gui::WpsRecPlayerPageTestAccess::applyTrimRange(page, 6000);
+    hydrocap::gui::HydrocapPlayerPageTestAccess::applyTrimRange(page, 6000);
 
     ASSERT_EQ(list->count(), 1) << "越界切点应当被剔除";
     EXPECT_EQ(list->item(0)->data(Qt::UserRole).toLongLong(), 2000)
@@ -1510,15 +1510,15 @@ TEST(WpsRecGuiPlayer, OutOfRangeSplitPointIsDroppedWhenDurationArrives)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, SplitExportRejectsAnEmptyPointList)
+TEST(HydrocapGuiPlayer, SplitExportRejectsAnEmptyPointList)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("nopoints.mp4")).isEmpty());
 
@@ -1528,7 +1528,7 @@ TEST(WpsRecGuiPlayer, SplitExportRejectsAnEmptyPointList)
     ASSERT_NE(status, nullptr);
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.createCount(), 0) << "没有切点时不该去要转码器";
     EXPECT_TRUE(status->text().contains(QStringLiteral("请至少添加一个切点")))
@@ -1537,15 +1537,15 @@ TEST(WpsRecGuiPlayer, SplitExportRejectsAnEmptyPointList)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, SplitExportRefusesToOverwriteAnExistingPart)
+TEST(HydrocapGuiPlayer, SplitExportRefusesToOverwriteAnExistingPart)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("taken.mp4")).isEmpty());
     addSplitPointAt(page, 2000);
@@ -1563,7 +1563,7 @@ TEST(WpsRecGuiPlayer, SplitExportRefusesToOverwriteAnExistingPart)
     ASSERT_NE(status, nullptr);
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.createCount(), 0);
     EXPECT_TRUE(status->text().contains(QStringLiteral("已存在"))) << status->text().toStdString();
@@ -1571,15 +1571,15 @@ TEST(WpsRecGuiPlayer, SplitExportRefusesToOverwriteAnExistingPart)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, JoinExportSendsSegmentsInListOrder)
+TEST(HydrocapGuiPlayer, JoinExportSendsSegmentsInListOrder)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1607,7 +1607,7 @@ TEST(WpsRecGuiPlayer, JoinExportSendsSegmentsInListOrder)
     exportButton->click();
 
     // 合并按钮在任务期间也保持着可点（取消入口），所以等状态栏结论，不等按钮。
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已合并 2 段")); }, 4000))
         << "合并要真正落到拼接器上，结束后状态栏写出结论：" << status->text().toStdString();
 
@@ -1632,16 +1632,16 @@ TEST(WpsRecGuiPlayer, JoinExportSendsSegmentsInListOrder)
  * 没有取消回调，所以页面在 join 成功返回之后才检查取消位、再 remove 产物。假拼接器
  * 先落盘、再阻塞到测试放行，正好复现"用户点取消时文件已经写完"。
  */
-TEST(WpsRecGuiPlayer, CancelJoinRemovesTheOutputFile)
+TEST(HydrocapGuiPlayer, CancelJoinRemovesTheOutputFile)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     factory.setBlockJoinUntilCancelled(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1669,10 +1669,10 @@ TEST(WpsRecGuiPlayer, CancelJoinRemovesTheOutputFile)
     ASSERT_FALSE(outputPath.isEmpty());
     exportButton->click();
 
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.joinCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.joinCalled(); }, 2000))
         << "点了合并，拼接器应该被调起来";
     // 假拼接器先写产物、再阻塞：等文件真的出现，才算复现"写完才被取消"。
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&outputPath] { return QFileInfo::exists(outputPath); }, 2000))
         << "前提：拼接器已经把半成品写到磁盘";
     ASSERT_EQ(exportButton->text(), QStringLiteral("取消导出"));
@@ -1681,7 +1681,7 @@ TEST(WpsRecGuiPlayer, CancelJoinRemovesTheOutputFile)
     exportButton->click();
     factory.releaseBlockedJoin();
 
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已取消")); }, 4000))
         << "取消结束要把结论写进状态栏：" << status->text().toStdString();
 
@@ -1708,16 +1708,16 @@ TEST(WpsRecGuiPlayer, CancelJoinRemovesTheOutputFile)
  * "点了取消没反应"，于是反复点、最后以为按钮坏了。这条用例用假拼接器把任务钉在
  * "已经点了取消、还没返回"的窗口里，断言这段真空档里的文案。
  */
-TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
+TEST(HydrocapGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     factory.setBlockJoinUntilCancelled(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1740,7 +1740,7 @@ TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
     ASSERT_FALSE(output->text().isEmpty());
     exportButton->click();
 
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.joinCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.joinCalled(); }, 2000))
         << "点了合并，拼接器应该被调起来";
     ASSERT_EQ(exportButton->text(), QStringLiteral("取消导出"))
         << "前提：任务还在跑，按钮是取消入口";
@@ -1752,7 +1752,7 @@ TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
 
     // 刻意转足事件循环，让 100 ms 的轮询至少跑过几轮：它不该把这行文案改写掉。
     for (int round = 0; round < 4; ++round) {
-        wpsrec::test::pumpEvents(2);
+        hydrocap::test::pumpEvents(2);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     EXPECT_EQ(status->text(), QStringLiteral("正在取消…"))
@@ -1763,7 +1763,7 @@ TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
     // 放行之后仍然按取消收尾，不留半成品。
     const QString outputPath = output->text();
     factory.releaseBlockedJoin();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已取消")); }, 4000))
         << "取消结束要把结论写进状态栏：" << status->text().toStdString();
     EXPECT_FALSE(QFileInfo::exists(outputPath))
@@ -1779,16 +1779,16 @@ TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
  * 编辑任务：旧产物跑完后状态栏会变成"已导出：old_trim.mp4"，历史列表还会选中旧产物，
  * 用户看到的是新文件"刚导出成功"。
  */
-TEST(WpsRecGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
+TEST(HydrocapGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     factory.setBlockUntilCancelled(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("old.mp4")).isEmpty());
 
@@ -1807,7 +1807,7 @@ TEST(WpsRecGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
     begin->setValue(0);
     end->setValue(1500);
     exportButton->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
         << "点了导出，转码器应该被调起来";
 
     // 换文件：旧任务还阻塞在取消位上，openFile() 必须先 cancel + join 再复位控件。
@@ -1830,17 +1830,17 @@ TEST(WpsRecGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
  * `openFile()` 以前对每条路径都当作"换文件"处理：双击历史里正在播的那条，会把正在跑的
  * 导出就地 abort 掉，状态栏写成"已切换文件，导出已取消"——用户既没换文件，也没点取消。
  */
-TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
+TEST(HydrocapGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 让任务停在取消位上：只有"还在跑"，才能看出同文件的二次打开有没有把它收掉。
     factory.setBlockUntilCancelled(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     const QString path = openFakeRecording(page, dir, QStringLiteral("same.mp4"));
     ASSERT_FALSE(path.isEmpty());
@@ -1858,14 +1858,14 @@ TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
     begin->setValue(0);
     end->setValue(1500);
     exportButton->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&factory] { return factory.transcodeCalled(); }, 2000))
         << "点了导出，转码器应该被调起来";
     ASSERT_TRUE(status->text().contains(QStringLiteral("导出中")))
         << "先确认任务真的在跑：" << status->text().toStdString();
 
     // 同一个路径再打开一次：走的是"同文件短路"，任务与状态栏都不该被动到。
     page.openFile(path);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_FALSE(status->text().contains(QStringLiteral("已取消")))
         << "同文件重开不是取消，状态栏不能写取消提示：" << status->text().toStdString();
@@ -1875,7 +1875,7 @@ TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
         << "导出仍在进行，按钮应当还是取消入口";
     EXPECT_EQ(factory.createCount(), 1) << "同文件重开不该重起任务";
     // 顺带钉住"短路不等于提前返回半个状态"：页面依旧挂在这次导出上。
-    EXPECT_FALSE(wpsrec::gui::WpsRecPlayerPageTestAccess::editFinished(page))
+    EXPECT_FALSE(hydrocap::gui::HydrocapPlayerPageTestAccess::editFinished(page))
         << "阻塞中的任务不该被判成已完成";
 
     page.close();
@@ -1891,17 +1891,17 @@ TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
  *
  * 这里刻意不转事件循环：一转，`onEditPoll()` 就先把任务收掉了，那个窗口也就没了。
  */
-TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
+TEST(HydrocapGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 不阻塞（默认）+ 让产物真的落盘：历史列表只列真实存在的文件，"重扫过"才看得出来。
     factory.setMaterializeTranscodeOutput(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     page.setRecordingsDirectory(dir.path());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("old.mp4")).isEmpty());
@@ -1924,7 +1924,7 @@ TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
 
     // 忙等线程跑完，绝不 processEvents：轮询一定还没跑过，这正是要测的窗口。
     ASSERT_TRUE(waitWithoutPumping([&page] {
-        return wpsrec::gui::WpsRecPlayerPageTestAccess::editFinished(page);
+        return hydrocap::gui::HydrocapPlayerPageTestAccess::editFinished(page);
     })) << "假转码器不阻塞，任务应当很快结束";
 
     const QString newPath = dir.filePath(QStringLiteral("new.mp4"));
@@ -1957,7 +1957,7 @@ TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
     }
     EXPECT_TRUE(listed) << "已完成的导出必须先收尾（含重扫历史），再切文件";
 
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_FALSE(status->text().contains(QStringLiteral("已取消")))
         << "补跑一次事件循环也不该冒出取消提示：" << status->text().toStdString();
 
@@ -1971,17 +1971,17 @@ TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
  * `finishSplitOrJoinResult()` 在"输出目录 == 录制目录"时会重扫并选中产物；过滤器漏掉
  * `.mov`，用户看到的就是"合并成功、历史里却找不到"。
  */
-TEST(WpsRecGuiPlayer, JoinedMovInTheRecordingsDirectoryShowsUpInHistory)
+TEST(HydrocapGuiPlayer, JoinedMovInTheRecordingsDirectoryShowsUpInHistory)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
+    HydrocapFakePostProcessFactory factory;
     // 让假拼接器把产物真的写到磁盘上：历史列表只列真实存在的文件。
     factory.setMaterializeJoinOutput(true);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     page.setRecordingsDirectory(dir.path());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
@@ -2009,7 +2009,7 @@ TEST(WpsRecGuiPlayer, JoinedMovInTheRecordingsDirectoryShowsUpInHistory)
     const QString outputPath = dir.filePath(QStringLiteral("second_joined.mov"));
     output->setText(outputPath);
     exportButton->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("已合并 2 段")); }, 4000))
         << "合并要真的跑完：" << status->text().toStdString();
     ASSERT_TRUE(QFileInfo::exists(outputPath)) << "假拼接器应该把产物写到磁盘上";
@@ -2029,15 +2029,15 @@ TEST(WpsRecGuiPlayer, JoinedMovInTheRecordingsDirectoryShowsUpInHistory)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, JoinExportNeedsAtLeastTwoSegments)
+TEST(HydrocapGuiPlayer, JoinExportNeedsAtLeastTwoSegments)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("solo.mp4")).isEmpty());
 
@@ -2050,7 +2050,7 @@ TEST(WpsRecGuiPlayer, JoinExportNeedsAtLeastTwoSegments)
 
     addCurrent->click();
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.joinerCount(), 0) << "一段拼不起来，不该去要拼接器";
     EXPECT_TRUE(status->text().contains(QStringLiteral("至少需要两段")))
@@ -2059,7 +2059,7 @@ TEST(WpsRecGuiPlayer, JoinExportNeedsAtLeastTwoSegments)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
+TEST(HydrocapGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
 {
     // 两段编码参数不一致时，拼接器返回 InvalidArgument，message 是英文内部串
     // （"segment frame rate differs at stream 0"）。这句是给日志看的，绝不能原样
@@ -2071,11 +2071,11 @@ TEST(WpsRecGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    factory.setJoinError(wpsrec::WpsRecErrorCode::InvalidArgument);
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    factory.setJoinError(hydrocap::HydrocapErrorCode::InvalidArgument);
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("a.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("b.mp4")).isEmpty());
@@ -2094,7 +2094,7 @@ TEST(WpsRecGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
 
     exportButton->click();
 
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&status] { return status->text().contains(QStringLiteral("合并失败")); }, 4000))
         << "状态栏必须写出失败结论：" << status->text().toStdString();
 
@@ -2111,15 +2111,15 @@ TEST(WpsRecGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
     page.close();
 }
 
-TEST(WpsRecGuiPlayer, JoinExportRejectsANonVideoOutputExtension)
+TEST(HydrocapGuiPlayer, JoinExportRejectsANonVideoOutputExtension)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
 
-    WpsRecFakePostProcessFactory factory;
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
+    HydrocapFakePostProcessFactory factory;
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page(nullptr, true);
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("one.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("two.mp4")).isEmpty());
@@ -2139,7 +2139,7 @@ TEST(WpsRecGuiPlayer, JoinExportRejectsANonVideoOutputExtension)
     output->setText(dir.filePath(QStringLiteral("out.txt")));
 
     exportButton->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(factory.joinerCount(), 0);
     EXPECT_TRUE(status->text().contains(QStringLiteral("必须是 .mp4")))
@@ -2207,10 +2207,10 @@ bool hasAudioStream(const QString& ffprobe, const QString& path)
     return !QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed().isEmpty();
 }
 
-TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
+TEST(HydrocapGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
-    const QString diagnosticSource = qEnvironmentVariable("WPSREC_EDITOR_DIAGNOSTIC_SOURCE");
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
+    const QString diagnosticSource = qEnvironmentVariable("HYDROCAP_EDITOR_DIAGNOSTIC_SOURCE");
     if (ffmpeg.isEmpty() && diagnosticSource.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor integration test";
     }
@@ -2224,7 +2224,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
         ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
     }
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -2232,12 +2232,12 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000))
         << listPlayer->errorString().toStdString();
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto& editor = *editorWindow;
     auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
@@ -2250,14 +2250,14 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     ASSERT_NE(media, nullptr);
     ASSERT_EQ(media->source().toLocalFile(), source);
     ASSERT_EQ(media->error(), QMediaPlayer::NoError);
-    ASSERT_TRUE(wpsrec::test::spinUntil([media] { return media->isSeekable(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([media] { return media->isSeekable(); }, 8000));
     // Opening the editor must show the first frame without pressing play.
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
         << "preview did not render the initial frame";
     // Auto-fit runs once after opening; restore the fixed zoom used by the coordinates below.
     if (auto* timelineZoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"))) {
         timelineZoom->setValue(86);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     }
     auto* play = editor.findChild<QPushButton*>(QStringLiteral("editorPlay"));
     ASSERT_NE(play, nullptr);
@@ -2275,7 +2275,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     backward->click();
     EXPECT_EQ(time->text(), initialTime);
     play->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
         << media->errorString().toStdString();
     ASSERT_EQ(media->source().toLocalFile(), source);
     ASSERT_EQ(media->error(), QMediaPlayer::NoError);
@@ -2291,7 +2291,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
                     errorText = message;
                 }
             });
-        const bool completed = wpsrec::test::spinUntil([&] {
+        const bool completed = hydrocap::test::spinUntil([&] {
             return leftOriginal || !errorText.isEmpty()
                 || (media->duration() > 0 && media->position() >= media->duration() - 100);
         }, std::clamp<int>(int(media->duration() + 10000), 10000, 120000));
@@ -2307,11 +2307,11 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     const auto originalUrl = media->source();
     media->errorOccurred(QMediaPlayer::FormatError,
                          QStringLiteral("Invalid data found when processing input"));
-    ASSERT_TRUE(wpsrec::test::spinUntil([media, originalUrl] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([media, originalUrl] {
         return media->source() != originalUrl && media->isSeekable()
             && media->error() == QMediaPlayer::NoError;
     }, 15000));
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
         << "position=" << media->position() << " duration=" << media->duration()
         << " state=" << int(media->playbackState()) << " status=" << int(media->mediaStatus())
         << " valid sink frame=" << media->videoSink()->videoFrame().isValid()
@@ -2400,7 +2400,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     const int initialZoom = zoom->value();
     wheel(1200, Qt::ControlModifier);
     EXPECT_GT(zoom->value(), initialZoom);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_GT(scroll->horizontalScrollBar()->maximum(), 0);
     const qint64 anchorMs = qRound64((240.0 - 108.0) * 1000.0 / initialZoom);
     const int expectedOffset = 108 + int(qRound64(anchorMs * zoom->value() / 1000.0)) - 240;
@@ -2410,7 +2410,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     EXPECT_GT(scroll->horizontalScrollBar()->value(), 0);
     zoom->setValue(initialZoom);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // Hovering a block must paint a highlight, not only change the cursor.
     const QPoint clearPoint(700, 400);
@@ -2487,7 +2487,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
         acceptDialogs.stop();
         modalDeadline.stop();
         ASSERT_EQ(stage, 2);
-        ASSERT_TRUE(wpsrec::test::spinUntil([exportButton] {
+        ASSERT_TRUE(hydrocap::test::spinUntil([exportButton] {
             return exportButton->toolTip() == QStringLiteral("导出…");
         }, 45000));
         QStringList feedback;
@@ -2507,10 +2507,10 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
 
     // Dragging on the ruler must keep the playhead visible by scrolling automatically.
     zoom->setValue(600);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     ASSERT_GT(scroll->horizontalScrollBar()->maximum(), 0);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     {
         const QPoint from(200, 12);
         const QPoint to(1270, 12);
@@ -2520,7 +2520,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
         QMouseEvent move(QEvent::MouseMove, to, track->mapToGlobal(to),
                          Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &move);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
         EXPECT_GT(scroll->horizontalScrollBar()->value(), 0);
         QMouseEvent up(QEvent::MouseButtonRelease, to, track->mapToGlobal(to),
                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
@@ -2528,7 +2528,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     }
     zoom->setValue(initialZoom);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // Trimming the left edge must move the clip start while keeping its right edge fixed.
     seekOnRuler(QPoint(108, 12));
@@ -2545,7 +2545,7 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(track, &up);
     }
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     ASSERT_NO_FATAL_FAILURE(exportAndCheck(0, 0, QStringLiteral("trim.mp4"), 6.0));
 
     // Scissors mode cuts at the position where the drag is released.
@@ -2570,13 +2570,13 @@ TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     selectTool->click();
     seekOnRuler(QPoint(366, 50));
     remove->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     ASSERT_NO_FATAL_FAILURE(exportAndCheck(0, 0, QStringLiteral("scissors.mp4"), 2.0));
 }
 
-TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
+TEST(HydrocapGuiPlayer, EditorTimelineInteractionRegressions)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor interaction test";
     }
@@ -2586,7 +2586,7 @@ TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -2594,11 +2594,11 @@ TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto& editor = *editorWindow;
 
@@ -2622,10 +2622,10 @@ TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
     ASSERT_NE(selectTool, nullptr);
     ASSERT_NE(scissorsTool, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
     zoom->setValue(86);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     const auto send = [track](QEvent::Type type, const QPoint& point,
                               Qt::MouseButton button, Qt::MouseButtons buttons) {
@@ -2682,37 +2682,37 @@ TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
     // Removing a track must keep the active track pointing at the same remaining track.
     addTrack->click();
     addTrack->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(50, 140));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const int fullHeight = track->height();
     ASSERT_TRUE(triggerMenu(QPoint(50, 95), QStringLiteral("删除轨道")));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_LT(track->height(), fullHeight);
     seekOnRuler(QPoint(108, 12));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     effects->itemDoubleClicked(effects->item(0));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_TRUE(purpleAtRow(95));
     EXPECT_FALSE(purpleAtRow(140));
     remove->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // Resizing the window must recompute how much height the timeline gets.
     for (int i = 0; i < 5; ++i) {
         addTrack->click();
     }
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     editor.resize(1320, 640);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const int compactHeight = scroll->height();
     editor.resize(1320, 940);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_GT(scroll->height(), compactHeight);
     editor.resize(1320, 850);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(50, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     const auto purpleRange = [track, &isEffectPurple]() {
         const QImage image = track->grab().toImage();
@@ -2735,65 +2735,65 @@ TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
 
     // Switching to scissors and dragging must not move a previously selected effect.
     seekOnRuler(QPoint(108, 12));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     effects->itemDoubleClicked(effects->item(0));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(650, 50));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto initialPurple = purpleRange();
     ASSERT_GE(initialPurple.first, 108);
     ASSERT_LT(initialPurple.second, 220);
     pressRelease(QPoint(130, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scissorsTool->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     drag(QPoint(150, 50), QPoint(190, 50));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     selectTool->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto afterScissors = purpleRange();
     EXPECT_EQ(afterScissors.first, initialPurple.first);
     EXPECT_EQ(afterScissors.second, initialPurple.second);
     pressRelease(QPoint(130, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     remove->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(purpleRange().first, -1);
     EXPECT_TRUE(timeLabel->text().endsWith(QStringLiteral("/ 00:06.000")))
         << timeLabel->text().toStdString();
 
     // A narrow effect must be hit at its drawn minimum width, and its middle must not resize it.
     seekOnRuler(QPoint(108, 12));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     effects->itemDoubleClicked(effects->item(0));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(130, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     drag(QPoint(192, 95), QPoint(117, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     zoom->setValue(12);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(110, 95));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     remove->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(purpleRange().first, -1);
     zoom->setValue(86);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // Pressing in an empty part of the material row must start scrubbing, not seek once.
     seekOnRuler(QPoint(108, 12));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     drag(QPoint(650, 50), QPoint(500, 50));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_TRUE(timeLabel->text().startsWith(QStringLiteral("00:04")))
         << timeLabel->text().toStdString();
 }
 
-TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
+TEST(HydrocapGuiPlayer, EditorGapAndExportRegressions)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor gap test";
     }
@@ -2807,7 +2807,7 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -2815,11 +2815,11 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto& editor = *editorWindow;
 
@@ -2839,10 +2839,10 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     ASSERT_NE(exportButton, nullptr);
     ASSERT_NE(media, nullptr);
     ASSERT_NE(play, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
     zoom->setValue(86);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     const auto send = [track](QEvent::Type type, const QPoint& point,
                               Qt::MouseButton button, Qt::MouseButtons buttons) {
@@ -2861,20 +2861,20 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     const auto seekOnRuler = [&](const QPoint& point) { pressRelease(point); };
 
     seekOnRuler(QPoint(108, 12));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     effects->itemDoubleClicked(effects->item(1));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     drag(QPoint(400, 50), QPoint(572, 50));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     seekOnRuler(QPoint(151, 12));
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
     play->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [preview] { return preview->text().contains(QStringLiteral("空白区间")); }, 6000))
         << preview->text().toStdString();
     play->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // Exporting a range that is not a whole number of frames must keep audio and video aligned.
     const QString output = dir.filePath(QStringLiteral("range-aligned.mp4"));
@@ -2913,7 +2913,7 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     exportButton->click();
     acceptDialogs.stop();
     ASSERT_EQ(stage, 2);
-    ASSERT_TRUE(wpsrec::test::spinUntil([exportButton] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([exportButton] {
         return exportButton->toolTip() == QStringLiteral("导出…");
     }, 45000));
     ASSERT_TRUE(QFileInfo::exists(output));
@@ -2938,8 +2938,8 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
 
     // Dragging a clip across the playhead must not reload the media while the mouse is down.
     seekOnRuler(QPoint(323, 12));
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return media->source().toLocalFile() == source
             && (media->mediaStatus() == QMediaPlayer::LoadedMedia
                 || media->mediaStatus() == QMediaPlayer::BufferedMedia);
@@ -2948,18 +2948,18 @@ TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
     const auto reloadConnection = QObject::connect(
         media, &QMediaPlayer::sourceChanged, &editor, [&](const QUrl&) { ++reloads; });
     send(QEvent::MouseButtonPress, QPoint(400, 50), Qt::LeftButton, Qt::LeftButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     send(QEvent::MouseMove, QPoint(600, 50), Qt::NoButton, Qt::LeftButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(reloads, 0);
     send(QEvent::MouseButtonRelease, QPoint(600, 50), Qt::LeftButton, Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     QObject::disconnect(reloadConnection);
 }
 
-TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
+TEST(HydrocapGuiPlayer, EditorMultiVideoTracksAndDropPreview)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor multi-track test";
     }
@@ -2969,7 +2969,7 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -2977,11 +2977,11 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto& editor = *editorWindow;
 
@@ -2999,16 +2999,16 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
     ASSERT_NE(addVideoTrack, nullptr);
     ASSERT_NE(play, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
     zoom->setValue(300);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const int scrollLeft = scroll->horizontalScrollBar()->value();
 
     const int heightBefore = track->height();
     addVideoTrack->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(track->height(), heightBefore + 45);
 
     const auto scanRow = [track](int y, bool purple) {
@@ -3058,7 +3058,7 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
                              Qt::NoModifier);
     QApplication::sendEvent(track, &assetMove);
     EXPECT_TRUE(assetMove.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_GT(track->width(), widthBefore);
     const auto ghost = scanRow(81, false);
     EXPECT_NEAR(ghost.first, scrollLeft + 400, 4);
@@ -3069,7 +3069,7 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
                             Qt::NoModifier);
     QApplication::sendEvent(track, &wrongRow);
     EXPECT_FALSE(wrongRow.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(track->width(), widthBefore);
 
     QDragMoveEvent backOnVideo(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton,
@@ -3079,9 +3079,9 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
     QDropEvent drop(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
     EXPECT_TRUE(drop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     clickPoint(QPoint(scrollLeft + 800, 140));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto placed = scanRow(81, false);
     EXPECT_NEAR(placed.first, ghost.first, 4);
     EXPECT_NEAR(placed.second, ghost.second, 4);
@@ -3098,7 +3098,7 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
                               Qt::NoModifier);
     QApplication::sendEvent(track, &effectMove);
     EXPECT_TRUE(effectMove.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto effectGhost = scanRow(126, true);
     EXPECT_NEAR(effectGhost.first, scrollLeft + 250, 4);
     EXPECT_NEAR(effectGhost.second, scrollLeft + 550, 4);
@@ -3106,9 +3106,9 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
                           Qt::NoModifier);
     QApplication::sendEvent(track, &effectDrop);
     EXPECT_TRUE(effectDrop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     clickPoint(QPoint(scrollLeft + 800, 140));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto effectPlaced = scanRow(126, true);
     EXPECT_NEAR(effectPlaced.first, effectGhost.first, 4);
     EXPECT_NEAR(effectPlaced.second, effectGhost.second, 4);
@@ -3117,9 +3117,9 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
 
     // Playing near the right edge of a zoomed timeline must scroll and advance the clock.
     zoom->setValue(600);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto sendRuler = [track](QPoint point) {
         QMouseEvent down(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -3129,8 +3129,8 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
         QCoreApplication::sendEvent(track, &up);
     };
     sendRuler(QPoint(scroll->horizontalScrollBar()->value() + 1188, 12));
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
     const auto timeMs = [](const QString& text) {
         const QString first = text.section(QLatin1Char('/'), 0, 0).trimmed();
         const int colon = first.indexOf(QLatin1Char(':'));
@@ -3162,16 +3162,16 @@ TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
     }
     EXPECT_LE(maxJumpBack, 5) << maxJumpBack;
     EXPECT_TRUE(advanced);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return scroll->horizontalScrollBar()->value() > 0 && timeLabel->text() != beforePlay;
     }, 6000)) << timeLabel->text().toStdString();
     play->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 }
 
-TEST(WpsRecGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
+TEST(HydrocapGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor first-drop test";
     }
@@ -3181,12 +3181,12 @@ TEST(WpsRecGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    WpsRecPlayerPage recordings;
+    HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editor = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editor, nullptr);
     auto* track = editor->findChild<QWidget*>(QStringLiteral("editorTimeline"));
     auto* scroll = editor->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
@@ -3197,9 +3197,9 @@ TEST(WpsRecGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(time, nullptr);
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:00.000"));
 
     // 空项目里第一个素材没有已有内容限制，拖到 3 秒处就应该落在 3 秒处。
@@ -3215,14 +3215,14 @@ TEST(WpsRecGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
     QDropEvent drop(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
     EXPECT_TRUE(drop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:09.000"));
 }
 
-TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
+TEST(HydrocapGuiPlayer, EditorInteractionsPreservePlayhead)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor interaction test";
     }
@@ -3232,7 +3232,7 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3240,11 +3240,11 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto& editor = *editorWindow;
 
@@ -3262,10 +3262,10 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
     ASSERT_NE(time, nullptr);
     ASSERT_NE(effects, nullptr);
     ASSERT_NE(addVideo, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
     zoom->setValue(86);
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     const auto send = [track](QEvent::Type type, const QPoint& point,
                               Qt::MouseButton button, Qt::MouseButtons buttons) {
@@ -3275,7 +3275,7 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
     const auto pressRelease = [&](const QPoint& point) {
         send(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
         send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto dropMime = [&](const QString& format, const QByteArray& data, const QPoint& point) {
         QMimeData mime;
@@ -3286,7 +3286,7 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
         QApplication::sendEvent(track, &move);
         QDropEvent drop(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &drop);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
         return drop.isAccepted();
     };
     const int left = scroll->horizontalScrollBar()->value() + 108;
@@ -3299,7 +3299,7 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
 
     // 添加视频轨道后把素材拖到新轨道的 2 秒处：应显示轨道放置预览，且不移动播放头。
     addVideo->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_TRUE(dropMime(QStringLiteral("application/x-hydrocap-asset"), source.toUtf8(),
                         QPoint(left + 2 * 86, 95)));
     EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
@@ -3311,16 +3311,16 @@ TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
                         effectPoint));
     EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
     effects->itemDoubleClicked(effects->item(0));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     pressRelease(QPoint(left + 129, 12));
     ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:01.500"))) << time->text().toStdString();
     pressRelease(QPoint(left + 129, 140));
     EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.500"))) << time->text().toStdString();
 }
 
-TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
+TEST(HydrocapGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor snap test";
     }
@@ -3334,7 +3334,7 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
     sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1000,"x":0.5,"y":0.5}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3342,11 +3342,11 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -3356,7 +3356,7 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(scroll, nullptr);
     ASSERT_NE(zoom, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     const auto purpleRange = [track](int y) {
         const QImage image = track->grab().toImage();
@@ -3389,18 +3389,18 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
         QDragMoveEvent move(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &move);
         EXPECT_TRUE(move.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto leaveDrag = [&] {
         QDragLeaveEvent leave;
         QApplication::sendEvent(track, &leave);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
 
     zoom->setValue(100);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     // 100px/s 时 8px 约等于 80ms：指针在 1050ms 仍会吸附到 1000ms 的点击点。
     dragEffectTo(QPoint(108 + 105, 95));
     auto ghost = purpleRange(95);
@@ -3408,9 +3408,9 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
     leaveDrag();
 
     zoom->setValue(500);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     // 500px/s 时 8px 只有 16ms：同样 50ms 的偏差不应再吸附。
     dragEffectTo(QPoint(108 + 525, 95));
     ghost = purpleRange(95);
@@ -3418,9 +3418,9 @@ TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
     leaveDrag();
 }
 
-TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
+TEST(HydrocapGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor material snap test";
     }
@@ -3430,7 +3430,7 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3438,11 +3438,11 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -3454,7 +3454,7 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     ASSERT_NE(scroll, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(addVideoTrack, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     const auto scanClipRow = [track]() {
         const QImage image = track->grab().toImage();
@@ -3492,20 +3492,20 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
         QDragMoveEvent move(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &move);
         EXPECT_TRUE(move.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto leaveDrag = [&] {
         QDragLeaveEvent leave;
         QApplication::sendEvent(track, &leave);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
 
     zoom->setValue(100);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     addVideoTrack->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // 把素材放到第二条视频轨道，再把它的右边缘从 6 s 裁到 3 s（100 px/s → x=408）。
     const QPoint dropPoint(108, 95);
@@ -3513,20 +3513,20 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     QApplication::sendEvent(track, &enter);
     QDragMoveEvent move(dropPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &move);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     QDropEvent drop(dropPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
     EXPECT_TRUE(drop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     sendMouse(QEvent::MouseButtonPress, QPoint(706, 95), Qt::LeftButton);
     sendMouse(QEvent::MouseMove, QPoint(406, 95), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(406, 95), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     // 点一下空的效果轨道，清掉选中/悬浮样式（悬浮会提亮颜色并遮住左右把手）。
     sendMouse(QEvent::MouseButtonPress, QPoint(800, 140), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(800, 140), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_NEAR(scanClipRow().second, 408, 4);
 
     // 100 px/s：8px ≈ 80ms。指针在新片段终点后 60ms（6px）→ 应吸附到 3000ms，
@@ -3537,9 +3537,9 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     leaveDrag();
 
     zoom->setValue(500);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     // 500 px/s：8px 只有 16ms。同样偏差 60ms（30px）→ 不应再吸附，留在 3060ms，
     // 预览终点 = 3060 + 6000 = 9060ms → x=4638。
     dragTo(QPoint(108 + 1530, 95));
@@ -3548,9 +3548,9 @@ TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     leaveDrag();
 }
 
-TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
+TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor effect library test";
     }
@@ -3564,7 +3564,7 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1200,"x":0.5,"y":0.5}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3572,11 +3572,11 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
@@ -3588,7 +3588,7 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(remove, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     ASSERT_EQ(effects->count(), 6);
     const QStringList names{
@@ -3603,7 +3603,7 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     // 统一缩放到 86 px/s。点击点位于 1200 ms，播放头放在约 1256 ms：
     // 插入时会吸附到 1200 ms，重新定位到 1256 ms 后效果正处于入场动画内。
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
         QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
                           Qt::NoModifier);
@@ -3612,12 +3612,12 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     const auto seekPreviewPoint = [&] {
         sendMouse(QEvent::MouseButtonPress, QPoint(108 + 108, 12), Qt::LeftButton);
         sendMouse(QEvent::MouseButtonRelease, QPoint(108 + 108, 12), Qt::NoButton);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const QImage beforeSeek = preview->pixmap().toImage();
     ASSERT_FALSE(beforeSeek.isNull());
     seekPreviewPoint();
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return !preview->pixmap().isNull() && preview->pixmap().toImage() != beforeSeek;
     }, 4000)) << "跳到 1256ms 之后预览没有换成对应的画面";
     const QImage baseline = preview->pixmap().toImage();
@@ -3625,22 +3625,22 @@ TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
 
     for (int i = 0; i < effects->count(); ++i) {
         effects->itemDoubleClicked(effects->item(i));
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
         seekPreviewPoint();
-        ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        ASSERT_TRUE(hydrocap::test::spinUntil([&] {
             return !preview->pixmap().isNull() && preview->pixmap().toImage() != baseline;
         }, 4000)) << "效果没有改变预览: " << names.at(i).toStdString();
         EXPECT_TRUE(remove->isEnabled());
         remove->click();
-        ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        ASSERT_TRUE(hydrocap::test::spinUntil([&] {
             return !preview->pixmap().isNull() && preview->pixmap().toImage() == baseline;
         }, 4000)) << "删除效果后预览没有恢复: " << names.at(i).toStdString();
     }
 }
 
-TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
+TEST(HydrocapGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor asset library test";
     }
@@ -3658,7 +3658,7 @@ TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
     notes.write("not media");
     notes.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     auto* list = recordings.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
     ASSERT_NE(list, nullptr);
@@ -3666,7 +3666,7 @@ TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
     auto* search = editorWindow->findChild<QLineEdit*>(QStringLiteral("editorMediaSearch"));
@@ -3690,7 +3690,7 @@ TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
     auto* imageItem = findItem(QStringLiteral("beta.png"));
     ASSERT_NE(videoItem, nullptr);
     ASSERT_NE(imageItem, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return !videoItem->data(Qt::UserRole + 2).value<QImage>().isNull()
             && !imageItem->data(Qt::UserRole + 2).value<QImage>().isNull();
     }, 12000)) << "素材缩略图没有生成";
@@ -3702,31 +3702,31 @@ TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
     EXPECT_TRUE(videoItem->toolTip().contains(QStringLiteral("alpha.mp4")));
 
     filter->setCurrentIndex(1);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_FALSE(videoItem->isHidden());
     EXPECT_TRUE(imageItem->isHidden());
     filter->setCurrentIndex(2);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_TRUE(videoItem->isHidden());
     EXPECT_FALSE(imageItem->isHidden());
     filter->setCurrentIndex(0);
     search->setText(QStringLiteral("beta"));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_TRUE(videoItem->isHidden());
     EXPECT_FALSE(imageItem->isHidden());
     search->clear();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_FALSE(videoItem->isHidden());
 
     assets->itemDoubleClicked(imageItem);
-    ASSERT_TRUE(wpsrec::test::spinUntil([time] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([time] {
         return time->text().contains(QStringLiteral("/ 00:04.000"));
     }, 4000)) << "图片素材应能按 4 秒默认时长加入时间线";
 }
 
-TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
+TEST(HydrocapGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor theme test";
     }
@@ -3736,7 +3736,7 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3744,11 +3744,11 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -3760,7 +3760,7 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     ASSERT_NE(effects, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(remove, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     // 深色主题下，时间线和效果列表的背景都必须跟随 palette 变暗，而不是写死颜色。
     QPalette dark = editorWindow->palette();
@@ -3774,7 +3774,7 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     dark.setColor(QPalette::Highlight, QColor("#3d9be9"));
     dark.setColor(QPalette::HighlightedText, Qt::white);
     editorWindow->setPalette(dark);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QImage darkTimeline = track->grab().toImage();
     const qreal timelineDpr = darkTimeline.devicePixelRatio();
     const QColor timelineBackground =
@@ -3783,14 +3783,14 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     auto* tabs = editorWindow->findChild<QTabWidget*>();
     ASSERT_NE(tabs, nullptr);
     tabs->setCurrentIndex(1);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QImage darkEffects = effects->grab().toImage();
     const QColor effectsBackground = darkEffects.pixelColor(2, 2);
     EXPECT_LT(effectsBackground.lightness(), 110) << "效果库列表背景没有跟随深色主题";
 
     // 效果图标必须统一为单色（灰阶），不能仍然带各自的彩色底。
     effects->scrollToItem(effects->item(effects->count() - 1));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QRect lastItem = effects->visualItemRect(effects->item(effects->count() - 1));
     ASSERT_TRUE(lastItem.isValid());
     const QRectF iconRect(lastItem.left() + 14, lastItem.top() + (lastItem.height() - 38) / 2.0,
@@ -3823,16 +3823,16 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
         QCoreApplication::sendEvent(track, &event);
     };
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     sendMouse(QEvent::MouseButtonPress, QPoint(108, 12), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(108, 12), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     effects->itemDoubleClicked(effects->item(0));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     sendMouse(QEvent::MouseButtonPress, QPoint(151, 12), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(151, 12), Qt::NoButton);
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
     const QImage beforeDrag = preview->pixmap().toImage();
     const QPoint center = preview->rect().center();
     const auto sendPreviewMouse = [preview](QEvent::Type type, const QPoint& point,
@@ -3843,44 +3843,44 @@ TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     };
     sendPreviewMouse(QEvent::MouseButtonPress, center, Qt::LeftButton);
     sendPreviewMouse(QEvent::MouseMove, center + QPoint(20, 12), Qt::LeftButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QImage midDrag = preview->pixmap().toImage();
     sendPreviewMouse(QEvent::MouseMove, center + QPoint(50, 30), Qt::LeftButton);
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview, &midDrag] {
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview, &midDrag] {
         return !preview->pixmap().isNull() && preview->pixmap().toImage() != midDrag;
     }, 4000)) << "预览拖动在第一次移动后中断";
     sendPreviewMouse(QEvent::MouseButtonRelease, center + QPoint(50, 30), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // 点击空白处清除效果选中并重新定位，再通过时间线选中效果，随后应能继续在预览上拖动。
     sendMouse(QEvent::MouseButtonPress, QPoint(700, 95), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(700, 95), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     sendMouse(QEvent::MouseButtonPress, QPoint(151, 12), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(151, 12), Qt::NoButton);
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] {
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] {
         return !preview->pixmap().isNull();
     }, 4000));
     const QImage beforeSelect = preview->pixmap().toImage();
     sendMouse(QEvent::MouseButtonPress, QPoint(150, 95), Qt::LeftButton);
     sendMouse(QEvent::MouseButtonRelease, QPoint(150, 95), Qt::NoButton);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     sendPreviewMouse(QEvent::MouseButtonPress, center, Qt::LeftButton);
     sendPreviewMouse(QEvent::MouseMove, center + QPoint(30, 18), Qt::LeftButton);
     sendPreviewMouse(QEvent::MouseButtonRelease, center + QPoint(30, 18), Qt::NoButton);
-    wpsrec::test::pumpEvents();
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview, &beforeSelect] {
+    hydrocap::test::pumpEvents();
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview, &beforeSelect] {
         return !preview->pixmap().isNull() && preview->pixmap().toImage() != beforeSelect;
     }, 4000)) << "通过时间线重新选中效果后，无法在预览上拖动";
     remove->click();
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 }
 
-TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
+TEST(HydrocapGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor effect drop test";
     }
@@ -3890,7 +3890,7 @@ TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -3898,11 +3898,11 @@ TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -3912,10 +3912,10 @@ TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QPoint videoPoint(280, 50);
     const QPoint effectPoint(280, 95);
     QMimeData effect;
@@ -3950,13 +3950,13 @@ TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
         QDragMoveEvent move(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &move);
         EXPECT_TRUE(move.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto dropAt = [&](const QPoint& point) {
         QDropEvent drop(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &drop);
         EXPECT_TRUE(drop.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
 
     const QString timeBefore = timeLabel->text();
@@ -3990,9 +3990,9 @@ TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
     EXPECT_EQ(timeLabel->text(), timeBefore);
 }
 
-TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
+TEST(HydrocapGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor click-drop test";
     }
@@ -4010,7 +4010,7 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
                   R"({"kind":"click","ms":1800,"x":0.75,"y":0.75}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -4018,11 +4018,11 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -4032,10 +4032,10 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     QMimeData effect;
     effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
     const QPoint videoPoint(280, 50);
@@ -4069,7 +4069,7 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     QDragMoveEvent move(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &move);
     ASSERT_TRUE(move.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // 三个点击添加三个放大效果，全部放在同一轨道；
     // 相邻点击重叠时缩短前一个效果，而不是额外增加轨道。
@@ -4081,7 +4081,7 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
     ASSERT_TRUE(drop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     EXPECT_EQ(track->height(), 118);
     const auto droppedRow = scanRow(95);
     EXPECT_NEAR(droppedRow.first, 194, 8);
@@ -4089,9 +4089,9 @@ TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     EXPECT_EQ(timeLabel->text(), timeBefore);
 }
 
-TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
+TEST(HydrocapGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required for the editor event drop test";
     }
@@ -4110,7 +4110,7 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
                   R"({"kind":"key","ms":2900}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
     recordings.openFile(source);
     auto* listPlayer = recordings.findChild<QMediaPlayer*>();
@@ -4118,11 +4118,11 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
     const auto hasFrame = [](QMediaPlayer* decoder) {
         return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
     };
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
     auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
@@ -4132,10 +4132,10 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QPoint videoPoint(280, 50);
     const auto drag = [&](const QMimeData& mime) {
         QDragEnterEvent enter(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
@@ -4144,13 +4144,13 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
         QDragMoveEvent move(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &move);
         ASSERT_TRUE(move.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto drop = [&](const QMimeData& mime) {
         QDropEvent event(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(track, &event);
         ASSERT_TRUE(event.isAccepted());
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto coloredAt = [&](int time, int effectTrack) {
         const QImage image = track->grab().toImage();
@@ -4185,7 +4185,7 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
     EXPECT_EQ(timeLabel->text(), timeBefore);
 }
 
-TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
+TEST(HydrocapGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -4209,12 +4209,12 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
                   R"({"kind":"key","ms":1500,"key":"B","vk":66}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
     auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
@@ -4232,17 +4232,17 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
     ASSERT_NE(scroll, nullptr);
     ASSERT_NE(remove, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([assets] {
         return assets->count() == 1
             && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
     }, 12000)) << "图片素材缩略图没有生成";
     assets->itemDoubleClicked(assets->item(0));
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
         QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
                           Qt::NoModifier);
@@ -4252,7 +4252,7 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
         const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
         sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
         sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto frame = [preview] {
         return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
@@ -4275,18 +4275,18 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
         return bounds;
     };
     const auto waitChanged = [&](const QImage& reference) {
-        return wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+        return hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull()
             && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) != reference; },
             4000);
     };
     const auto waitRestored = [&](const QImage& reference) {
-        return wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+        return hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull()
             && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) == reference; },
             4000);
     };
 
     seekTo(1100);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return timeLabel->text().startsWith(QStringLiteral("00:01")); },
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return timeLabel->text().startsWith(QStringLiteral("00:01")); },
                                         3000));
     const QImage base = frame();
     ASSERT_FALSE(base.isNull());
@@ -4379,7 +4379,7 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
     EXPECT_NEAR(keyBounds.center().x(), base.width() / 2, 24);
     EXPECT_GT(keyBounds.center().y(), base.height() * 3 / 4);
     seekTo(1600);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull()
         && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) != keyA; }, 4000))
         << "不同的按键名称没有刷新按键帽";
     remove->click();
@@ -4399,7 +4399,7 @@ TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
     EXPECT_NE(label, keyA);
 }
 
-TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
+TEST(HydrocapGuiPlayer, EditorEffectFollowCanBeDisabled)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -4420,12 +4420,12 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
                   R"({"kind":"move","ms":1300,"x":0.75,"y":0.75}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
     auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
@@ -4441,17 +4441,17 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(scroll, nullptr);
     ASSERT_NE(timeLabel, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([assets] {
         return assets->count() == 1
             && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
     }, 12000));
     assets->itemDoubleClicked(assets->item(0));
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
         QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
                           Qt::NoModifier);
@@ -4461,7 +4461,7 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
         const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
         sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
         sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto frame = [preview] {
         return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
@@ -4472,15 +4472,15 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
     };
 
     seekTo(1000);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return timeLabel->text().startsWith(QStringLiteral("00:01"));
     }, 3000));
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const QImage base = frame();
     ASSERT_FALSE(base.isNull());
 
     effects->itemDoubleClicked(effects->item(1));
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return frame() != base; }, 4000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return frame() != base; }, 4000));
 
     const double sourceAspect = 320.0 / 180.0;
     double frameWidth = base.width();
@@ -4496,7 +4496,7 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
                         int(qRound(frameRect.top() + 0.75 * frameRect.height())));
 
     seekTo(1300);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return frame() != base
             && similarColor(base.pixelColor(focusB), frame().pixelColor(focusB));
     }, 4000)) << "圆圈聚焦应继续跟随鼠标轨迹";
@@ -4527,14 +4527,14 @@ TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
     modal.stop();
     ASSERT_TRUE(dialogFound);
     seekTo(1300);
-    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return frame() != following; }, 4000))
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return frame() != following; }, 4000))
         << "取消跟随后预览应固定在点击位置";
     const QImage fixed = frame();
     EXPECT_FALSE(similarColor(base.pixelColor(focusB), fixed.pixelColor(focusB)))
         << "取消跟随后圆圈应固定在点击位置，不再高亮鼠标当前点";
 }
 
-TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
+TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -4556,12 +4556,12 @@ TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
                   R"({"kind":"click","ms":3200,"x":0.5,"y":0.5}]})");
     sidecar.close();
 
-    wpsrec::gui::WpsRecPlayerPage recordings;
+    hydrocap::gui::HydrocapPlayerPage recordings;
     recordings.setRecordingsDirectory(dir.path());
     auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
     ASSERT_NE(entry, nullptr);
     entry->click();
-    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
     ASSERT_NE(editorWindow, nullptr);
     auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
     auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
@@ -4573,17 +4573,17 @@ TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     ASSERT_NE(track, nullptr);
     ASSERT_NE(zoom, nullptr);
     ASSERT_NE(scroll, nullptr);
-    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+    ASSERT_TRUE(hydrocap::test::spinUntil([assets] {
         return assets->count() == 1
             && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
     }, 12000));
     assets->itemDoubleClicked(assets->item(0));
-    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+    ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
 
     zoom->setValue(86);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     scroll->horizontalScrollBar()->setValue(0);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
         QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
                           Qt::NoModifier);
@@ -4593,7 +4593,7 @@ TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
         const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
         sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
         sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
-        wpsrec::test::pumpEvents();
+        hydrocap::test::pumpEvents();
     };
     const auto frame = [preview] {
         return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
@@ -4623,7 +4623,7 @@ TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
     ASSERT_TRUE(drop.isAccepted());
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
 
     // 自动生成的连续片段：只有第一段保留开始动画，和下一段紧挨着的片段
     // 默认关闭退出动画；中间有空档或最后一段保留退出动画。
@@ -4716,9 +4716,9 @@ TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     EXPECT_FALSE(sameImage(frame(), secondFull)) << "重新开启开始动画后片段起始处应有动画";
 }
 
-TEST(WpsRecGuiPlayer, RealBackendRendersClickFocus)
+TEST(HydrocapGuiPlayer, RealBackendRendersClickFocus)
 {
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg.exe is required to generate and inspect the clip";
     }
@@ -4730,15 +4730,15 @@ TEST(WpsRecGuiPlayer, RealBackendRendersClickFocus)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    wpsrec::mux::WpsRecLibavPostProcessFactory backend;
+    hydrocap::mux::HydrocapLibavPostProcessFactory backend;
     auto transcoder = backend.createTranscoder();
     ASSERT_TRUE(transcoder.ok());
-    wpsrec::port::WpsRecTranscodeRequest request;
+    hydrocap::port::HydrocapTranscodeRequest request;
     request.input = source.toStdWString();
     request.output = output.toStdWString();
     request.trimEnd = std::chrono::milliseconds(1500);
     request.clickFocus.push_back({std::chrono::milliseconds(200), .5, .5});
-    wpsrec::port::WpsRecNullProgressObserver observer;
+    hydrocap::port::HydrocapNullProgressObserver observer;
     const auto status = transcoder.value()->run(request, observer);
     ASSERT_TRUE(status.ok()) << status.message();
 
@@ -4775,12 +4775,12 @@ TEST(WpsRecGuiPlayer, RealBackendRendersClickFocus)
     EXPECT_LT(averageCorner(focused), averageCorner(original) * 0.75);
 }
 
-TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
+TEST(HydrocapGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
 {
     // 本文件其余用例用假后端钉"界面递下去的请求"；这一条反过来，用真转码器/拼接器钉
     // "请求能变成盘上可播放的文件"——输出目录、`_partN` 命名、末尾 0 哨兵、合并顺序
     // 任何一处写错，假后端都看不出来。
-    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "找不到 ffmpeg.exe，跳过真文件链路";
     }
@@ -4796,9 +4796,9 @@ TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
     QString error;
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
 
-    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
-    wpsrec::mux::WpsRecLibavPostProcessFactory backend;
-    WpsRecPlayerPage page(nullptr, true);
+    [[maybe_unused]] HydrocapAutoDismissModal dismisser;
+    hydrocap::mux::HydrocapLibavPostProcessFactory backend;
+    HydrocapPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&backend);
     page.openFile(source);
     auto* previewPlayer = page.findChild<QMediaPlayer*>();
@@ -4807,7 +4807,7 @@ TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
     bool decodedFrame = false;
     const auto frameConnection = QObject::connect(previewPlayer->videoSink(), &QVideoSink::videoFrameChanged, &page,
         [&decodedFrame](const QVideoFrame& frame) { decodedFrame |= frame.isValid(); });
-    const bool previewWorked = wpsrec::test::spinUntil([&decodedFrame] { return decodedFrame; }, 10000);
+    const bool previewWorked = hydrocap::test::spinUntil([&decodedFrame] { return decodedFrame; }, 10000);
     QObject::disconnect(frameConnection);
     ASSERT_TRUE(previewWorked) << previewPlayer->errorString().toStdString();
 
@@ -4818,14 +4818,14 @@ TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
     ASSERT_NE(splitExport, nullptr);
     ASSERT_NE(splitStatus, nullptr);
     // 刀口输入框的上限跟着播放器时长走；真实文件要等它加载完。
-    ASSERT_TRUE(wpsrec::test::spinUntil([&splitSpin] { return splitSpin->maximum() >= 6000; },
+    ASSERT_TRUE(hydrocap::test::spinUntil([&splitSpin] { return splitSpin->maximum() >= 6000; },
                                         15000))
         << "真实文件加载后，刀口上限应该是时长（当前 " << splitSpin->maximum() << " ms）";
 
     addSplitPointAt(page, 2000);
     addSplitPointAt(page, 4000);
     splitExport->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&splitStatus] { return splitStatus->text().contains(QStringLiteral("已导出 3 段")); },
         60000))
         << "真后端拆三段落盘失败：" << splitStatus->text().toStdString();
@@ -4856,16 +4856,16 @@ TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
     ASSERT_NE(joinStatus, nullptr);
 
     page.openFile(firstPart);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     joinAddCurrent->click();
     page.openFile(secondPart);
-    wpsrec::test::pumpEvents();
+    hydrocap::test::pumpEvents();
     joinAddCurrent->click();
 
     const QString joined = dir.filePath(QStringLiteral("joined.mp4"));
     joinOutput->setText(joined);
     joinExport->click();
-    ASSERT_TRUE(wpsrec::test::spinUntil(
+    ASSERT_TRUE(hydrocap::test::spinUntil(
         [&joinStatus] { return joinStatus->text().contains(QStringLiteral("已合并 2 段")); },
         60000))
         << "真后端合并失败：" << joinStatus->text().toStdString();

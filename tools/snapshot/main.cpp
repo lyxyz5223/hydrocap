@@ -1,15 +1,15 @@
-// wpsrec_snapshot：用真实屏幕验证采集模块。
+// hydrocap_snapshot：用真实屏幕验证采集模块。
 //
-//   用法 1（抓一帧存图）：wpsrec_snapshot [输出路径]
-//   用法 2（连续采集）  ：wpsrec_snapshot [输出路径] [秒数]
+//   用法 1（抓一帧存图）：hydrocap_snapshot [输出路径]
+//   用法 2（连续采集）  ：hydrocap_snapshot [输出路径] [秒数]
 //
 // 存在的理由：单测用假后端跑，证明的是"逻辑对"；这个工具证明"这台机器上真的能抓、能按帧率出帧"。
 // 采集后端从 GDI 换成 DXGI 之后，用它做一次前后对比最快。
 
-#include "capture/wpsrecdesktopvideosource.h"
-#include "capture/wpsrecgdiscreengrabber.h"
-#include "capture/wpsrecsteadyclock.h"
-#include "wpsrec/media/wpsrecframebuffer.h"
+#include "capture/hydrocapdesktopvideosource.h"
+#include "capture/hydrocapgdiscreengrabber.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
 
 #include <windows.h>
 
@@ -104,9 +104,9 @@ bool writeBmp(const std::string& path, const std::uint8_t* pixels, std::int32_t 
 /**
  * @brief 只数帧、不留数据的下游出口。
  */
-class CountingSink final : public wpsrec::port::IWpsRecVideoFrameSink {
+class CountingSink final : public hydrocap::port::IHydrocapVideoFrameSink {
 public:
-    wpsrec::WpsRecStatus onVideoFrame(const wpsrec::media::WpsRecVideoFrame& frame) override
+    hydrocap::HydrocapStatus onVideoFrame(const hydrocap::media::HydrocapVideoFrame& frame) override
     {
         ++m_count;
         m_lastPts = frame.pts();
@@ -115,12 +115,12 @@ public:
     }
 
     [[nodiscard]] std::int64_t count() const noexcept { return m_count.load(); }
-    [[nodiscard]] wpsrec::media::WpsRecMediaTime lastPts() const noexcept { return m_lastPts.load(); }
+    [[nodiscard]] hydrocap::media::HydrocapMediaTime lastPts() const noexcept { return m_lastPts.load(); }
     [[nodiscard]] std::size_t lastBytes() const noexcept { return m_lastBytes.load(); }
 
 private:
     std::atomic<std::int64_t> m_count{0};
-    std::atomic<wpsrec::media::WpsRecMediaTime> m_lastPts{wpsrec::media::WpsRecMediaTime{0}};
+    std::atomic<hydrocap::media::HydrocapMediaTime> m_lastPts{hydrocap::media::HydrocapMediaTime{0}};
     std::atomic<std::size_t> m_lastBytes{0};
 };
 
@@ -131,9 +131,9 @@ private:
  * @return 进程退出码。
  */
 int grabSingleFrame(const std::string& outputPath,
-                    const wpsrec::capture::WpsRecGrabRegion& region)
+                    const hydrocap::capture::HydrocapGrabRegion& region)
 {
-    auto grabber = wpsrec::capture::createGdiScreenGrabber();
+    auto grabber = hydrocap::capture::createGdiScreenGrabber();
     auto status = grabber->prepare(region);
     if (!status.ok()) {
         std::printf("prepare 失败: %.*s\n", static_cast<int>(status.message().size()),
@@ -141,7 +141,7 @@ int grabSingleFrame(const std::string& outputPath,
         return 1;
     }
 
-    wpsrec::capture::WpsRecGrabResult result;
+    hydrocap::capture::HydrocapGrabResult result;
     const auto started = std::chrono::steady_clock::now();
     status = grabber->grab(region, result);
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -202,17 +202,17 @@ int grabSingleFrame(const std::string& outputPath,
  * @param[in] fps     目标帧率。
  * @return 进程退出码。
  */
-int captureFor(const wpsrec::capture::WpsRecGrabRegion& region, double seconds, std::int32_t fps)
+int captureFor(const hydrocap::capture::HydrocapGrabRegion& region, double seconds, std::int32_t fps)
 {
-    auto clock = wpsrec::capture::createSteadyClock();
+    auto clock = hydrocap::capture::createSteadyClock();
 
-    wpsrec::capture::WpsRecDesktopSourceOptions options;
+    hydrocap::capture::HydrocapDesktopSourceOptions options;
     options.sourceId = "gdi:primary";
     options.region = region;
-    options.frameRate = wpsrec::media::WpsRecRational{fps, 1};
+    options.frameRate = hydrocap::media::HydrocapRational{fps, 1};
 
-    wpsrec::capture::WpsRecDesktopVideoSource source(
-        wpsrec::capture::createGdiScreenGrabber(), *clock, options);
+    hydrocap::capture::HydrocapDesktopVideoSource source(
+        hydrocap::capture::createGdiScreenGrabber(), *clock, options);
 
     CountingSink sink;
     const auto started = std::chrono::steady_clock::now();
@@ -262,7 +262,7 @@ int main(int argc, char** argv)
     const std::string outputPath = argc > 1 ? argv[1] : "snapshot.bmp";
     const double seconds = argc > 2 ? std::atof(argv[2]) : 0.0;
 
-    wpsrec::capture::enablePerMonitorDpiAwareness();
+    hydrocap::capture::enablePerMonitorDpiAwareness();
 
     RECT rect{};
     if (!primaryMonitorRect(rect)) {
@@ -270,7 +270,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    wpsrec::capture::WpsRecGrabRegion region;
+    hydrocap::capture::HydrocapGrabRegion region;
     region.x = rect.left;
     region.y = rect.top;
     region.width = rect.right - rect.left;

@@ -14,11 +14,11 @@
 //
 // 之所以不用 ffprobe 进程：断言的是语义（解码帧数、尺寸），不是某版本的命令行输出格式。
 
-#include "codec/wpsreclibavencoderfactory.h"
-#include "codec/wpsreclibavvideoencoder.h"
-#include "codec/wpsrecpackettiming.h"
+#include "codec/hydrocaplibavencoderfactory.h"
+#include "codec/hydrocaplibavvideoencoder.h"
+#include "codec/hydrocappackettiming.h"
 #include "contract/videoencodercontract.h"
-#include "mux/wpsreclibavmuxer.h"
+#include "mux/hydrocaplibavmuxer.h"
 
 #include <gtest/gtest.h>
 
@@ -35,7 +35,7 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
-#include "wpsrec/media/wpsrecframebuffer.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
 
 #include <algorithm>
 #include <array>
@@ -50,45 +50,45 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-namespace wpsrec::codec {
+namespace hydrocap::codec {
 namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
 /** @brief 测试用的视频格式：小尺寸、BGRA、30fps。 */
-constexpr media::WpsRecVideoFormat g_testFormat{320, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
+constexpr media::HydrocapVideoFormat g_testFormat{320, 240, media::HydrocapPixelFormat::Bgra, {30, 1}};
 
 /**
  * @brief 每个用例一个独立临时目录，析构时整棵删掉。
  */
-class WpsRecTempDir final {
+class HydrocapTempDir final {
 public:
-    WpsRecTempDir()
+    HydrocapTempDir()
     {
         static int counter = 0;
         ++counter;
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         m_path = fs::temp_directory_path()
-               / ("wpsrec_codec_" + std::to_string(static_cast<long long>(ticks)) + "_"
+               / ("hydrocap_codec_" + std::to_string(static_cast<long long>(ticks)) + "_"
                   + std::to_string(counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path);
     }
 
-    ~WpsRecTempDir()
+    ~HydrocapTempDir()
     {
-        // 调试用：设了 WPSREC_KEEP_CODEC_ARTIFACTS 就保留产物，方便手工播放/ffprobe。
-        if (std::getenv("WPSREC_KEEP_CODEC_ARTIFACTS") != nullptr) {
+        // 调试用：设了 HYDROCAP_KEEP_CODEC_ARTIFACTS 就保留产物，方便手工播放/ffprobe。
+        if (std::getenv("HYDROCAP_KEEP_CODEC_ARTIFACTS") != nullptr) {
             return;
         }
         std::error_code error;
         fs::remove_all(m_path, error);
     }
 
-    WpsRecTempDir(const WpsRecTempDir&) = delete;
-    WpsRecTempDir& operator=(const WpsRecTempDir&) = delete;
+    HydrocapTempDir(const HydrocapTempDir&) = delete;
+    HydrocapTempDir& operator=(const HydrocapTempDir&) = delete;
 
     /**
      * @brief 目录下的一个文件路径。
@@ -123,13 +123,13 @@ std::string toUtf8(const fs::path& path)
  * @note 内容不是随便糊的：有运动才有 P 帧，编码器才会真的产生帧间预测，
  *       "每帧都是 I 帧"那种假成功就骗不过解码回读。
  */
-media::WpsRecVideoFrame makeMovingFrame(const media::WpsRecVideoFormat& format, int index)
+media::HydrocapVideoFrame makeMovingFrame(const media::HydrocapVideoFormat& format, int index)
 {
     const auto width = static_cast<std::size_t>(format.width);
     const auto height = static_cast<std::size_t>(format.height);
     const std::size_t stride = width * 4;
 
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(stride * height);
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(stride * height);
     std::uint8_t* pixels = buffer->data();
     for (std::size_t y = 0; y < height; ++y) {
         std::uint8_t* row = pixels + y * stride;
@@ -149,41 +149,41 @@ media::WpsRecVideoFrame makeMovingFrame(const media::WpsRecVideoFormat& format, 
         std::memset(pixels + y * stride + left * 4, 0xFF, box * 4);
     }
 
-    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{pixels, static_cast<std::ptrdiff_t>(stride)};
-    return media::WpsRecVideoFrame(
-        format, media::WpsRecMediaTime{std::chrono::milliseconds{index * 33}}, buffer, planes, 1);
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::HydrocapPlaneView{pixels, static_cast<std::ptrdiff_t>(stride)};
+    return media::HydrocapVideoFrame(
+        format, media::HydrocapMediaTime{std::chrono::milliseconds{index * 33}}, buffer, planes, 1);
 }
 
 /**
  * @brief 把收到的包原样存起来的收集器。
  */
-class WpsRecCollectingSink final : public port::IWpsRecPacketSink {
+class HydrocapCollectingSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 收集一个包。
      * @param[in] packet 编码包。
      * @return 恒为 ok。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         packets.push_back(packet);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    std::vector<media::WpsRecEncodedPacket> packets; /**< 已收到的包。 */
+    std::vector<media::HydrocapEncodedPacket> packets; /**< 已收到的包。 */
 };
 
 /**
  * @brief 边收边写进封装器的包出口。
  */
-class WpsRecMuxingSink final : public port::IWpsRecPacketSink {
+class HydrocapMuxingSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 构造。
      * @param[in] muxer 已写头的封装器。
      */
-    explicit WpsRecMuxingSink(port::IWpsRecMuxer& muxer)
+    explicit HydrocapMuxingSink(port::IHydrocapMuxer& muxer)
         : m_muxer(muxer)
     {
     }
@@ -193,7 +193,7 @@ public:
      * @param[in] packet 编码包。
      * @return 封装器的返回值。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         ++packets;
         return m_muxer.writePacket(packet);
@@ -202,13 +202,13 @@ public:
     int packets{0}; /**< 已写入的包数。 */
 
 private:
-    port::IWpsRecMuxer& m_muxer;
+    port::IHydrocapMuxer& m_muxer;
 };
 
 /**
  * @brief 用解封装器 + 解码器读回来的结果。
  */
-struct WpsRecDecodedFile {
+struct HydrocapDecodedFile {
     bool ok{false};                        /**< 是否完整打开并解码。 */
     int streamCount{0};                    /**< 流数。 */
     int codecId{0};                        /**< AVCodecID。 */
@@ -227,9 +227,9 @@ struct WpsRecDecodedFile {
  * @param[in] path 文件路径。
  * @return 解码统计；打不开时 ok 为 false。
  */
-WpsRecDecodedFile decodeFile(const fs::path& path)
+HydrocapDecodedFile decodeFile(const fs::path& path)
 {
-    WpsRecDecodedFile result;
+    HydrocapDecodedFile result;
 
     AVFormatContext* format = nullptr;
     const std::string utf8 = toUtf8(path);
@@ -314,11 +314,11 @@ WpsRecDecodedFile decodeFile(const fs::path& path)
  * @param[in] config 编码参数。
  * @return 已打开的编码器指针（测试里断言用）。
  */
-std::unique_ptr<WpsRecLibavVideoEncoder> openEncoder(const media::WpsRecVideoFormat& format,
-                                                    const port::WpsRecEncoderConfig& config = {})
+std::unique_ptr<HydrocapLibavVideoEncoder> openEncoder(const media::HydrocapVideoFormat& format,
+                                                    const port::HydrocapEncoderConfig& config = {})
 {
-    auto encoder = std::make_unique<WpsRecLibavVideoEncoder>("h264");
-    const WpsRecStatus status = encoder->open(format, config);
+    auto encoder = std::make_unique<HydrocapLibavVideoEncoder>("h264");
+    const HydrocapStatus status = encoder->open(format, config);
     if (!status.ok()) {
         ADD_FAILURE() << "编码器打不开：" << std::string(status.message());
         return nullptr;
@@ -329,14 +329,14 @@ std::unique_ptr<WpsRecLibavVideoEncoder> openEncoder(const media::WpsRecVideoFor
 } // namespace
 
 // ── 1. 与 Fake 共用同一套生命周期契约 ────────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, FastStartDecisionFollowsFrameRateAndPixelRate)
+TEST(HydrocapLibavVideoEncoderTest, FastStartDecisionFollowsFrameRateAndPixelRate)
 {
     // 准备时长是用户直接感受得到的：qsv/mf 的初始化在本机 1.2 s 起，还要开两次；
     // 30fps 的普通录屏用软件后端几十毫秒就能开始。判据只看目标帧率与像素率，
     // 不看机器上装了什么——真正的可用性仍由 open() 的探测决定。
     const auto format = [](int width, int height, int num, int den = 1) {
-        return media::WpsRecVideoFormat{width, height, media::WpsRecPixelFormat::Bgra,
-                                        media::WpsRecRational{num, den}};
+        return media::HydrocapVideoFormat{width, height, media::HydrocapPixelFormat::Bgra,
+                                        media::HydrocapRational{num, den}};
     };
 
     EXPECT_TRUE(preferFastStartBackend(format(1280, 720, 30)));
@@ -350,26 +350,26 @@ TEST(WpsRecLibavVideoEncoderTest, FastStartDecisionFollowsFrameRateAndPixelRate)
     EXPECT_FALSE(preferFastStartBackend(format(1920, 1080, 60)));
     EXPECT_FALSE(preferFastStartBackend(format(3840, 2160, 30)))
         << "超出实测的软件吞吐上限，保守交给硬件；30fps 本身并不是选硬件的理由";
-    EXPECT_TRUE(preferFastStartBackend(media::WpsRecVideoFormat{}))
+    EXPECT_TRUE(preferFastStartBackend(media::HydrocapVideoFormat{}))
         << "帧率未知时先试快的软件后端，而不是先等硬件初始化";
 }
 
-TEST(WpsRecLibavVideoEncoderTest, BackendOrderFollowsTheExplicitPreference)
+TEST(HydrocapLibavVideoEncoderTest, BackendOrderFollowsTheExplicitPreference)
 {
     // 显式偏好只返回同类后端：选了 software 却退回硬件，等于把用户的选择改掉；
     // 一个都打不开时由 open() 报 NotSupported（错误里带 preference）。
     const auto format = [](int width, int height, int num, int den = 1) {
-        return media::WpsRecVideoFormat{width, height, media::WpsRecPixelFormat::Bgra,
-                                        media::WpsRecRational{num, den}};
+        return media::HydrocapVideoFormat{width, height, media::HydrocapPixelFormat::Bgra,
+                                        media::HydrocapRational{num, den}};
     };
     const auto software = videoEncoderBackendOrder(
-        "h264", port::WpsRecEncoderPreference::Software, format(1280, 720, 30));
+        "h264", port::HydrocapEncoderPreference::Software, format(1280, 720, 30));
     ASSERT_EQ(software.size(), 2U);
     EXPECT_EQ(software[0], "libx264");
     EXPECT_EQ(software[1], "libopenh264");
 
     const auto hardware = videoEncoderBackendOrder(
-        "h264", port::WpsRecEncoderPreference::Hardware, format(1280, 720, 60));
+        "h264", port::HydrocapEncoderPreference::Hardware, format(1280, 720, 60));
     ASSERT_EQ(hardware.size(), 4U);
     EXPECT_EQ(hardware[0], "h264_nvenc");
     EXPECT_EQ(hardware[1], "h264_qsv");
@@ -379,35 +379,35 @@ TEST(WpsRecLibavVideoEncoderTest, BackendOrderFollowsTheExplicitPreference)
     // Auto 仍按负载选，但**不是**只给同类：它是"软件优先 + 硬件兜底"的完整顺序，
     // 与显式 software/hardware 的纯列表不是一回事。
     const auto autoSixty = videoEncoderBackendOrder(
-        "h264", port::WpsRecEncoderPreference::Auto, format(1280, 720, 60));
+        "h264", port::HydrocapEncoderPreference::Auto, format(1280, 720, 60));
     EXPECT_EQ(autoSixty, (std::vector<std::string_view>{"h264_nvenc", "h264_qsv", "h264_amf",
                                                         "h264_mf", "libx264", "libopenh264"}));
     const auto autoThirty = videoEncoderBackendOrder(
-        "h264", port::WpsRecEncoderPreference::Auto, format(1280, 720, 30));
+        "h264", port::HydrocapEncoderPreference::Auto, format(1280, 720, 30));
     EXPECT_EQ(autoThirty, (std::vector<std::string_view>{"libx264", "libopenh264", "h264_qsv",
                                                          "h264_nvenc", "h264_amf", "h264_mf"}));
 
     // 别名与 hevc 也要按同一套规则；未知编码返回空（交给 open 报 NotSupported）。
     const auto hevcSoftware = videoEncoderBackendOrder(
-        "h265", port::WpsRecEncoderPreference::Software, format(1280, 720, 30));
+        "h265", port::HydrocapEncoderPreference::Software, format(1280, 720, 30));
     ASSERT_EQ(hevcSoftware.size(), 1U);
     EXPECT_EQ(hevcSoftware[0], "libx265");
-    EXPECT_TRUE(videoEncoderBackendOrder("vp8", port::WpsRecEncoderPreference::Auto,
+    EXPECT_TRUE(videoEncoderBackendOrder("vp8", port::HydrocapEncoderPreference::Auto,
                                          format(320, 180, 30))
                     .empty());
 }
 
-TEST(WpsRecLibavVideoEncoderTest, SatisfiesVideoEncoderContract)
+TEST(HydrocapLibavVideoEncoderTest, SatisfiesVideoEncoderContract)
 {
     test::runVideoEncoderContract(
-        "WpsRecLibavVideoEncoder", []() -> std::unique_ptr<port::IWpsRecVideoEncoder> {
-            return std::make_unique<WpsRecLibavVideoEncoder>("h264");
+        "HydrocapLibavVideoEncoder", []() -> std::unique_ptr<port::IHydrocapVideoEncoder> {
+            return std::make_unique<HydrocapLibavVideoEncoder>("h264");
         },
         g_testFormat);
 }
 
 // ── 2. 容器层面的编码标识与参数集 ────────────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, ParametersDescribeAnH264Stream)
+TEST(HydrocapLibavVideoEncoderTest, ParametersDescribeAnH264Stream)
 {
     auto encoder = openEncoder(g_testFormat);
     ASSERT_NE(encoder, nullptr);
@@ -416,9 +416,9 @@ TEST(WpsRecLibavVideoEncoderTest, ParametersDescribeAnH264Stream)
     EXPECT_EQ(std::string(encoder->codecId()), "h264");
     EXPECT_FALSE(encoder->backendName().empty()) << "必须记录真实选中的后端，排障全靠它";
 
-    const media::WpsRecCodecParameters& parameters = encoder->parameters();
+    const media::HydrocapCodecParameters& parameters = encoder->parameters();
     EXPECT_TRUE(parameters.valid());
-    EXPECT_EQ(parameters.kind, media::WpsRecMediaKind::Video);
+    EXPECT_EQ(parameters.kind, media::HydrocapMediaKind::Video);
     EXPECT_EQ(parameters.codecId, "h264");
     EXPECT_EQ(parameters.videoFormat.width, g_testFormat.width);
     EXPECT_EQ(parameters.videoFormat.height, g_testFormat.height);
@@ -426,83 +426,83 @@ TEST(WpsRecLibavVideoEncoderTest, ParametersDescribeAnH264Stream)
     // 拿常量断言常量等于没测。真正的证据在 EncodedStreamIsDecodableAfterMuxing 里，
     // 由解码出来的帧格式独立佐证。
     // 花括号里带逗号不能直接塞进 gtest 宏（宏按逗号切参数），先落成具名常量。
-    constexpr media::WpsRecTimebase kEncoderTimebase{1, 1'000'000};
+    constexpr media::HydrocapTimebase kEncoderTimebase{1, 1'000'000};
     EXPECT_EQ(parameters.timebase, kEncoderTimebase);
     EXPECT_FALSE(parameters.extraData.empty()) << "SPS/PPS 应在 open 阶段就可用（GLOBAL_HEADER）";
 }
 
 // ── 3. 非法参数被拒绝，且不留半开状态 ────────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, RejectsOddDimensions)
+TEST(HydrocapLibavVideoEncoderTest, RejectsOddDimensions)
 {
-    WpsRecLibavVideoEncoder encoder;
-    const media::WpsRecVideoFormat odd{321, 240, media::WpsRecPixelFormat::Bgra, {30, 1}};
-    const WpsRecStatus status = encoder.open(odd, {});
-    EXPECT_EQ(status.code(), WpsRecErrorCode::InvalidArgument);
+    HydrocapLibavVideoEncoder encoder;
+    const media::HydrocapVideoFormat odd{321, 240, media::HydrocapPixelFormat::Bgra, {30, 1}};
+    const HydrocapStatus status = encoder.open(odd, {});
+    EXPECT_EQ(status.code(), HydrocapErrorCode::InvalidArgument);
     EXPECT_FALSE(status.message().empty());
     EXPECT_FALSE(encoder.isOpen());
 
-    const media::WpsRecVideoFormat oddHeight{320, 241, media::WpsRecPixelFormat::Bgra, {30, 1}};
-    EXPECT_EQ(encoder.open(oddHeight, {}).code(), WpsRecErrorCode::InvalidArgument);
+    const media::HydrocapVideoFormat oddHeight{320, 241, media::HydrocapPixelFormat::Bgra, {30, 1}};
+    EXPECT_EQ(encoder.open(oddHeight, {}).code(), HydrocapErrorCode::InvalidArgument);
     EXPECT_FALSE(encoder.isOpen());
 }
 
-TEST(WpsRecLibavVideoEncoderTest, RejectsUnknownCodecName)
+TEST(HydrocapLibavVideoEncoderTest, RejectsUnknownCodecName)
 {
-    WpsRecLibavVideoEncoder encoder{"vp8"};
-    EXPECT_EQ(encoder.open(g_testFormat, {}).code(), WpsRecErrorCode::NotSupported);
+    HydrocapLibavVideoEncoder encoder{"vp8"};
+    EXPECT_EQ(encoder.open(g_testFormat, {}).code(), HydrocapErrorCode::NotSupported);
     EXPECT_FALSE(encoder.isOpen());
     EXPECT_FALSE(isSupportedVideoCodec("vp8"));
 }
 
 // ── 4. 帧格式与 open 时声明的不一致必须被拒绝 ─────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, RejectsFrameWithDifferentFormat)
+TEST(HydrocapLibavVideoEncoderTest, RejectsFrameWithDifferentFormat)
 {
     auto encoder = openEncoder(g_testFormat);
     ASSERT_NE(encoder, nullptr);
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
 
     // 造一帧结构完整、但像素格式不同的视频帧（YUV420P 三平面）
-    const media::WpsRecVideoFormat yuvFormat{
-        g_testFormat.width, g_testFormat.height, media::WpsRecPixelFormat::Yuv420p, {30, 1}};
+    const media::HydrocapVideoFormat yuvFormat{
+        g_testFormat.width, g_testFormat.height, media::HydrocapPixelFormat::Yuv420p, {30, 1}};
     const std::size_t ySize =
         static_cast<std::size_t>(yuvFormat.width) * static_cast<std::size_t>(yuvFormat.height);
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(ySize * 3 / 2);
-    std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-    planes[0] = media::WpsRecPlaneView{buffer->data(), yuvFormat.width};
-    planes[1] = media::WpsRecPlaneView{buffer->data() + ySize, yuvFormat.width / 2};
-    planes[2] = media::WpsRecPlaneView{buffer->data() + ySize + ySize / 4, yuvFormat.width / 2};
-    const media::WpsRecVideoFrame frame{yuvFormat, media::WpsRecMediaTime{0}, buffer, planes, 3};
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(ySize * 3 / 2);
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = media::HydrocapPlaneView{buffer->data(), yuvFormat.width};
+    planes[1] = media::HydrocapPlaneView{buffer->data() + ySize, yuvFormat.width / 2};
+    planes[2] = media::HydrocapPlaneView{buffer->data() + ySize + ySize / 4, yuvFormat.width / 2};
+    const media::HydrocapVideoFrame frame{yuvFormat, media::HydrocapMediaTime{0}, buffer, planes, 3};
 
-    const WpsRecStatus status = encoder->encode(frame, sink);
-    EXPECT_EQ(status.code(), WpsRecErrorCode::InvalidArgument);
+    const HydrocapStatus status = encoder->encode(frame, sink);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::InvalidArgument);
     EXPECT_TRUE(sink.packets.empty());
     EXPECT_TRUE(encoder->isOpen()) << "拒绝一帧不应把编码器关掉";
 }
 
 // ── 5. 真码流：编码 → 封装 → 解码回读 ────────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, EncodedStreamIsDecodableAfterMuxing)
+TEST(HydrocapLibavVideoEncoderTest, EncodedStreamIsDecodableAfterMuxing)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path path = dir.file("encoded.mp4");
 
-    port::WpsRecEncoderConfig config;
+    port::HydrocapEncoderConfig config;
     config.bitrateKbps = 1200;
     config.zeroLatency = true; // 不要 B 帧：包数应与帧数一一对应，便于断言
 
-    auto encoder = std::make_unique<WpsRecLibavVideoEncoder>("h264");
-    const WpsRecStatus opened = encoder->open(g_testFormat, config);
+    auto encoder = std::make_unique<HydrocapLibavVideoEncoder>("h264");
+    const HydrocapStatus opened = encoder->open(g_testFormat, config);
     ASSERT_TRUE(opened.ok()) << std::string(opened.message()) << " backend="
                              << std::string(encoder->backendName());
 
-    mux::WpsRecLibavMuxer muxer;
-    port::WpsRecMuxerConfig muxerConfig;
+    mux::HydrocapLibavMuxer muxer;
+    port::HydrocapMuxerConfig muxerConfig;
     muxerConfig.path = path;
     ASSERT_TRUE(muxer.open(muxerConfig).ok());
-    const WpsRecResult<int> stream = muxer.addStream(encoder->parameters());
+    const HydrocapResult<int> stream = muxer.addStream(encoder->parameters());
     ASSERT_TRUE(stream.ok()) << std::string(stream.status().message());
     ASSERT_TRUE(muxer.writeHeader().ok());
 
-    WpsRecMuxingSink sink{muxer};
+    HydrocapMuxingSink sink{muxer};
     constexpr int frameCount = 10;
     for (int i = 0; i < frameCount; ++i) {
         ASSERT_TRUE(encoder->encode(makeMovingFrame(g_testFormat, i), sink).ok())
@@ -511,7 +511,7 @@ TEST(WpsRecLibavVideoEncoderTest, EncodedStreamIsDecodableAfterMuxing)
     ASSERT_TRUE(encoder->flush(sink).ok());
     ASSERT_TRUE(muxer.finalize().ok());
 
-    const WpsRecDecodedFile decoded = decodeFile(path);
+    const HydrocapDecodedFile decoded = decodeFile(path);
     ASSERT_TRUE(decoded.ok);
     ASSERT_EQ(decoded.streamCount, 1);
     EXPECT_EQ(decoded.codecId, AV_CODEC_ID_H264);
@@ -525,9 +525,9 @@ TEST(WpsRecLibavVideoEncoderTest, EncodedStreamIsDecodableAfterMuxing)
 
     // 参数集描述的必须是编码输出，而不是 open() 时的 BGRA 输入。NV12 与 YUV420P
     // 在码流里是同一个采样格式（chroma_format_idc = 1），只差内存排布，两者都算合格。
-    const media::WpsRecPixelFormat declared = encoder->parameters().videoFormat.pixelFormat;
-    EXPECT_TRUE(declared == media::WpsRecPixelFormat::Yuv420p
-                || declared == media::WpsRecPixelFormat::Nv12)
+    const media::HydrocapPixelFormat declared = encoder->parameters().videoFormat.pixelFormat;
+    EXPECT_TRUE(declared == media::HydrocapPixelFormat::Yuv420p
+                || declared == media::HydrocapPixelFormat::Nv12)
         << "参数集声明的像素格式是 " << std::string(media::toString(declared))
         << "，说明它照抄了输入而不是描述输出";
 
@@ -542,12 +542,12 @@ TEST(WpsRecLibavVideoEncoderTest, EncodedStreamIsDecodableAfterMuxing)
 }
 
 // ── 6. flush 把延迟帧冲出来，并结束本次编码会话 ──────────────────────
-TEST(WpsRecLibavVideoEncoderTest, FlushDrainsEverythingAndEndsTheSession)
+TEST(HydrocapLibavVideoEncoderTest, FlushDrainsEverythingAndEndsTheSession)
 {
     auto encoder = openEncoder(g_testFormat);
     ASSERT_NE(encoder, nullptr);
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     constexpr int frameCount = 3;
     for (int i = 0; i < frameCount; ++i) {
         ASSERT_TRUE(encoder->encode(makeMovingFrame(g_testFormat, i), sink).ok());
@@ -561,14 +561,14 @@ TEST(WpsRecLibavVideoEncoderTest, FlushDrainsEverythingAndEndsTheSession)
     ASSERT_TRUE(encoder->flush(sink).ok());
 
     // 但会话已经结束：继续喂帧要明确报错，而不是静默丢数据
-    WpsRecCollectingSink after;
+    HydrocapCollectingSink after;
     EXPECT_EQ(encoder->encode(makeMovingFrame(g_testFormat, 3), after).code(),
-              WpsRecErrorCode::FailedPrecondition);
+              HydrocapErrorCode::FailedPrecondition);
 
     // 分段续录的正确姿势是新开一台编码器，且首帧必须是可独立解码的关键帧
     auto next = openEncoder(g_testFormat);
     ASSERT_NE(next, nullptr);
-    WpsRecCollectingSink nextSink;
+    HydrocapCollectingSink nextSink;
     ASSERT_TRUE(next->encode(makeMovingFrame(g_testFormat, 0), nextSink).ok());
     ASSERT_TRUE(next->flush(nextSink).ok());
     ASSERT_FALSE(nextSink.packets.empty());
@@ -576,7 +576,7 @@ TEST(WpsRecLibavVideoEncoderTest, FlushDrainsEverythingAndEndsTheSession)
 }
 
 // ── 7. close 幂等，关闭后拒绝工作 ────────────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, CloseIsIdempotentAndRejectsWork)
+TEST(HydrocapLibavVideoEncoderTest, CloseIsIdempotentAndRejectsWork)
 {
     auto encoder = openEncoder(g_testFormat);
     ASSERT_NE(encoder, nullptr);
@@ -586,14 +586,14 @@ TEST(WpsRecLibavVideoEncoderTest, CloseIsIdempotentAndRejectsWork)
     EXPECT_FALSE(encoder->parameters().valid());
     encoder->close(); // 幂等：不崩、不抛
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     EXPECT_EQ(encoder->encode(makeMovingFrame(g_testFormat, 0), sink).code(),
-              WpsRecErrorCode::FailedPrecondition);
-    EXPECT_EQ(encoder->flush(sink).code(), WpsRecErrorCode::FailedPrecondition);
+              HydrocapErrorCode::FailedPrecondition);
+    EXPECT_EQ(encoder->flush(sink).code(), HydrocapErrorCode::FailedPrecondition);
 }
 
 // ── 8. 后端探测：本机至少要有一个可用的 H.264 编码器 ─────────────────
-TEST(WpsRecLibavVideoEncoderTest, ReportsUsableBackends)
+TEST(HydrocapLibavVideoEncoderTest, ReportsUsableBackends)
 {
     const std::vector<std::string> backends = availableVideoEncoderBackends("h264");
     EXPECT_FALSE(backends.empty())
@@ -605,31 +605,31 @@ TEST(WpsRecLibavVideoEncoderTest, ReportsUsableBackends)
 }
 
 // ── 9. 工厂：名字不认识就报 NotSupported，认识的给出对应编码器 ──────
-TEST(WpsRecLibavEncoderFactoryTest, CreatesEncodersForKnownCodecs)
+TEST(HydrocapLibavEncoderFactoryTest, CreatesEncodersForKnownCodecs)
 {
-    WpsRecLibavEncoderFactory factory;
+    HydrocapLibavEncoderFactory factory;
 
-    const WpsRecResult<std::unique_ptr<port::IWpsRecVideoEncoder>> video =
+    const HydrocapResult<std::unique_ptr<port::IHydrocapVideoEncoder>> video =
         factory.createVideoEncoder("");
     ASSERT_TRUE(video.ok());
     ASSERT_NE(video.value(), nullptr);
     EXPECT_FALSE(video.value()->isOpen());
     EXPECT_EQ(std::string(video.value()->codecId()), "h264");
 
-    EXPECT_EQ(factory.createVideoEncoder("vp8").status().code(), WpsRecErrorCode::NotSupported);
+    EXPECT_EQ(factory.createVideoEncoder("vp8").status().code(), HydrocapErrorCode::NotSupported);
 
     // 音频编码器已落地（S5-2）：名字对了就该拿到实例，名字不认识才报 NotSupported。
-    const WpsRecResult<std::unique_ptr<port::IWpsRecAudioEncoder>> audio =
+    const HydrocapResult<std::unique_ptr<port::IHydrocapAudioEncoder>> audio =
         factory.createAudioEncoder("aac");
     ASSERT_TRUE(audio.ok()) << std::string(audio.status().message());
     ASSERT_NE(audio.value(), nullptr);
     EXPECT_FALSE(audio.value()->isOpen());
     EXPECT_EQ(std::string(audio.value()->codecId()), "aac");
-    EXPECT_EQ(factory.createAudioEncoder("opus").status().code(), WpsRecErrorCode::NotSupported);
+    EXPECT_EQ(factory.createAudioEncoder("opus").status().code(), HydrocapErrorCode::NotSupported);
 }
 
 // ── 10. 探测必须恢复调用方的全局日志级别 ─────────────────────────────
-TEST(WpsRecLibavVideoEncoderTest, BackendProbeRestoresAvLogLevel)
+TEST(HydrocapLibavVideoEncoderTest, BackendProbeRestoresAvLogLevel)
 {
     const int before = av_log_get_level();
     const std::vector<std::string> backends = availableVideoEncoderBackends("h264");
@@ -639,14 +639,14 @@ TEST(WpsRecLibavVideoEncoderTest, BackendProbeRestoresAvLogLevel)
 }
 
 // ── 11. HEVC：别名与工厂的确定性行为（不依赖本机装没装 hevc 编码器）──
-TEST(WpsRecLibavVideoEncoderTest, HevcAliasesAreRecognized)
+TEST(HydrocapLibavVideoEncoderTest, HevcAliasesAreRecognized)
 {
     for (const std::string_view alias : {"hevc", "h265", "hvc1"}) {
         EXPECT_TRUE(isSupportedVideoCodec(alias)) << "别名未识别：" << std::string(alias);
     }
 
-    WpsRecLibavEncoderFactory factory;
-    const WpsRecResult<std::unique_ptr<port::IWpsRecVideoEncoder>> hevc =
+    HydrocapLibavEncoderFactory factory;
+    const HydrocapResult<std::unique_ptr<port::IHydrocapVideoEncoder>> hevc =
         factory.createVideoEncoder("h265");
     ASSERT_TRUE(hevc.ok()) << std::string(hevc.status().message());
     ASSERT_NE(hevc.value(), nullptr);
@@ -656,10 +656,10 @@ TEST(WpsRecLibavVideoEncoderTest, HevcAliasesAreRecognized)
 }
 
 // ── 12. HEVC：打不开时要给出完整候选列表，打得开也要如实回报 ─────────
-TEST(WpsRecLibavVideoEncoderTest, HevcOpenReportsCandidatesEitherWay)
+TEST(HydrocapLibavVideoEncoderTest, HevcOpenReportsCandidatesEitherWay)
 {
-    WpsRecLibavVideoEncoder encoder{"hevc"};
-    const WpsRecStatus opened = encoder.open(g_testFormat, {});
+    HydrocapLibavVideoEncoder encoder{"hevc"};
+    const HydrocapStatus opened = encoder.open(g_testFormat, {});
 
     // 本机可能装也可能没装 HEVC 编码器（例如只缺 HEVC Video Extensions 的 hevc_mf），
     // 所以这里不断言某一侧，而是断言两种结果都"说得清楚"。
@@ -667,7 +667,7 @@ TEST(WpsRecLibavVideoEncoderTest, HevcOpenReportsCandidatesEitherWay)
         EXPECT_FALSE(encoder.backendName().empty());
         EXPECT_EQ(encoder.parameters().codecId, "hevc");
     } else {
-        EXPECT_EQ(opened.code(), WpsRecErrorCode::NotSupported);
+        EXPECT_EQ(opened.code(), HydrocapErrorCode::NotSupported);
         EXPECT_NE(std::string(opened.message()).find("tried ["), std::string::npos)
             << "失败信息必须列出尝试过的后端，否则排障无从下手：" << opened.message();
         // 候选表里每个名字都应出现在消息中
@@ -679,7 +679,7 @@ TEST(WpsRecLibavVideoEncoderTest, HevcOpenReportsCandidatesEitherWay)
 }
 
 // ── 13. 探测口径：能 open 但编不动的后端不算可用 ─────────────────────
-TEST(WpsRecLibavVideoEncoderTest, RejectsBackendsThatCannotEncode)
+TEST(HydrocapLibavVideoEncoderTest, RejectsBackendsThatCannotEncode)
 {
     // hevc_mf 在本机就是反例：avcodec_open2 成功，但送第一帧即失败。
     // 之前"只试开不试编"的探测会把它报成可用，等到首帧才炸。
@@ -687,8 +687,8 @@ TEST(WpsRecLibavVideoEncoderTest, RejectsBackendsThatCannotEncode)
     // 报可用的后端，open 必须成功；报不可用的，open 必须是 NotSupported。
     const std::vector<std::string> usable = availableVideoEncoderBackends("hevc");
 
-    WpsRecLibavVideoEncoder encoder{"hevc"};
-    const WpsRecStatus opened = encoder.open(g_testFormat, {});
+    HydrocapLibavVideoEncoder encoder{"hevc"};
+    const HydrocapStatus opened = encoder.open(g_testFormat, {});
 
     if (usable.empty()) {
         EXPECT_FALSE(opened.ok()) << "探测说没有可用后端，open 却成功了";
@@ -700,10 +700,10 @@ TEST(WpsRecLibavVideoEncoderTest, RejectsBackendsThatCannotEncode)
 }
 
 // ── 14. 缺 pts 的兜底：按"上一包 + 间隔"补，绝不写 0 ──────────────
-TEST(WpsRecLibavVideoEncoderTest, PacketPtsFallbackKeepsTheTimelineMonotonic)
+TEST(HydrocapLibavVideoEncoderTest, PacketPtsFallbackKeepsTheTimelineMonotonic)
 {
     // 现有三个后端都没丢过 pts，这条分支端到端不可达，所以策略抽成了纯函数
-    // （codec/wpsrecpackettiming.h）在这里逐档钉住。逐档的意思是：优先级顺序
+    // （codec/hydrocappackettiming.h）在这里逐档钉住。逐档的意思是：优先级顺序
     // 写反了也必须红——只断言"最后不是 0"会让错误实现照样通过。
     constexpr std::int64_t interval = 512; // 30fps 在 1/15360 时间基下一格的 tick
 
@@ -733,4 +733,4 @@ TEST(WpsRecLibavVideoEncoderTest, PacketPtsFallbackKeepsTheTimelineMonotonic)
     EXPECT_GT(second, first);
 }
 
-} // namespace wpsrec::codec
+} // namespace hydrocap::codec

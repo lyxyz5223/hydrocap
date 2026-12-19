@@ -11,13 +11,13 @@
 // 默认录系统回环而不是麦克风：回环不需要麦克风权限，无人值守的构建机上也能跑；但构建机上没人
 // 放声音，回环多半一块都不出包，于是这批设备用例会全部跳过——那里的绿灯不代表测过了。
 
-#include "capture/wpsrecsteadyclock.h"
-#include "capture/wpsrecwasapiaudiosource.h"
-#include "capture/wpsrecwindowssourcefactory.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "capture/hydrocapwasapiaudiosource.h"
+#include "capture/hydrocapwindowssourcefactory.h"
 
-#include "wpsrec/config/wpsrecrecordingconfig.h"
-#include "wpsrec/media/wpsrecaudioframe.h"
-#include "wpsrec/port/iwpsrecmediasource.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
+#include "hydrocap/media/hydrocapaudioframe.h"
+#include "hydrocap/port/ihydrocapmediasource.h"
 
 #include <gtest/gtest.h>
 
@@ -30,15 +30,15 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 /**
  * @brief 一帧音频的关键信息，只留断言需要的字段。
- * @note 不保存 WpsRecAudioFrame 本身：它持有共享缓冲，攒一屋子帧等于攒一屋子 PCM。
+ * @note 不保存 HydrocapAudioFrame 本身：它持有共享缓冲，攒一屋子帧等于攒一屋子 PCM。
  */
 struct FrameSnapshot {
-    media::WpsRecMediaTime pts{0}; /**< 起始时间戳。 */
+    media::HydrocapMediaTime pts{0}; /**< 起始时间戳。 */
     std::int64_t frameCount{0};    /**< 每声道采样数。 */
     std::size_t byteSize{0};       /**< 交错数据字节数。 */
     std::int32_t sampleRate{0};    /**< 采样率。 */
@@ -48,15 +48,15 @@ struct FrameSnapshot {
 /**
  * @brief 收集音频帧的出口。
  */
-class CollectingAudioSink final : public port::IWpsRecAudioFrameSink {
+class CollectingAudioSink final : public port::IHydrocapAudioFrameSink {
 public:
-    WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    HydrocapStatus onAudioFrame(const media::HydrocapAudioFrame& frame) override
     {
         std::lock_guard lock(m_mutex);
         m_frames.push_back(FrameSnapshot{frame.pts(), frame.frameCount(), frame.byteSize(),
                                          frame.format().sampleRate, frame.format().channels});
         m_signal.notify_all();
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -141,13 +141,13 @@ bool silentLoopbackRatherThanFailure(const std::vector<FrameSnapshot>& frames, b
  * @param[in] loopback true 表示录系统回环。
  * @return 工厂造出的源；失败时携带错误。
  */
-WpsRecResult<std::unique_ptr<port::IWpsRecAudioSource>> makeSource(bool loopback,
+HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> makeSource(bool loopback,
                                                                    std::string deviceId = {})
 {
     static auto clock = capture::createSteadyClock();
     static auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecAudioTrackConfig config;
+    config::HydrocapAudioTrackConfig config;
     config.enabled = true;
     config.loopback = loopback;
     config.deviceId = std::move(deviceId);
@@ -171,7 +171,7 @@ TEST(WasapiAudioSourceTest, ReportsItsDirection)
     ASSERT_TRUE(created.ok()) << std::string(created.status().message());
     auto source = std::move(created).value();
 
-    ASSERT_EQ(source->kind(), media::WpsRecMediaKind::Audio);
+    ASSERT_EQ(source->kind(), media::HydrocapMediaKind::Audio);
     EXPECT_NE(source->sourceId().find("loopback"), std::string_view::npos)
         << "sourceId 要能看出录的是回环还是麦克风，排障时第一眼看的就是它";
 }
@@ -183,7 +183,7 @@ TEST(WasapiAudioSourceTest, ReportsDirectionAndDefaultsBeforeStart)
     auto loopback = makeSource(true);
     ASSERT_TRUE(loopback.ok()) << std::string(loopback.status().message());
     auto loopbackSource = std::move(loopback).value();
-    const port::WpsRecAudioSourceCaps loopbackCaps = loopbackSource->capabilities();
+    const port::HydrocapAudioSourceCaps loopbackCaps = loopbackSource->capabilities();
     EXPECT_TRUE(loopbackCaps.isLoopback) << "回环源在 start 之前就报成非回环，调用方会按麦克风的参数去配";
     EXPECT_EQ(loopbackCaps.nativeSampleRate, 48000);
     EXPECT_EQ(loopbackCaps.nativeChannels, 2);
@@ -203,7 +203,7 @@ TEST(WasapiAudioSourceTest, DeliversAMonotonicContiguousTimeline)
     auto source = std::move(created).value();
 
     CollectingAudioSink sink;
-    const WpsRecStatus started = source->start(sink);
+    const HydrocapStatus started = source->start(sink);
     if (!started.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << started.message();
     }
@@ -220,7 +220,7 @@ TEST(WasapiAudioSourceTest, DeliversAMonotonicContiguousTimeline)
     ASSERT_TRUE(enough) << "1.5 秒内没收到 5 块音频；实际收到 " << frames.size() << g_partialSilenceHint;
     ASSERT_GE(frames.size(), 5U);
 
-    const media::WpsRecAudioFormat format = source->format();
+    const media::HydrocapAudioFormat format = source->format();
     EXPECT_TRUE(format.valid()) << "start() 返回成功之后就必须能读到设备格式";
     EXPECT_FALSE(source->running());
 
@@ -252,7 +252,7 @@ TEST(WasapiAudioSourceTest, StopStopsDeliveringFrames)
     auto source = std::move(created).value();
 
     CollectingAudioSink sink;
-    const WpsRecStatus started = source->start(sink);
+    const HydrocapStatus started = source->start(sink);
     if (!started.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << started.message();
     }
@@ -283,11 +283,11 @@ TEST(WasapiAudioSourceTest, EmittedFrameCountMatchesEachRun)
     auto source = std::move(created).value();
 
     // 帧计数不在端口接口上，只有具体类型才有；这里就是要测具体实现的计数行为。
-    auto* concrete = dynamic_cast<capture::WpsRecWasapiAudioSource*>(source.get());
+    auto* concrete = dynamic_cast<capture::HydrocapWasapiAudioSource*>(source.get());
     ASSERT_NE(concrete, nullptr) << "工厂造出来的不是 WASAPI 采集源";
 
     CollectingAudioSink first;
-    const WpsRecStatus started = concrete->start(first);
+    const HydrocapStatus started = concrete->start(first);
     if (!started.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << started.message();
     }
@@ -336,10 +336,10 @@ TEST(WasapiAudioSourceTest, RejectsAnUnknownDeviceOnlyAtStart)
     auto source = std::move(created).value();
 
     CollectingAudioSink sink;
-    const WpsRecStatus started = source->start(sink);
+    const HydrocapStatus started = source->start(sink);
     EXPECT_FALSE(started.ok());
     EXPECT_FALSE(source->running()) << "start() 失败后不能留下 half-running 状态";
-    EXPECT_EQ(started.code(), WpsRecErrorCode::InvalidArgument)
+    EXPECT_EQ(started.code(), HydrocapErrorCode::InvalidArgument)
         << "实际错误码：" << static_cast<int>(started.code())
         << "，消息：" << started.message();
 }
@@ -351,13 +351,13 @@ TEST(WasapiAudioSourceTest, StartStopCycleCanBeRepeated)
     auto source = std::move(created).value();
 
     CollectingAudioSink first;
-    const WpsRecStatus started = source->start(first);
+    const HydrocapStatus started = source->start(first);
     if (!started.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << started.message();
     }
 
-    const WpsRecStatus second = source->start(first);
-    EXPECT_EQ(second.code(), WpsRecErrorCode::FailedPrecondition)
+    const HydrocapStatus second = source->start(first);
+    EXPECT_EQ(second.code(), HydrocapErrorCode::FailedPrecondition)
         << "已经在跑的时候再 start，必须被拒而不是开出第二条采集线程";
     EXPECT_TRUE(source->stop().ok());
 
@@ -374,17 +374,17 @@ TEST(WasapiAudioSourceTest, PrepareResolvesTheDeviceFormatBeforeStart)
     auto source = std::move(created).value();
 
     EXPECT_FALSE(source->running());
-    const WpsRecStatus prepared = source->prepare();
+    const HydrocapStatus prepared = source->prepare();
     if (!prepared.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << prepared.message();
     }
 
     EXPECT_FALSE(source->running()) << "prepare() 只协商格式，不能把源点成运行中";
-    const media::WpsRecAudioFormat format = source->format();
+    const media::HydrocapAudioFormat format = source->format();
     EXPECT_TRUE(format.valid()) << "prepare() 成功之后 format() 必须是设备真实格式";
     EXPECT_NE(format.sampleRate, 0);
 
-    const port::WpsRecAudioSourceCaps caps = source->capabilities();
+    const port::HydrocapAudioSourceCaps caps = source->capabilities();
     EXPECT_EQ(caps.nativeSampleRate, format.sampleRate)
         << "能力里的原生采样率要和 format() 一起跟上";
     EXPECT_EQ(caps.nativeChannels, format.channels)
@@ -402,9 +402,9 @@ TEST(WasapiAudioSourceTest, PrepareRejectsAnUnknownDevice)
     ASSERT_TRUE(created.ok()) << std::string(created.status().message());
     auto source = std::move(created).value();
 
-    const WpsRecStatus prepared = source->prepare();
+    const HydrocapStatus prepared = source->prepare();
     EXPECT_FALSE(prepared.ok());
-    EXPECT_EQ(prepared.code(), WpsRecErrorCode::InvalidArgument)
+    EXPECT_EQ(prepared.code(), HydrocapErrorCode::InvalidArgument)
         << "实际错误码：" << static_cast<int>(prepared.code())
         << "，消息：" << prepared.message();
     EXPECT_FALSE(source->running()) << "prepare() 失败不能留下半个运行状态";
@@ -418,14 +418,14 @@ TEST(WasapiAudioSourceTest, FramesAfterPrepareMatchThePreparedFormat)
     ASSERT_TRUE(created.ok()) << std::string(created.status().message());
     auto source = std::move(created).value();
 
-    const WpsRecStatus prepared = source->prepare();
+    const HydrocapStatus prepared = source->prepare();
     if (!prepared.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << prepared.message();
     }
-    const media::WpsRecAudioFormat preparedFormat = source->format();
+    const media::HydrocapAudioFormat preparedFormat = source->format();
 
     CollectingAudioSink sink;
-    const WpsRecStatus started = source->start(sink);
+    const HydrocapStatus started = source->start(sink);
     if (!started.ok()) {
         GTEST_SKIP() << "没有可用的回环设备：" << started.message();
     }
@@ -450,4 +450,4 @@ TEST(WasapiAudioSourceTest, FramesAfterPrepareMatchThePreparedFormat)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

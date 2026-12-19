@@ -9,17 +9,17 @@
  * 谁违反了顺序约束，谁就红。
  */
 
-#include "wpsrec/port/iwpsrecmuxer.h"
+#include "hydrocap/port/ihydrocapmuxer.h"
 
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string_view>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /** @brief 造一个未打开的封装器。 */
-using WpsRecMuxerFactoryFn = std::function<std::unique_ptr<port::IWpsRecMuxer>()>;
+using HydrocapMuxerFactoryFn = std::function<std::unique_ptr<port::IHydrocapMuxer>()>;
 
 /**
  * @brief 跑一遍封装器生命周期契约。
@@ -28,7 +28,7 @@ using WpsRecMuxerFactoryFn = std::function<std::unique_ptr<port::IWpsRecMuxer>()
  * @param[in] outputPath 落盘路径；不产生文件的实现可以忽略它（但契约仍会调用 open）。
  * @note 契约结束时会把被测对象 abort 掉，临时文件由调用方的目录清理负责。
  */
-void runMuxerLifecycleContract(std::string_view label, const WpsRecMuxerFactoryFn& factory,
+void runMuxerLifecycleContract(std::string_view label, const HydrocapMuxerFactoryFn& factory,
                                const std::filesystem::path& outputPath);
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

@@ -3,7 +3,7 @@
 // 用假封装器工厂：这一层要验的是"改名 / 重封装 / 冲突策略 / 删源"几件事，
 // 与真实容器的字节无关。真容器那条路由 tests/session 的 testrecoverpart.cpp 覆盖。
 
-#include "ipc/wpsreclirecovery.h"
+#include "ipc/hydrocaplirecovery.h"
 
 #include <gtest/gtest.h>
 
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace wpsrec::ipc {
+namespace hydrocap::ipc {
 namespace {
 
 namespace fs = std::filesystem;
@@ -27,7 +27,7 @@ namespace fs = std::filesystem;
 /**
  * @brief 假重封装器：把源内容复制到目标，模拟"换容器成功"。
  */
-class FakeRemuxer final : public port::IWpsRecRemuxer {
+class FakeRemuxer final : public port::IHydrocapRemuxer {
 public:
     /**
      * @brief 绑定调用记录与失败开关。
@@ -36,24 +36,24 @@ public:
      */
     FakeRemuxer(int& calls, bool& fail) noexcept : m_calls(calls), m_fail(fail) {}
 
-    WpsRecStatus remux(const port::WpsRecRemuxConfig& config) override
+    HydrocapStatus remux(const port::HydrocapRemuxConfig& config) override
     {
         ++m_calls;
         if (m_fail) {
-            return WpsRecStatus{WpsRecErrorCode::MuxFailed, "remux failed on purpose"};
+            return HydrocapStatus{HydrocapErrorCode::MuxFailed, "remux failed on purpose"};
         }
         std::error_code error;
         if (!fs::exists(config.source, error)) {
-            return WpsRecStatus{WpsRecErrorCode::IoError, "source is missing"};
+            return HydrocapStatus{HydrocapErrorCode::IoError, "source is missing"};
         }
         if (fs::exists(config.target, error)) {
-            return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "target exists"};
+            return HydrocapStatus{HydrocapErrorCode::AlreadyExists, "target exists"};
         }
         fs::copy_file(config.source, config.target, error);
         if (error) {
-            return WpsRecStatus{WpsRecErrorCode::IoError, error.message()};
+            return HydrocapStatus{HydrocapErrorCode::IoError, error.message()};
         }
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
 private:
@@ -64,17 +64,17 @@ private:
 /**
  * @brief 假封装器工厂：只实现重封装那一半。
  */
-class FakeMuxerFactory final : public port::IWpsRecMuxerFactory {
+class FakeMuxerFactory final : public port::IHydrocapMuxerFactory {
 public:
-    WpsRecResult<std::unique_ptr<port::IWpsRecMuxer>> createMuxer(
-        const port::WpsRecMuxerConfig& /*config*/) override
+    HydrocapResult<std::unique_ptr<port::IHydrocapMuxer>> createMuxer(
+        const port::HydrocapMuxerConfig& /*config*/) override
     {
-        return WpsRecStatus{WpsRecErrorCode::NotSupported, "not used in this test"};
+        return HydrocapStatus{HydrocapErrorCode::NotSupported, "not used in this test"};
     }
 
-    WpsRecResult<std::unique_ptr<port::IWpsRecRemuxer>> createRemuxer() override
+    HydrocapResult<std::unique_ptr<port::IHydrocapRemuxer>> createRemuxer() override
     {
-        return std::unique_ptr<port::IWpsRecRemuxer>{
+        return std::unique_ptr<port::IHydrocapRemuxer>{
             std::make_unique<FakeRemuxer>(remuxCalls, failRemux)};
     }
 
@@ -91,7 +91,7 @@ public:
     {
         static int s_counter = 0;
         m_path = fs::temp_directory_path()
-            / ("wpsrec-cli-recovery-" + std::to_string(++s_counter));
+            / ("hydrocap-cli-recovery-" + std::to_string(++s_counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path, error);
@@ -177,7 +177,7 @@ std::wstring widen(const char* text)
     return out;
 }
 
-#if defined(WPSREC_FILE_LOCK_TOOL)
+#if defined(HYDROCAP_FILE_LOCK_TOOL)
 /**
  * @brief 在独立进程里占住一个文件，析构时放开。
  *
@@ -225,7 +225,7 @@ public:
         startup.hStdOutput = childOutput;
         startup.hStdError = childOutput;
 
-        const std::wstring tool = widen(WPSREC_FILE_LOCK_TOOL);
+        const std::wstring tool = widen(HYDROCAP_FILE_LOCK_TOOL);
         std::wstring command = L"\"" + tool + L"\" \"" + file.wstring() + L"\"";
         std::vector<wchar_t> buffer(command.begin(), command.end());
         buffer.push_back(L'\0');
@@ -311,8 +311,8 @@ TEST(CliRecoveryTest, MkvPartIsRenamedInPlace)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, &log);
 
     EXPECT_EQ(report.recovered, 1);
     EXPECT_EQ(report.failed, 0);
@@ -328,8 +328,8 @@ TEST(CliRecoveryTest, Mp4PartIsRemuxedAndTheSourceIsRemoved)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, &log);
 
     EXPECT_EQ(report.recovered, 1);
     EXPECT_EQ(muxers.remuxCalls, 1);
@@ -346,8 +346,8 @@ TEST(CliRecoveryTest, KeepPolicyLeavesBothSidesOnConflict)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, &log);
 
     EXPECT_EQ(report.recovered, 0);
     EXPECT_EQ(report.conflicts, 1);
@@ -366,8 +366,8 @@ TEST(CliRecoveryTest, RenamePolicyRecoversToTimestampedFile)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Rename, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Rename, &log);
 
     EXPECT_EQ(report.recovered, 1);
     EXPECT_EQ(report.conflicts, 0);
@@ -394,8 +394,8 @@ TEST(CliRecoveryTest, OverwritePolicyBacksUpTheProduct)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Overwrite, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Overwrite, &log);
 
     EXPECT_EQ(report.recovered, 1);
     EXPECT_EQ(report.backups, 1);
@@ -415,8 +415,8 @@ TEST(CliRecoveryTest, DiscardPolicyRemovesOnlyThePart)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Discard, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Discard, &log);
 
     EXPECT_EQ(report.recovered, 0);
     EXPECT_EQ(report.discarded, 1);
@@ -434,8 +434,8 @@ TEST(CliRecoveryTest, OverwriteFailureRestoresTheProduct)
     FakeMuxerFactory muxers;
     muxers.failRemux = true;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Overwrite, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Overwrite, &log);
 
     EXPECT_EQ(report.failed, 1);
     EXPECT_EQ(report.backups, 0) << "回滚成功等于没留下备份";
@@ -446,8 +446,8 @@ TEST(CliRecoveryTest, OverwriteFailureRestoresTheProduct)
 
 TEST(CliRecoveryTest, LockedSourceKeepsItsDataWhenItCannotBeRemoved)
 {
-#if !defined(WPSREC_FILE_LOCK_TOOL)
-    GTEST_SKIP() << "本次构建没有 wpsrec_file_lock（tools 未加入）";
+#if !defined(HYDROCAP_FILE_LOCK_TOOL)
+    GTEST_SKIP() << "本次构建没有 hydrocap_file_lock（tools 未加入）";
 #else
     TempDirectory dir;
     const fs::path part = dir.touch("d.mp4.part", "stale");
@@ -459,8 +459,8 @@ TEST(CliRecoveryTest, LockedSourceKeepsItsDataWhenItCannotBeRemoved)
 
     FakeMuxerFactory muxers;
     std::ostringstream log;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, &log);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, &log);
 
     EXPECT_EQ(report.recovered, 1) << "成品照样产出，不能因为源清不掉就说失败";
     EXPECT_EQ(report.leftovers, 1);
@@ -480,8 +480,8 @@ TEST(CliRecoveryTest, LockedSourceKeepsItsDataWhenItCannotBeRemoved)
 
 TEST(CliRecoveryTest, SourceBecomesProcessableAfterTheHolderExits)
 {
-#if !defined(WPSREC_FILE_LOCK_TOOL)
-    GTEST_SKIP() << "本次构建没有 wpsrec_file_lock（tools 未加入）";
+#if !defined(HYDROCAP_FILE_LOCK_TOOL)
+    GTEST_SKIP() << "本次构建没有 hydrocap_file_lock（tools 未加入）";
 #else
     TempDirectory dir;
     const fs::path part = dir.touch("j.mp4.part", "stale");
@@ -491,8 +491,8 @@ TEST(CliRecoveryTest, SourceBecomesProcessableAfterTheHolderExits)
         ASSERT_TRUE(lock.start(part)) << "占用工具没起来";
 
         FakeMuxerFactory muxers;
-        const WpsRecRecoveryReport locked =
-            recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, nullptr);
+        const HydrocapRecoveryReport locked =
+            recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, nullptr);
         EXPECT_EQ(locked.recovered, 1);
         EXPECT_EQ(locked.leftovers, 1);
         EXPECT_TRUE(fs::exists(part)) << "占用期间源动不了，只能留给人处理";
@@ -500,8 +500,8 @@ TEST(CliRecoveryTest, SourceBecomesProcessableAfterTheHolderExits)
 
     // 工具退出后占用消失。成品已存在，用 Discard 清源——它必须这次真的删得掉。
     FakeMuxerFactory muxers;
-    const WpsRecRecoveryReport after =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Discard, nullptr);
+    const HydrocapRecoveryReport after =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Discard, nullptr);
     EXPECT_EQ(after.discarded, 1) << "占用消失后源应当可以被处理";
     EXPECT_EQ(after.failed, 0);
     EXPECT_FALSE(fs::exists(part));
@@ -515,8 +515,8 @@ TEST(CliRecoveryTest, ForeignPartFilesAreLeftAlone)
     dir.touch("notes.txt.part");
 
     FakeMuxerFactory muxers;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path(), muxers, WpsRecRecoveryPolicy::Keep, nullptr);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path(), muxers, HydrocapRecoveryPolicy::Keep, nullptr);
 
     EXPECT_EQ(report.recovered + report.failed + report.conflicts + report.leftovers, 0)
         << "别的 .part 不是我们写的";
@@ -527,11 +527,11 @@ TEST(CliRecoveryTest, MissingDirectoryIsNotAnError)
 {
     TempDirectory dir;
     FakeMuxerFactory muxers;
-    const WpsRecRecoveryReport report =
-        recoverStaleParts(dir.path() / "no-such-dir", muxers, WpsRecRecoveryPolicy::Keep, nullptr);
+    const HydrocapRecoveryReport report =
+        recoverStaleParts(dir.path() / "no-such-dir", muxers, HydrocapRecoveryPolicy::Keep, nullptr);
 
     EXPECT_EQ(report.recovered + report.failed + report.conflicts, 0);
 }
 
 } // namespace
-} // namespace wpsrec::cli
+} // namespace hydrocap::cli

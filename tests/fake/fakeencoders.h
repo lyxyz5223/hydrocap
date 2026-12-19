@@ -6,14 +6,14 @@
  *
  * 用途有两个：
  *   * 跑编码器契约（见 tests/contract/videoencodercontract.cpp）
- *   * 验证"编码器 → 封装器"之间只靠 IWpsRecPacketSink 连接
+ *   * 验证"编码器 → 封装器"之间只靠 IHydrocapPacketSink 连接
  *
  * 将来 libavcodec 实现要跑同一套契约，届时把工厂换成真实现即可。
  */
 
 #include "fake/fakeeventlog.h"
-#include "wpsrec/port/iwpsrecencoder.h"
-#include "wpsrec/port/iwpsrecmediaprocessor.h"
+#include "hydrocap/port/ihydrocapencoder.h"
+#include "hydrocap/port/ihydrocapmediaprocessor.h"
 
 #include <algorithm>
 #include <array>
@@ -27,12 +27,12 @@
 #include <thread>
 #include <vector>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 视频编码器替身：一帧进、一包出，关键帧间隔固定为 1。
  */
-class WpsRecFakeVideoEncoder final : public port::IWpsRecVideoEncoder {
+class HydrocapFakeVideoEncoder final : public port::IHydrocapVideoEncoder {
 public:
     /**
      * @brief 取编码标识。
@@ -58,14 +58,14 @@ public:
      * @param[in] config 编码参数，仅留存以便断言。
      * @return 成功返回 ok；已打开返回 alreadyExists；格式非法返回 invalidArgument。
      */
-    WpsRecStatus open(const media::WpsRecVideoFormat& format,
-                      const port::WpsRecEncoderConfig& config) override
+    HydrocapStatus open(const media::HydrocapVideoFormat& format,
+                      const port::HydrocapEncoderConfig& config) override
     {
         if (m_open) {
-            return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "encoder already open"};
+            return HydrocapStatus{HydrocapErrorCode::AlreadyExists, "encoder already open"};
         }
         if (!format.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid video format"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid video format"};
         }
         m_format = format;
         m_config = config;
@@ -73,13 +73,13 @@ public:
         m_drained = false;
         record("video:open");
 
-        m_parameters = media::WpsRecCodecParameters{};
-        m_parameters.kind = media::WpsRecMediaKind::Video;
+        m_parameters = media::HydrocapCodecParameters{};
+        m_parameters.kind = media::HydrocapMediaKind::Video;
         m_parameters.codecId = "fake-h264";
         m_parameters.videoFormat = format;
         m_parameters.timebase = media::g_millisecondTimebase;
         m_parameters.extraData = {std::byte{0x00}, std::byte{0x01}}; // 假 SPS/PPS
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -90,20 +90,20 @@ public:
      * @note 这里刻意复刻真实现的三个拒绝路径（未开、已冲刷、格式不符）：
      *       替身比接口更宽容，契约测试就会退化成"假实现的行为快照"，真机才炸。
      */
-    WpsRecStatus encode(const media::WpsRecVideoFrame& frame, port::IWpsRecPacketSink& sink) override
+    HydrocapStatus encode(const media::HydrocapVideoFrame& frame, port::IHydrocapPacketSink& sink) override
     {
         if (!m_open) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder not open"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "encoder not open"};
         }
         if (m_drained) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "encoder was flushed; create a new encoder to keep encoding"};
         }
         if (!frame.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid frame"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid frame"};
         }
         if (frame.format() != m_format) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument,
                                 "frame format does not match the format passed to open()"};
         }
 
@@ -111,11 +111,11 @@ public:
         record("video:encode");
         const bool keyframe = ((m_encodedFrames - 1) % m_keyframeInterval) == 0;
 
-        WpsRecStatus status;
+        HydrocapStatus status;
         if (m_packetDelay > 0) {
             m_pending.push_back(Pending{frame.pts(), frame.duration(), keyframe});
             // 还在编码器里缓存着的帧，这一帧还没变成包。
-            status = static_cast<int>(m_pending.size()) <= m_packetDelay ? WpsRecStatus{}
+            status = static_cast<int>(m_pending.size()) <= m_packetDelay ? HydrocapStatus{}
                                                                         : emitOldest(sink);
         } else {
             status = emit(sink, frame.pts(), frame.duration(), keyframe);
@@ -133,16 +133,16 @@ public:
      * @note 必须真的置 m_drained：真实现冲刷后拒绝继续编码，替身若仍接受，
      *       契约测试就测不出这个语义（见 docs/06 §9）。
      */
-    WpsRecStatus flush(port::IWpsRecPacketSink& sink) override
+    HydrocapStatus flush(port::IHydrocapPacketSink& sink) override
     {
         if (!m_open) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder not open"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "encoder not open"};
         }
         ++m_flushCalls;
         // 真编码器 flush 会把缓存里的帧全部吐出来；替身照做，否则延迟模式下
         // 包数会永远比帧数少一截，会话层用例就变成在测替身的缺陷。
         while (!m_pending.empty()) {
-            const WpsRecStatus status = emitOldest(sink);
+            const HydrocapStatus status = emitOldest(sink);
             if (!status.ok()) {
                 m_drained = true;
                 return status;
@@ -150,7 +150,7 @@ public:
         }
         m_drained = true;
         record("video:flush");
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -168,7 +168,7 @@ public:
      * @brief 取参数集。
      * @return 打开时伪造的参数集。
      */
-    [[nodiscard]] const media::WpsRecCodecParameters& parameters() const noexcept override
+    [[nodiscard]] const media::HydrocapCodecParameters& parameters() const noexcept override
     {
         return m_parameters;
     }
@@ -192,7 +192,7 @@ public:
      *       finalize 之前，且 flush 之后不许再出现 encode。日志本身要线程安全——
      *       会话里视频在调用方线程编码、音频在采集线程编码，两条线共用这一份日志。
      */
-    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+    void setEventLog(HydrocapEventLog* log) noexcept { m_log = log; }
 
     /**
      * @brief 让包延迟 frames 帧才吐出来，模拟带重排 / lookahead 的编码器。
@@ -222,8 +222,8 @@ public:
 private:
     /** @brief 一帧被缓存等待出包时的快照。 */
     struct Pending {
-        media::WpsRecMediaTime pts;      /**< 该帧的 pts。 */
-        media::WpsRecMediaTime duration; /**< 该帧的时长。 */
+        media::HydrocapMediaTime pts;      /**< 该帧的 pts。 */
+        media::HydrocapMediaTime duration; /**< 该帧的时长。 */
         bool keyframe{false};            /**< 是否为关键帧。 */
     };
 
@@ -235,16 +235,16 @@ private:
      * @param[in] keyframe 是否关键帧。
      * @return 下游返回的状态原样透出。
      */
-    WpsRecStatus emit(port::IWpsRecPacketSink& sink,
-                      media::WpsRecMediaTime pts,
-                      media::WpsRecMediaTime duration,
+    HydrocapStatus emit(port::IHydrocapPacketSink& sink,
+                      media::HydrocapMediaTime pts,
+                      media::HydrocapMediaTime duration,
                       bool keyframe)
     {
-        auto payload = media::WpsRecFrameBuffer::allocate(32);
+        auto payload = media::HydrocapFrameBuffer::allocate(32);
         std::fill(payload->data(), payload->data() + payload->size(), std::uint8_t{0xAB});
 
-        const media::WpsRecEncodedPacket packet(
-            media::WpsRecMediaKind::Video, 0, payload, payload->size(), pts, pts, duration, keyframe);
+        const media::HydrocapEncodedPacket packet(
+            media::HydrocapMediaKind::Video, 0, payload, payload->size(), pts, pts, duration, keyframe);
         return sink.onPacket(packet);
     }
 
@@ -253,7 +253,7 @@ private:
      * @param[in] sink 包出口。
      * @return 下游返回的状态原样透出。
      */
-    WpsRecStatus emitOldest(port::IWpsRecPacketSink& sink)
+    HydrocapStatus emitOldest(port::IHydrocapPacketSink& sink)
     {
         const Pending front = m_pending.front();
         m_pending.pop_front();
@@ -268,28 +268,28 @@ private:
      *                 需要测"两路时间轴各自记账"时可用 setExtraAudioPtsOffsetNs 挪开。
      * @return 下游返回的状态原样透出。
      */
-    WpsRecStatus emitExtraAudio(port::IWpsRecPacketSink& sink, media::WpsRecMediaTime pts)
+    HydrocapStatus emitExtraAudio(port::IHydrocapPacketSink& sink, media::HydrocapMediaTime pts)
     {
-        const media::WpsRecMediaTime audioPts =
-            pts + media::WpsRecMediaTime{m_extraAudioPtsOffsetNs};
+        const media::HydrocapMediaTime audioPts =
+            pts + media::HydrocapMediaTime{m_extraAudioPtsOffsetNs};
         for (int index = 0; index < m_extraAudioPerFrame; ++index) {
-            auto payload = media::WpsRecFrameBuffer::allocate(16);
+            auto payload = media::HydrocapFrameBuffer::allocate(16);
             std::fill(payload->data(), payload->data() + payload->size(), std::uint8_t{0xCD});
 
-            const media::WpsRecEncodedPacket packet(media::WpsRecMediaKind::Audio,
+            const media::HydrocapEncodedPacket packet(media::HydrocapMediaKind::Audio,
                                                     0,
                                                     payload,
                                                     payload->size(),
                                                     audioPts,
                                                     audioPts,
-                                                    media::WpsRecMediaTime{21'000'000},
+                                                    media::HydrocapMediaTime{21'000'000},
                                                     false);
-            const WpsRecStatus status = sink.onPacket(packet);
+            const HydrocapStatus status = sink.onPacket(packet);
             if (!status.ok()) {
                 return status;
             }
         }
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -304,7 +304,7 @@ private:
         }
     }
 
-    WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
+    HydrocapEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
     bool m_open{false};
     bool m_drained{false}; /**< 是否已 flush；冲刷后不再接受新帧，与真实现一致。 */
     int m_encodedFrames{0};
@@ -314,9 +314,9 @@ private:
     int m_extraAudioPerFrame{0};   /**< 每帧额外推出的音频包数，0 表示不推。 */
     std::int64_t m_extraAudioPtsOffsetNs{0}; /**< 音频包 pts 相对同帧视频的偏移。 */
     std::deque<Pending> m_pending; /**< 已编码但还没出包的帧。 */
-    media::WpsRecVideoFormat m_format{};
-    port::WpsRecEncoderConfig m_config{};
-    media::WpsRecCodecParameters m_parameters{};
+    media::HydrocapVideoFormat m_format{};
+    port::HydrocapEncoderConfig m_config{};
+    media::HydrocapCodecParameters m_parameters{};
 };
 
 /**
@@ -327,14 +327,14 @@ private:
  * @warning 输出帧的平面视图仍指向**输入帧的内存**，所以它只在"输入还活着"的同步链路上
  *          成立。这与真实处理器"新分配一块内存"不同；会话层的路径是同步的，够用。
  */
-class WpsRecFakeVideoProcessor final : public port::IWpsRecVideoProcessor {
+class HydrocapFakeVideoProcessor final : public port::IHydrocapVideoProcessor {
 public:
     /**
      * @brief 构造。
      * @param[in] width  目标宽。
      * @param[in] height 目标高。
      */
-    WpsRecFakeVideoProcessor(std::int32_t width, std::int32_t height)
+    HydrocapFakeVideoProcessor(std::int32_t width, std::int32_t height)
         : m_targetWidth(width)
         , m_targetHeight(height)
     {
@@ -352,24 +352,24 @@ public:
      * @param[out] out 输出出口。
      * @return 成功返回 ok；输入帧非法返回 invalidArgument。
      */
-    WpsRecStatus process(const media::WpsRecVideoFrame& in,
-                         port::IWpsRecVideoFrameSink& out) override
+    HydrocapStatus process(const media::HydrocapVideoFrame& in,
+                         port::IHydrocapVideoFrameSink& out) override
     {
         if (!in.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid frame"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid frame"};
         }
         ++m_processed;
 
-        media::WpsRecVideoFormat format = in.format();
+        media::HydrocapVideoFormat format = in.format();
         format.width = m_targetWidth;
         format.height = m_targetHeight;
 
-        std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-        const std::span<const media::WpsRecPlaneView> source = in.planes();
+        std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+        const std::span<const media::HydrocapPlaneView> source = in.planes();
         const std::size_t count = std::min(source.size(), planes.size());
         std::copy_n(source.begin(), count, planes.begin());
 
-        const media::WpsRecVideoFrame scaled(format, in.pts(), in.buffer(), planes, count,
+        const media::HydrocapVideoFrame scaled(format, in.pts(), in.buffer(), planes, count,
                                              in.duration());
         return out.onVideoFrame(scaled);
     }
@@ -379,10 +379,10 @@ public:
      * @param[in] in 输入格式。
      * @return 宽高换成目标值的格式。
      */
-    [[nodiscard]] media::WpsRecVideoFormat outputFormat(
-        const media::WpsRecVideoFormat& in) const override
+    [[nodiscard]] media::HydrocapVideoFormat outputFormat(
+        const media::HydrocapVideoFormat& in) const override
     {
-        media::WpsRecVideoFormat out = in;
+        media::HydrocapVideoFormat out = in;
         out.width = m_targetWidth;
         out.height = m_targetHeight;
         return out;
@@ -403,17 +403,17 @@ private:
 /**
  * @brief 音频混音替身：逐样本相加（s16）再乘各自增益，输出固定 48k/立体声。
  * @note 它**不做时间轴对齐**——那部分是混音器的核心逻辑，在
- *       `codec/wpsreclibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp` 用真
+ *       `codec/hydrocaplibavaudiomixer.cpp`，由 `tests/codec/testlibavaudiomixer.cpp` 用真
  *       数据验。替身的存在只为让会话层能跑通"两路 → 一个编码器"这条接线，
  *       所以它假定输入已经是 48k/立体声/s16，不做重采样。
  */
-class WpsRecFakeAudioMixer final : public port::IWpsRecAudioProcessor {
+class HydrocapFakeAudioMixer final : public port::IHydrocapAudioProcessor {
 public:
     /**
      * @brief 构造。
      * @param[in] inputs 每路的增益与标签，路数由向量长度决定（至少 1 路）。
      */
-    explicit WpsRecFakeAudioMixer(std::vector<port::WpsRecMixerInput> inputs)
+    explicit HydrocapFakeAudioMixer(std::vector<port::HydrocapMixerInput> inputs)
         : m_inputs(std::move(inputs)), m_seen(m_inputs.size(), false)
     {
     }
@@ -441,11 +441,11 @@ public:
      * @param[out] out 输出出口。
      * @return 成功返回 ok；输入非法返回 invalidArgument。
      */
-    WpsRecStatus process(const media::WpsRecAudioFrame& in,
-                         port::IWpsRecAudioFrameSink& out) override
+    HydrocapStatus process(const media::HydrocapAudioFrame& in,
+                         port::IHydrocapAudioFrameSink& out) override
     {
         if (!in.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid audio frame"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid audio frame"};
         }
         m_lastFormat = in.format();
         const std::size_t frames = static_cast<std::size_t>(in.frameCount());
@@ -475,17 +475,17 @@ public:
             std::all_of(m_seen.begin(), m_seen.begin() + m_inputs.size(),
                         [](bool seen) { return seen; });
         if (!allSeen) {
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
         std::fill(m_seen.begin(), m_seen.end(), false);
 
-        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(frames * channels * 2);
+        auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(frames * channels * 2);
         auto* target = reinterpret_cast<std::int16_t*>(buffer->data());
         for (std::size_t i = 0; i < frames * channels; ++i) {
             target[i] = static_cast<std::int16_t>(std::lround(m_mixed[i] * 32767.0F));
         }
-        const media::WpsRecAudioFormat format = in.format();
-        const media::WpsRecAudioFrame mixed(format, in.pts(), buffer,
+        const media::HydrocapAudioFormat format = in.format();
+        const media::HydrocapAudioFrame mixed(format, in.pts(), buffer,
                                             static_cast<std::int64_t>(frames));
         std::fill(m_mixed.begin(), m_mixed.end(), 0.0F);
         return out.onAudioFrame(mixed);
@@ -496,8 +496,8 @@ public:
      * @param[in] in 输入格式。
      * @return 原样返回（替身不重采样）。
      */
-    [[nodiscard]] media::WpsRecAudioFormat outputFormat(
-        const media::WpsRecAudioFormat& in) const override
+    [[nodiscard]] media::HydrocapAudioFormat outputFormat(
+        const media::HydrocapAudioFormat& in) const override
     {
         return in;
     }
@@ -548,20 +548,20 @@ public:
      * @note 替身只在"所有路都来过"时输出，与真混音器一致；收尾时如果还有没凑齐的块，
      *       就把已累加的部分交出去，这样会话层的 flush 调用能被验证到。
      */
-    WpsRecStatus flush(port::IWpsRecAudioFrameSink& out) override
+    HydrocapStatus flush(port::IHydrocapAudioFrameSink& out) override
     {
         ++m_flushCount;
         const bool anySeen =
             std::any_of(m_seen.begin(), m_seen.begin() + m_inputs.size(),
                         [](bool seen) { return seen; });
         if (!anySeen) {
-            return WpsRecStatus{};
+            return HydrocapStatus{};
         }
         std::fill(m_seen.begin(), m_seen.end(), false);
 
         // **必须真的调 sink**。早先这里只清标记就返回，于是"flush 在持着非递归
         // 流水线锁时回调进 encodeAudioFrame"这条死锁路径被完全瞒过了：
-        // 用例全绿，真实现（wpsreclibavaudiomixer.cpp 的 `out.onAudioFrame(mixed)`）
+        // 用例全绿，真实现（hydrocaplibavaudiomixer.cpp 的 `out.onAudioFrame(mixed)`）
         // 一跑就挂。替身是观测工具，不能比真实现"少走一步"还声称在测会话层。
         // **声道数必须跟着格式走**，否则缓冲与帧声明不一致、`valid()` 直接判非法：
         // 早先这里写的是 `m_inputs.empty() ? 1U : 1U`（两个分支一样，明显是笔误），
@@ -573,10 +573,10 @@ public:
         //
         // 格式无效（一次 process 都没来过）时退成单声道：此时帧本身就不合法，
         // 尺寸对得上只是为了让下游的报错落在"格式无效"上，而不是"缓冲不够"。
-        const media::WpsRecAudioFormat format = m_lastFormat;
+        const media::HydrocapAudioFormat format = m_lastFormat;
         const std::size_t channels =
             format.valid() ? static_cast<std::size_t>(format.channels) : 1U;
-        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(
+        auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(
             static_cast<std::size_t>(g_flushFrames) * channels * 2);
         auto* target = reinterpret_cast<std::int16_t*>(buffer->data());
         for (std::size_t i = 0; i < static_cast<std::size_t>(g_flushFrames) * channels; ++i) {
@@ -585,7 +585,7 @@ public:
             const float value = i < m_mixed.size() ? std::min(m_mixed[i], 1.0F) : 0.0F;
             target[i] = static_cast<std::int16_t>(std::lround(value * 32767.0F));
         }
-        const media::WpsRecAudioFrame mixed(format, media::WpsRecMediaTime{0}, buffer,
+        const media::HydrocapAudioFrame mixed(format, media::HydrocapMediaTime{0}, buffer,
                                             g_flushFrames);
         // 与真实现一致：交出去之后把累加区清掉，否则下一次会叠加上一块的残留再钳位。
         std::fill(m_mixed.begin(), m_mixed.end(), 0.0F);
@@ -608,8 +608,8 @@ private:
     /** @brief flush 交尾巴时用的块长度（采样数）。替身不追踪真实剩余量，给个固定值即可。 */
     static constexpr std::int64_t g_flushFrames = 480;
 
-    std::vector<port::WpsRecMixerInput> m_inputs; /**< 每路的增益。 */
-    media::WpsRecAudioFormat m_lastFormat;        /**< 最近一次输入格式，flush 复用。 */
+    std::vector<port::HydrocapMixerInput> m_inputs; /**< 每路的增益。 */
+    media::HydrocapAudioFormat m_lastFormat;        /**< 最近一次输入格式，flush 复用。 */
     std::vector<float> m_mixed;                   /**< 累加区。 */
     std::size_t m_current{0};                     /**< 当前路号。 */
     int m_blocks{0};                              /**< 收到的块数。 */
@@ -622,7 +622,7 @@ private:
 /**
  * @brief 音频编码器替身：一段进、一包出。
  */
-class WpsRecFakeAudioEncoder final : public port::IWpsRecAudioEncoder {
+class HydrocapFakeAudioEncoder final : public port::IHydrocapAudioEncoder {
 public:
     /**
      * @brief 取编码标识。
@@ -648,28 +648,28 @@ public:
      * @param[in] config 编码参数。
      * @return 成功返回 ok；已打开返回 alreadyExists；格式非法返回 invalidArgument。
      */
-    WpsRecStatus open(const media::WpsRecAudioFormat& format,
-                      const port::WpsRecEncoderConfig& config) override
+    HydrocapStatus open(const media::HydrocapAudioFormat& format,
+                      const port::HydrocapEncoderConfig& config) override
     {
         if (m_open) {
-            return WpsRecStatus{WpsRecErrorCode::AlreadyExists, "encoder already open"};
+            return HydrocapStatus{HydrocapErrorCode::AlreadyExists, "encoder already open"};
         }
         if (!format.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid audio format"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid audio format"};
         }
         m_format = format;
         m_config = config;
         m_open = true;
         m_drained = false;
 
-        m_parameters = media::WpsRecCodecParameters{};
-        m_parameters.kind = media::WpsRecMediaKind::Audio;
+        m_parameters = media::HydrocapCodecParameters{};
+        m_parameters.kind = media::HydrocapMediaKind::Audio;
         m_parameters.codecId = "fake-aac";
         m_parameters.audioFormat = format;
         m_parameters.timebase = media::g_millisecondTimebase;
         m_parameters.extraData = {std::byte{0x12}, std::byte{0x10}}; // 假 AudioSpecificConfig
         record("audio:open");
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -678,21 +678,21 @@ public:
      * @param[in] sink  包出口。
      * @return 成功返回 ok；未打开返回 failedPrecondition；帧非法返回 invalidArgument。
      */
-    WpsRecStatus encode(const media::WpsRecAudioFrame& frame, port::IWpsRecPacketSink& sink) override
+    HydrocapStatus encode(const media::HydrocapAudioFrame& frame, port::IHydrocapPacketSink& sink) override
     {
         if (!m_open) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder not open"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "encoder not open"};
         }
         if (m_drained) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition,
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "encoder was flushed; create a new encoder to keep encoding"};
         }
         if (!frame.valid()) {
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid frame"};
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "invalid frame"};
         }
         if (frame.format() != m_format) {
             // 与视频替身同一判据：中途换采样率/声道会让下游收到与流描述不符的音频。
-            return WpsRecStatus{WpsRecErrorCode::InvalidArgument,
+            return HydrocapStatus{HydrocapErrorCode::InvalidArgument,
                                 "frame format does not match the format passed to open()"};
         }
 
@@ -702,19 +702,19 @@ public:
             // start() 就会在首块还没落盘时返回。
             std::this_thread::sleep_for(m_encodeDelay);
         }
-        auto payload = media::WpsRecFrameBuffer::allocate(16);
+        auto payload = media::HydrocapFrameBuffer::allocate(16);
         std::fill(payload->data(), payload->data() + payload->size(), std::uint8_t{0xCD});
 
         // 采集端只在拿到硬件时间戳时才填 duration；没填时按采样数推算，
         // 否则会话的尾包补足会拿到 0，产物时长少一格。
-        const media::WpsRecMediaTime duration =
+        const media::HydrocapMediaTime duration =
             frame.duration().count() > 0 ? frame.duration() : frame.durationFromSamples();
 
         // 流号填 0 而不是 1：编码器只知道自己那一路的**局部**编号（真 AAC 编码器的
-        // m_streamIndex 也是从 0 起，见 wpsreclibavaudioencoder.cpp），改成容器里的
+        // m_streamIndex 也是从 0 起，见 hydrocaplibavaudioencoder.cpp），改成容器里的
         // 全局索引是会话 routePacket 的活。这里若直接填 1，会话照抄一遍也还是 1，
         // `AudioPacketsGoToTheirOwnStream` 就变成"断言替身自己填的数"，测不出改写逻辑。
-        const media::WpsRecEncodedPacket packet(media::WpsRecMediaKind::Audio,
+        const media::HydrocapEncodedPacket packet(media::HydrocapMediaKind::Audio,
                                                 0,
                                                 payload,
                                                 payload->size(),
@@ -732,14 +732,14 @@ public:
      * @return 未打开返回 failedPrecondition，否则 ok。
      * @note 与视频替身保持同一语义；音频编码器（S5）落地后由同一套契约验证。
      */
-    WpsRecStatus flush(port::IWpsRecPacketSink& /*sink*/) override
+    HydrocapStatus flush(port::IHydrocapPacketSink& /*sink*/) override
     {
         if (!m_open) {
-            return WpsRecStatus{WpsRecErrorCode::FailedPrecondition, "encoder not open"};
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "encoder not open"};
         }
         m_drained = true;
         record("audio:flush");
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
     /**
@@ -759,7 +759,7 @@ public:
      * @brief 取参数集。
      * @return 打开时伪造的参数集。
      */
-    [[nodiscard]] const media::WpsRecCodecParameters& parameters() const noexcept override
+    [[nodiscard]] const media::HydrocapCodecParameters& parameters() const noexcept override
     {
         return m_parameters;
     }
@@ -771,7 +771,7 @@ public:
      *       这份日志会被三条线程同时写（调用方编码视频、采集线程编码音频、写盘线程收包），
      *       所以它必须是线程安全的类型，不能是裸的 vector。
      */
-    void setEventLog(WpsRecEventLog* log) noexcept { m_log = log; }
+    void setEventLog(HydrocapEventLog* log) noexcept { m_log = log; }
 
     /**
      * @brief 测试钩子：让每次 encode 先等一段时间。
@@ -796,14 +796,14 @@ public:
     }
 
 private:
-    WpsRecEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
+    HydrocapEventLog* m_log{nullptr}; /**< 事件日志，可为空，由日志自己保证线程安全。 */
     bool m_open{false};
     bool m_drained{false}; /**< 是否已 flush；冲刷后不再接受新段，与真实现一致。 */
     int m_encodedFrames{0};
     std::chrono::milliseconds m_encodeDelay{0}; /**< 每次 encode 的等待时长，0 表示不等。 */
-    media::WpsRecAudioFormat m_format{};
-    port::WpsRecEncoderConfig m_config{};
-    media::WpsRecCodecParameters m_parameters{};
+    media::HydrocapAudioFormat m_format{};
+    port::HydrocapEncoderConfig m_config{};
+    media::HydrocapCodecParameters m_parameters{};
 };
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

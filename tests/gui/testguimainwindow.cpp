@@ -11,7 +11,7 @@
  *     用 `isHidden()`（它反映"显式隐藏"，与父窗口是否显示无关）。真 show 会让窗口在
  *     桌面上闪，还会把点击塞进真实的窗口消息队列。
  *   * **提示需要捕获**。确认框会阻塞，用例里先用
- *     `WpsRecMessageBoxCloser` 挂一个定时器，框一出现就点掉并记下正文；否则测试会一直
+ *     `HydrocapMessageBoxCloser` 挂一个定时器，框一出现就点掉并记下正文；否则测试会一直
  *     卡在模态循环里。
  */
 
@@ -19,17 +19,17 @@
 #include "guifakesession.h"
 #include "../fake/fakesources.h"
 
-#include "gui/wpsreccountdownoverlay.h"
-#include "gui/wpsrecannotation.h"
-#include "gui/wpsreceditorwindow.h"
-#include "gui/wpsrecerrornotice.h"
-#include "gui/wpsrecfloatingbar.h"
-#include "gui/wpsrecmainwindow.h"
-#include "gui/wpsrecplayerpage.h"
-#include "gui/wpsrecregionframeoverlay.h"
-#include "gui/wpsrecsettingsstore.h"
-#include "gui/wpsrecscreenshoteditor.h"
-#include "runtime/wpsrecruntime.h"
+#include "gui/hydrocapcountdownoverlay.h"
+#include "gui/hydrocapannotation.h"
+#include "gui/hydrocapeditorwindow.h"
+#include "gui/hydrocaperrornotice.h"
+#include "gui/hydrocapfloatingbar.h"
+#include "gui/hydrocapmainwindow.h"
+#include "gui/hydrocapplayerpage.h"
+#include "gui/hydrocapregionframeoverlay.h"
+#include "gui/hydrocapsettingsstore.h"
+#include "gui/hydrocapscreenshoteditor.h"
+#include "runtime/hydrocapruntime.h"
 
 #include <QAction>
 #include <QClipboard>
@@ -88,11 +88,11 @@
 
 namespace {
 
-using wpsrec::gui::WpsRecMainWindow;
-using wpsrec::test::pumpEvents;
-using wpsrec::test::spinUntil;
-using wpsrec::test::WpsRecFakeGuiSession;
-using wpsrec::test::WpsRecFakeGuiSessionFactory;
+using hydrocap::gui::HydrocapMainWindow;
+using hydrocap::test::pumpEvents;
+using hydrocap::test::spinUntil;
+using hydrocap::test::HydrocapFakeGuiSession;
+using hydrocap::test::HydrocapFakeGuiSessionFactory;
 
 /** @brief 播放器/剪辑窗口已不挂在主窗口的 QObject 树里，从顶层窗口里找。 */
 template <typename T>
@@ -113,26 +113,26 @@ T* findTopLevelWindow()
  * 窗口测试不接真实采集设备，但"录制模式"下拉至少要有"整屏"这一项，否则默认会落到
  * 区域/窗口项上，测试与真机行为就不一致了。
  */
-class WpsRecFakeDeviceEnumerator final : public wpsrec::port::IWpsRecDeviceEnumerator {
+class HydrocapFakeDeviceEnumerator final : public hydrocap::port::IHydrocapDeviceEnumerator {
 public:
-    wpsrec::WpsRecResult<std::vector<wpsrec::port::WpsRecDeviceInfo>> videoDevices() const override
+    hydrocap::HydrocapResult<std::vector<hydrocap::port::HydrocapDeviceInfo>> videoDevices() const override
     {
-        wpsrec::port::WpsRecDeviceInfo monitor;
+        hydrocap::port::HydrocapDeviceInfo monitor;
         monitor.id = "monitor:0";
         monitor.displayName = "\\\\.\\DISPLAY1";
-        monitor.kind = wpsrec::media::WpsRecMediaKind::Video;
+        monitor.kind = hydrocap::media::HydrocapMediaKind::Video;
         monitor.isDefault = true;
         monitor.width = 1920;
         monitor.height = 1080;
-        return std::vector<wpsrec::port::WpsRecDeviceInfo>{monitor};
+        return std::vector<hydrocap::port::HydrocapDeviceInfo>{monitor};
     }
 
-    wpsrec::WpsRecResult<std::vector<wpsrec::port::WpsRecDeviceInfo>> audioDevices() const override
+    hydrocap::HydrocapResult<std::vector<hydrocap::port::HydrocapDeviceInfo>> audioDevices() const override
     {
-        return std::vector<wpsrec::port::WpsRecDeviceInfo>{};
+        return std::vector<hydrocap::port::HydrocapDeviceInfo>{};
     }
 
-    wpsrec::WpsRecStatus subscribeChanges(void (*)(void*), void*) override
+    hydrocap::HydrocapStatus subscribeChanges(void (*)(void*), void*) override
     {
         return {};
     }
@@ -144,14 +144,14 @@ public:
  * 每 10 ms 检查一次有没有模态框；有就按构造时指定的答案处理，并把正文留下来。
  * 定时器在 `QMessageBox::exec()` 的嵌套事件循环里照样跑，所以能在调用方阻塞期间生效。
  */
-class WpsRecMessageBoxCloser {
+class HydrocapMessageBoxCloser {
 public:
     /**
      * @brief 构造并启动监听。
      * @param[in] answer 要点哪个按钮；`NoButton` 表示直接 `close()`（等价于 Esc /
      *                   右上角关闭，`QMessageBox::question` 会返回它的默认按钮）。
      */
-    explicit WpsRecMessageBoxCloser(QMessageBox::StandardButton answer = QMessageBox::NoButton)
+    explicit HydrocapMessageBoxCloser(QMessageBox::StandardButton answer = QMessageBox::NoButton)
         : m_answer(answer)
     {
         m_timer.setInterval(10);
@@ -168,7 +168,7 @@ private:
         auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
         if (box == nullptr) {
             for (auto* window : QApplication::topLevelWidgets()) {
-                auto* message = window->findChild<QPlainTextEdit*>(QStringLiteral("wpsrecErrorMessage"));
+                auto* message = window->findChild<QPlainTextEdit*>(QStringLiteral("hydrocapErrorMessage"));
                 if (message != nullptr && !message->parentWidget()->isHidden()) {
                     m_texts.push_back(message->toPlainText());
                     if (window == QApplication::activeModalWidget()) {
@@ -178,11 +178,11 @@ private:
                     }
                     return;
                 }
-                auto* strip = window->objectName() == QStringLiteral("wpsrecErrorStrip")
+                auto* strip = window->objectName() == QStringLiteral("hydrocapErrorStrip")
                                   ? window
-                                  : window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+                                  : window->findChild<QWidget*>(QStringLiteral("hydrocapErrorStrip"));
                 if (strip != nullptr && !strip->isHidden()) {
-                    m_texts.push_back(strip->property("wpsrecErrorMessage").toString());
+                    m_texts.push_back(strip->property("hydrocapErrorMessage").toString());
                     strip->hide();
                     return;
                 }
@@ -242,7 +242,7 @@ public:
         }
         static int serial = 0;
         m_path = QDir(QCoreApplication::applicationDirPath())
-                     .filePath(QStringLiteral("wpsrec-test-dir-%1-%2")
+                     .filePath(QStringLiteral("hydrocap-test-dir-%1-%2")
                                    .arg(QCoreApplication::applicationPid())
                                    .arg(++serial));
         if (QDir().mkpath(m_path)) {
@@ -284,13 +284,13 @@ struct WindowHarness {
      * @note 声明在 `window` 之前：窗口借用它，必须比窗口活得久。里面不会被填任何东西——
      *       钩子是要真鼠标事件才写它的，而且窗口自己就负责 attach/detach，不去碰它。
      */
-    wpsrec::capture::WpsRecClickHotspot clickHotspot;
+    hydrocap::capture::HydrocapClickHotspot clickHotspot;
 
-    explicit WindowHarness(WpsRecFakeGuiSession::Mode mode, const QString& settingsPath = QString())
-        : factory(new WpsRecFakeGuiSessionFactory(mode))
+    explicit WindowHarness(HydrocapFakeGuiSession::Mode mode, const QString& settingsPath = QString())
+        : factory(new HydrocapFakeGuiSessionFactory(mode))
     {
         runtime.sessions.reset(factory);
-        runtime.devices = std::make_unique<WpsRecFakeDeviceEnumerator>();
+        runtime.devices = std::make_unique<HydrocapFakeDeviceEnumerator>();
 
         // 参数文件默认落在本对象的临时目录里：用例不该读写本机真正的 settings.ini，
         // 否则"上一个用例改过的参数"会变成下一个用例的初始状态。
@@ -299,8 +299,8 @@ struct WindowHarness {
                                ? tempDir.filePath(QStringLiteral("settings.ini"))
                                : settingsPath;
         // 与入口一样：先读一次盘，再把结果交给窗口（窗口自己不再读）。
-        wpsrec::gui::WpsRecSettingsStore store(settingsFilePath);
-        wpsrec::gui::WpsRecLoadedSettings loaded;
+        hydrocap::gui::HydrocapSettingsStore store(settingsFilePath);
+        hydrocap::gui::HydrocapLoadedSettings loaded;
         loaded.settings = store.load();
         loaded.error = store.lastError();
         // 测试进程未必能写 Movies（受限沙箱/文件夹保护）；默认用例的输出目录改到
@@ -311,7 +311,7 @@ struct WindowHarness {
             // CloseToTrayHidesMainWindowAndRangeFrame 用显式配置单独覆盖。
             loaded.settings.closeToTray = false;
         }
-        window = std::make_unique<WpsRecMainWindow>(runtime, store, loaded, clickHotspot);
+        window = std::make_unique<HydrocapMainWindow>(runtime, store, loaded, clickHotspot);
 
         // 控件都是窗口的私有成员，只能靠 objectName 找。找不到说明界面结构变了、
         // 用例该跟着改——所以在这里统一检查一次，失败时下面的用例会直接 ASSERT 掉。
@@ -381,11 +381,11 @@ struct WindowHarness {
         }
     }
 
-    wpsrec::runtime::WpsRecRuntime runtime;
-    WpsRecFakeGuiSessionFactory* factory{nullptr}; /**< runtime 拥有，测试借用。 */
+    hydrocap::runtime::HydrocapRuntime runtime;
+    HydrocapFakeGuiSessionFactory* factory{nullptr}; /**< runtime 拥有，测试借用。 */
     TestDir tempDir;                              /**< 参数文件的家；传了外部路径时它空着。 */
     QString settingsFilePath;                      /**< 实际传给窗口的配置文件路径。 */
-    std::unique_ptr<WpsRecMainWindow> window;
+    std::unique_ptr<HydrocapMainWindow> window;
 
     QPushButton* start{nullptr};
     QPushButton* pause{nullptr};
@@ -405,10 +405,10 @@ struct WindowHarness {
  * @param[in] frames    已写帧数。
  * @return 统计值。
  */
-wpsrec::port::WpsRecSessionStats statsOf(long long elapsedMs, std::uint64_t frames)
+hydrocap::port::HydrocapSessionStats statsOf(long long elapsedMs, std::uint64_t frames)
 {
-    wpsrec::port::WpsRecSessionStats stats;
-    stats.elapsed = std::chrono::duration_cast<wpsrec::media::WpsRecMediaTime>(
+    hydrocap::port::HydrocapSessionStats stats;
+    stats.elapsed = std::chrono::duration_cast<hydrocap::media::HydrocapMediaTime>(
         std::chrono::milliseconds(elapsedMs));
     stats.frameCount = frames;
     stats.droppedFrames = 3;
@@ -418,9 +418,9 @@ wpsrec::port::WpsRecSessionStats statsOf(long long elapsedMs, std::uint64_t fram
 }
 
 // ── 1. 初始：就绪，只有"开始"能点 ──────────────────────────────────────
-TEST(WpsRecGuiWindow, FileMenuOpensTheEditor)
+TEST(HydrocapGuiWindow, FileMenuOpensTheEditor)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* action = harness.window->findChild<QAction*>(QStringLiteral("videoEditorAction"));
@@ -429,7 +429,7 @@ TEST(WpsRecGuiWindow, FileMenuOpensTheEditor)
     EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "简洁模式不显示菜单，剪辑入口在工具栏/托盘";
     action->trigger();
     pumpEvents();
-    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    auto* editor = findTopLevelWindow<hydrocap::gui::HydrocapEditorWindow>();
     ASSERT_NE(editor, nullptr);
     auto* time = editor->findChild<QLabel*>(QStringLiteral("editorTime"));
     ASSERT_NE(time, nullptr);
@@ -437,16 +437,16 @@ TEST(WpsRecGuiWindow, FileMenuOpensTheEditor)
     editor->close();
 }
 
-TEST(WpsRecGuiWindow, PlayerAndEditorWindowsAreIndependentTopLevelWindows)
+TEST(HydrocapGuiWindow, PlayerAndEditorWindowsAreIndependentTopLevelWindows)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* history = harness.window->findChild<QPushButton*>(QStringLiteral("recordingListButton"));
     ASSERT_NE(history, nullptr);
     history->click();
     pumpEvents();
-    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    auto* player = findTopLevelWindow<hydrocap::gui::HydrocapPlayerPage>();
     ASSERT_NE(player, nullptr);
     EXPECT_EQ(player->parent(), nullptr)
         << "播放器不能有父窗口：有 owner 的窗口会被系统当成工具窗口，最小化后折叠到左下角";
@@ -455,7 +455,7 @@ TEST(WpsRecGuiWindow, PlayerAndEditorWindowsAreIndependentTopLevelWindows)
     ASSERT_NE(edit, nullptr);
     edit->click();
     pumpEvents();
-    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    auto* editor = findTopLevelWindow<hydrocap::gui::HydrocapEditorWindow>();
     ASSERT_NE(editor, nullptr);
     EXPECT_EQ(editor->parent(), nullptr)
         << "剪辑窗口不能有父窗口：有 owner 的窗口最小化后折叠到左下角";
@@ -466,9 +466,9 @@ TEST(WpsRecGuiWindow, PlayerAndEditorWindowsAreIndependentTopLevelWindows)
     }
 }
 
-TEST(WpsRecGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplicationAlive)
+TEST(HydrocapGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplicationAlive)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     // 常驻托盘：最后一个可见窗口关闭时不能触发 Qt 的自动退出。
     EXPECT_FALSE(QApplication::quitOnLastWindowClosed());
@@ -483,7 +483,7 @@ TEST(WpsRecGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplication
     ASSERT_NE(edit, nullptr);
     edit->click();
     pumpEvents();
-    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    auto* editor = findTopLevelWindow<hydrocap::gui::HydrocapEditorWindow>();
     ASSERT_NE(editor, nullptr);
     editor->show();
     pumpEvents();
@@ -492,7 +492,7 @@ TEST(WpsRecGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplication
     ASSERT_NE(history, nullptr);
     history->click();
     pumpEvents();
-    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    auto* player = findTopLevelWindow<hydrocap::gui::HydrocapPlayerPage>();
     ASSERT_NE(player, nullptr);
     player->show();
     pumpEvents();
@@ -511,24 +511,24 @@ TEST(WpsRecGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplication
     EXPECT_TRUE(harness.window->isHidden());
 }
 
-TEST(WpsRecGuiWindow, ErrorStripExpandsAndCopiesFullText)
+TEST(HydrocapGuiWindow, ErrorStripExpandsAndCopiesFullText)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
 
     const QString longMessage = QStringLiteral("这是一条很长的错误消息，用来确认消息条在放不下时会提供展开按钮，并且可以把完整内容复制到剪贴板。").repeated(3);
     const QString fullText = QStringLiteral("剪辑提示：") + longMessage;
-    wpsrec::gui::showErrorNotice(harness.window.get(), QStringLiteral("剪辑提示"), longMessage);
+    hydrocap::gui::showErrorNotice(harness.window.get(), QStringLiteral("剪辑提示"), longMessage);
     pumpEvents();
 
-    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("hydrocapErrorStrip"));
     ASSERT_NE(strip, nullptr);
     EXPECT_FALSE(strip->isHidden());
-    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
-    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorCopy"));
-    auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
+    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("hydrocapErrorToggle"));
+    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("hydrocapErrorCopy"));
+    auto* text = strip->findChild<QLabel*>(QStringLiteral("hydrocapErrorText"));
     ASSERT_NE(toggle, nullptr);
     ASSERT_NE(copy, nullptr);
     ASSERT_NE(text, nullptr);
@@ -556,9 +556,9 @@ TEST(WpsRecGuiWindow, ErrorStripExpandsAndCopiesFullText)
     EXPECT_EQ(toggle->accessibleName(), QStringLiteral("展开完整消息"));
 }
 
-TEST(WpsRecGuiWindow, ErrorStripElidedTextAlwaysShowsToggle)
+TEST(HydrocapGuiWindow, ErrorStripElidedTextAlwaysShowsToggle)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     const QString samples[] = {
@@ -571,12 +571,12 @@ TEST(WpsRecGuiWindow, ErrorStripElidedTextAlwaysShowsToggle)
         for (const QString& source : samples) {
             for (int length = 1; length <= 160; ++length) {
                 const QString message = source.left(length);
-                wpsrec::gui::showErrorNotice(harness.window.get(), QStringLiteral("测试"), message);
+                hydrocap::gui::showErrorNotice(harness.window.get(), QStringLiteral("测试"), message);
                 pumpEvents();
-                auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+                auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("hydrocapErrorStrip"));
                 ASSERT_NE(strip, nullptr);
-                auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
-                auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
+                auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("hydrocapErrorToggle"));
+                auto* text = strip->findChild<QLabel*>(QStringLiteral("hydrocapErrorText"));
                 ASSERT_NE(toggle, nullptr);
                 ASSERT_NE(text, nullptr);
                 const bool elided = text->text().endsWith(QChar(0x2026));
@@ -594,9 +594,9 @@ TEST(WpsRecGuiWindow, ErrorStripElidedTextAlwaysShowsToggle)
     }
 }
 
-TEST(WpsRecGuiWindow, ExpandableNoticeKeepsToggleAndShowsFullDetails)
+TEST(HydrocapGuiWindow, ExpandableNoticeKeepsToggleAndShowsFullDetails)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
@@ -605,17 +605,17 @@ TEST(WpsRecGuiWindow, ExpandableNoticeKeepsToggleAndShowsFullDetails)
     const QString summary = QStringLiteral("检测到非正常退出，部分修复失败");
     const QString details = QStringLiteral(
         "已修复 2 个\n与已有文件冲突、两份都保留 1 个\n修复失败 1 个\n\n"
-        "冲突项可通过命令行处理，例如：\nwpsrecorder_cli --recover --keep --dir F:\\wpsrec");
-    wpsrec::gui::showExpandableErrorNotice(harness.window.get(), summary, details);
+        "冲突项可通过命令行处理，例如：\nhydrocap_cli --recover --keep --dir F:\\hydrocap");
+    hydrocap::gui::showExpandableErrorNotice(harness.window.get(), summary, details);
     pumpEvents();
 
-    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("hydrocapErrorStrip"));
     ASSERT_NE(strip, nullptr);
     EXPECT_FALSE(strip->isHidden());
-    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
-    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorCopy"));
-    auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
-    auto* icon = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorIcon"));
+    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("hydrocapErrorToggle"));
+    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("hydrocapErrorCopy"));
+    auto* text = strip->findChild<QLabel*>(QStringLiteral("hydrocapErrorText"));
+    auto* icon = strip->findChild<QLabel*>(QStringLiteral("hydrocapErrorIcon"));
     ASSERT_NE(toggle, nullptr);
     ASSERT_NE(copy, nullptr);
     ASSERT_NE(text, nullptr);
@@ -651,15 +651,15 @@ TEST(WpsRecGuiWindow, ExpandableNoticeKeepsToggleAndShowsFullDetails)
     EXPECT_EQ(strip->height(), collapsedHeight);
 
     // 普通短消息（无详情）继续沿用原行为：放得下就不出现展开按钮。
-    wpsrec::gui::showErrorNotice(harness.window.get(), QString(), QStringLiteral("短消息"));
+    hydrocap::gui::showErrorNotice(harness.window.get(), QString(), QStringLiteral("短消息"));
     pumpEvents();
     EXPECT_FALSE(toggle->isVisible());
     EXPECT_EQ(text->text(), QStringLiteral("短消息"));
 }
 
-TEST(WpsRecGuiWindow, StartsIdleWithOnlyStartEnabled)
+TEST(HydrocapGuiWindow, StartsIdleWithOnlyStartEnabled)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
@@ -692,17 +692,17 @@ TEST(WpsRecGuiWindow, StartsIdleWithOnlyStartEnabled)
     for (QPushButton* button : harness.window->findChildren<QPushButton*>()) {
         EXPECT_NE(button->text(), QStringLiteral("播放录制"));
     }
-    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 屏幕录制"));
+    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("hydrocap — 屏幕录制"));
     EXPECT_TRUE(harness.stateDot->styleSheet().contains(QStringLiteral("#9e9e9e")))
         << "就绪状态灯应当是灰色";
 }
 
-TEST(WpsRecGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
+TEST(HydrocapGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
 {
     if (QGuiApplication::platformName() != QStringLiteral("windows")) {
         GTEST_SKIP() << "Requires a native Windows window";
     }
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     ASSERT_TRUE(spinUntil([&] { return harness.window->isVisible(); }));
@@ -724,17 +724,17 @@ TEST(WpsRecGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
     for (const auto* button : buttons) {
         EXPECT_TRUE(button->text().isEmpty());
         EXPECT_FALSE(button->icon().isNull());
-        EXPECT_EQ(button->size(), QSize(wpsrec::gui::WpsRecFloatingSurface::kButtonSize,
-                                       wpsrec::gui::WpsRecFloatingSurface::kButtonSize));
+        EXPECT_EQ(button->size(), QSize(hydrocap::gui::HydrocapFloatingSurface::kButtonSize,
+                                       hydrocap::gui::HydrocapFloatingSurface::kButtonSize));
     }
     auto* modeBar = screenshot->findChild<QWidget*>(QStringLiteral("screenshotModeBar"));
     auto* editBar = screenshot->findChild<QWidget*>(QStringLiteral("screenshotEditBar"));
     ASSERT_NE(modeBar, nullptr);
     ASSERT_NE(editBar, nullptr);
-    EXPECT_EQ(modeBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
-    EXPECT_EQ(editBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
-    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(modeBar), nullptr);
-    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(editBar), nullptr);
+    EXPECT_EQ(modeBar->height(), hydrocap::gui::HydrocapFloatingSurface::kHeight);
+    EXPECT_EQ(editBar->height(), hydrocap::gui::HydrocapFloatingSurface::kHeight);
+    EXPECT_NE(dynamic_cast<hydrocap::gui::HydrocapFloatingSurface*>(modeBar), nullptr);
+    EXPECT_NE(dynamic_cast<hydrocap::gui::HydrocapFloatingSurface*>(editBar), nullptr);
     auto* screenshotRegion = screenshot->findChild<QPushButton*>(QStringLiteral("screenshotRegionMode"));
     auto* screenshotFull = screenshot->findChild<QPushButton*>(QStringLiteral("screenshotFullMode"));
     auto* screenshotCurrent =
@@ -756,12 +756,12 @@ TEST(WpsRecGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
     EXPECT_EQ(findBar(screenshotName), nullptr);
     EXPECT_EQ(harness.factory->created(), 0);
     auto* quickBar = findBar(recordingName);
-    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(quickBar), nullptr);
-    EXPECT_EQ(quickBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    EXPECT_NE(dynamic_cast<hydrocap::gui::HydrocapFloatingSurface*>(quickBar), nullptr);
+    EXPECT_EQ(quickBar->height(), hydrocap::gui::HydrocapFloatingSurface::kHeight);
     auto* full = quickBar->findChild<QPushButton*>(QStringLiteral("quickFullScreen"));
     ASSERT_NE(full, nullptr);
-    EXPECT_EQ(full->size(), QSize(wpsrec::gui::WpsRecFloatingSurface::kButtonSize,
-                                  wpsrec::gui::WpsRecFloatingSurface::kButtonSize));
+    EXPECT_EQ(full->size(), QSize(hydrocap::gui::HydrocapFloatingSurface::kButtonSize,
+                                  hydrocap::gui::HydrocapFloatingSurface::kButtonSize));
     auto* currentConfig =
         quickBar->findChild<QPushButton*>(QStringLiteral("quickCurrentConfig"));
     ASSERT_NE(currentConfig, nullptr);
@@ -784,13 +784,13 @@ TEST(WpsRecGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
     ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("已完成"); }));
     EXPECT_FALSE(harness.window->isVisible())
         << "快捷键录屏结束后不应把隐藏的主窗口弹出来";
-    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    auto* player = findTopLevelWindow<hydrocap::gui::HydrocapPlayerPage>();
     ASSERT_NE(player, nullptr);
     EXPECT_TRUE(spinUntil([&] { return player->isVisible(); }))
         << "快捷键录屏结束后应打开录制列表";
 }
 
-TEST(WpsRecGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnotations)
+TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnotations)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -798,17 +798,17 @@ TEST(WpsRecGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnotati
     ASSERT_NE(screen, nullptr);
     QImage desktop(screen->size(), QImage::Format_RGB32);
     desktop.fill(Qt::white);
-    wpsrec::gui::WpsRecScreenshotEditor editor(
-        *screen, desktop, directory.path(), [] { return wpsrec::gui::WpsRecGrabbedFrame{}; });
+    hydrocap::gui::HydrocapScreenshotEditor editor(
+        *screen, desktop, directory.path(), [] { return hydrocap::gui::HydrocapGrabbedFrame{}; });
     editor.show();
     auto* modeBar = editor.findChild<QWidget*>(QStringLiteral("screenshotModeBar"));
     auto* editBar = editor.findChild<QWidget*>(QStringLiteral("screenshotEditBar"));
     ASSERT_NE(modeBar, nullptr);
     ASSERT_NE(editBar, nullptr);
-    EXPECT_EQ(modeBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
-    EXPECT_EQ(editBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
-    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(modeBar), nullptr);
-    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(editBar), nullptr);
+    EXPECT_EQ(modeBar->height(), hydrocap::gui::HydrocapFloatingSurface::kHeight);
+    EXPECT_EQ(editBar->height(), hydrocap::gui::HydrocapFloatingSurface::kHeight);
+    EXPECT_NE(dynamic_cast<hydrocap::gui::HydrocapFloatingSurface*>(modeBar), nullptr);
+    EXPECT_NE(dynamic_cast<hydrocap::gui::HydrocapFloatingSurface*>(editBar), nullptr);
     const auto drag = [&editor](QPoint start, QPoint end) {
         QMouseEvent press(QEvent::MouseButtonPress, start, editor.mapToGlobal(start),
                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -838,7 +838,7 @@ TEST(WpsRecGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnotati
     EXPECT_EQ(saved.pixelColor(140, 30), QColor(Qt::white));
 }
 
-TEST(WpsRecGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
+TEST(HydrocapGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -849,11 +849,11 @@ TEST(WpsRecGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
     const QRect globalTarget(screen->geometry().topLeft() + QPoint(30, 40), QSize(120, 90));
     int targetCalls = 0;
     int frameCalls = 0;
-    wpsrec::gui::WpsRecScreenshotEditor editor(
+    hydrocap::gui::HydrocapScreenshotEditor editor(
         *screen, desktop, directory.path(),
         [] {
             ADD_FAILURE() << "使用当前配置截图不应立即抓取窗口";
-            return wpsrec::gui::WpsRecGrabbedFrame{};
+            return hydrocap::gui::HydrocapGrabbedFrame{};
         },
         [&] {
             ++targetCalls;
@@ -862,7 +862,7 @@ TEST(WpsRecGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
             ++frameCalls;
             QImage composed(globalTarget.size(), QImage::Format_RGB32);
             composed.fill(QColor(12, 34, 56));
-            return wpsrec::gui::WpsRecGrabbedFrame{composed, QString{}};
+            return hydrocap::gui::HydrocapGrabbedFrame{composed, QString{}};
         });
     editor.show();
     pumpEvents();
@@ -895,7 +895,7 @@ TEST(WpsRecGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
         << "使用当前配置截图应保存配置合成后的画面（含图层）";
 }
 
-TEST(WpsRecGuiWindow, ScreenshotEditorWindowModeKeepsTheChosenWindowRect)
+TEST(HydrocapGuiWindow, ScreenshotEditorWindowModeKeepsTheChosenWindowRect)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -904,9 +904,9 @@ TEST(WpsRecGuiWindow, ScreenshotEditorWindowModeKeepsTheChosenWindowRect)
     QImage desktop(screen->geometry().size(), QImage::Format_RGB32);
     desktop.fill(Qt::white);
     const QRect globalWindow(screen->geometry().topLeft() + QPoint(60, 70), QSize(220, 140));
-    wpsrec::gui::WpsRecScreenshotEditor editor(
+    hydrocap::gui::HydrocapScreenshotEditor editor(
         *screen, desktop, directory.path(), [&] {
-            wpsrec::gui::WpsRecGrabbedFrame frame;
+            hydrocap::gui::HydrocapGrabbedFrame frame;
             frame.image = QImage(globalWindow.size(), QImage::Format_RGB32);
             frame.image.fill(QColor(220, 40, 40));
             frame.screenRect = globalWindow;
@@ -940,16 +940,16 @@ TEST(WpsRecGuiWindow, ScreenshotEditorWindowModeKeepsTheChosenWindowRect)
 }
 
 // ── 2. 点开始：输入被锁，状态与标题都转成录制中 ────────────────────────
-TEST(WpsRecGuiWindow, StartLocksInputsAndShowsRecording)
+TEST(HydrocapGuiWindow, StartLocksInputsAndShowsRecording)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     const QString settingsPath = QDir(directory.path()).filePath(QStringLiteral("settings.ini"));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = directory.path();
-    settings.minimizeMode = wpsrec::gui::WpsRecMinimizeMode::None;
-    ASSERT_TRUE(wpsrec::gui::WpsRecSettingsStore(settingsPath).save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    settings.minimizeMode = hydrocap::gui::HydrocapMinimizeMode::None;
+    ASSERT_TRUE(hydrocap::gui::HydrocapSettingsStore(settingsPath).save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
@@ -983,14 +983,14 @@ TEST(WpsRecGuiWindow, StartLocksInputsAndShowsRecording)
     EXPECT_EQ(screenshot->width(), screenshot->height());
     EXPECT_FALSE(harness.directoryEdit->isEnabled()) << "录制中改目录只会误导用户";
     EXPECT_FALSE(harness.browse->isEnabled());
-    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 正在录制"));
+    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("hydrocap — 正在录制"));
     EXPECT_TRUE(harness.stateDot->styleSheet().contains(QStringLiteral("#e53935")));
 }
 
 // ── 3. 计时与指标跟着会话统计走 ────────────────────────────────────────
-TEST(WpsRecGuiWindow, ElapsedAndMetricsFollowSessionStats)
+TEST(HydrocapGuiWindow, ElapsedAndMetricsFollowSessionStats)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
@@ -1009,9 +1009,9 @@ TEST(WpsRecGuiWindow, ElapsedAndMetricsFollowSessionStats)
 //
 // 标注合成会让编码线程变慢，`stats.elapsed` 跟着停；录制工具上的计时不该
 // 因此卡死——它坏掉会让用户以为整场录制停了。
-TEST(WpsRecGuiWindow, ElapsedKeepsTickingWhenEncodeStatsStall)
+TEST(HydrocapGuiWindow, ElapsedKeepsTickingWhenEncodeStatsStall)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
@@ -1034,9 +1034,9 @@ TEST(WpsRecGuiWindow, ElapsedKeepsTickingWhenEncodeStatsStall)
 }
 
 // ── 3.2 暂停时墙钟也要停 ───────────────────────────────────────────────
-TEST(WpsRecGuiWindow, ElapsedStopsWhilePaused)
+TEST(HydrocapGuiWindow, ElapsedStopsWhilePaused)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
@@ -1067,9 +1067,9 @@ TEST(WpsRecGuiWindow, ElapsedStopsWhilePaused)
 }
 
 // ── 4. 停止后展示成品，统计行不被"正在保存"卡住 ────────────────────────
-TEST(WpsRecGuiWindow, StopShowsResultAndRestoresMetrics)
+TEST(HydrocapGuiWindow, StopShowsResultAndRestoresMetrics)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
 
@@ -1095,16 +1095,16 @@ TEST(WpsRecGuiWindow, StopShowsResultAndRestoresMetrics)
     EXPECT_EQ(harness.start->toolTip(), QStringLiteral("开始录制"));
     EXPECT_TRUE(harness.pause->isHidden()) << "保存后暂停按钮要收起";
     EXPECT_TRUE(harness.directoryEdit->isEnabled());
-    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 屏幕录制"));
+    EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("hydrocap — 屏幕录制"));
 }
 
 // ── 4.1 点"停止"：悬浮条立刻收起、主窗口立刻回来，保存状态显示在主窗口 ──
 //
 // 这是用户能感知的顺序问题：以前悬浮条和窗口都要等 onFinished 才回来，保存要几百
 // 毫秒到几秒，用户看着一个点不动的悬浮条，不知道程序是在干活还是卡死了。
-TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
+TEST(HydrocapGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     // 简洁模式下成品路径是藏起来的；这条用例要看"保存完成后回到成品展示"，所以开高级模式。
     harness.setAdvancedMode(true);
@@ -1123,17 +1123,17 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
 
     harness.clickStart();
     pumpEvents();
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
     EXPECT_FALSE(harness.window->isVisible()) << "录制开始时主窗口要按设置收起";
 
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     EXPECT_TRUE(bar->isVisible()) << "录制期间悬浮条要能看见";
 
     // 按在 Finalizing：保存还没结束，正是要观察的瞬间。
-    session->blockNextStop(WpsRecFakeGuiSession::StopHold::AtFinalizing);
+    session->blockNextStop(HydrocapFakeGuiSession::StopHold::AtFinalizing);
     harness.clickStart(); // 录制中主按钮已变成"停止"
     ASSERT_TRUE(session->waitStopEntered()) << "控制器没有派出保存线程";
     pumpEvents();
@@ -1160,12 +1160,12 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
 }
 
 // ── 5. 开始失败：只弹一个框，界面回到就绪 ──────────────────────────────
-TEST(WpsRecGuiWindow, StartFailureReturnsToIdleWithOneWarning)
+TEST(HydrocapGuiWindow, StartFailureReturnsToIdleWithOneWarning)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::FailOnStart);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::FailOnStart);
     ASSERT_TRUE(harness.ready());
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.clickStart();
     pumpEvents(12);
 
@@ -1180,16 +1180,16 @@ TEST(WpsRecGuiWindow, StartFailureReturnsToIdleWithOneWarning)
 }
 
 // ── 6. 目录建不出来：提示，且根本不建会话 ──────────────────────────────
-TEST(WpsRecGuiWindow, DirectoryFailureWarnsWithoutCreatingSession)
+TEST(HydrocapGuiWindow, DirectoryFailureWarnsWithoutCreatingSession)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     // 拿一个普通文件当父路径：`mkpath` 在"父级是文件"时必然失败，比赌一个不存在的
     // 盘符可靠（盘符可能被 SUBST / 网络映射占着）。
     std::error_code ec;
     const std::filesystem::path blocker =
-        std::filesystem::temp_directory_path(ec) / "wpsrec_gui_blocker_file";
+        std::filesystem::temp_directory_path(ec) / "hydrocap_gui_blocker_file";
     if (ec) {
         GTEST_SKIP() << "取临时目录失败";
     }
@@ -1202,7 +1202,7 @@ TEST(WpsRecGuiWindow, DirectoryFailureWarnsWithoutCreatingSession)
     harness.directoryEdit->setText(QDir::toNativeSeparators(
         QString::fromStdWString(impossible.wstring())));
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.clickStart();
     pumpEvents(12);
 
@@ -1219,18 +1219,18 @@ TEST(WpsRecGuiWindow, DirectoryFailureWarnsWithoutCreatingSession)
 }
 
 // ── 7. 录制中失败：一个框，指标行改成失败，按钮解锁 ────────────────────
-TEST(WpsRecGuiWindow, MidRecordingFailureShowsFailedState)
+TEST(HydrocapGuiWindow, MidRecordingFailureShowsFailedState)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
     pumpEvents();
     ASSERT_NE(harness.factory->last(), nullptr);
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.factory->last()->failNow(
-        wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 磁盘写满"});
+        hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 磁盘写满"});
 
     // 失败后的 teardown 在后台线程，失败提示要等它交回结果才弹。
     ASSERT_TRUE(spinUntil([&] { return !closer.texts().empty(); })) << "失败没有报到界面";
@@ -1249,9 +1249,9 @@ TEST(WpsRecGuiWindow, MidRecordingFailureShowsFailedState)
 // 失败后控制器还要在后台 teardown（join 采集线程、关编码器、abort 封装器），
 // 这段时间与"保存中"一样长。主动停止已经立刻回主窗口，失败却还挂着一条点不动的
 // 悬浮条、窗口不见，用户会以为程序死了。
-TEST(WpsRecGuiWindow, MidRecordingFailureBringsTheWindowBack)
+TEST(HydrocapGuiWindow, MidRecordingFailureBringsTheWindowBack)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.window->show();
@@ -1259,21 +1259,21 @@ TEST(WpsRecGuiWindow, MidRecordingFailureBringsTheWindowBack)
     harness.clickStart();
     pumpEvents();
 
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
     ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("正在录制"); }));
     EXPECT_FALSE(harness.window->isVisible()) << "录制开始时主窗口要按设置收起";
 
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     ASSERT_TRUE(bar->isVisible());
 
     // 按在 Finalizing：teardown 卡在 session->stop() 里，Failed 状态已经送到窗口，
     // 正是要观察的瞬间。
-    session->blockNextStop(WpsRecFakeGuiSession::StopHold::AtFinalizing);
+    session->blockNextStop(HydrocapFakeGuiSession::StopHold::AtFinalizing);
     session->failNow(
-        wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 磁盘写满"});
+        hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 磁盘写满"});
     // Failed 状态事件要先进主线程事件队列，控制器处理它时才会派出 teardown。
     ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("失败"); }));
     ASSERT_TRUE(session->waitStopEntered()) << "失败后控制器没有派出 teardown";
@@ -1284,7 +1284,7 @@ TEST(WpsRecGuiWindow, MidRecordingFailureBringsTheWindowBack)
     EXPECT_FALSE(harness.start->isEnabled()) << "teardown 没结束前不许开始下一次";
 
     session->releaseStop();
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     ASSERT_TRUE(spinUntil([&] { return !closer.texts().empty(); }));
     EXPECT_EQ(closer.texts().front(), QStringLiteral("fake: 磁盘写满"));
     EXPECT_EQ(harness.metrics->text(), QStringLiteral("已停止（失败）"));
@@ -1294,15 +1294,15 @@ TEST(WpsRecGuiWindow, MidRecordingFailureBringsTheWindowBack)
 }
 
 // ── 8. 录制中关窗：先问；选"否"就什么都不做 ────────────────────────────
-TEST(WpsRecGuiWindow, CloseWhileRecordingAsksAndCanBeCancelled)
+TEST(HydrocapGuiWindow, CloseWhileRecordingAsksAndCanBeCancelled)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
     pumpEvents();
 
-    WpsRecMessageBoxCloser closer; // 默认按"关闭"，question 会返回它的默认按钮 No
+    HydrocapMessageBoxCloser closer; // 默认按"关闭"，question 会返回它的默认按钮 No
     EXPECT_FALSE(harness.window->close()) << "用户选了'否'，窗口不能关";
     EXPECT_EQ(closer.texts().size(), 1u) << "正在录制时关窗必须先问一句";
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制")) << "取消之后录制要继续";
@@ -1312,9 +1312,9 @@ TEST(WpsRecGuiWindow, CloseWhileRecordingAsksAndCanBeCancelled)
 }
 
 // ── 9. 界面先显示"已完成"、finished 还没到：开始按钮必须仍禁用 ─────────
-TEST(WpsRecGuiWindow, StartStaysDisabledUntilFinishArrives)
+TEST(HydrocapGuiWindow, StartStaysDisabledUntilFinishArrives)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
@@ -1344,12 +1344,12 @@ TEST(WpsRecGuiWindow, StartStaysDisabledUntilFinishArrives)
 }
 
 // ── 10. 冲突提示里的命令必须带着窗口刚扫过的那个目录 ─────────────────
-TEST(WpsRecGuiWindow, RecoveryHintCarriesScannedDirectory)
+TEST(HydrocapGuiWindow, RecoveryHintCarriesScannedDirectory)
 {
     // 回归的是"提示能跑却扫错地方"：`--recover` 不给 `--dir` 时默认当前工作目录，
     // 用户照着不含目录的命令敲，扫的是终端所在目录，报告 recovered=0。
-    const QString directory = QStringLiteral("D:/Videos/wpsrecorder");
-    const QString hint = wpsrec::gui::recoveryCommandHint(directory);
+    const QString directory = QStringLiteral("D:/Videos/hydrocap");
+    const QString hint = hydrocap::gui::recoveryCommandHint(directory);
 
     EXPECT_TRUE(hint.contains(QStringLiteral("--recover")));
     EXPECT_TRUE(hint.contains(QStringLiteral("--rename")));
@@ -1359,21 +1359,21 @@ TEST(WpsRecGuiWindow, RecoveryHintCarriesScannedDirectory)
 }
 
 // ── 11. 失败后的 teardown 期间：开始禁用，重来要等 failed ──────────────
-TEST(WpsRecGuiWindow, FailureTeardownKeepsStartDisabled)
+TEST(HydrocapGuiWindow, FailureTeardownKeepsStartDisabled)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
     pumpEvents();
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
 
     // 失败态的 stop() 就是内核的 teardown（join 采集线程、关编码器、abort 封装），
     // 让它停在那儿：此时录制锁还在控制器手里，界面显示"失败"但还不该让人重来。
     session->blockNextStop();
-    WpsRecMessageBoxCloser closer;
-    session->failNow(wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::IoError, "fake: 磁盘写满"});
+    HydrocapMessageBoxCloser closer;
+    session->failNow(hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::IoError, "fake: 磁盘写满"});
     pumpEvents();
 
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("失败"));
@@ -1389,24 +1389,24 @@ TEST(WpsRecGuiWindow, FailureTeardownKeepsStartDisabled)
 }
 
 // ── 12. 点过"停止"后关窗：不再问"当前正在录制，停止并退出？" ─────────────
-TEST(WpsRecGuiWindow, CloseAfterStopDoesNotAskAgain)
+TEST(HydrocapGuiWindow, CloseAfterStopDoesNotAskAgain)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
     pumpEvents();
-    WpsRecFakeGuiSession* session = harness.factory->last();
+    HydrocapFakeGuiSession* session = harness.factory->last();
     ASSERT_NE(session, nullptr);
 
     // 按在 Finalizing：内核此刻仍在保存，isBusy() 为真——这正是"关窗还问一遍"的现场。
-    session->blockNextStop(WpsRecFakeGuiSession::StopHold::AtFinalizing);
+    session->blockNextStop(HydrocapFakeGuiSession::StopHold::AtFinalizing);
     harness.clickStart();
     ASSERT_TRUE(session->waitStopEntered()) << "控制器没有派出保存线程";
     pumpEvents();
     ASSERT_EQ(harness.stateText->text(), QStringLiteral("正在保存…"));
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     EXPECT_TRUE(harness.window->close()) << "停止已经确认过，关窗不该再问一次";
     EXPECT_TRUE(closer.texts().empty())
         << "多余的「当前正在录制，停止并退出？」会让用户以为刚才的停止没生效";
@@ -1421,9 +1421,9 @@ TEST(WpsRecGuiWindow, CloseAfterStopDoesNotAskAgain)
 // Recording，而同步悬浮条的那几行当时写在 if (isVisible()) 里，于是被跳过——
 // 悬浮条停在"已暂停/继续"，而窗口的 m_paused 已经变回 false。用户再点一次"继续"，
 // togglePause() 读到 false，走的是 pause()：点继续反而又暂停一次。
-TEST(WpsRecGuiWindow, FloatingBarFollowsPauseAndResume)
+TEST(HydrocapGuiWindow, FloatingBarFollowsPauseAndResume)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* barPause = harness.require<QPushButton>(QStringLiteral("floatingPauseButton"));
@@ -1451,16 +1451,16 @@ TEST(WpsRecGuiWindow, FloatingBarFollowsPauseAndResume)
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"));
 }
 
-TEST(WpsRecGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
+TEST(HydrocapGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
 
     harness.clickStart();
     pumpEvents();
 
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     EXPECT_EQ(bar->parentWidget(), nullptr)
@@ -1499,13 +1499,13 @@ TEST(WpsRecGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
 // 托盘 action 与按钮连的是同一个槽，但按钮有 applyState() 在忙时禁用，托盘没有。
 // 没有守卫时，录制中从托盘点"开始"会撞上控制器"上一次录制还在保存，请稍候"，界面被复位成
 // "就绪"：按钮全亮、参数可改，而录制、计时、悬浮条都还在跑。
-TEST(WpsRecGuiWindow, TrayStartIsIgnoredWhileRecording)
+TEST(HydrocapGuiWindow, TrayStartIsIgnoredWhileRecording)
 {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
     }
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     harness.clickStart();
@@ -1525,7 +1525,7 @@ TEST(WpsRecGuiWindow, TrayStartIsIgnoredWhileRecording)
     }
     ASSERT_NE(startAction, nullptr) << "托盘菜单里没有'开始录制'";
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     startAction->trigger();
     pumpEvents();
 
@@ -1542,13 +1542,13 @@ TEST(WpsRecGuiWindow, TrayStartIsIgnoredWhileRecording)
 //
 // 倒计时这一段控制器还没 start()，isBusy() 与 m_teardownPending 都是 false，
 // 只看忙碌状态的守卫挡不住它：10 秒数到 2 秒时误点一次，会退回 10 秒。
-TEST(WpsRecGuiWindow, TrayStartDoesNotRestartCountdown)
+TEST(HydrocapGuiWindow, TrayStartDoesNotRestartCountdown)
 {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
     }
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -1600,7 +1600,7 @@ TEST(WpsRecGuiWindow, TrayStartDoesNotRestartCountdown)
 // collectSettings() → 写盘；第二个窗口构造时 load() → 回填控件。只测 store 的往返
 // 覆盖不到"窗口有没有把控件值收进配置、有没有把配置填回控件"。
 
-TEST(WpsRecGuiWindow, SettingsSurviveRestart)
+TEST(HydrocapGuiWindow, SettingsSurviveRestart)
 {
     TestDir outputRoot;
     ASSERT_TRUE(outputRoot.isValid());
@@ -1610,14 +1610,14 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
     const QString outputDirectory = QDir::toNativeSeparators(
         QDir(outputRoot.path()).filePath(QStringLiteral("recordings")));
     {
-        wpsrec::gui::WpsRecRecordingSettings initial;
+        hydrocap::gui::HydrocapRecordingSettings initial;
         initial.closeToTray = false;
-        wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+        hydrocap::gui::HydrocapSettingsStore store(settingsPath);
         ASSERT_TRUE(store.save(initial)) << store.lastError().toStdString();
     }
 
     {
-        WindowHarness first(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+        WindowHarness first(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
         ASSERT_TRUE(first.ready());
 
         auto* fps = first.require<QComboBox>(QStringLiteral("fpsCombo"));
@@ -1639,7 +1639,7 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
         // 画质下拉的项数据就是 CRF：自定义码率那一项的数据是 0。
         const int customBitrate = quality->findData(0);
         const int systemAudio =
-            audioMode->findData(static_cast<int>(wpsrec::gui::WpsRecAudioMode::System));
+            audioMode->findData(static_cast<int>(hydrocap::gui::HydrocapAudioMode::System));
         const int fiveSeconds = countdown->findData(5);
         const int mkv = container->findData(QStringLiteral("mkv"));
         ASSERT_GE(fps60, 0);
@@ -1663,7 +1663,7 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
         pumpEvents(2);
     }
 
-    WindowHarness second(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness second(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(second.ready());
 
     auto* fps = second.require<QComboBox>(QStringLiteral("fpsCombo"));
@@ -1685,7 +1685,7 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
     EXPECT_EQ(quality->currentData().toInt(), 0) << "上次选的是'自定义码率'";
     EXPECT_EQ(bitrate->value(), 9000);
     EXPECT_EQ(audioMode->currentData().toInt(),
-              static_cast<int>(wpsrec::gui::WpsRecAudioMode::System));
+              static_cast<int>(hydrocap::gui::HydrocapAudioMode::System));
     EXPECT_EQ(countdown->currentData().toInt(), 5);
     EXPECT_EQ(container->currentData().toString(), QStringLiteral("mkv"));
     EXPECT_EQ(nameTemplate->text(), QStringLiteral("keep_{date}"));
@@ -1695,7 +1695,7 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
 // 保存失败必须被看见。这条提示曾经写在 persistSettings() 里，紧接着被 startRecording()
 // 的 `setHint(QString())` 抹掉，关窗那次更是随窗口一起消失——等于写了一句永远读不到的话。
 // 提示行可能被后续状态覆盖，所以开始录制时还要弹一次框，确保用户当下就知道。
-TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintAndWarning)
+TEST(HydrocapGuiWindow, SaveFailureIsVisibleInHintAndWarning)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
@@ -1709,7 +1709,7 @@ TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintAndWarning)
     }
     const QString settingsPath = QDir(blockerPath).filePath(QStringLiteral("settings.ini"));
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
 
     auto* hint = harness.require<QLabel>(QStringLiteral("hintLabel"));
@@ -1719,7 +1719,7 @@ TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintAndWarning)
     harness.directoryEdit->setText(QDir::toNativeSeparators(
         QDir(root.path()).filePath(QStringLiteral("recordings"))));
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.clickStart();
     pumpEvents(2);
 
@@ -1737,9 +1737,9 @@ TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintAndWarning)
     pumpEvents();
 }
 
-TEST(WpsRecGuiWindow, ImmediatePrepareFailureKeepsTheWindowVisible)
+TEST(HydrocapGuiWindow, ImmediatePrepareFailureKeepsTheWindowVisible)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     // 立即开始（倒计时 0）也必须先 prepare 再收窗口：prepare 失败时窗口不能已经藏起来。
@@ -1747,9 +1747,9 @@ TEST(WpsRecGuiWindow, ImmediatePrepareFailureKeepsTheWindowVisible)
     pumpEvents();
     ASSERT_TRUE(harness.window->isVisible());
 
-    harness.factory->setMode(WpsRecFakeGuiSession::Mode::FailOnPrepare);
+    harness.factory->setMode(HydrocapFakeGuiSession::Mode::FailOnPrepare);
 
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.clickStart();
     pumpEvents(2);
 
@@ -1759,9 +1759,9 @@ TEST(WpsRecGuiWindow, ImmediatePrepareFailureKeepsTheWindowVisible)
     EXPECT_TRUE(spinUntil([&] { return !closer.texts().empty(); })) << "prepare 失败必须提示";
 }
 
-TEST(WpsRecGuiWindow, PrepareKeepsTheUiResponsive)
+TEST(HydrocapGuiWindow, PrepareKeepsTheUiResponsive)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::SlowPrepare);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::SlowPrepare);
     ASSERT_TRUE(harness.ready());
 
     // prepare 在后台阻塞 300 ms；如果它还跑在 UI 线程，点击会卡住，20 ms 的定时器
@@ -1784,26 +1784,26 @@ TEST(WpsRecGuiWindow, PrepareKeepsTheUiResponsive)
     pumpEvents();
 }
 
-TEST(WpsRecGuiWindow, CameraStartFailureStopsBeforePrepare)
+TEST(HydrocapGuiWindow, CameraStartFailureStopsBeforePrepare)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
     const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
 
-    wpsrec::gui::WpsRecRecordingSettings saved;
+    hydrocap::gui::HydrocapRecordingSettings saved;
     saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
     saved.cameraEnabled = true;
-    saved.cameraDeviceId = QStringLiteral("wpsrec-test-camera-that-does-not-exist");
-    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    saved.cameraDeviceId = QStringLiteral("hydrocap-test-camera-that-does-not-exist");
+    hydrocap::gui::HydrocapSettingsStore store(settingsPath);
     ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
 
     // 摄像头打不开属于"准备失败"：不能 prepare、不能收窗口，必须停在主窗口并弹框。
-    WpsRecMessageBoxCloser closer;
+    HydrocapMessageBoxCloser closer;
     harness.clickStart();
     pumpEvents(12);
 
@@ -1815,20 +1815,20 @@ TEST(WpsRecGuiWindow, CameraStartFailureStopsBeforePrepare)
     EXPECT_EQ(harness.factory->created(), 0) << "摄像头失败时不该去 prepare 会话";
 }
 
-TEST(WpsRecGuiWindow, RegionTargetSurvivesRestart)
+TEST(HydrocapGuiWindow, RegionTargetSurvivesRestart)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
     const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
 
-    wpsrec::gui::WpsRecRecordingSettings saved;
+    hydrocap::gui::HydrocapRecordingSettings saved;
     saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
     saved.regionEnabled = true;
     saved.region = QRect(-800, 100, 800, 600);
-    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    hydrocap::gui::HydrocapSettingsStore store(settingsPath);
     ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
 
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -1841,21 +1841,21 @@ TEST(WpsRecGuiWindow, RegionTargetSurvivesRestart)
         << harness.resolution->text().toStdString();
 }
 
-TEST(WpsRecGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
+TEST(HydrocapGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
     const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
 
-    wpsrec::gui::WpsRecRecordingSettings saved;
+    hydrocap::gui::HydrocapRecordingSettings saved;
     saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
     saved.regionEnabled = true;
     saved.region = QRect(80, 90, 400, 300);
-    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    hydrocap::gui::HydrocapSettingsStore store(settingsPath);
     ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
 
     {
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
         ASSERT_TRUE(harness.ready());
         harness.window->show();
         QCoreApplication::processEvents();
@@ -1864,7 +1864,7 @@ TEST(WpsRecGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
         ASSERT_NE(check, nullptr);
         EXPECT_TRUE(check->isChecked()) << "录制范围提示框选项默认开启";
 
-        auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+        auto* frame = findTopLevelWidget<hydrocap::gui::HydrocapRegionFrameOverlay>(
             QStringLiteral("regionFrameOverlay"));
         ASSERT_NE(frame, nullptr);
         EXPECT_TRUE(frame->isVisible()) << "区域模式下应显示提示框";
@@ -1905,17 +1905,17 @@ TEST(WpsRecGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
         // 关闭窗口时保存配置；重启后选项与提示框都保持关闭。
         harness.window->close();
         QCoreApplication::processEvents();
-        EXPECT_FALSE(wpsrec::gui::WpsRecSettingsStore(settingsPath).load().regionFrameVisible);
+        EXPECT_FALSE(hydrocap::gui::HydrocapSettingsStore(settingsPath).load().regionFrameVisible);
     }
 
-    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(restored.ready());
     restored.window->show();
     QCoreApplication::processEvents();
     auto* restoredCheck = restored.require<QCheckBox>(QStringLiteral("regionFrameCheck"));
     ASSERT_NE(restoredCheck, nullptr);
     EXPECT_FALSE(restoredCheck->isChecked());
-    auto* restoredFrame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+    auto* restoredFrame = findTopLevelWidget<hydrocap::gui::HydrocapRegionFrameOverlay>(
         QStringLiteral("regionFrameOverlay"));
     ASSERT_NE(restoredFrame, nullptr);
     EXPECT_FALSE(restoredFrame->isVisible()) << "关掉选项后重启不应再显示提示框";
@@ -1925,23 +1925,23 @@ TEST(WpsRecGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
     EXPECT_TRUE(restoredFrame->isVisible()) << "重新开启后提示框应重新出现";
 }
 
-TEST(WpsRecGuiWindow, CloseToTrayHidesMainWindowAndRangeFrame)
+TEST(HydrocapGuiWindow, CloseToTrayHidesMainWindowAndRangeFrame)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
     const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
-    wpsrec::gui::WpsRecRecordingSettings saved;
+    hydrocap::gui::HydrocapRecordingSettings saved;
     saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
     saved.regionEnabled = true;
     saved.region = QRect(80, 90, 400, 300);
-    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    hydrocap::gui::HydrocapSettingsStore store(settingsPath);
     ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     QCoreApplication::processEvents();
-    auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+    auto* frame = findTopLevelWidget<hydrocap::gui::HydrocapRegionFrameOverlay>(
         QStringLiteral("regionFrameOverlay"));
     ASSERT_NE(frame, nullptr);
     EXPECT_TRUE(frame->isVisible());
@@ -1956,7 +1956,7 @@ TEST(WpsRecGuiWindow, CloseToTrayHidesMainWindowAndRangeFrame)
     EXPECT_TRUE(frame->isVisible()) << "主窗口重新显示后范围框应回来";
 }
 
-TEST(WpsRecGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
+TEST(HydrocapGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
 {
     // 从"窗口"切到某台具体显示器，再让它落盘：配置里不能再有 windowId。
     // 早先只在切到"区域"时清，于是"我明明选了 2 号屏，怎么在录那个窗口"——
@@ -1968,7 +1968,7 @@ TEST(WpsRecGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
     ASSERT_TRUE(root.isValid());
     const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
 
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -1983,19 +1983,19 @@ TEST(WpsRecGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
     harness.window->close();
     QCoreApplication::processEvents();
 
-    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
-    const wpsrec::gui::WpsRecRecordingSettings saved = store.load();
+    hydrocap::gui::HydrocapSettingsStore store(settingsPath);
+    const hydrocap::gui::HydrocapRecordingSettings saved = store.load();
     EXPECT_TRUE(saved.windowId.isEmpty())
         << "切到显示器之后配置里还留着 windowId：" << saved.windowId.toStdString();
     EXPECT_FALSE(saved.regionEnabled);
 }
 
-TEST(WpsRecGuiWindow, CountdownCancelReleasesTheClickHook)
+TEST(HydrocapGuiWindow, CountdownCancelReleasesTheClickHook)
 {
     // 钩子在倒计时**之前**就挂上（否则倒计时那 10 秒的点击全丢），所以取消那条路
     // 必须把它摘掉——否则视频根本没开始，钩子却一直往热点表里写。
     // 这里只能验"取消之后能正常再开始"，钩子本身的状态在窗口外面看不到。
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* highlight = harness.require<QCheckBox>(QStringLiteral("clickHighlightCheck"));
@@ -2023,10 +2023,10 @@ TEST(WpsRecGuiWindow, CountdownCancelReleasesTheClickHook)
     EXPECT_EQ(harness.factory->created(), 1) << "倒计时前应当先准备好会话，取消时再丢弃";
 }
 
-TEST(WpsRecGuiWindow, ClickHighlightOffDoesNotInstallTheHook)
+TEST(HydrocapGuiWindow, ClickHighlightOffDoesNotInstallTheHook)
 {
     // 没勾高亮就不该去碰鼠标钩子：装不上也不该拦住录制。
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* highlight = harness.require<QCheckBox>(QStringLiteral("clickHighlightCheck"));
@@ -2040,7 +2040,7 @@ TEST(WpsRecGuiWindow, ClickHighlightOffDoesNotInstallTheHook)
 }
 
 
-TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
+TEST(HydrocapGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
 {
     TestDir root;
     ASSERT_TRUE(root.isValid());
@@ -2060,7 +2060,7 @@ TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
     ASSERT_EQ(raw.write(text), text.size());
     raw.close();
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
 
     auto* fps = harness.require<QComboBox>(QStringLiteral("fpsCombo"));
@@ -2075,17 +2075,17 @@ TEST(WpsRecGuiWindow, BrokenSavedValuesDoNotLeaveBlankControls)
     ASSERT_NE(audioMode, nullptr);
 
     EXPECT_EQ(fps->currentData().toInt(), 30);
-    EXPECT_EQ(quality->currentIndex(), wpsrec::gui::g_defaultQualityLevel)
+    EXPECT_EQ(quality->currentIndex(), hydrocap::gui::g_defaultQualityLevel)
         << "quality=99 应退回'标准'(23)";
     EXPECT_EQ(countdown->currentData().toInt(), 0);
     EXPECT_EQ(container->currentData().toString(), QStringLiteral("mp4"));
     EXPECT_EQ(audioMode->currentData().toInt(),
-              static_cast<int>(wpsrec::gui::WpsRecAudioMode::None));
+              static_cast<int>(hydrocap::gui::HydrocapAudioMode::None));
 }
 
-TEST(WpsRecGuiWindow, MixModeKeepsDeviceSelectionInSettings)
+TEST(HydrocapGuiWindow, MixModeKeepsDeviceSelectionInSettings)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* audioMode = harness.require<QComboBox>(QStringLiteral("audioModeCombo"));
@@ -2095,7 +2095,7 @@ TEST(WpsRecGuiWindow, MixModeKeepsDeviceSelectionInSettings)
     ASSERT_NE(audioDevice, nullptr);
     ASSERT_NE(audioDevice2, nullptr);
 
-    const int mix = audioMode->findData(static_cast<int>(wpsrec::gui::WpsRecAudioMode::Mix));
+    const int mix = audioMode->findData(static_cast<int>(hydrocap::gui::HydrocapAudioMode::Mix));
     ASSERT_GE(mix, 0) << "音源下拉里应该有'麦克风 + 系统声音'";
 
     harness.setAdvancedMode(true);
@@ -2103,7 +2103,7 @@ TEST(WpsRecGuiWindow, MixModeKeepsDeviceSelectionInSettings)
 
     // 单路时第二路设备毫无意义：留着这一行只会让人以为"选了却不生效"。
     audioMode->setCurrentIndex(audioMode->findData(
-        static_cast<int>(wpsrec::gui::WpsRecAudioMode::Microphone)));
+        static_cast<int>(hydrocap::gui::HydrocapAudioMode::Microphone)));
     pumpEvents();
     EXPECT_TRUE(audioDevice2->isHidden()) << "麦克风模式下不该显示第二路设备";
 
@@ -2116,14 +2116,14 @@ TEST(WpsRecGuiWindow, MixModeKeepsDeviceSelectionInSettings)
     EXPECT_EQ(audioDevice->itemText(0), QStringLiteral("默认麦克风"));
 
     audioMode->setCurrentIndex(audioMode->findData(
-        static_cast<int>(wpsrec::gui::WpsRecAudioMode::None)));
+        static_cast<int>(hydrocap::gui::HydrocapAudioMode::None)));
     pumpEvents();
     EXPECT_TRUE(audioDevice2->isHidden()) << "不录声音时也不该显示第二路";
 }
 
-TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
+TEST(HydrocapGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* fps = harness.require<QComboBox>(QStringLiteral("fpsCombo"));
@@ -2205,12 +2205,12 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "切回简洁应重新隐藏菜单栏";
 }
 
-TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
+TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
 {
     if (QGuiApplication::platformName() != QStringLiteral("windows")) {
         GTEST_SKIP() << "Requires an interactive Windows desktop";
     }
-    class PreviewSourceFactory final : public wpsrec::port::IWpsRecSourceFactory {
+    class PreviewSourceFactory final : public hydrocap::port::IHydrocapSourceFactory {
     public:
         PreviewSourceFactory()
         {
@@ -2221,33 +2221,33 @@ TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
             });
         }
 
-        wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecVideoSource>> createVideoSource(
-            const wpsrec::config::WpsRecVideoTrackConfig& track) override
+        hydrocap::HydrocapResult<std::unique_ptr<hydrocap::port::IHydrocapVideoSource>> createVideoSource(
+            const hydrocap::config::HydrocapVideoTrackConfig& track) override
         {
             auto format = track.format;
             format.width = 640;
             format.height = 360;
-            format.pixelFormat = wpsrec::media::WpsRecPixelFormat::Bgra;
-            auto source = std::make_unique<wpsrec::test::WpsRecFakeVideoSource>(format);
+            format.pixelFormat = hydrocap::media::HydrocapPixelFormat::Bgra;
+            auto source = std::make_unique<hydrocap::test::HydrocapFakeVideoSource>(format);
             m_source = source.get();
             source->setStartHook([this] { m_timer.start(16); });
             source->setStopHook([this] {
                 m_timer.stop();
                 m_source = nullptr;
             });
-            return std::unique_ptr<wpsrec::port::IWpsRecVideoSource>{std::move(source)};
+            return std::unique_ptr<hydrocap::port::IHydrocapVideoSource>{std::move(source)};
         }
 
-        wpsrec::WpsRecResult<std::unique_ptr<wpsrec::port::IWpsRecAudioSource>> createAudioSource(
-            const wpsrec::config::WpsRecAudioTrackConfig&) override
+        hydrocap::HydrocapResult<std::unique_ptr<hydrocap::port::IHydrocapAudioSource>> createAudioSource(
+            const hydrocap::config::HydrocapAudioTrackConfig&) override
         {
-            return wpsrec::WpsRecStatus{wpsrec::WpsRecErrorCode::NotSupported, "video preview only"};
+            return hydrocap::HydrocapStatus{hydrocap::HydrocapErrorCode::NotSupported, "video preview only"};
         }
 
     private:
         QTimer m_timer;
-        wpsrec::test::WpsRecFakeVideoSource* m_source{nullptr};
-        wpsrec::media::WpsRecMediaTime m_pts{};
+        hydrocap::test::HydrocapFakeVideoSource* m_source{nullptr};
+        hydrocap::media::HydrocapMediaTime m_pts{};
     };
 
     QTemporaryDir files;
@@ -2256,12 +2256,12 @@ TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     QImage sticker(48, 48, QImage::Format_ARGB32);
     sticker.fill(Qt::red);
     ASSERT_TRUE(sticker.save(stickerPath));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.runtime.sources = std::make_unique<PreviewSourceFactory>();
     auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
@@ -2277,7 +2277,7 @@ TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     const auto paintSize = preview->pixmap().deviceIndependentSize().toSize();
     QRect frame(QPoint(), paintSize);
     frame.moveCenter(preview->contentsRect().center());
-    const auto boxes = wpsrec::gui::sourceLayerRects(paintSize, {{sticker, std::nullopt}});
+    const auto boxes = hydrocap::gui::sourceLayerRects(paintSize, {{sticker, std::nullopt}});
     const QPoint start = frame.topLeft() + boxes.front().center();
     const QPoint finish = start + QPoint(frame.width() / 3, frame.height() / 3);
     const auto sendPointer = [&](QEvent::Type type, const QPoint& point,
@@ -2298,7 +2298,7 @@ TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     EXPECT_GT(coordinates[1].toDouble(), 0.3);
     const QPointF savedPosition(coordinates[0].toDouble(), coordinates[1].toDouble());
     const auto boundsFor = [&](qreal scale) {
-        return QRectF(wpsrec::gui::sourceLayerRects(paintSize, {{sticker, savedPosition, scale}})
+        return QRectF(hydrocap::gui::sourceLayerRects(paintSize, {{sticker, savedPosition, scale}})
                           .front().translated(frame.topLeft()));
     };
     const auto bounds = boundsFor(1.0);
@@ -2338,9 +2338,9 @@ TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     EXPECT_GE(newFrames, 14) << "Preview update count over one second";
 }
 
-TEST(WpsRecGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
+TEST(HydrocapGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
 
@@ -2405,15 +2405,15 @@ TEST(WpsRecGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
     EXPECT_TRUE(sources->isHidden());
 }
 
-TEST(WpsRecGuiWindow, NonLayerSourcesCanBeAddedMoreThanOnceAndPersist)
+TEST(HydrocapGuiWindow, NonLayerSourcesCanBeAddedMoreThanOnceAndPersist)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
@@ -2451,14 +2451,14 @@ TEST(WpsRecGuiWindow, NonLayerSourcesCanBeAddedMoreThanOnceAndPersist)
     const auto saved = store.load();
     EXPECT_GE(saved.fullSourceLayers.count(QStringLiteral("microphone")), 1);
     EXPECT_GE(saved.fullSourceLayers.count(QStringLiteral("click")), 1);
-    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness reopened(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(reopened.ready());
     auto* reopenedList = reopened.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(reopenedList, nullptr);
     EXPECT_EQ(reopenedList->count(), originalCount + 4);
 }
 
-TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
+TEST(HydrocapGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
@@ -2466,15 +2466,15 @@ TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
     QImage sticker(36, 36, QImage::Format_ARGB32);
     sticker.fill(Qt::red);
     ASSERT_TRUE(sticker.save(stickerPath));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.previewSnapping = false;
     settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath,
                                             QStringLiteral("image"), stickerPath};
     settings.fullSourcePositions = QStringList{QStringLiteral("0.2,0.2"), QStringLiteral("0.55,0.45")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
@@ -2548,7 +2548,7 @@ TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
         EXPECT_NEAR(QJsonDocument::fromJson(entry.toUtf8()).object()
                         .value(QStringLiteral("scale")).toDouble(), 1.5, 0.015);
     }
-    QList<wpsrec::gui::WpsRecSourceLayerVisual> visuals;
+    QList<hydrocap::gui::HydrocapSourceLayerVisual> visuals;
     for (qsizetype i = 0; i < transformed.fullSourcePositions.size(); ++i) {
         const auto position = transformed.fullSourcePositions[i].split(',');
         ASSERT_EQ(position.size(), 2);
@@ -2556,7 +2556,7 @@ TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
         visuals.append({sticker, QPointF(position[0].toDouble(), position[1].toDouble()),
                         properties.value(QStringLiteral("scale")).toDouble()});
     }
-    const auto bounds = wpsrec::gui::sourceLayerRects(canvas.size(), visuals);
+    const auto bounds = hydrocap::gui::sourceLayerRects(canvas.size(), visuals);
     ASSERT_EQ(bounds.size(), 2u);
     const QRectF group = bounds[0].united(bounds[1]).translated(canvas.topLeft());
     drag(QPointF(group.center().x(), group.top() - 19).toPoint(),
@@ -2592,25 +2592,25 @@ TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
     EXPECT_EQ(list->selectedItems().size(), 2);
 }
 
-TEST(WpsRecGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
+TEST(HydrocapGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.fullDrawingEnabled = true;
     settings.previewSnapping = false;
     settings.fullDrawingStrokes = QStringList{QStringLiteral(
         R"({"tool":2,"color":"#ffff5252","width":0.004,"points":[[0.25,0.30],[0.55,0.60]]})")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
     auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
     auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
-    auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+    auto* drawing = harness.require<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("previewDrawingCanvas"));
     ASSERT_TRUE(preview && sources && drawing);
     QPixmap frame(320, 180);
@@ -2623,9 +2623,9 @@ TEST(WpsRecGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
     sources->setCurrentItem(matches.front());
     const auto initial = drawing->snapshot();
     ASSERT_EQ(initial.size(), 1u);
-    ASSERT_EQ(initial.front().tool, wpsrec::gui::WpsRecAnnotationTool::Rectangle);
+    ASSERT_EQ(initial.front().tool, hydrocap::gui::HydrocapAnnotationTool::Rectangle);
     const QPixmap selectedPreview = preview->grab();
-    const QRectF bounds = wpsrec::gui::annotationDirtyRect(initial, frame.size(), false)
+    const QRectF bounds = hydrocap::gui::annotationDirtyRect(initial, frame.size(), false)
                               .translated(canvas.topLeft());
     const auto editorEdge = QPointF(bounds.center().x(), bounds.top()).toPoint();
     EXPECT_EQ(selectedPreview.toImage().pixelColor(editorEdge * selectedPreview.devicePixelRatio()),
@@ -2668,7 +2668,7 @@ TEST(WpsRecGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
         EXPECT_NEAR(offset.y(), 9.0, 0.01);
     }
     (void)preview->grab();
-    const QRectF translatedBounds = wpsrec::gui::annotationDirtyRect(translated, frame.size(), false)
+    const QRectF translatedBounds = hydrocap::gui::annotationDirtyRect(translated, frame.size(), false)
                                         .translated(canvas.topLeft());
     const QPointF corner = translatedBounds.bottomRight();
     const QPointF scaledCorner = corner + (corner - translatedBounds.topLeft()) * 0.5;
@@ -2685,23 +2685,23 @@ TEST(WpsRecGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
     EXPECT_NE(store.load().fullDrawingStrokes, settings.fullDrawingStrokes);
 }
 
-TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples)
+TEST(HydrocapGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.fullDrawingEnabled = true;
     settings.previewSnapping = false;
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
     auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
     auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
-    auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+    auto* drawing = harness.require<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("previewDrawingCanvas"));
     ASSERT_TRUE(preview && sources && drawing);
 
@@ -2710,7 +2710,7 @@ TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples
     preview->setPixmap(frame);
     QRect canvas(QPoint(), frame.size());
     canvas.moveCenter(preview->contentsRect().center());
-    wpsrec::gui::WpsRecAnnotationStroke stroke;
+    hydrocap::gui::HydrocapAnnotationStroke stroke;
     stroke.samplingSize = frame.size();
     for (int x = 0; x <= 32; ++x) {
         const int jitter = x % 4 == 1 ? 1 : x % 4 == 2 ? -1 : 0;
@@ -2722,7 +2722,7 @@ TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples
     sources->setCurrentItem(matches.front());
     (void)preview->grab();
 
-    const QRectF bounds = wpsrec::gui::annotationDirtyRect({stroke}, frame.size(), false)
+    const QRectF bounds = hydrocap::gui::annotationDirtyRect({stroke}, frame.size(), false)
                               .translated(canvas.topLeft());
     const QPointF handle = bounds.bottomRight();
     const QPointF target = bounds.topLeft() + (handle - bounds.topLeft()) * 4;
@@ -2770,9 +2770,9 @@ TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples
     }
     EXPECT_LT(maxDeviation, 0.9);
 
-    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness reopened(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(reopened.ready());
-    auto* loadedDrawing = reopened.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+    auto* loadedDrawing = reopened.require<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("previewDrawingCanvas"));
     ASSERT_NE(loadedDrawing, nullptr);
     const auto loaded = loadedDrawing->snapshot();
@@ -2781,17 +2781,17 @@ TEST(WpsRecGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples
     EXPECT_EQ(loaded[0].placement, resized[0].placement);
 }
 
-TEST(WpsRecGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
+TEST(HydrocapGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
     QSize samplingSize;
     {
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
         ASSERT_TRUE(harness.ready());
         harness.setAdvancedMode(true);
         harness.window->show();
@@ -2811,9 +2811,9 @@ TEST(WpsRecGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
                 break;
             }
         }
-        auto* drawing = harness.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+        auto* drawing = harness.require<hydrocap::gui::HydrocapAnnotationOverlay>(
             QStringLiteral("previewDrawingCanvas"));
-        auto* tools = harness.require<wpsrec::gui::WpsRecAnnotationToolbar>(
+        auto* tools = harness.require<hydrocap::gui::HydrocapAnnotationToolbar>(
             QStringLiteral("previewDrawingToolbar"));
         ASSERT_NE(drawing, nullptr);
         ASSERT_NE(tools, nullptr);
@@ -2882,15 +2882,15 @@ TEST(WpsRecGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
                                   preview->mapToGlobal(background));
         QCoreApplication::sendEvent(preview, &context);
     }
-    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
-    auto* drawing = restored.require<wpsrec::gui::WpsRecAnnotationOverlay>(
+    WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    auto* drawing = restored.require<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("previewDrawingCanvas"));
     ASSERT_NE(drawing, nullptr);
     ASSERT_EQ(drawing->strokeCount(), 1u);
     EXPECT_EQ(drawing->snapshot().front().samplingSize, samplingSize);
 }
 
-TEST(WpsRecGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
+TEST(HydrocapGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
@@ -2898,14 +2898,14 @@ TEST(WpsRecGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
     QImage sticker(40, 40, QImage::Format_ARGB32);
     sticker.fill(Qt::red);
     ASSERT_TRUE(sticker.save(stickerPath));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.fullSourceLayers = QStringList{QStringLiteral("image"), stickerPath};
     settings.fullSourcePositions = QStringList{QStringLiteral("0.25,0.25")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
     {
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
         ASSERT_TRUE(harness.ready());
         harness.setAdvancedMode(true);
         harness.window->show();
@@ -2956,7 +2956,7 @@ TEST(WpsRecGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
         screenEye->click();
         EXPECT_EQ(pixel(stickerPoint), QColor(Qt::black));
     }
-    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(list, nullptr);
     auto* row = list->itemWidget(list->item(list->count() - 1));
@@ -2969,15 +2969,15 @@ TEST(WpsRecGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReload)
     EXPECT_NE(store.load().fullHiddenSources, 0u);
 }
 
-TEST(WpsRecGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
+TEST(HydrocapGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
@@ -3009,17 +3009,17 @@ TEST(WpsRecGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
               QColor(Qt::black));
 }
 
-TEST(WpsRecGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
+TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
 {
     for (const bool snap : {true, false}) {
         QTemporaryDir files;
         ASSERT_TRUE(files.isValid());
-        wpsrec::gui::WpsRecRecordingSettings settings;
+        hydrocap::gui::HydrocapRecordingSettings settings;
         settings.directory = files.path();
         settings.previewSnapping = snap;
-        wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+        hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
         ASSERT_TRUE(store.save(settings));
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
         ASSERT_TRUE(harness.ready());
         harness.setAdvancedMode(true);
         harness.window->show();
@@ -3068,16 +3068,16 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
     }
 }
 
-TEST(WpsRecGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
+TEST(HydrocapGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
     {
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
         ASSERT_TRUE(harness.ready());
         harness.setAdvancedMode(true);
         auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
@@ -3100,7 +3100,7 @@ TEST(WpsRecGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
         EXPECT_EQ(saved[0], QStringLiteral("screen"));
         EXPECT_EQ(saved[2], QStringLiteral("screen"));
     }
-    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(list, nullptr);
     ASSERT_GE(list->count(), 3);
@@ -3108,17 +3108,17 @@ TEST(WpsRecGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
     EXPECT_EQ(list->item(list->count() - 2)->text(), QStringLiteral("屏幕采集副本"));
 }
 
-TEST(WpsRecGuiWindow, TextLayerEditorSavesContentAndAppearance)
+TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.fullSourceLayers = QStringList{QStringLiteral("text"), QStringLiteral("原文")};
     settings.fullSourcePositions = QStringList{QStringLiteral("0.3,0.4")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
@@ -3149,15 +3149,15 @@ TEST(WpsRecGuiWindow, TextLayerEditorSavesContentAndAppearance)
     EXPECT_TRUE(properties.value(QStringLiteral("bold")).toBool());
 }
 
-TEST(WpsRecGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
+TEST(HydrocapGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     auto* audio = harness.require<QComboBox>(QStringLiteral("audioModeCombo"));
     auto* settings = harness.require<QPushButton>(QStringLiteral("settingsButton"));
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
-    const auto none = static_cast<int>(wpsrec::gui::WpsRecAudioMode::None);
-    const auto mic = static_cast<int>(wpsrec::gui::WpsRecAudioMode::Microphone);
+    const auto none = static_cast<int>(hydrocap::gui::HydrocapAudioMode::None);
+    const auto mic = static_cast<int>(hydrocap::gui::HydrocapAudioMode::Microphone);
     ASSERT_EQ(audio->currentData().toInt(), none);
     harness.setAdvancedMode(true);
     audio->setCurrentIndex(audio->findData(mic));
@@ -3191,26 +3191,26 @@ TEST(WpsRecGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
     EXPECT_EQ(audio->currentData().toInt(), mic);
 }
 
-TEST(WpsRecGuiWindow, FloatingBarScreenshotButtonAsksTheWindowToShoot)
+TEST(HydrocapGuiWindow, FloatingBarScreenshotButtonAsksTheWindowToShoot)
 {
     // 录制中主窗口通常已经藏起来了，悬浮条上的截图是唯一的入口。这里不起主窗口，
     // 只验证按钮存在、点了会发信号——真正的抓帧路径由 takeScreenshot() 自己的用例覆盖。
-    wpsrec::gui::WpsRecFloatingBar bar;
+    hydrocap::gui::HydrocapFloatingBar bar;
     auto* button = bar.findChild<QPushButton*>(QStringLiteral("floatingScreenshotButton"));
     ASSERT_NE(button, nullptr);
     EXPECT_FALSE(button->isHidden());
     EXPECT_EQ(button->toolTip(), QStringLiteral("截图"));
 
     int requests = 0;
-    QObject::connect(&bar, &wpsrec::gui::WpsRecFloatingBar::screenshotRequested, &bar,
+    QObject::connect(&bar, &hydrocap::gui::HydrocapFloatingBar::screenshotRequested, &bar,
                      [&requests] { ++requests; });
     button->click();
     EXPECT_EQ(requests, 1);
 }
 
-TEST(WpsRecGuiWindow, FloatingBarAnnotationButtonTogglesWithoutFeedback)
+TEST(HydrocapGuiWindow, FloatingBarAnnotationButtonTogglesWithoutFeedback)
 {
-    wpsrec::gui::WpsRecFloatingBar bar;
+    hydrocap::gui::HydrocapFloatingBar bar;
     auto* button = bar.findChild<QPushButton*>(QStringLiteral("floatingAnnotationButton"));
     ASSERT_NE(button, nullptr);
     EXPECT_TRUE(button->isCheckable());
@@ -3219,7 +3219,7 @@ TEST(WpsRecGuiWindow, FloatingBarAnnotationButtonTogglesWithoutFeedback)
     EXPECT_FALSE(button->icon().isNull());
 
     int toggles = 0;
-    QObject::connect(&bar, &wpsrec::gui::WpsRecFloatingBar::annotationToggled, &bar,
+    QObject::connect(&bar, &hydrocap::gui::HydrocapFloatingBar::annotationToggled, &bar,
                      [&toggles](bool) { ++toggles; });
     button->click();
     EXPECT_TRUE(button->isChecked());
@@ -3231,9 +3231,9 @@ TEST(WpsRecGuiWindow, FloatingBarAnnotationButtonTogglesWithoutFeedback)
     EXPECT_EQ(toggles, 1);
 }
 
-TEST(WpsRecGuiWindow, CountdownHidesMainWindowBeforeTicking)
+TEST(HydrocapGuiWindow, CountdownHidesMainWindowBeforeTicking)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -3253,7 +3253,7 @@ TEST(WpsRecGuiWindow, CountdownHidesMainWindowBeforeTicking)
     // 关键顺序：准备一成功就收窗口，而不是等倒计时归零。用户勾了"开始录制时隐藏窗口"，
     // 倒计时这几秒主窗口却还杵在桌面上，看起来就像设置没生效。
     EXPECT_FALSE(harness.window->isVisible()) << "倒计时开始前主窗口就该收起";
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     EXPECT_TRUE(bar->isVisible()) << "主窗口收起后，悬浮条必须已经出来";
@@ -3276,9 +3276,9 @@ TEST(WpsRecGuiWindow, CountdownHidesMainWindowBeforeTicking)
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
 }
 
-TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
+TEST(HydrocapGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -3295,7 +3295,7 @@ TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
     }, 3000));
     pumpEvents();
 
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     auto* annotation = bar->findChild<QPushButton*>(QStringLiteral("floatingAnnotationButton"));
@@ -3303,11 +3303,11 @@ TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
 
     annotation->click();
     pumpEvents();
-    auto* overlay = findTopLevelWidget<wpsrec::gui::WpsRecAnnotationOverlay>(
+    auto* overlay = findTopLevelWidget<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("annotationOverlay"));
     ASSERT_NE(overlay, nullptr);
     EXPECT_TRUE(overlay->isVisible()) << "点“标”应出现覆盖层";
-    auto* toolbar = findTopLevelWidget<wpsrec::gui::WpsRecAnnotationToolbar>(
+    auto* toolbar = findTopLevelWidget<hydrocap::gui::HydrocapAnnotationToolbar>(
         QStringLiteral("annotationToolbar"));
     ASSERT_NE(toolbar, nullptr);
     EXPECT_TRUE(toolbar->isVisible()) << "工具条要和覆盖层一起出现";
@@ -3349,9 +3349,9 @@ TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
     pumpEvents();
 }
 
-TEST(WpsRecGuiWindow, RecordingModeSelectionOnlyUpdatesState)
+TEST(HydrocapGuiWindow, RecordingModeSelectionOnlyUpdatesState)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -3388,9 +3388,9 @@ TEST(WpsRecGuiWindow, RecordingModeSelectionOnlyUpdatesState)
         << harness.resolution->text().toStdString();
 }
 
-TEST(WpsRecGuiWindow, WindowModeWaitsForAnExplicitPick)
+TEST(HydrocapGuiWindow, WindowModeWaitsForAnExplicitPick)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -3421,9 +3421,9 @@ TEST(WpsRecGuiWindow, WindowModeWaitsForAnExplicitPick)
     EXPECT_TRUE(select->isEnabled());
 }
 
-TEST(WpsRecGuiWindow, StartRefusesIncompleteRegionOrWindowMode)
+TEST(HydrocapGuiWindow, StartRefusesIncompleteRegionOrWindowMode)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -3452,9 +3452,9 @@ TEST(WpsRecGuiWindow, StartRefusesIncompleteRegionOrWindowMode)
     EXPECT_TRUE(harness.start->isEnabled());
 }
 
-TEST(WpsRecGuiWindow, CountdownLocksTheCaptureTarget)
+TEST(HydrocapGuiWindow, CountdownLocksTheCaptureTarget)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -3482,9 +3482,9 @@ TEST(WpsRecGuiWindow, CountdownLocksTheCaptureTarget)
     EXPECT_TRUE(target->isEnabled()) << "取消倒计时后目标要重新可编辑";
 }
 
-TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
+TEST(HydrocapGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
 
@@ -3497,7 +3497,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
     harness.clickStart();
     pumpEvents();
 
-    auto* overlay = findTopLevelWidget<wpsrec::gui::WpsRecCountdownOverlay>(
+    auto* overlay = findTopLevelWidget<hydrocap::gui::HydrocapCountdownOverlay>(
         QStringLiteral("countdownOverlay"));
     ASSERT_NE(overlay, nullptr);
     EXPECT_EQ(overlay->parentWidget(), nullptr)
@@ -3528,9 +3528,9 @@ TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
     EXPECT_TRUE(harness.start->isEnabled()) << "取消后应能重新开始";
 }
 
-TEST(WpsRecGuiWindow, CountdownEndsWithZeroedToolbar)
+TEST(HydrocapGuiWindow, CountdownEndsWithZeroedToolbar)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -3543,14 +3543,14 @@ TEST(WpsRecGuiWindow, CountdownEndsWithZeroedToolbar)
 
     ASSERT_TRUE(spinUntil(
         [&] {
-            auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+            auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
                 QStringLiteral("floatingBar"));
             return bar != nullptr && bar->isVisible();
         },
         5000))
         << "倒计时结束后工具栏没有出现";
 
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(bar, nullptr);
     auto* barElapsed = bar->findChild<QLabel*>(QStringLiteral("floatingElapsedLabel"));
@@ -3565,9 +3565,9 @@ TEST(WpsRecGuiWindow, CountdownEndsWithZeroedToolbar)
     pumpEvents();
 }
 
-TEST(WpsRecGuiWindow, CountdownKeepsTheFirstSecondVisible)
+TEST(HydrocapGuiWindow, CountdownKeepsTheFirstSecondVisible)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
@@ -3578,7 +3578,7 @@ TEST(WpsRecGuiWindow, CountdownKeepsTheFirstSecondVisible)
 
     // clickStart 返回时倒计时刚开始、浮层已显示；从这一刻量"3"还能停留多久。
     harness.clickStart();
-    auto* overlay = findTopLevelWidget<wpsrec::gui::WpsRecCountdownOverlay>(
+    auto* overlay = findTopLevelWidget<hydrocap::gui::HydrocapCountdownOverlay>(
         QStringLiteral("countdownOverlay"));
     ASSERT_NE(overlay, nullptr);
     ASSERT_EQ(overlay->seconds(), 3);
@@ -3594,7 +3594,7 @@ TEST(WpsRecGuiWindow, CountdownKeepsTheFirstSecondVisible)
     pumpEvents();
 }
 
-TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
+TEST(HydrocapGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
 {
     if (QApplication::platformName() != QStringLiteral("windows")) {
         GTEST_SKIP() << "依赖 WinEvent 钩子和 Win32 窗口句柄，只在 Windows 上验证";
@@ -3605,7 +3605,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
     // 同进程的普通顶层窗口当目标：SetWinEventHook 按进程过滤，测试里移动它同样会
     // 产生 EVENT_OBJECT_LOCATIONCHANGE，能验证"事件驱动"而不是只验证编译通过。
     QWidget target;
-    target.setWindowTitle(QStringLiteral("wpsrec-countdown-target"));
+    target.setWindowTitle(QStringLiteral("hydrocap-countdown-target"));
     target.setGeometry(120, 120, 480, 300);
     target.show();
     pumpEvents();
@@ -3624,7 +3624,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
         settings.sync();
     }
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
 
     auto* combo = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -3635,7 +3635,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
     harness.clickStart();
     pumpEvents();
 
-    auto* overlay = findTopLevelWidget<wpsrec::gui::WpsRecCountdownOverlay>(
+    auto* overlay = findTopLevelWidget<hydrocap::gui::HydrocapCountdownOverlay>(
         QStringLiteral("countdownOverlay"));
     ASSERT_NE(overlay, nullptr);
     ASSERT_TRUE(overlay->isVisible());
@@ -3660,7 +3660,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
     EXPECT_FALSE(overlay->isVisible());
 }
 
-TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
+TEST(HydrocapGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
 {
     if (QApplication::platformName() != QStringLiteral("windows")) {
         GTEST_SKIP() << "依赖 WinEvent 钩子和 Win32 窗口句柄，只在 Windows 上验证";
@@ -3669,7 +3669,7 @@ TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
     ASSERT_TRUE(dir.isValid());
 
     QWidget target;
-    target.setWindowTitle(QStringLiteral("wpsrec-recording-target"));
+    target.setWindowTitle(QStringLiteral("hydrocap-recording-target"));
     target.setGeometry(120, 120, 480, 300);
     target.show();
     pumpEvents();
@@ -3688,7 +3688,7 @@ TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
         settings.sync();
     }
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
@@ -3697,9 +3697,9 @@ TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
     ASSERT_TRUE(spinUntil(
         [&] { return harness.stateText->text() == QStringLiteral("正在录制"); }, 3000));
 
-    auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+    auto* frame = findTopLevelWidget<hydrocap::gui::HydrocapRegionFrameOverlay>(
         QStringLiteral("regionFrameOverlay"));
-    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+    auto* bar = findTopLevelWidget<hydrocap::gui::HydrocapFloatingBar>(
         QStringLiteral("floatingBar"));
     ASSERT_NE(frame, nullptr);
     ASSERT_NE(bar, nullptr);
@@ -3782,7 +3782,7 @@ TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
 // 布局带对齐方式时按 sizeHint() 取尺寸，而 QPushButton::sizeHint 的高度只有图标加
 // 内边距，于是录制按钮从 76x76 被压成 76x52 的长方形、其他图标按钮从 38x38 变成
 // 38x36。测试进程平时没有这层样式表，所以必须显式设置才能覆盖真实 exe 的情况。
-TEST(WpsRecGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
+TEST(HydrocapGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
 {
     auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
     ASSERT_NE(app, nullptr);
@@ -3794,7 +3794,7 @@ TEST(WpsRecGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
     const StyleSheetRestorer restore{app, app->styleSheet()};
     app->setStyleSheet(QStringLiteral("QPushButton { min-height: 28px; }"));
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->resize(480, 360);
     harness.window->show();
@@ -3811,19 +3811,19 @@ TEST(WpsRecGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
         auto* button = harness.require<QPushButton>(name);
         ASSERT_NE(button, nullptr);
         EXPECT_EQ(button->size(), QSize(38, 38)) << name.toStdString();
-        EXPECT_TRUE(button->property("wpsrecFlat").toBool()) << name.toStdString();
+        EXPECT_TRUE(button->property("hydrocapFlat").toBool()) << name.toStdString();
         EXPECT_TRUE(button->styleSheet().isEmpty()) << name.toStdString();
     }
     // 扁平外观只在应用级样式表里定义一次；按钮自身不应带内联样式表。
-    EXPECT_TRUE(harness.start->property("wpsrecFlat").toBool());
+    EXPECT_TRUE(harness.start->property("hydrocapFlat").toBool());
     EXPECT_TRUE(harness.start->styleSheet().isEmpty());
-    EXPECT_TRUE(screenshot->property("wpsrecFlat").toBool());
+    EXPECT_TRUE(screenshot->property("hydrocapFlat").toBool());
     EXPECT_TRUE(screenshot->styleSheet().isEmpty());
     for (const auto& name : {QStringLiteral("addSourceButton"), QStringLiteral("editSourceButton"),
                              QStringLiteral("removeSourceButton"), QStringLiteral("browseButton")}) {
         auto* button = harness.require<QPushButton>(name);
         ASSERT_NE(button, nullptr);
-        EXPECT_TRUE(button->property("wpsrecFlat").toBool()) << name.toStdString();
+        EXPECT_TRUE(button->property("hydrocapFlat").toBool()) << name.toStdString();
         EXPECT_TRUE(button->styleSheet().isEmpty()) << name.toStdString();
     }
 
@@ -3833,9 +3833,9 @@ TEST(WpsRecGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
     EXPECT_EQ(harness.start->size(), QSize(76, 76)) << "高级模式下录制按钮也必须是正方形";
 }
 
-TEST(WpsRecGuiWindow, ScreenSourceCanBeRemovedAndRestored)
+TEST(HydrocapGuiWindow, ScreenSourceCanBeRemovedAndRestored)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
@@ -3858,7 +3858,7 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeRemovedAndRestored)
     pumpEvents();
     EXPECT_TRUE(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).isEmpty());
     {
-        wpsrec::gui::WpsRecSettingsStore store(harness.settingsFilePath);
+        hydrocap::gui::HydrocapSettingsStore store(harness.settingsFilePath);
         EXPECT_FALSE(store.load().fullScreenEnabled);
     }
 
@@ -3873,12 +3873,12 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeRemovedAndRestored)
     EXPECT_EQ(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).size(), 1)
         << "重新启用后屏幕采集应回到列表中（位置由来源顺序决定，不再被固定在最前）";
     {
-        wpsrec::gui::WpsRecSettingsStore store(harness.settingsFilePath);
+        hydrocap::gui::HydrocapSettingsStore store(harness.settingsFilePath);
         EXPECT_TRUE(store.load().fullScreenEnabled);
     }
 }
 
-TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
+TEST(HydrocapGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
@@ -3890,13 +3890,13 @@ TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
     blue.fill(Qt::blue);
     ASSERT_TRUE(red.save(redPath));
     ASSERT_TRUE(blue.save(bluePath));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.previewSnapping = false;
     settings.fullSourceLayers = QStringList{QStringLiteral("image"), redPath,
                                             QStringLiteral("image"), bluePath};
     settings.fullSourcePositions = QStringList{QStringLiteral("0,0"), QStringLiteral("0,0")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
 
     const auto rowForLayer = [](QListWidget* list, qsizetype layer) {
@@ -3917,7 +3917,7 @@ TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
     };
 
     {
-        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
         ASSERT_TRUE(harness.ready());
         harness.setAdvancedMode(true);
         harness.window->show();
@@ -3943,7 +3943,7 @@ TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
             << "列表靠后的来源应叠在靠前的来源上面";
 
         QMimeData mime;
-        mime.setData(QStringLiteral("application/x-wpsrec-source-row"),
+        mime.setData(QStringLiteral("application/x-hydrocap-source-row"),
                      QByteArray::number(bottomRow));
         const QPoint dropPoint =
             list->visualItemRect(list->item(list->count() - 1)).bottomLeft() + QPoint(20, 0);
@@ -3975,7 +3975,7 @@ TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
                                  << tokens.join(QStringLiteral(",")).toStdString();
     }
 
-    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness reopened(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(reopened.ready());
     auto* restored = reopened.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(restored, nullptr);
@@ -3983,7 +3983,7 @@ TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
         << "重开窗口后列表顺序应保持";
 }
 
-TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
+TEST(HydrocapGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
@@ -3991,12 +3991,12 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
     QImage red(320, 180, QImage::Format_ARGB32);
     red.fill(Qt::red);
     ASSERT_TRUE(red.save(redPath));
-    wpsrec::gui::WpsRecRecordingSettings settings;
+    hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
     settings.previewSnapping = false;
     settings.fullSourceLayers = QStringList{QStringLiteral("image"), redPath};
     settings.fullSourcePositions = QStringList{QStringLiteral("0,0")};
-    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
 
     const auto screenRow = [](QListWidget* list) {
@@ -4029,7 +4029,7 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
     };
     const auto dragRow = [](QListWidget* list, int from, const QPoint& dropPoint) {
         QMimeData mime;
-        mime.setData(QStringLiteral("application/x-wpsrec-source-row"), QByteArray::number(from));
+        mime.setData(QStringLiteral("application/x-hydrocap-source-row"), QByteArray::number(from));
         QDragEnterEvent enter(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton,
                               Qt::NoModifier);
         QDragMoveEvent move(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton, Qt::NoModifier);
@@ -4042,7 +4042,7 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
         QCoreApplication::sendEvent(list->viewport(), &drop);
     };
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     ASSERT_TRUE(harness.ready());
     harness.setAdvancedMode(true);
     harness.window->show();
@@ -4092,9 +4092,9 @@ TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
 // 旧实现把菜单/托盘的"退出"直接连到 close()，进程就留在托盘里退不掉。
 // 这条用例必须放在文件末尾：quit() 会让本线程的后续事件循环立即返回，
 // 按 ctest 逐用例进程运行时不受影响，直接跑整个 exe 时也不影响前面的用例。
-TEST(WpsRecGuiWindow, ClosingMainWindowWithoutCloseToTrayQuitsTheApplication)
+TEST(HydrocapGuiWindow, ClosingMainWindowWithoutCloseToTrayQuitsTheApplication)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
@@ -4110,9 +4110,9 @@ TEST(WpsRecGuiWindow, ClosingMainWindowWithoutCloseToTrayQuitsTheApplication)
     EXPECT_EQ(exitCode, 0);
 }
 
-TEST(WpsRecGuiWindow, QuitActionEndsHiddenWindowSession)
+TEST(HydrocapGuiWindow, QuitActionEndsHiddenWindowSession)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();
@@ -4147,13 +4147,13 @@ TEST(WpsRecGuiWindow, QuitActionEndsHiddenWindowSession)
 // ── 托盘菜单的"退出"也要真正结束隐藏的主窗口会话 ──────────────────
 //
 // 与上一条同理，必须放在文件末尾。
-TEST(WpsRecGuiWindow, TrayQuitActionEndsHiddenWindowSession)
+TEST(HydrocapGuiWindow, TrayQuitActionEndsHiddenWindowSession)
 {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
     }
 
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
     harness.window->show();
     pumpEvents();

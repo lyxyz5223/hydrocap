@@ -7,84 +7,84 @@
 //
 // 谁把 public 头文件里的签名改坏了，这个文件第一时间编译失败。
 
-#include "wpsrec/wpsrec.h"
+#include "hydrocap/hydrocap.h"
 
 #include <gtest/gtest.h>
 
 #include <type_traits>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
-using port::IWpsRecEncoder;
-using port::IWpsRecMediaSource;
-using port::IWpsRecMuxer;
-using port::IWpsRecRecordingSession;
-using port::IWpsRecVideoEncoder;
-using port::IWpsRecVideoFrameSink;
-using port::IWpsRecVideoSource;
+using port::IHydrocapEncoder;
+using port::IHydrocapMediaSource;
+using port::IHydrocapMuxer;
+using port::IHydrocapRecordingSession;
+using port::IHydrocapVideoEncoder;
+using port::IHydrocapVideoFrameSink;
+using port::IHydrocapVideoSource;
 
-static_assert(std::is_abstract_v<IWpsRecMediaSource>);
-static_assert(std::is_abstract_v<IWpsRecVideoSource>);
-static_assert(std::is_abstract_v<IWpsRecEncoder>);
-static_assert(std::is_abstract_v<IWpsRecVideoEncoder>);
-static_assert(std::is_abstract_v<IWpsRecMuxer>);
-static_assert(std::is_abstract_v<IWpsRecRecordingSession>);
-static_assert(std::is_abstract_v<IWpsRecVideoFrameSink>);
+static_assert(std::is_abstract_v<IHydrocapMediaSource>);
+static_assert(std::is_abstract_v<IHydrocapVideoSource>);
+static_assert(std::is_abstract_v<IHydrocapEncoder>);
+static_assert(std::is_abstract_v<IHydrocapVideoEncoder>);
+static_assert(std::is_abstract_v<IHydrocapMuxer>);
+static_assert(std::is_abstract_v<IHydrocapRecordingSession>);
+static_assert(std::is_abstract_v<IHydrocapVideoFrameSink>);
 
-static_assert(std::has_virtual_destructor_v<IWpsRecMediaSource>);
-static_assert(std::has_virtual_destructor_v<IWpsRecEncoder>);
-static_assert(std::has_virtual_destructor_v<IWpsRecMuxer>);
-static_assert(std::has_virtual_destructor_v<IWpsRecRecordingSession>);
-static_assert(std::has_virtual_destructor_v<IWpsRecVideoFrameSink>);
+static_assert(std::has_virtual_destructor_v<IHydrocapMediaSource>);
+static_assert(std::has_virtual_destructor_v<IHydrocapEncoder>);
+static_assert(std::has_virtual_destructor_v<IHydrocapMuxer>);
+static_assert(std::has_virtual_destructor_v<IHydrocapRecordingSession>);
+static_assert(std::has_virtual_destructor_v<IHydrocapVideoFrameSink>);
 
-static_assert(!std::is_copy_constructible_v<IWpsRecVideoSource>);
-static_assert(!std::is_copy_constructible_v<IWpsRecEncoder>);
-static_assert(!std::is_copy_constructible_v<IWpsRecMuxer>);
-static_assert(!std::is_copy_constructible_v<IWpsRecRecordingSession>);
+static_assert(!std::is_copy_constructible_v<IHydrocapVideoSource>);
+static_assert(!std::is_copy_constructible_v<IHydrocapEncoder>);
+static_assert(!std::is_copy_constructible_v<IHydrocapMuxer>);
+static_assert(!std::is_copy_constructible_v<IHydrocapRecordingSession>);
 
 // 帧必须 const 引用：调用方传进来的帧，下游无权修改
-using EncodeVideoSignature = WpsRecStatus (IWpsRecVideoEncoder::*)(
-    const media::WpsRecVideoFrame&, port::IWpsRecPacketSink&);
-static_assert(std::is_same_v<decltype(&IWpsRecVideoEncoder::encode), EncodeVideoSignature>);
+using EncodeVideoSignature = HydrocapStatus (IHydrocapVideoEncoder::*)(
+    const media::HydrocapVideoFrame&, port::IHydrocapPacketSink&);
+static_assert(std::is_same_v<decltype(&IHydrocapVideoEncoder::encode), EncodeVideoSignature>);
 
-using MuxPacketSignature = WpsRecStatus (IWpsRecMuxer::*)(
-    const media::WpsRecEncodedPacket&);
-static_assert(std::is_same_v<decltype(&IWpsRecMuxer::writePacket), MuxPacketSignature>);
+using MuxPacketSignature = HydrocapStatus (IHydrocapMuxer::*)(
+    const media::HydrocapEncodedPacket&);
+static_assert(std::is_same_v<decltype(&IHydrocapMuxer::writePacket), MuxPacketSignature>);
 
-using StartVideoSignature = WpsRecStatus (IWpsRecVideoSource::*)(IWpsRecVideoFrameSink&);
-static_assert(std::is_same_v<decltype(&IWpsRecVideoSource::start), StartVideoSignature>);
+using StartVideoSignature = HydrocapStatus (IHydrocapVideoSource::*)(IHydrocapVideoFrameSink&);
+static_assert(std::is_same_v<decltype(&IHydrocapVideoSource::start), StartVideoSignature>);
 
 // 模态在基接口上就能取到，不需要 dynamic_cast 或额外枚举参数
-static_assert(std::is_same_v<decltype(&IWpsRecMediaSource::kind),
-                             media::WpsRecMediaKind (IWpsRecMediaSource::*)() const noexcept>);
+static_assert(std::is_same_v<decltype(&IHydrocapMediaSource::kind),
+                             media::HydrocapMediaKind (IHydrocapMediaSource::*)() const noexcept>);
 
 TEST(InterfaceContractTest, KindIsAvailableThroughBasePointer)
 {
-    EXPECT_EQ(media::toString(media::WpsRecMediaKind::Video), "video");
-    EXPECT_EQ(media::toString(media::WpsRecMediaKind::Audio), "audio");
-    EXPECT_EQ(media::toString(media::WpsRecMediaKind::Subtitle), "subtitle");
+    EXPECT_EQ(media::toString(media::HydrocapMediaKind::Video), "video");
+    EXPECT_EQ(media::toString(media::HydrocapMediaKind::Audio), "audio");
+    EXPECT_EQ(media::toString(media::HydrocapMediaKind::Subtitle), "subtitle");
 }
 
 TEST(SessionStateTest, StateNamesAreStable)
 {
     // CLI 的 --json 输出与日志都依赖这些字符串，不允许随手改名
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Idle), "idle");
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Recording), "recording");
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Paused), "paused");
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Finalizing), "finalizing");
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Completed), "completed");
-    EXPECT_EQ(port::toString(port::WpsRecSessionState::Failed), "failed");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Idle), "idle");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Recording), "recording");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Paused), "paused");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Finalizing), "finalizing");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Completed), "completed");
+    EXPECT_EQ(port::toString(port::HydrocapSessionState::Failed), "failed");
 }
 
 TEST(InterfaceContractTest, StatusIsCheapToCopyAndCompareByCode)
 {
-    const WpsRecStatus a{WpsRecErrorCode::IoError, "disk full"};
-    const WpsRecStatus b = a;
+    const HydrocapStatus a{HydrocapErrorCode::IoError, "disk full"};
+    const HydrocapStatus b = a;
     EXPECT_EQ(a.code(), b.code());
     EXPECT_FALSE(b.ok());
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

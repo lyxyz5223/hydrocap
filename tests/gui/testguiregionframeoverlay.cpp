@@ -3,16 +3,16 @@
  * @brief 录制范围提示框：位置、窗口性质与空目标的收起行为。
  */
 
-#include "gui/wpsrecregionframeoverlay.h"
+#include "gui/hydrocapregionframeoverlay.h"
 
 #include <QCoreApplication>
 #include <gtest/gtest.h>
 
-using wpsrec::gui::WpsRecRegionFrameOverlay;
+using hydrocap::gui::HydrocapRegionFrameOverlay;
 
 TEST(RegionFrameOverlay, CoversTheWholeTargetWithTheSharedPickerFrame)
 {
-    WpsRecRegionFrameOverlay overlay;
+    HydrocapRegionFrameOverlay overlay;
     const QRect target(100, 120, 400, 300);
 
     overlay.showFor(target);
@@ -39,7 +39,7 @@ TEST(RegionFrameOverlay, CoversTheWholeTargetWithTheSharedPickerFrame)
 
 TEST(RegionFrameOverlay, HidesForEmptyTargetAndClearsTheRememberedTarget)
 {
-    WpsRecRegionFrameOverlay overlay;
+    HydrocapRegionFrameOverlay overlay;
     overlay.showFor(QRect(10, 20, 300, 200));
     QCoreApplication::processEvents();
     ASSERT_TRUE(overlay.isVisible());

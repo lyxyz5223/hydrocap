@@ -8,8 +8,8 @@
 
 产出分两处，性质不同：
 
-  * `<仓库>/assets/`（**入库**）—— 程序图标：`wpsrecappicon.ico` 编进 exe 的图标资源
-    （`assets/wpsrecappicon.rc` 引用它），`wpsrecappicon.png` 给 Qt 当窗口图标用。
+  * `<仓库>/assets/`（**入库**）—— 程序图标：`hydrocapappicon.ico` 编进 exe 的图标资源
+    （`assets/hydrocapappicon.rc` 引用它），`hydrocapappicon.png` 给 Qt 当窗口图标用。
     这两个文件是构建的输入，必须跟着仓库走，不能哪台机器上现生成。
   * `<仓库>/pack/work/assets/`（中间物，`.gitignore` 里）—— 安装向导的欢迎页竖幅。
 
@@ -119,8 +119,8 @@ def welcome_bitmap(out_dir):
     mark = record_mark(mark_size)
     image.paste(mark, (pad, 52 * SCALE), mark)
 
-    title = fit_font(draw, "wpsrecorder", usable, 26 * SCALE)
-    draw.text((pad, 150 * SCALE), "wpsrecorder", font=title, fill=TEXT)
+    title = fit_font(draw, "hydrocap", usable, 26 * SCALE)
+    draw.text((pad, 150 * SCALE), "hydrocap", font=title, fill=TEXT)
 
     draw.rectangle(
         [pad, 190 * SCALE, pad + 30 * SCALE, 190 * SCALE + 3 * SCALE],
@@ -156,7 +156,7 @@ def write_ico(path, sizes):
 def installer_icon(out_dir):
     """安装向导用的图标：窗口图标与快捷方式图标都取它。"""
     return write_ico(
-        os.path.join(out_dir, "wpsrecorder.ico"), [16, 24, 32, 48, 64, 128, 256]
+        os.path.join(out_dir, "hydrocap.ico"), [16, 24, 32, 48, 64, 128, 256]
     )
 
 
@@ -167,13 +167,13 @@ def app_icon(out_dir):
     会牵动打包脚本；exe 的图标资源与 Qt 的窗口图标则是**构建输入**，必须入库。
     两份画的是同一个 `record_mark`，视觉上不会打架。
 
-    PNG 取 256 单张：Qt 从它按需缩放出各档尺寸（见 `wpsrec::gui::appIcon()`），
+    PNG 取 256 单张：Qt 从它按需缩放出各档尺寸（见 `hydrocap::gui::appIcon()`），
     不必在仓库里再放七张位图。
     """
     sizes = [16, 24, 32, 48, 64, 128, 256]
-    ico_path = write_ico(os.path.join(out_dir, "wpsrecappicon.ico"), sizes)
+    ico_path = write_ico(os.path.join(out_dir, "hydrocapappicon.ico"), sizes)
 
-    png_path = os.path.join(out_dir, "wpsrecappicon.png")
+    png_path = os.path.join(out_dir, "hydrocapappicon.png")
     record_mark(256).save(png_path, format="PNG", optimize=True)
     return ico_path, png_path
 

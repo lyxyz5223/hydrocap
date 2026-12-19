@@ -10,13 +10,13 @@
  * 不把"这台机器没有桌面"当成后端坏了。
  */
 
-#include "capture/wpsrecclickhighlight.h"
-#include "capture/wpsrecsteadyclock.h"
-#include "capture/wpsrecwgcgrabber.h"
-#include "capture/wpsrecwindowssourcefactory.h"
+#include "capture/hydrocapclickhighlight.h"
+#include "capture/hydrocapsteadyclock.h"
+#include "capture/hydrocapwgcgrabber.h"
+#include "capture/hydrocapwindowssourcefactory.h"
 
-#include "wpsrec/config/wpsrecrecordingconfig.h"
-#include "wpsrec/port/iwpsrecfactories.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
+#include "hydrocap/port/ihydrocapfactories.h"
 
 #include <windows.h>
 
@@ -28,16 +28,16 @@
 #include <memory>
 #include <string>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 /**
  * @brief 主显示器整屏组成的抓屏区域。
  * @return 整屏区域；拿不到屏幕尺寸时宽高为 0。
  */
-capture::WpsRecGrabRegion primaryMonitorRegion()
+capture::HydrocapGrabRegion primaryMonitorRegion()
 {
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.x = 0;
     region.y = 0;
     region.width = GetSystemMetrics(SM_CXSCREEN);
@@ -50,7 +50,7 @@ capture::WpsRecGrabRegion primaryMonitorRegion()
  * @param[in] result 抓取结果。
  * @return 非零字节数。
  */
-std::size_t countNonZeroBytes(const capture::WpsRecGrabResult& result)
+std::size_t countNonZeroBytes(const capture::HydrocapGrabResult& result)
 {
     if (result.buffer == nullptr) {
         return 0;
@@ -69,17 +69,17 @@ std::size_t countNonZeroBytes(const capture::WpsRecGrabResult& result)
 TEST(WgcGrabber, EmptyTargetIsRejected)
 {
     // 两个目标都空：没有可捕获的东西，造出后端只会到 prepare 才炸。
-    EXPECT_EQ(capture::createWgcScreenGrabber(capture::WpsRecWgcTarget{}), nullptr);
+    EXPECT_EQ(capture::createWgcScreenGrabber(capture::HydrocapWgcTarget{}), nullptr);
 }
 
 TEST(WgcGrabber, BackendIdentifiesItselfAsSystemCapture)
 {
-    const capture::WpsRecGrabRegion region = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion region = primaryMonitorRegion();
     if (!region.valid()) {
         GTEST_SKIP() << "拿不到主显示器尺寸";
     }
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.monitor = capture::monitorForWgcRegion(region);
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
@@ -94,7 +94,7 @@ TEST(WgcGrabber, BackendIdentifiesItselfAsSystemCapture)
 
 TEST(WgcGrabber, RegionInsideOneMonitorIsSupported)
 {
-    const capture::WpsRecGrabRegion region = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion region = primaryMonitorRegion();
     if (!region.valid()) {
         GTEST_SKIP() << "拿不到主显示器尺寸";
     }
@@ -103,7 +103,7 @@ TEST(WgcGrabber, RegionInsideOneMonitorIsSupported)
     EXPECT_NE(capture::monitorForWgcRegion(region), nullptr);
 
     // 屏幕里的一个小矩形也该支持：WGC 抓整屏再裁。
-    capture::WpsRecGrabRegion piece = region;
+    capture::HydrocapGrabRegion piece = region;
     piece.width = 320;
     piece.height = 240;
     piece.x += 16;
@@ -114,7 +114,7 @@ TEST(WgcGrabber, RegionInsideOneMonitorIsSupported)
 TEST(WgcGrabber, InvalidRegionIsNotSupported)
 {
     // 宽或高为 0 不是"跨屏"，是参数错；两条都不该被放行。
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.width = 0;
     region.height = 100;
     EXPECT_FALSE(capture::isWgcRegionSupported(region));
@@ -133,7 +133,7 @@ TEST(WgcGrabber, RegionSpanningTwoMonitorsIsNotSupported)
         GTEST_SKIP() << "这台机器只有一块显示器，构造不出跨屏区域";
     }
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.x = left;
     region.y = top;
     region.width = width;
@@ -144,19 +144,19 @@ TEST(WgcGrabber, RegionSpanningTwoMonitorsIsNotSupported)
 
 TEST(WgcGrabber, PrepareRejectsAnInvalidRegion)
 {
-    const capture::WpsRecGrabRegion region = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion region = primaryMonitorRegion();
     if (!region.valid()) {
         GTEST_SKIP() << "拿不到主显示器尺寸";
     }
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.monitor = capture::monitorForWgcRegion(region);
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
 
-    capture::WpsRecGrabRegion bad = region;
+    capture::HydrocapGrabRegion bad = region;
     bad.width = 0;
-    EXPECT_EQ(grabber->prepare(bad).code(), WpsRecErrorCode::InvalidArgument)
+    EXPECT_EQ(grabber->prepare(bad).code(), HydrocapErrorCode::InvalidArgument)
         << "参数错就是参数错，不能报成设备不可用";
 }
 
@@ -167,7 +167,7 @@ TEST(WgcGrabber, PrepareReportsADeadWindow)
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"wpsrec-wgc-dead-window";
+    wc.lpszClassName = L"hydrocap-wgc-dead-window";
     (void)RegisterClassExW(&wc);
 
     const HWND doomed = CreateWindowExW(0, wc.lpszClassName, L"gone", WS_OVERLAPPEDWINDOW, 0, 0,
@@ -177,17 +177,17 @@ TEST(WgcGrabber, PrepareReportsADeadWindow)
         GTEST_SKIP() << "当前会话建不出窗口（没有窗口站）";
     }
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.window = doomed;
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr) << "后端本身照常造得出来，失效是运行时事实";
 
     DestroyWindow(doomed);
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.width = 80;
     region.height = 60;
-    EXPECT_EQ(grabber->prepare(region).code(), WpsRecErrorCode::DeviceUnavailable)
+    EXPECT_EQ(grabber->prepare(region).code(), HydrocapErrorCode::DeviceUnavailable)
         << "要录的窗口没了，含义是设备不可用，不是参数写错";
 }
 
@@ -198,24 +198,24 @@ TEST(WgcGrabber, GrabReturnsRealDesktopPixels)
         GTEST_SKIP() << "这个系统不提供 WGC（需要 Win10 1903+ 且未被策略关闭）";
     }
 
-    const capture::WpsRecGrabRegion region = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion region = primaryMonitorRegion();
     if (!region.valid()) {
         GTEST_SKIP() << "拿不到主显示器尺寸";
     }
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.monitor = capture::monitorForWgcRegion(region);
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
 
-    const WpsRecStatus prepared = grabber->prepare(region);
+    const HydrocapStatus prepared = grabber->prepare(region);
     if (!prepared.ok()) {
         GTEST_SKIP() << "这个会话抓不了屏：" << prepared.message();
     }
 
-    capture::WpsRecGrabResult result;
+    capture::HydrocapGrabResult result;
     bool got = false;
-    WpsRecStatus status{};
+    HydrocapStatus status{};
     // 首帧要等系统合成一次，宽限 2 秒；期间每次 grab 都可能还是空帧。
     for (int attempt = 0; attempt < 200 && !got; ++attempt) {
         status = grabber->grab(region, result);
@@ -247,7 +247,7 @@ TEST(WgcGrabber, FactoryPrefersWgcForTheWholeScreen)
     if (!capture::isWgcAvailable()) {
         GTEST_SKIP() << "这个系统不提供 WGC";
     }
-    const capture::WpsRecGrabRegion region = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion region = primaryMonitorRegion();
     if (!region.valid() || !capture::isWgcRegionSupported(region)) {
         GTEST_SKIP() << "当前屏幕布局走不了 WGC";
     }
@@ -256,8 +256,8 @@ TEST(WgcGrabber, FactoryPrefersWgcForTheWholeScreen)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecVideoTrackConfig track;
-    track.captureBackend = config::WpsRecCaptureBackend::Auto;
+    config::HydrocapVideoTrackConfig track;
+    track.captureBackend = config::HydrocapCaptureBackend::Auto;
     const auto created = factory->createVideoSource(track);
     ASSERT_TRUE(created.ok()) << created.status().message();
     EXPECT_EQ(created.value()->sourceId(), "wgc:primary")
@@ -270,12 +270,12 @@ TEST(WgcGrabber, ForcedWgcIsHonoured)
     ASSERT_NE(clock, nullptr);
     const auto factory = capture::createWin32SourceFactory(*clock);
 
-    config::WpsRecVideoTrackConfig track;
-    track.captureBackend = config::WpsRecCaptureBackend::Wgc;
+    config::HydrocapVideoTrackConfig track;
+    track.captureBackend = config::HydrocapCaptureBackend::Wgc;
     const auto created = factory->createVideoSource(track);
     if (!capture::isWgcAvailable()) {
         ASSERT_FALSE(created.ok()) << "强制 WGC 却在系统不支持时造出了采集源";
-        EXPECT_EQ(created.status().code(), WpsRecErrorCode::NotSupported);
+        EXPECT_EQ(created.status().code(), HydrocapErrorCode::NotSupported);
         return;
     }
     ASSERT_TRUE(created.ok()) << created.status().message();
@@ -299,7 +299,7 @@ TEST(WgcGrabber, CapturesOwnWindowClientAreaWithCorrectOffset)
     wc.lpfnWndProc = &DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 255));
-    wc.lpszClassName = L"wpsrec-wgc-own-window";
+    wc.lpszClassName = L"hydrocap-wgc-own-window";
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         GTEST_SKIP() << "注册窗口类失败";
     }
@@ -327,26 +327,26 @@ TEST(WgcGrabber, CapturesOwnWindowClientAreaWithCorrectOffset)
     POINT clientOrigin{0, 0};
     ClientToScreen(window, &clientOrigin);
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.x = clientOrigin.x;
     region.y = clientOrigin.y;
     region.width = clientWidth & ~1;
     region.height = clientHeight & ~1;
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.window = window;
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
 
-    const WpsRecStatus prepared = grabber->prepare(region);
+    const HydrocapStatus prepared = grabber->prepare(region);
     if (!prepared.ok()) {
         DestroyWindow(window);
         GTEST_SKIP() << "这个会话抓不了窗口：" << prepared.message();
     }
 
-    capture::WpsRecGrabResult result;
+    capture::HydrocapGrabResult result;
     bool got = false;
-    WpsRecStatus status{};
+    HydrocapStatus status{};
     for (int attempt = 0; attempt < 100 && !got; ++attempt) {
         status = grabber->grab(region, result);
         if (!status.ok()) {
@@ -392,7 +392,7 @@ TEST(WgcGrabber, ClientAreaStaysCorrectAfterWindowIsMoved)
     wc.lpfnWndProc = &DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 255));
-    wc.lpszClassName = L"wpsrec-wgc-move-window";
+    wc.lpszClassName = L"hydrocap-wgc-move-window";
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         GTEST_SKIP() << "注册窗口类失败";
     }
@@ -420,27 +420,27 @@ TEST(WgcGrabber, ClientAreaStaysCorrectAfterWindowIsMoved)
     POINT origin{0, 0};
     ClientToScreen(window, &origin);
 
-    capture::WpsRecGrabRegion region;
+    capture::HydrocapGrabRegion region;
     region.x = origin.x;
     region.y = origin.y;
     region.width = clientWidth & ~1;
     region.height = clientHeight & ~1;
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.window = window;
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
 
-    const WpsRecStatus prepared = grabber->prepare(region);
+    const HydrocapStatus prepared = grabber->prepare(region);
     if (!prepared.ok()) {
         DestroyWindow(window);
         GTEST_SKIP() << "这个会话抓不了窗口：" << prepared.message();
     }
 
     // 取一帧，等它变成纯蓝（窗口刚显示时 DWM 可能还没画出背景）。
-    const auto grabBlue = [&](capture::WpsRecGrabResult& out) -> bool {
+    const auto grabBlue = [&](capture::HydrocapGrabResult& out) -> bool {
         for (int attempt = 0; attempt < 100; ++attempt) {
-            const WpsRecStatus status = grabber->grab(region, out);
+            const HydrocapStatus status = grabber->grab(region, out);
             if (!status.ok()) {
                 return false;
             }
@@ -460,7 +460,7 @@ TEST(WgcGrabber, ClientAreaStaysCorrectAfterWindowIsMoved)
         return false;
     };
 
-    capture::WpsRecGrabResult before;
+    capture::HydrocapGrabResult before;
     if (!grabBlue(before)) {
         grabber->release();
         DestroyWindow(window);
@@ -471,7 +471,7 @@ TEST(WgcGrabber, ClientAreaStaysCorrectAfterWindowIsMoved)
     ASSERT_NE(MoveWindow(window, 500, 380, 360, 280, TRUE), FALSE);
     Sleep(200);
 
-    capture::WpsRecGrabResult after;
+    capture::HydrocapGrabResult after;
     EXPECT_TRUE(grabBlue(after)) << "窗口移动后画面不再是客户区内容——客户区偏移算错了";
     if (after.buffer != nullptr) {
         EXPECT_EQ(after.stride, static_cast<std::ptrdiff_t>(region.width) * 4);
@@ -485,23 +485,23 @@ TEST(WgcGrabber, ClientAreaStaysCorrectAfterWindowIsMoved)
  * @brief 请求缩放 + 开光圈时，后端应自己缩到目标尺寸并仍交 BGRA。
  *
  * @note 这条路径的意义是**把缩放留在 GPU 上**：交出去之前就已经是目标尺寸，
- *       会话层就不会再建 `WpsRecLibavScaler`，那段单线程 `sws_scale`（实测
+ *       会话层就不会再建 `HydrocapLibavScaler`，那段单线程 `sws_scale`（实测
  *       11~13 ms/帧）也就整个消失了。断言三件事：格式仍是 BGRA、行跨度按
  *       输出宽算（不是区域宽）、光圈按缩放比例画在画面中心附近。
  */
 TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
 {
-    const capture::WpsRecGrabRegion desktop = primaryMonitorRegion();
+    const capture::HydrocapGrabRegion desktop = primaryMonitorRegion();
     if (!desktop.valid()) {
         GTEST_SKIP() << "拿不到主显示器尺寸";
     }
 
-    capture::WpsRecGrabRegion region = desktop;
+    capture::HydrocapGrabRegion region = desktop;
     const std::int32_t outWidth = std::max<std::int32_t>(64, desktop.width / 2);
     const std::int32_t outHeight = std::max<std::int32_t>(64, desktop.height / 2);
     region.targetWidth = outWidth;
     region.targetHeight = outHeight;
-    region.targetPixelFormat = media::WpsRecPixelFormat::Bgra;
+    region.targetPixelFormat = media::HydrocapPixelFormat::Bgra;
     region.clickHighlight.enabled = true;
     region.clickHighlight.radiusPx = 24;
     region.clickHighlight.durationMs = 5000;
@@ -513,10 +513,10 @@ TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
     region.clickHighlight.shadowGreen = 255;
     region.clickHighlight.shadowBlue = 0;
 
-    capture::WpsRecClickHotspot hotspot;
+    capture::HydrocapClickHotspot hotspot;
     region.clickHotspot = &hotspot;
     // 点在区域中心：缩放之后它应该落在输出图的正中间偏一点。
-    capture::WpsRecClickMark mark;
+    capture::HydrocapClickMark mark;
     mark.x = region.x + region.width / 2;
     mark.y = region.y + region.height / 2;
     mark.timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -524,14 +524,14 @@ TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
                       .count();
     hotspot.noteClick(mark);
 
-    capture::WpsRecWgcTarget target;
+    capture::HydrocapWgcTarget target;
     target.monitor = capture::monitorForWgcRegion(region);
     auto grabber = capture::createWgcScreenGrabber(target);
     ASSERT_NE(grabber, nullptr);
-    ASSERT_EQ(grabber->supportsPixelFormat(media::WpsRecPixelFormat::Nv12), true);
+    ASSERT_EQ(grabber->supportsPixelFormat(media::HydrocapPixelFormat::Nv12), true);
     ASSERT_TRUE(grabber->prepare(region).ok());
 
-    capture::WpsRecGrabResult result;
+    capture::HydrocapGrabResult result;
     const std::int64_t deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now().time_since_epoch())
                                       .count()
@@ -543,7 +543,7 @@ TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
            < deadline) {
         ASSERT_TRUE(grabber->grab(region, result).ok());
         ASSERT_NE(result.buffer, nullptr);
-        EXPECT_EQ(result.pixelFormat, media::WpsRecPixelFormat::Bgra);
+        EXPECT_EQ(result.pixelFormat, media::HydrocapPixelFormat::Bgra);
         EXPECT_EQ(result.stride, static_cast<std::ptrdiff_t>(outWidth) * 4)
             << "行跨度必须按输出宽算：按区域宽算会让下游每行都错位";
         const std::size_t expected = static_cast<std::size_t>(outWidth) * 4U
@@ -577,4 +577,4 @@ TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

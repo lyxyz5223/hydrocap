@@ -1,6 +1,6 @@
 // 输出路径与文件名模板：把"时刻"变成入参，才能在测试里断言确定的结果。
 
-#include "session/wpsrecoutputpath.h"
+#include "session/hydrocapoutputpath.h"
 
 #include <gtest/gtest.h>
 
@@ -11,7 +11,7 @@
 #include <fstream>
 #include <string>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 /**
@@ -38,7 +38,7 @@ TEST(OutputPathTest, ExpandsDateAndTimeTokens)
     const auto now = fixedTime();
     EXPECT_EQ(session::expandNameTemplate("{date}_{time}", now), "20261115_230427");
     EXPECT_EQ(session::expandNameTemplate("{datetime}", now), "20261115_230427");
-    EXPECT_EQ(session::expandNameTemplate("wpsrec_{date}", now), "wpsrec_20261115");
+    EXPECT_EQ(session::expandNameTemplate("hydrocap_{date}", now), "hydrocap_20261115");
 }
 
 TEST(OutputPathTest, KeepsUnknownTokensAndSanitizesSeparators)
@@ -53,15 +53,15 @@ TEST(OutputPathTest, KeepsUnknownTokensAndSanitizesSeparators)
 TEST(OutputPathTest, FallsBackToAUsableName)
 {
     const auto now = fixedTime();
-    EXPECT_EQ(session::expandNameTemplate("", now), "wpsrec");
-    EXPECT_EQ(session::expandNameTemplate("   ", now), "wpsrec");
+    EXPECT_EQ(session::expandNameTemplate("", now), "hydrocap");
+    EXPECT_EQ(session::expandNameTemplate("   ", now), "hydrocap");
     EXPECT_EQ(session::expandNameTemplate("name.", now), "name") << "Windows 会丢掉结尾的点";
 }
 
 TEST(OutputPathTest, ResolvesPathWithContainerExtension)
 {
-    config::WpsRecOutputConfig output;
-    output.directory = std::filesystem::temp_directory_path() / "wpsrec-outputpath-test";
+    config::HydrocapOutputConfig output;
+    output.directory = std::filesystem::temp_directory_path() / "hydrocap-outputpath-test";
     output.nameTemplate = "sample";
     output.container = "mkv";
 
@@ -78,8 +78,8 @@ TEST(OutputPathTest, ResolvesPathWithContainerExtension)
 
 TEST(OutputPathTest, AvoidsOverwritingAnExistingRecording)
 {
-    config::WpsRecOutputConfig output;
-    output.directory = std::filesystem::temp_directory_path() / "wpsrec-outputpath-test";
+    config::HydrocapOutputConfig output;
+    output.directory = std::filesystem::temp_directory_path() / "hydrocap-outputpath-test";
     output.nameTemplate = "duplicate";
     output.container = "mp4";
 
@@ -108,8 +108,8 @@ TEST(OutputPathTest, TreatsAnInProgressPartFileAsTakenToo)
     // 录制期写的是 `<成品>.part`，成品要等收尾才出现。只查成品名的话，第二个会话
     // 在第一个会话的整个录制期间都能算出同一个路径，接着 avio_open(WRITE) 把它正在
     // 写的文件截断——两段素材一起废掉。
-    config::WpsRecOutputConfig output;
-    output.directory = std::filesystem::temp_directory_path() / "wpsrec-outputpath-test";
+    config::HydrocapOutputConfig output;
+    output.directory = std::filesystem::temp_directory_path() / "hydrocap-outputpath-test";
     output.nameTemplate = "inprogress";
     output.container = "mp4";
 
@@ -142,7 +142,7 @@ TEST(OutputPathTest, RefusesToGuessWhenExistenceCannotBeChecked)
     // （error 保持 0），`C:\System Volume Information` 也返回"找不到"。实测能稳定
     // 拿到 ERROR_INVALID_PARAMETER(87) 的只有 `\\?\` 设备命名空间下的非法组合，
     // 而且它不依赖权限与磁盘状态。
-    config::WpsRecOutputConfig output;
+    config::HydrocapOutputConfig output;
     output.directory = std::filesystem::path{"\\\\?\\NUL"};
     output.nameTemplate = "probe";
     output.container = "mp4";
@@ -150,10 +150,10 @@ TEST(OutputPathTest, RefusesToGuessWhenExistenceCannotBeChecked)
     const auto resolved = session::resolveOutputPath(output, fixedTime());
 
     ASSERT_FALSE(resolved.ok()) << "判不清是否重名时必须报错，不能猜";
-    EXPECT_EQ(resolved.status().code(), WpsRecErrorCode::IoError);
+    EXPECT_EQ(resolved.status().code(), HydrocapErrorCode::IoError);
     EXPECT_NE(resolved.status().message().find("cannot check"), std::string::npos)
         << resolved.status().message();
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

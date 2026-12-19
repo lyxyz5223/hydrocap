@@ -15,7 +15,7 @@
 #include <chrono>
 #include <thread>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /**
  * @brief 把队列里的事件跑到空。
@@ -49,4 +49,4 @@ bool spinUntil(Predicate done, int timeoutMs = 5000)
     return done();
 }
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

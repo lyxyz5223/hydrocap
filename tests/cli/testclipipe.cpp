@@ -4,7 +4,7 @@
 // 出问题时的表现是"偶发收不到 --stop"，只在压力下复现，所以要把超时后**继续可用**
 // 也写成断言：取消之后没有等 I/O 完成的话，下一次连接会被旧操作的完成信号顶掉。
 
-#include "ipc/wpsreclipipe.h"
+#include "ipc/hydrocaplipipe.h"
 
 #include <gtest/gtest.h>
 
@@ -14,18 +14,18 @@
 #include <string>
 #include <thread>
 
-namespace wpsrec::ipc {
+namespace hydrocap::ipc {
 namespace {
 
 /**
  * @brief 一个只在本进程内唯一的管道名。
- * @return 形如 `\\.\pipe\wpsrecorder.test.<pid>.<n>`。
+ * @return 形如 `\\.\pipe\hydrocap.test.<pid>.<n>`。
  */
 std::string uniquePipeName()
 {
     static LONG s_counter = 0;
     const LONG sequence = InterlockedIncrement(&s_counter);
-    return "\\\\.\\pipe\\wpsrecorder.test." + std::to_string(::GetCurrentProcessId()) + "."
+    return "\\\\.\\pipe\\hydrocap.test." + std::to_string(::GetCurrentProcessId()) + "."
         + std::to_string(sequence);
 }
 
@@ -46,7 +46,7 @@ public:
         : m_thread{[this, name = std::move(name), request = std::move(request), timeoutMs] {
             const auto response = pipeRequest(name, request, timeoutMs);
             m_ok = response.ok();
-            m_code = m_ok ? WpsRecErrorCode::Ok : response.status().code();
+            m_code = m_ok ? HydrocapErrorCode::Ok : response.status().code();
             m_text = m_ok ? response.value() : std::string{response.status().message()};
         }}
     {
@@ -73,21 +73,21 @@ public:
     /** @brief 是否成功拿到应答。 @return true 表示成功。 */
     [[nodiscard]] bool ok() const noexcept { return m_ok; }
     /** @brief 失败时的错误码。 @return 成功时为 Ok。 */
-    [[nodiscard]] WpsRecErrorCode code() const noexcept { return m_code; }
+    [[nodiscard]] HydrocapErrorCode code() const noexcept { return m_code; }
     /** @brief 应答或错误文本。 @return 文本。 */
     [[nodiscard]] const std::string& text() const noexcept { return m_text; }
 
 private:
     std::thread m_thread;
     bool m_ok{false};
-    WpsRecErrorCode m_code{WpsRecErrorCode::Ok};
+    HydrocapErrorCode m_code{HydrocapErrorCode::Ok};
     std::string m_text;
 };
 
 TEST(PipeTest, RequestAndResponseRoundTrip)
 {
     const std::string name = uniquePipeName();
-    auto server = WpsRecPipeServer::create(name);
+    auto server = HydrocapPipeServer::create(name);
     ASSERT_TRUE(server.ok()) << server.status().message();
 
     ClientCall client{name, R"({"cmd":"status"})", 3000};
@@ -104,13 +104,13 @@ TEST(PipeTest, RequestAndResponseRoundTrip)
 TEST(PipeTest, TimeoutLeavesTheServerUsableForTheNextClient)
 {
     const std::string name = uniquePipeName();
-    auto server = WpsRecPipeServer::create(name);
+    auto server = HydrocapPipeServer::create(name);
     ASSERT_TRUE(server.ok()) << server.status().message();
 
     // 第一次：没有客户端，必须超时返回而不是挂死。
     const auto timedOut = server.value()->receive(100);
     ASSERT_FALSE(timedOut.ok());
-    EXPECT_EQ(timedOut.status().code(), WpsRecErrorCode::Timeout);
+    EXPECT_EQ(timedOut.status().code(), HydrocapErrorCode::Timeout);
 
     // 第二次：取消过挂起的连接之后，同一个 server 仍然要能接住新客户端。
     ClientCall client{name, R"({"cmd":"stop"})", 3000};
@@ -126,7 +126,7 @@ TEST(PipeTest, TimeoutLeavesTheServerUsableForTheNextClient)
 TEST(PipeTest, ConsecutiveRequestsOnTheSameServer)
 {
     const std::string name = uniquePipeName();
-    auto server = WpsRecPipeServer::create(name);
+    auto server = HydrocapPipeServer::create(name);
     ASSERT_TRUE(server.ok()) << server.status().message();
 
     for (int round = 0; round < 3; ++round) {
@@ -144,7 +144,7 @@ TEST(PipeTest, ConsecutiveRequestsOnTheSameServer)
 TEST(PipeTest, ClientThatVanishesMidRequestLeavesTheServerUsable)
 {
     const std::string name = uniquePipeName();
-    auto server = WpsRecPipeServer::create(name);
+    auto server = HydrocapPipeServer::create(name);
     ASSERT_TRUE(server.ok()) << server.status().message();
 
     // 客户端连上、只写了半行就消失：被 Ctrl+C / 被杀掉的 --status 就是这个样子。
@@ -161,7 +161,7 @@ TEST(PipeTest, ClientThatVanishesMidRequestLeavesTheServerUsable)
 
     const auto broken = server.value()->receive(3000);
     ASSERT_FALSE(broken.ok());
-    EXPECT_EQ(broken.status().code(), WpsRecErrorCode::IoError);
+    EXPECT_EQ(broken.status().code(), HydrocapErrorCode::IoError);
 
     // 回归：以前这里只置 m_connected = false，没 DisconnectNamedPipe。实例一直停在
     // "已连接"，下一次 ConnectNamedPipe 立刻假成功、ReadFile 立刻报 broken pipe——
@@ -179,20 +179,20 @@ TEST(PipeTest, EmptyPipeNameIsRejectedInsteadOfTouchingTheWrongPipe)
 {
     const auto response = pipeRequest("", R"({"cmd":"status"})", 100);
     ASSERT_FALSE(response.ok());
-    EXPECT_EQ(response.status().code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_EQ(response.status().code(), HydrocapErrorCode::InvalidArgument);
 }
 
 TEST(PipeTest, MissingPipeReportsTimeoutInsteadOfBlockingForever)
 {
     const auto response = pipeRequest(uniquePipeName(), R"({"cmd":"status"})", 200);
     ASSERT_FALSE(response.ok());
-    EXPECT_EQ(response.status().code(), WpsRecErrorCode::Timeout);
+    EXPECT_EQ(response.status().code(), HydrocapErrorCode::Timeout);
 }
 
 TEST(PipeTest, ClientGivesUpWhenTheServerAcceptsButNeverAnswers)
 {
     const std::string name = uniquePipeName();
-    auto server = WpsRecPipeServer::create(name);
+    auto server = HydrocapPipeServer::create(name);
     ASSERT_TRUE(server.ok()) << server.status().message();
 
     // 服务端接住连接、收到请求，然后一声不响。--stop/--status 卡住就是这个样子：
@@ -207,9 +207,9 @@ TEST(PipeTest, ClientGivesUpWhenTheServerAcceptsButNeverAnswers)
         std::chrono::steady_clock::now() - start);
 
     EXPECT_FALSE(client.ok());
-    EXPECT_EQ(client.code(), WpsRecErrorCode::Timeout) << client.text();
+    EXPECT_EQ(client.code(), HydrocapErrorCode::Timeout) << client.text();
     EXPECT_LT(elapsed.count(), 3000) << "预算 300 ms，实际等了 " << elapsed.count() << " ms";
 }
 
 } // namespace
-} // namespace wpsrec::cli
+} // namespace hydrocap::cli

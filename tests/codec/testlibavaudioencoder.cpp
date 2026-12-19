@@ -12,10 +12,10 @@
 //   3. 真码流——编码结果经封装器落成 mp4，再用 libavcodec 解码回来，确认"能解、采样率对、
 //      声道对、时长对、pts 单调"。只有这一层能证明编码器真的工作。
 
-#include "codec/wpsreclibavaudioencoder.h"
-#include "codec/wpsreclibavencoderfactory.h"
+#include "codec/hydrocaplibavaudioencoder.h"
+#include "codec/hydrocaplibavencoderfactory.h"
 #include "contract/audioencodercontract.h"
-#include "mux/wpsreclibavmuxer.h"
+#include "mux/hydrocaplibavmuxer.h"
 
 #include <gtest/gtest.h>
 
@@ -32,7 +32,7 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
-#include "wpsrec/media/wpsrecframebuffer.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
 
 #include <chrono>
 #include <cmath>
@@ -45,45 +45,45 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-namespace wpsrec::codec {
+namespace hydrocap::codec {
 namespace {
 
 namespace fs = std::filesystem;
 
 /** @brief 测试用的输入格式：48kHz / 立体声 / 16 位交错。WASAPI 最常见的组合。 */
-constexpr media::WpsRecAudioFormat g_testFormat{48000, 2, media::WpsRecSampleFormat::S16,
-                                                media::WpsRecChannelLayout::Stereo};
+constexpr media::HydrocapAudioFormat g_testFormat{48000, 2, media::HydrocapSampleFormat::S16,
+                                                media::HydrocapChannelLayout::Stereo};
 
 /**
  * @brief 每个用例一个独立临时目录，析构时整棵删掉。
  */
-class WpsRecTempDir final {
+class HydrocapTempDir final {
 public:
-    WpsRecTempDir()
+    HydrocapTempDir()
     {
         static int counter = 0;
         ++counter;
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         m_path = fs::temp_directory_path()
-               / ("wpsrec_audio_" + std::to_string(static_cast<long long>(ticks)) + "_"
+               / ("hydrocap_audio_" + std::to_string(static_cast<long long>(ticks)) + "_"
                   + std::to_string(counter));
         std::error_code error;
         fs::remove_all(m_path, error);
         fs::create_directories(m_path);
     }
 
-    ~WpsRecTempDir()
+    ~HydrocapTempDir()
     {
-        // 调试用：设了 WPSREC_KEEP_CODEC_ARTIFACTS 就保留产物，方便手工播放/ffprobe。
-        if (std::getenv("WPSREC_KEEP_CODEC_ARTIFACTS") != nullptr) {
+        // 调试用：设了 HYDROCAP_KEEP_CODEC_ARTIFACTS 就保留产物，方便手工播放/ffprobe。
+        if (std::getenv("HYDROCAP_KEEP_CODEC_ARTIFACTS") != nullptr) {
             return;
         }
         std::error_code error;
         fs::remove_all(m_path, error);
     }
 
-    WpsRecTempDir(const WpsRecTempDir&) = delete;
-    WpsRecTempDir& operator=(const WpsRecTempDir&) = delete;
+    HydrocapTempDir(const HydrocapTempDir&) = delete;
+    HydrocapTempDir& operator=(const HydrocapTempDir&) = delete;
 
     /**
      * @brief 目录下的一个文件路径。
@@ -118,12 +118,12 @@ std::string toUtf8(const fs::path& path)
  * @return 音频帧。
  * @note 用有内容的信号而不是静音：静音编出来接近空包，无法证明编码器真的在处理数据。
  */
-media::WpsRecAudioFrame makeToneFrame(const media::WpsRecAudioFormat& format,
+media::HydrocapAudioFrame makeToneFrame(const media::HydrocapAudioFormat& format,
                                       std::int64_t startSample,
                                       std::int64_t samples)
 {
     const auto bytes = static_cast<std::size_t>(samples) * format.bytesPerFrame();
-    auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(bytes);
+    auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(bytes);
     auto* pcm = reinterpret_cast<std::int16_t*>(buffer->data());
     constexpr double pi = 3.14159265358979323846;
     for (std::int64_t i = 0; i < samples; ++i) {
@@ -135,8 +135,8 @@ media::WpsRecAudioFrame makeToneFrame(const media::WpsRecAudioFormat& format,
 
     const std::int64_t ptsNs = startSample * 1'000'000'000 / format.sampleRate;
     const std::int64_t durationNs = samples * 1'000'000'000 / format.sampleRate;
-    return media::WpsRecAudioFrame(format, media::WpsRecMediaTime{ptsNs}, buffer, samples,
-                                   media::WpsRecMediaTime{durationNs});
+    return media::HydrocapAudioFrame(format, media::HydrocapMediaTime{ptsNs}, buffer, samples,
+                                   media::HydrocapMediaTime{durationNs});
 }
 
 /**
@@ -146,41 +146,41 @@ media::WpsRecAudioFrame makeToneFrame(const media::WpsRecAudioFormat& format,
  * @return 换了时间戳的帧（与输入共享同一块只读缓冲）。
  * @note 用来模拟"会话把恢复后的第一块平移到 anchor"：内容连续，时间轴跳了。
  */
-media::WpsRecAudioFrame withPts(const media::WpsRecAudioFrame& frame, media::WpsRecMediaTime pts)
+media::HydrocapAudioFrame withPts(const media::HydrocapAudioFrame& frame, media::HydrocapMediaTime pts)
 {
-    return media::WpsRecAudioFrame(frame.format(), pts, frame.buffer(), frame.frameCount(),
+    return media::HydrocapAudioFrame(frame.format(), pts, frame.buffer(), frame.frameCount(),
                                    frame.duration());
 }
 
 /**
  * @brief 把收到的包原样存起来的收集器。
  */
-class WpsRecCollectingSink final : public port::IWpsRecPacketSink {
+class HydrocapCollectingSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 收集一个包。
      * @param[in] packet 编码包。
      * @return 恒为 ok。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         packets.push_back(packet);
-        return WpsRecStatus{};
+        return HydrocapStatus{};
     }
 
-    std::vector<media::WpsRecEncodedPacket> packets; /**< 已收到的包。 */
+    std::vector<media::HydrocapEncodedPacket> packets; /**< 已收到的包。 */
 };
 
 /**
  * @brief 边收边写进封装器的包出口。
  */
-class WpsRecMuxingSink final : public port::IWpsRecPacketSink {
+class HydrocapMuxingSink final : public port::IHydrocapPacketSink {
 public:
     /**
      * @brief 构造。
      * @param[in] muxer 已写头的封装器。
      */
-    explicit WpsRecMuxingSink(port::IWpsRecMuxer& muxer)
+    explicit HydrocapMuxingSink(port::IHydrocapMuxer& muxer)
         : m_muxer(muxer)
     {
     }
@@ -190,7 +190,7 @@ public:
      * @param[in] packet 编码包。
      * @return 封装器的返回值。
      */
-    WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+    HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
     {
         ++packets;
         return m_muxer.writePacket(packet);
@@ -199,13 +199,13 @@ public:
     int packets{0}; /**< 已写入的包数。 */
 
 private:
-    port::IWpsRecMuxer& m_muxer;
+    port::IHydrocapMuxer& m_muxer;
 };
 
 /**
  * @brief 用解封装器 + 解码器读回来的结果。
  */
-struct WpsRecDecodedAudio {
+struct HydrocapDecodedAudio {
     bool ok{false};                       /**< 是否完整打开并解码。 */
     int streamCount{0};                   /**< 流数。 */
     int codecId{0};                       /**< AVCodecID。 */
@@ -222,9 +222,9 @@ struct WpsRecDecodedAudio {
  * @param[in] path 文件路径。
  * @return 解码统计；打不开时 ok 为 false。
  */
-WpsRecDecodedAudio decodeAudioFile(const fs::path& path)
+HydrocapDecodedAudio decodeAudioFile(const fs::path& path)
 {
-    WpsRecDecodedAudio result;
+    HydrocapDecodedAudio result;
 
     AVFormatContext* format = nullptr;
     const std::string utf8 = toUtf8(path);
@@ -298,30 +298,30 @@ WpsRecDecodedAudio decodeAudioFile(const fs::path& path)
 } // namespace
 
 // ── 1. 与 Fake 共用同一套生命周期契约 ────────────────────────────────
-TEST(WpsRecLibavAudioEncoderTest, SatisfiesAudioEncoderContract)
+TEST(HydrocapLibavAudioEncoderTest, SatisfiesAudioEncoderContract)
 {
     test::runAudioEncoderContract(
-        "WpsRecLibavAudioEncoder", []() -> std::unique_ptr<port::IWpsRecAudioEncoder> {
-            return std::make_unique<WpsRecLibavAudioEncoder>("aac");
+        "HydrocapLibavAudioEncoder", []() -> std::unique_ptr<port::IHydrocapAudioEncoder> {
+            return std::make_unique<HydrocapLibavAudioEncoder>("aac");
         },
         g_testFormat);
 }
 
 // ── 2. 容器层面的编码标识与参数集 ────────────────────────────────────
-TEST(WpsRecLibavAudioEncoderTest, ParametersDescribeAnAacStream)
+TEST(HydrocapLibavAudioEncoderTest, ParametersDescribeAnAacStream)
 {
-    WpsRecLibavAudioEncoder encoder{"aac"};
-    port::WpsRecEncoderConfig config;
+    HydrocapLibavAudioEncoder encoder{"aac"};
+    port::HydrocapEncoderConfig config;
     config.bitrateKbps = 128;
 
-    const WpsRecStatus opened = encoder.open(g_testFormat, config);
+    const HydrocapStatus opened = encoder.open(g_testFormat, config);
     ASSERT_TRUE(opened.ok()) << std::string(opened.message()) << " backend="
                              << std::string(encoder.backendName());
     EXPECT_FALSE(encoder.backendName().empty());
 
     const auto& params = encoder.parameters();
     ASSERT_TRUE(params.valid());
-    EXPECT_EQ(params.kind, media::WpsRecMediaKind::Audio);
+    EXPECT_EQ(params.kind, media::HydrocapMediaKind::Audio);
     EXPECT_EQ(params.codecId, "aac");
     EXPECT_EQ(params.audioFormat.sampleRate, 48000);
     EXPECT_EQ(params.audioFormat.channels, 2);
@@ -334,13 +334,13 @@ TEST(WpsRecLibavAudioEncoderTest, ParametersDescribeAnAacStream)
 }
 
 // ── 3. 设备给什么格式都要能开：44.1k 保持、多声道缩混成立体声 ────────
-TEST(WpsRecLibavAudioEncoderTest, NegotiatesUnusualDeviceFormats)
+TEST(HydrocapLibavAudioEncoderTest, NegotiatesUnusualDeviceFormats)
 {
     // 44.1kHz 是很多声卡的本命采样率，不该被强行改成 48k。
     {
-        media::WpsRecAudioFormat format{44100, 2, media::WpsRecSampleFormat::S16,
-                                        media::WpsRecChannelLayout::Stereo};
-        WpsRecLibavAudioEncoder encoder;
+        media::HydrocapAudioFormat format{44100, 2, media::HydrocapSampleFormat::S16,
+                                        media::HydrocapChannelLayout::Stereo};
+        HydrocapLibavAudioEncoder encoder;
         ASSERT_TRUE(encoder.open(format, {}).ok());
         EXPECT_EQ(encoder.outputFormat().sampleRate, 44100)
             << "输入采样率被后端支持时不应重采样";
@@ -349,24 +349,24 @@ TEST(WpsRecLibavAudioEncoderTest, NegotiatesUnusualDeviceFormats)
 
     // 回环设备可能是 5.1：编码器只输出立体声，缩混由重采样器完成，open 不能失败。
     {
-        media::WpsRecAudioFormat format{48000, 6, media::WpsRecSampleFormat::F32,
-                                        media::WpsRecChannelLayout::Surround51};
-        WpsRecLibavAudioEncoder encoder;
-        const WpsRecStatus opened = encoder.open(format, {});
+        media::HydrocapAudioFormat format{48000, 6, media::HydrocapSampleFormat::F32,
+                                        media::HydrocapChannelLayout::Surround51};
+        HydrocapLibavAudioEncoder encoder;
+        const HydrocapStatus opened = encoder.open(format, {});
         ASSERT_TRUE(opened.ok()) << std::string(opened.message());
         EXPECT_EQ(encoder.outputFormat().channels, 2) << "多声道应收窄为立体声";
-        EXPECT_EQ(encoder.outputFormat().sampleFormat, media::WpsRecSampleFormat::F32)
+        EXPECT_EQ(encoder.outputFormat().sampleFormat, media::HydrocapSampleFormat::F32)
             << "原生 aac 只收 fltp，参数集要如实描述输出格式";
     }
 }
 
 // ── 4. 切分：不足一帧的残留必须补零交出，不能丢 ──────────────────────
-TEST(WpsRecLibavAudioEncoderTest, SplitsInputIntoEncoderFrames)
+TEST(HydrocapLibavAudioEncoderTest, SplitsInputIntoEncoderFrames)
 {
-    WpsRecLibavAudioEncoder encoder;
+    HydrocapLibavAudioEncoder encoder;
     ASSERT_TRUE(encoder.open(g_testFormat, {}).ok());
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     constexpr std::int64_t kSamples = 480; // WASAPI 一块约 10ms
     constexpr int kBlocks = 5;             // 2400 采样：2 整帧 + 352 采样残留
     for (int i = 0; i < kBlocks; ++i) {
@@ -382,7 +382,7 @@ TEST(WpsRecLibavAudioEncoderTest, SplitsInputIntoEncoderFrames)
     for (std::size_t i = 0; i < sink.packets.size(); ++i) {
         const auto& packet = sink.packets[i];
         EXPECT_TRUE(packet.valid());
-        EXPECT_EQ(packet.kind(), media::WpsRecMediaKind::Audio);
+        EXPECT_EQ(packet.kind(), media::HydrocapMediaKind::Audio);
         EXPECT_EQ(packet.streamIndex(), 0);
         // 第 i 包起点 = i × 1024 采样，一次算清、不逐包累加，避免累积漂移。
         // 取整口径与实现一致：四舍五入（加半个采样率再整除），否则 42666666.67 会被
@@ -395,25 +395,25 @@ TEST(WpsRecLibavAudioEncoderTest, SplitsInputIntoEncoderFrames)
 }
 
 // ── 5. 真码流：编码后写 mp4，再解码回来核对 ──────────────────────────
-TEST(WpsRecLibavAudioEncoderTest, EncodedStreamIsDecodableAfterMuxing)
+TEST(HydrocapLibavAudioEncoderTest, EncodedStreamIsDecodableAfterMuxing)
 {
-    WpsRecTempDir dir;
+    HydrocapTempDir dir;
     const fs::path path = dir.file("audio.mp4");
 
-    WpsRecLibavAudioEncoder encoder;
-    const WpsRecStatus opened = encoder.open(g_testFormat, {});
+    HydrocapLibavAudioEncoder encoder;
+    const HydrocapStatus opened = encoder.open(g_testFormat, {});
     ASSERT_TRUE(opened.ok()) << std::string(opened.message())
                              << " backend=" << std::string(encoder.backendName());
 
-    mux::WpsRecLibavMuxer muxer;
-    port::WpsRecMuxerConfig muxerConfig;
+    mux::HydrocapLibavMuxer muxer;
+    port::HydrocapMuxerConfig muxerConfig;
     muxerConfig.path = path;
     ASSERT_TRUE(muxer.open(muxerConfig).ok());
-    const WpsRecResult<int> stream = muxer.addStream(encoder.parameters());
+    const HydrocapResult<int> stream = muxer.addStream(encoder.parameters());
     ASSERT_TRUE(stream.ok()) << std::string(stream.status().message());
     ASSERT_TRUE(muxer.writeHeader().ok());
 
-    WpsRecMuxingSink sink{muxer};
+    HydrocapMuxingSink sink{muxer};
     constexpr int kBlocks = 100;          // 100 × 480 / 48000 = 1 秒
     constexpr std::int64_t kSamples = 480;
     for (int i = 0; i < kBlocks; ++i) {
@@ -423,7 +423,7 @@ TEST(WpsRecLibavAudioEncoderTest, EncodedStreamIsDecodableAfterMuxing)
     ASSERT_TRUE(encoder.flush(sink).ok());
     ASSERT_TRUE(muxer.finalize().ok());
 
-    const WpsRecDecodedAudio decoded = decodeAudioFile(path);
+    const HydrocapDecodedAudio decoded = decodeAudioFile(path);
     ASSERT_TRUE(decoded.ok) << "产物打不开：" << path.string();
     ASSERT_GE(decoded.streamCount, 1);
     EXPECT_EQ(decoded.codecId, AV_CODEC_ID_AAC);
@@ -448,12 +448,12 @@ TEST(WpsRecLibavAudioEncoderTest, EncodedStreamIsDecodableAfterMuxing)
 }
 
 // ── 6. flush 结束本次编码会话 ────────────────────────────────────────
-TEST(WpsRecLibavAudioEncoderTest, FlushEndsTheSession)
+TEST(HydrocapLibavAudioEncoderTest, FlushEndsTheSession)
 {
-    WpsRecLibavAudioEncoder encoder;
+    HydrocapLibavAudioEncoder encoder;
     ASSERT_TRUE(encoder.open(g_testFormat, {}).ok());
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     ASSERT_TRUE(encoder.encode(makeToneFrame(g_testFormat, 0, 480), sink).ok());
     ASSERT_TRUE(encoder.flush(sink).ok());
     const std::size_t packetsAfterFlush = sink.packets.size();
@@ -461,7 +461,7 @@ TEST(WpsRecLibavAudioEncoderTest, FlushEndsTheSession)
     EXPECT_TRUE(encoder.isOpen());
     EXPECT_TRUE(encoder.isDrained());
     EXPECT_EQ(encoder.encode(makeToneFrame(g_testFormat, 0, 480), sink).code(),
-              WpsRecErrorCode::FailedPrecondition);
+              HydrocapErrorCode::FailedPrecondition);
     EXPECT_EQ(sink.packets.size(), packetsAfterFlush);
 
     ASSERT_TRUE(encoder.flush(sink).ok());
@@ -469,7 +469,7 @@ TEST(WpsRecLibavAudioEncoderTest, FlushEndsTheSession)
 }
 
 // ── 7. 后端探测：本机至少要有一个可用 AAC 编码器 ─────────────────────
-TEST(WpsRecLibavAudioEncoderTest, ReportsUsableBackends)
+TEST(HydrocapLibavAudioEncoderTest, ReportsUsableBackends)
 {
     const std::vector<std::string> backends = availableAudioEncoderBackends("aac");
     EXPECT_FALSE(backends.empty())
@@ -501,15 +501,15 @@ TEST(WpsRecLibavAudioEncoderTest, ReportsUsableBackends)
 }
 
 // ── 8. 输入 pts 跳变：包时间轴必须跟着跳（暂停恢复靠它才对得上）────────
-TEST(WpsRecLibavAudioEncoderTest, FollowsTheInputClockWhenItJumps)
+TEST(HydrocapLibavAudioEncoderTest, FollowsTheInputClockWhenItJumps)
 {
     // 会话在暂停恢复后会把音频帧平移到 anchor（两路共用的接续点）。编码器的包 pts 是
     // 自己按包序号推的，若不认这个跳变，输出就仍按"累计采样数"排——平移白做，
     // 音频落回原处，与视频错开一个 anchor 的距离。
-    WpsRecLibavAudioEncoder encoder;
+    HydrocapLibavAudioEncoder encoder;
     ASSERT_TRUE(encoder.open(g_testFormat, {}).ok());
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     constexpr std::int64_t kBlock = 480; // 10 ms
     ASSERT_TRUE(encoder.encode(makeToneFrame(g_testFormat, 0, kBlock), sink).ok());
     ASSERT_TRUE(encoder.encode(makeToneFrame(g_testFormat, kBlock, kBlock), sink).ok());
@@ -518,7 +518,7 @@ TEST(WpsRecLibavAudioEncoderTest, FollowsTheInputClockWhenItJumps)
     // 第三块跳到 500 ms。FIFO 里压着 960 采样（20 ms 的暂停前残留），
     // 所以包时间轴应从 500 - 20 = 480 ms 起算，而不是继续按 0 起算。
     const auto jumped = withPts(makeToneFrame(g_testFormat, 2 * kBlock, kBlock),
-                                media::WpsRecMediaTime{500'000'000});
+                                media::HydrocapMediaTime{500'000'000});
     ASSERT_TRUE(encoder.encode(jumped, sink).ok());
     ASSERT_TRUE(encoder.flush(sink).ok());
 
@@ -533,14 +533,14 @@ TEST(WpsRecLibavAudioEncoderTest, FollowsTheInputClockWhenItJumps)
 }
 
 // ── 9. 输入往回跳：宁可错开也不让 pts 倒退 ────────────────────────────
-TEST(WpsRecLibavAudioEncoderTest, NeverRewindsWhenTheInputClockGoesBack)
+TEST(HydrocapLibavAudioEncoderTest, NeverRewindsWhenTheInputClockGoesBack)
 {
     // 源换了零点却没跟着平移（设备重开、驱动重置）时输入会往回跳。包时间轴倒退会让
     // 封装器报 dts 不单调、整场录制失败；错开一段只是音画有偏差，两害相权取后者。
-    WpsRecLibavAudioEncoder encoder;
+    HydrocapLibavAudioEncoder encoder;
     ASSERT_TRUE(encoder.open(g_testFormat, {}).ok());
 
-    WpsRecCollectingSink sink;
+    HydrocapCollectingSink sink;
     constexpr std::int64_t kBlock = 480;
     for (int index = 0; index < 3; ++index) {
         ASSERT_TRUE(
@@ -549,11 +549,11 @@ TEST(WpsRecLibavAudioEncoderTest, NeverRewindsWhenTheInputClockGoesBack)
 
     // 第四块回到 5 ms：比期望的 30 ms 早了 25 ms，超过一帧的阈值，会走 rebase 分支。
     const auto rewound = withPts(makeToneFrame(g_testFormat, 3 * kBlock, kBlock),
-                                 media::WpsRecMediaTime{5'000'000});
+                                 media::HydrocapMediaTime{5'000'000});
     ASSERT_TRUE(encoder.encode(rewound, sink).ok());
     // 第五块接着 5 ms 往下走（15 ms），凑够第二帧。
     const auto after = withPts(makeToneFrame(g_testFormat, 4 * kBlock, kBlock),
-                               media::WpsRecMediaTime{15'000'000});
+                               media::HydrocapMediaTime{15'000'000});
     ASSERT_TRUE(encoder.encode(after, sink).ok());
     ASSERT_TRUE(encoder.flush(sink).ok());
 
@@ -566,4 +566,4 @@ TEST(WpsRecLibavAudioEncoderTest, NeverRewindsWhenTheInputClockGoesBack)
     }
 }
 
-} // namespace wpsrec::codec
+} // namespace hydrocap::codec

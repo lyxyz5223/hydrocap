@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    把 wpsrecorder 打成分发形态：免安装压缩包 + 安装包。
+    把 hydrocap 打成分发形态：免安装压缩包 + 安装包。
 
 .DESCRIPTION
     支持按“布局”和“组件”两个维度打包：
@@ -8,20 +8,20 @@
       -Layout together   GUI 与 CLI 放在同一个 zip / 同一个安装包里（默认）
       -Layout separate   GUI 与 CLI 各自一个 zip、各自一个安装包
       -Components both   同时打 GUI 与 CLI（默认）
-      -Components gui    只打 wpsrecorder.exe
-      -Components cli    只打 wpsrecorder_cli.exe
+      -Components gui    只打 hydrocap.exe
+      -Components cli    只打 hydrocap_cli.exe
 
     默认等价于：-Layout together -Components both。
 
-    GUI 不依赖 CLI（CMake 只链接 runtime/ipc/codec，不链接 wpsrec::cli），
-    所以只打 GUI 时不需要把 wpsrecorder_cli.exe 放进包里。
+    GUI 不依赖 CLI（CMake 只链接 runtime/ipc/codec，不链接 hydrocap::cli），
+    所以只打 GUI 时不需要把 hydrocap_cli.exe 放进包里。
 
     产物落在 pack\：
 
-        wpsrecorder-<版本>-win64.zip             合包免安装
-        wpsrecorder-<版本>-setup.exe             合包安装包
-        wpsrecorder-gui-<版本>-win64.zip         分包：仅 GUI
-        wpsrecorder-cli-<版本>-win64.zip         分包：仅 CLI
+        hydrocap-<版本>-win64.zip             合包免安装
+        hydrocap-<版本>-setup.exe             合包安装包
+        hydrocap-gui-<版本>-win64.zip         分包：仅 GUI
+        hydrocap-cli-<版本>-win64.zip         分包：仅 CLI
 
     中间物都在 pack\work\：build、stage\<包名>、assets、verify。脚本自身在
     scripts\，不混进 pack\。
@@ -93,7 +93,7 @@ $InstallVerifyDir = Join-Path $VerifyDir 'install'
 $SmokeDir = Join-Path $VerifyDir 'smoke'
 $LogPath = Join-Path $PackDir 'package.log'
 $ManifestPath = Join-Path $PackDir 'MANIFEST.txt'
-$NsiPath = Join-Path $ScriptDir 'wpsrecorder.nsi'
+$NsiPath = Join-Path $ScriptDir 'hydrocap.nsi'
 $AssetScript = Join-Path $ScriptDir 'make_assets.py'
 
 $script:StepStart = Get-Date
@@ -159,7 +159,7 @@ if (-not $CMake) {
 if (-not (Test-Path $CMake)) { Write-Fail "找不到 cmake：$CMake" }
 
 if (-not $QtRoot) {
-    if ($env:WPSREC_QT_ROOT) { $QtRoot = $env:WPSREC_QT_ROOT } else { $QtRoot = 'D:\Qt\6.7.2\msvc2019_64' }
+    if ($env:HYDROCAP_QT_ROOT) { $QtRoot = $env:HYDROCAP_QT_ROOT } else { $QtRoot = 'D:\Qt\6.7.2\msvc2019_64' }
 }
 $Windep = Join-Path $QtRoot 'bin\windeployqt.exe'
 if ($WantGui -and -not (Test-Path $Windep)) {
@@ -168,7 +168,7 @@ if ($WantGui -and -not (Test-Path $Windep)) {
 if ($WantGui) { Write-Note "Qt: $QtRoot" }
 
 if (-not $FfmpegRoot) {
-    if ($env:WPSREC_FFMPEG_ROOT) { $FfmpegRoot = $env:WPSREC_FFMPEG_ROOT } else { $FfmpegRoot = 'E:\C++\Libraries\ffmpeg-shared' }
+    if ($env:HYDROCAP_FFMPEG_ROOT) { $FfmpegRoot = $env:HYDROCAP_FFMPEG_ROOT } else { $FfmpegRoot = 'E:\C++\Libraries\ffmpeg-shared' }
 }
 $FfmpegBin = Join-Path $FfmpegRoot 'bin'
 if (-not (Test-Path $FfmpegBin)) { Write-Fail "找不到 FFmpeg 的 bin 目录：$FfmpegBin" }
@@ -218,20 +218,20 @@ Write-Note ("cl: " + $clVer.Trim())
 # ABI 不同（_ITERATOR_DEBUG_LEVEL 改 std::string 布局），混链出来的是启动即崩的包。
 # 踩过一次：Release CLI 一启动 0xC0000005，冒烟才拦住。
 $CacheFile = Join-Path $BuildDir 'CMakeCache.txt'
-$StampFile = Join-Path $BuildDir 'wpsrec-package.cfg'
+$StampFile = Join-Path $BuildDir 'hydrocap-package.cfg'
 $guiFlag = if ($WantGui) { 'ON' } else { 'OFF' }
 $wantStamp = 'Release' + "`nGUI=$guiFlag" + "`nQt=$QtRoot" + "`nFFmpeg=$FfmpegRoot"
 $configureArgs = @(
     '-S', $Root, '-B', $BuildDir, '-G', 'Ninja',
     '-DCMAKE_BUILD_TYPE=Release',
-    '-DWPSREC_BUILD_TESTS=OFF',
-    '-DWPSREC_BUILD_TOOLS=OFF',
-    "-DWPSREC_BUILD_GUI=$guiFlag",
-    '-DWPSREC_WITH_FFMPEG=ON',
-    "-DWPSREC_FFMPEG_ROOT=$FfmpegRoot"
+    '-DHYDROCAP_BUILD_TESTS=OFF',
+    '-DHYDROCAP_BUILD_TOOLS=OFF',
+    "-DHYDROCAP_BUILD_GUI=$guiFlag",
+    '-DHYDROCAP_WITH_FFMPEG=ON',
+    "-DHYDROCAP_FFMPEG_ROOT=$FfmpegRoot"
 )
 # 只打 CLI 时不传 Qt 根：src/gui 根本不参与配置，Qt 也就不是构建前提。
-if ($WantGui) { $configureArgs += "-DWPSREC_QT_ROOT=$QtRoot" }
+if ($WantGui) { $configureArgs += "-DHYDROCAP_QT_ROOT=$QtRoot" }
 
 $needConfigure = $Reconfigure -or (-not (Test-Path $CacheFile)) `
     -or (-not (Test-Path (Join-Path $BuildDir 'build.ninja'))) `
@@ -262,7 +262,7 @@ if ($needConfigure) {
 else {
     Write-Step '[1/6] 配置已存在，增量刷新'
     # 不能只靠 ninja 的“Re-running CMake”：新增目标/规则时，ninja 在本次调用里
-    # 重新生成 build.ninja 后仍会报 unknown build rule（例如新加的 wpsrec_media）。
+    # 重新生成 build.ninja 后仍会报 unknown build rule（例如新加的 hydrocap_media）。
     # 先显式配置一遍，把 build.ninja 和 CMakeFiles/rules.ninja 都刷新好再构建。
     Invoke-Checked 'cmake configure' {
         & $CMake @configureArgs | Out-Host
@@ -272,8 +272,8 @@ else {
 
 # ── 2. 构建 ──────────────────────────────────────────────────────────
 $targets = @()
-if ($WantGui) { $targets += 'wpsrecorder' }
-if ($WantCli) { $targets += 'wpsrecorder_cli' }
+if ($WantGui) { $targets += 'hydrocap' }
+if ($WantCli) { $targets += 'hydrocap_cli' }
 $targetText = $targets -join ' + '
 Write-Step "[2/6] 构建 $targetText"
 if (-not $SkipBuild) {
@@ -286,21 +286,21 @@ if (-not $SkipBuild) {
 $BuiltGui = $null
 $BuiltCli = $null
 if ($WantGui) {
-    $BuiltGui = Get-ChildItem -Path $BuildDir -Recurse -Filter 'wpsrecorder.exe' |
+    $BuiltGui = Get-ChildItem -Path $BuildDir -Recurse -Filter 'hydrocap.exe' |
         Where-Object { $_.FullName -notmatch '\\(tests|tools)\\' } | Select-Object -First 1
-    if (-not $BuiltGui) { Write-Fail "pack/build 里没有 wpsrecorder.exe（先跑一次不带 -SkipBuild 的）" }
+    if (-not $BuiltGui) { Write-Fail "pack/build 里没有 hydrocap.exe（先跑一次不带 -SkipBuild 的）" }
     Write-Note ("gui: {0} ({1:N1} KB)" -f $BuiltGui.FullName, ($BuiltGui.Length / 1KB))
 }
 if ($WantCli) {
-    $BuiltCli = Get-ChildItem -Path $BuildDir -Recurse -Filter 'wpsrecorder_cli.exe' | Select-Object -First 1
-    if (-not $BuiltCli) { Write-Fail "pack/build 里没有 wpsrecorder_cli.exe（先跑一次不带 -SkipBuild 的）" }
+    $BuiltCli = Get-ChildItem -Path $BuildDir -Recurse -Filter 'hydrocap_cli.exe' | Select-Object -First 1
+    if (-not $BuiltCli) { Write-Fail "pack/build 里没有 hydrocap_cli.exe（先跑一次不带 -SkipBuild 的）" }
     Write-Note ("cli: {0} ({1:N1} KB)" -f $BuiltCli.FullName, ($BuiltCli.Length / 1KB))
 }
 
 if (-not $Version) {
     if ($BuiltCli) {
         $probe = & $BuiltCli.FullName --version 2>&1
-        if ($probe -match 'wpsrecorder\s+(\d+\.\d+\.\d+)') { $Version = $Matches[1] }
+        if ($probe -match 'hydrocap\s+(\d+\.\d+\.\d+)') { $Version = $Matches[1] }
     }
     if (-not $Version) {
         $projectText = Get-Content -Path (Join-Path $Root 'CMakeLists.txt') -Raw
@@ -312,7 +312,7 @@ if (-not $Version) {
         }
     }
 }
-# 版本号要进文件名（wpsrecorder-<版本>-win64.zip）、makensis 的 /D 宏和 NSI 的
+# 版本号要进文件名（hydrocap-<版本>-win64.zip）、makensis 的 /D 宏和 NSI 的
 # VIProductVersion（它要求恰好四段数字）。显式传参写错（"1.0"、"1.0.0 beta"、"v1.0.0"）
 # 时，错误会拖到第 5/6 步的 makensis 才爆，前面几分钟的构建全白做——所以在这里就拦住。
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
@@ -329,11 +329,11 @@ function New-PackageDefinition {
         [bool]$HasGui,
         [bool]$HasCli
     )
-    $base = if ($Suffix) { "wpsrecorder-$Suffix-$Version" } else { "wpsrecorder-$Version" }
+    $base = if ($Suffix) { "hydrocap-$Suffix-$Version" } else { "hydrocap-$Version" }
     $stage = Join-Path $StageDir $Key
     # Windows PowerShell 5.1 不允许在哈希表字面量里直接写 if 语句作为值，先算出来。
-    $display = if ($HasGui) { 'wpsrecorder 屏幕录制' } else { 'wpsrecorder 命令行' }
-    $exeName = if ($HasGui) { 'wpsrecorder.exe' } else { 'wpsrecorder_cli.exe' }
+    $display = if ($HasGui) { 'hydrocap 屏幕录制' } else { 'hydrocap 命令行' }
+    $exeName = if ($HasGui) { 'hydrocap.exe' } else { 'hydrocap_cli.exe' }
     [pscustomobject]@{
         Key       = $Key
         Root      = $RootName
@@ -351,24 +351,24 @@ function New-PackageDefinition {
 
 $packages = New-Object System.Collections.Generic.List[object]
 if ($Split) {
-    $packages.Add((New-PackageDefinition -Key 'wpsrecorder' -RootName 'wpsrecorder' `
+    $packages.Add((New-PackageDefinition -Key 'hydrocap' -RootName 'hydrocap' `
                 -Suffix 'gui' -HasGui $true -HasCli $false))
-    $packages.Add((New-PackageDefinition -Key 'wpsrecorder-cli' -RootName 'wpsrecorder-cli' `
+    $packages.Add((New-PackageDefinition -Key 'hydrocap-cli' -RootName 'hydrocap-cli' `
                 -Suffix 'cli' -HasGui $false -HasCli $true))
 }
 else {
     if ($WantGui -and $WantCli) {
-        $packages.Add((New-PackageDefinition -Key 'wpsrecorder' -RootName 'wpsrecorder' `
+        $packages.Add((New-PackageDefinition -Key 'hydrocap' -RootName 'hydrocap' `
                     -Suffix '' -HasGui $true -HasCli $true))
     }
     elseif ($WantGui) {
-        # 只打 GUI 时也必须带 -gui- 后缀：不带就会与合包同名（wpsrecorder-<版本>-win64.zip），
+        # 只打 GUI 时也必须带 -gui- 后缀：不带就会与合包同名（hydrocap-<版本>-win64.zip），
         # 两个包互相覆盖，而文件名看不出内容少了 CLI（README §10 的产物表也按 -gui- 命名）。
-        $packages.Add((New-PackageDefinition -Key 'wpsrecorder' -RootName 'wpsrecorder' `
+        $packages.Add((New-PackageDefinition -Key 'hydrocap' -RootName 'hydrocap' `
                     -Suffix 'gui' -HasGui $true -HasCli $false))
     }
     else {
-        $packages.Add((New-PackageDefinition -Key 'wpsrecorder-cli' -RootName 'wpsrecorder-cli' `
+        $packages.Add((New-PackageDefinition -Key 'hydrocap-cli' -RootName 'hydrocap-cli' `
                     -Suffix 'cli' -HasGui $false -HasCli $true))
     }
 }
@@ -403,54 +403,54 @@ function New-PackageStage {
     New-Item -ItemType Directory -Path $Pkg.Stage -Force | Out-Null
 
     if ($Pkg.HasGui) {
-        Copy-Item $BuiltGui.FullName (Join-Path $Pkg.Stage 'wpsrecorder.exe') -Force
+        Copy-Item $BuiltGui.FullName (Join-Path $Pkg.Stage 'hydrocap.exe') -Force
         Invoke-Checked "windeployqt（$($Pkg.Key)）" {
             & $Windep --release --no-translations --compiler-runtime --dir "$($Pkg.Stage)" `
-                (Join-Path $Pkg.Stage 'wpsrecorder.exe') | Out-Host
+                (Join-Path $Pkg.Stage 'hydrocap.exe') | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "windeployqt 退出码 $LASTEXITCODE" }
         }
     }
     if ($Pkg.HasCli) {
-        Copy-Item $BuiltCli.FullName (Join-Path $Pkg.Stage 'wpsrecorder_cli.exe') -Force
+        Copy-Item $BuiltCli.FullName (Join-Path $Pkg.Stage 'hydrocap_cli.exe') -Force
     }
 
     Add-RuntimeFiles $Pkg.Stage
 
     $readme = Join-Path $Pkg.Stage 'README.txt'
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("wpsrecorder $Version - Windows 桌面录屏")
+    $lines.Add("hydrocap $Version - Windows 桌面录屏")
     $lines.Add('==================================================')
     $lines.Add('')
     $lines.Add('运行环境：Windows 10 1903 及以上（WGC 抓屏要求）；不需要装 Qt、FFmpeg 或 Visual Studio。')
     if ($Pkg.HasGui) {
-        $lines.Add('免安装：解压到任意目录，双击 wpsrecorder.exe 即可（卸载 = 删掉这个目录）。')
+        $lines.Add('免安装：解压到任意目录，双击 hydrocap.exe 即可（卸载 = 删掉这个目录）。')
     }
     else {
-        $lines.Add('免安装：解压到任意目录，在命令行里运行 wpsrecorder_cli.exe --help。')
+        $lines.Add('免安装：解压到任意目录，在命令行里运行 hydrocap_cli.exe --help。')
     }
     $lines.Add("安装版：运行 $($Pkg.SetupName)，装到当前用户的")
     $lines.Add("        %LOCALAPPDATA%\Programs\$($Pkg.Key)，控制面板/设置里会出现卸载项。")
     $lines.Add('')
     if ($Pkg.HasGui) {
-        $lines.Add('图形界面（wpsrecorder.exe）')
+        $lines.Add('图形界面（hydrocap.exe）')
         $lines.Add('  - 选目标（显示器 / 自定义区域 / 某个窗口）、帧率、分辨率、音源、容器，点“开始录制”。')
         $lines.Add('  - 录制时主窗口收起、右下角留一个悬浮条（计时 + 暂停 + 停止）。')
         $lines.Add('  - 从录制列表点击“剪辑”，在素材库导入视频或图片，将素材和效果拖到时间线。')
         $lines.Add('  - 剪辑导出支持 MP4、MKV 和 WebM，可导出整个时间线、区间或选中范围。')
         $lines.Add('  - 字幕烧录、语音识别与剪辑导出均在进程内完成，无需外部 ffmpeg.exe。')
-        $lines.Add('  - 设置落在 %LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini，重启后仍然生效。')
+        $lines.Add('  - 设置落在 %LOCALAPPDATA%\hydrocap\hydrocap\settings.ini，重启后仍然生效。')
         $lines.Add('')
     }
     if ($Pkg.HasCli) {
-        $lines.Add('命令行（wpsrecorder_cli.exe）')
-        $lines.Add('  wpsrecorder_cli.exe --record --output D:\rec\a.mp4 --fps 60 --res 1920x1080 --duration 10')
-        $lines.Add('  wpsrecorder_cli.exe --status                      查看当前会话状态（单行 JSON）')
-        $lines.Add('  wpsrecorder_cli.exe --stop                        停止正在进行的录制')
-        $lines.Add('  wpsrecorder_cli.exe --recover --dir D:\rec        给上次异常退出留下的 .part 收尾')
-        $lines.Add('  wpsrecorder_cli.exe --trim --input a.mp4 --begin 5 --end 20 --output b.mp4')
-        $lines.Add('  wpsrecorder_cli.exe --split --input a.mp4 --at 30 --at 60 --out-dir parts')
-        $lines.Add('  wpsrecorder_cli.exe --join --input p1.mp4 --input p2.mp4 --output c.mp4')
-        $lines.Add('  wpsrecorder_cli.exe --version / --help            版本与全部参数')
+        $lines.Add('命令行（hydrocap_cli.exe）')
+        $lines.Add('  hydrocap_cli.exe --record --output D:\rec\a.mp4 --fps 60 --res 1920x1080 --duration 10')
+        $lines.Add('  hydrocap_cli.exe --status                      查看当前会话状态（单行 JSON）')
+        $lines.Add('  hydrocap_cli.exe --stop                        停止正在进行的录制')
+        $lines.Add('  hydrocap_cli.exe --recover --dir D:\rec        给上次异常退出留下的 .part 收尾')
+        $lines.Add('  hydrocap_cli.exe --trim --input a.mp4 --begin 5 --end 20 --output b.mp4')
+        $lines.Add('  hydrocap_cli.exe --split --input a.mp4 --at 30 --at 60 --out-dir parts')
+        $lines.Add('  hydrocap_cli.exe --join --input p1.mp4 --input p2.mp4 --output c.mp4')
+        $lines.Add('  hydrocap_cli.exe --version / --help            版本与全部参数')
         $lines.Add('')
         $lines.Add('  退出码：0 成功、1 内部错误、2 参数错误、3 环境不可用、4 已是录制中、5 文件已存在、130 被 Ctrl+C 中断。')
         $lines.Add('')
@@ -462,10 +462,10 @@ function New-PackageStage {
     $must = @('README.txt', 'avcodec-62.dll', 'avformat-62.dll', 'swscale-9.dll',
         'swresample-6.dll', 'avutil-60.dll', 'vcruntime140.dll')
     if ($Pkg.HasGui) {
-        $must += @('wpsrecorder.exe', 'Qt6Core.dll', 'Qt6Widgets.dll', 'Qt6Multimedia.dll',
+        $must += @('hydrocap.exe', 'Qt6Core.dll', 'Qt6Widgets.dll', 'Qt6Multimedia.dll',
             'platforms\qwindows.dll')
     }
-    if ($Pkg.HasCli) { $must += 'wpsrecorder_cli.exe' }
+    if ($Pkg.HasCli) { $must += 'hydrocap_cli.exe' }
     foreach ($item in $must) {
         if (-not (Test-Path (Join-Path $Pkg.Stage $item))) {
             Write-Fail "stage\$($Pkg.Key) 缺少 $item"
@@ -512,7 +512,7 @@ foreach ($pkg in $packages) { New-PackageZip $pkg }
 Write-Step '[5/6] 生成安装包（NSIS）'
 if (-not (Test-Path $NsiPath)) { Write-Fail "缺少 NSIS 脚本：$NsiPath" }
 
-$assetsMissing = @(@('welcome.bmp', 'wpsrecorder.ico') | Where-Object { -not (Test-Path (Join-Path $AssetDir $_)) })
+$assetsMissing = @(@('welcome.bmp', 'hydrocap.ico') | Where-Object { -not (Test-Path (Join-Path $AssetDir $_)) })
 if ($assetsMissing.Count -gt 0) {
     if (-not (Test-Path $AssetScript)) { Write-Fail "缺少资源生成脚本：$AssetScript" }
     Write-Note ("缺少安装包资源 {0}，用 make_assets.py 生成" -f ($assetsMissing -join ', '))
@@ -523,7 +523,7 @@ if ($assetsMissing.Count -gt 0) {
         if ($LASTEXITCODE -ne 0) { throw "make_assets.py 退出码 $LASTEXITCODE" }
     }
 }
-foreach ($asset in 'welcome.bmp', 'wpsrecorder.ico') {
+foreach ($asset in 'welcome.bmp', 'hydrocap.ico') {
     if (-not (Test-Path (Join-Path $AssetDir $asset))) {
         Write-Fail ("安装包资源仍然缺失：{0}" -f (Join-Path $AssetDir $asset))
     }
@@ -531,7 +531,7 @@ foreach ($asset in 'welcome.bmp', 'wpsrecorder.ico') {
 
 $nsiBytes = [System.IO.File]::ReadAllBytes($NsiPath)
 if ($nsiBytes.Length -lt 3 -or $nsiBytes[0] -ne 0xEF -or $nsiBytes[1] -ne 0xBB -or $nsiBytes[2] -ne 0xBF) {
-    Write-Note 'wpsrecorder.nsi 少了 UTF-8 BOM，已自动补上（否则 makensis 报 Bad text encoding）'
+    Write-Note 'hydrocap.nsi 少了 UTF-8 BOM，已自动补上（否则 makensis 报 Bad text encoding）'
     [System.IO.File]::WriteAllBytes($NsiPath, ([byte[]](0xEF, 0xBB, 0xBF) + $nsiBytes))
 }
 
@@ -569,21 +569,21 @@ try {
     function Test-Binary {
         param([string]$Dir, $Pkg)
         if ($Pkg.HasCli) {
-            $cli = Join-Path $Dir 'wpsrecorder_cli.exe'
+            $cli = Join-Path $Dir 'hydrocap_cli.exe'
             if (-not (Test-Path $cli)) { Write-Fail "缺少 $cli" }
             $v = & $cli --version 2>&1
             if ($LASTEXITCODE -ne 0) { Write-Fail "cli 跑不起来：$v" }
             Write-Note ("cli --version: " + ($v -join ' '))
         }
         if ($Pkg.HasGui) {
-            $gui = Join-Path $Dir 'wpsrecorder.exe'
+            $gui = Join-Path $Dir 'hydrocap.exe'
             if (-not (Test-Path $gui)) { Write-Fail "缺少 $gui" }
-            # 程序是单实例的：已有 wpsrecorder 在托盘/桌面上运行时，冒烟测试启动的新进程
+            # 程序是单实例的：已有 hydrocap 在托盘/桌面上运行时，冒烟测试启动的新进程
             # 会立刻以退出码 0 退出，看起来像“缺 DLL”。先给出准确的原因。
-            $running = @(Get-Process -Name 'wpsrecorder' -ErrorAction SilentlyContinue)
+            $running = @(Get-Process -Name 'hydrocap' -ErrorAction SilentlyContinue)
             if ($running.Count -gt 0) {
                 $pids = ($running | ForEach-Object { $_.Id }) -join ', '
-                Write-Fail "检测到已有 wpsrecorder 正在运行（PID $pids）；请先从托盘退出它，再重新打包验证（单实例机制会让新启动的冒烟进程立刻退出）"
+                Write-Fail "检测到已有 hydrocap 正在运行（PID $pids）；请先从托盘退出它，再重新打包验证（单实例机制会让新启动的冒烟进程立刻退出）"
             }
             $proc = Start-Process -FilePath $gui -WorkingDirectory $Dir -PassThru
             Start-Sleep -Seconds 5
@@ -617,7 +617,7 @@ try {
             Push-Location $unpacked
             try {
                 $smokeOut = Join-Path $SmokeDir ("unzip-$($pkg.Key)-smoke.mp4")
-                & (Join-Path $unpacked 'wpsrecorder_cli.exe') --record --fps 30 --res 1280x720 `
+                & (Join-Path $unpacked 'hydrocap_cli.exe') --record --fps 30 --res 1280x720 `
                     --duration 3 --output $smokeOut | Out-Host
                 if ($LASTEXITCODE -ne 0) { Write-Fail "解压版录制失败，退出码 $LASTEXITCODE" }
                 if (-not (Test-Path $smokeOut)) { Write-Fail '解压版没产出文件' }
@@ -653,7 +653,7 @@ finally {
 
 # ── 清单 ─────────────────────────────────────────────────────────────
 $manifestLines = New-Object System.Collections.Generic.List[string]
-$manifestLines.Add('wpsrecorder 分发包清单')
+$manifestLines.Add('hydrocap 分发包清单')
 $manifestLines.Add('======================')
 $manifestLines.Add(('生成时间：{0:yyyy-MM-dd HH:mm:ss}' -f (Get-Date)))
 $manifestLines.Add('生成方式：scripts\package.ps1')

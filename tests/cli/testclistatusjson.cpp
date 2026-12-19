@@ -4,14 +4,14 @@
 // "顺序固定、不出现换行与空格、必须字段一个不少"，以及写读两侧对反斜杠的处理——
 // Windows 路径不转义会产出非法 JSON，脚本侧 json.loads 直接抛异常。
 
-#include "cli/wpsreclistatusjson.h"
-#include "ipc/wpsreclijson.h"
+#include "cli/hydrocaplistatusjson.h"
+#include "ipc/hydrocaplijson.h"
 
 #include <gtest/gtest.h>
 
 #include <string>
 
-namespace wpsrec::cli {
+namespace hydrocap::cli {
 namespace {
 
 // 这一组用例测的是 `--status` 那一行 JSON，取值/取值校验走的是共享层的 JSON 工具。
@@ -95,8 +95,8 @@ TEST(CliStatusJsonTest, IdleOutputIsOneLineWithFixedFieldOrder)
 
 TEST(CliStatusJsonTest, RecordingStateCarriesTheMeasuredValues)
 {
-    WpsRecStatusSnapshot snapshot;
-    snapshot.state = port::WpsRecSessionState::Recording;
+    HydrocapStatusSnapshot snapshot;
+    snapshot.state = port::HydrocapSessionState::Recording;
     snapshot.durationNs = 12'600'000'000; // 12.6 s → 取整 12
     snapshot.framesWritten = 361;
     snapshot.averageFps = 29.94;
@@ -124,10 +124,10 @@ TEST(CliStatusJsonTest, TransientStatesStillReadAsRecording)
 {
     // 暂停与收尾都折叠成 recording：脚本在 --record 期间轮询时，
     // 文件还没写完就先看到 idle 会被理解成"录完了，去读文件吧"。
-    for (const port::WpsRecSessionState state :
-         {port::WpsRecSessionState::Preparing, port::WpsRecSessionState::Paused,
-          port::WpsRecSessionState::Finalizing}) {
-        WpsRecStatusSnapshot snapshot;
+    for (const port::HydrocapSessionState state :
+         {port::HydrocapSessionState::Preparing, port::HydrocapSessionState::Paused,
+          port::HydrocapSessionState::Finalizing}) {
+        HydrocapStatusSnapshot snapshot;
         snapshot.state = state;
         const std::string json = buildStatusJson(snapshot);
         EXPECT_NE(json.find("\"state\":\"recording\""), std::string::npos)
@@ -137,14 +137,14 @@ TEST(CliStatusJsonTest, TransientStatesStillReadAsRecording)
 
 TEST(CliStatusJsonTest, PausedFlagTracksTheRawState)
 {
-    WpsRecStatusSnapshot snapshot;
-    snapshot.state = port::WpsRecSessionState::Paused;
+    HydrocapStatusSnapshot snapshot;
+    snapshot.state = port::HydrocapSessionState::Paused;
     EXPECT_NE(buildStatusJson(snapshot).find("\"paused\":true"), std::string::npos);
 
-    snapshot.state = port::WpsRecSessionState::Completed;
+    snapshot.state = port::HydrocapSessionState::Completed;
     EXPECT_NE(buildStatusJson(snapshot).find("\"paused\":false"), std::string::npos);
     EXPECT_NE(buildStatusJson(snapshot).find("\"state\":\"idle\""), std::string::npos);
 }
 
 } // namespace
-} // namespace wpsrec::cli
+} // namespace hydrocap::cli

@@ -11,10 +11,10 @@
 //   * 流拷贝优先；剪切点不在关键帧时自动改重编码；
 //   * 失败或取消不留半成品。
 
-#include "codec/wpsreclibavaudioencoder.h"
-#include "codec/wpsreclibavvideoencoder.h"
-#include "mux/wpsreclibavmuxer.h"
-#include "mux/wpsreclibavtranscoder.h"
+#include "codec/hydrocaplibavaudioencoder.h"
+#include "codec/hydrocaplibavvideoencoder.h"
+#include "mux/hydrocaplibavmuxer.h"
+#include "mux/hydrocaplibavtranscoder.h"
 
 #include <gtest/gtest.h>
 
@@ -28,9 +28,9 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
-#include "wpsrec/media/wpsrecframebuffer.h"
-#include "wpsrec/media/wpsrecvideoframe.h"
-#include "wpsrec/port/iwpsrecframesink.h"
+#include "hydrocap/media/hydrocapframebuffer.h"
+#include "hydrocap/media/hydrocapvideoframe.h"
+#include "hydrocap/port/ihydrocapframesink.h"
 
 #include <cstdint>
 #include <cstring>
@@ -40,7 +40,7 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-namespace wpsrec::mux {
+namespace hydrocap::mux {
 namespace {
 
 /** @brief 源片段的时长（毫秒）。取值要够长，裁剪与拆分的误差才不会被量化掩盖。 */
@@ -126,19 +126,19 @@ bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeI
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 
-    port::WpsRecMuxerConfig config;
+    port::HydrocapMuxerConfig config;
     config.path = path;
     config.container = "mp4";
     config.fastStart = false;
 
-    WpsRecLibavMuxer muxer;
+    HydrocapLibavMuxer muxer;
     if (!muxer.open(config).ok()) {
         return false;
     }
 
-    codec::WpsRecLibavVideoEncoder encoder;
-    const media::WpsRecVideoFormat format{160, 90, media::WpsRecPixelFormat::Bgra, {fps, 1}};
-    port::WpsRecEncoderConfig encoderConfig;
+    codec::HydrocapLibavVideoEncoder encoder;
+    const media::HydrocapVideoFormat format{160, 90, media::HydrocapPixelFormat::Bgra, {fps, 1}};
+    port::HydrocapEncoderConfig encoderConfig;
     encoderConfig.zeroLatency = true;
     // 关键帧间隔由编码器决定：这里给它一个明确的 GOP，才能构造"非关键帧起点"。
     if (!encoder.open(format, encoderConfig).ok()) {
@@ -151,45 +151,45 @@ bool makeSource(const std::filesystem::path& path, int durationMs, int keyframeI
     }
     const int streamIndex = stream.value();
 
-    struct PacketSink final : public port::IWpsRecPacketSink {
-        port::IWpsRecMuxer& target;
+    struct PacketSink final : public port::IHydrocapPacketSink {
+        port::IHydrocapMuxer& target;
         int index;
-        WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+        HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
         {
-            const media::WpsRecEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
+            const media::HydrocapEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
                                                        packet.size(), packet.pts(), packet.dts(),
                                                        packet.duration(), packet.keyframe());
             return target.writePacket(rewritten);
         }
 
-        PacketSink(port::IWpsRecMuxer& mux, int stream) : target(mux), index(stream) {}
+        PacketSink(port::IHydrocapMuxer& mux, int stream) : target(mux), index(stream) {}
     } packets{muxer, streamIndex};
 
-    struct EncodeSink final : public port::IWpsRecVideoFrameSink {
-        codec::WpsRecLibavVideoEncoder& target;
-        port::IWpsRecPacketSink& packets;
-        WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    struct EncodeSink final : public port::IHydrocapVideoFrameSink {
+        codec::HydrocapLibavVideoEncoder& target;
+        port::IHydrocapPacketSink& packets;
+        HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
         {
             return target.encode(frame, packets);
         }
 
-        EncodeSink(codec::WpsRecLibavVideoEncoder& enc, port::IWpsRecPacketSink& sink)
+        EncodeSink(codec::HydrocapLibavVideoEncoder& enc, port::IHydrocapPacketSink& sink)
             : target(enc), packets(sink) {}
     } encodeSink{encoder, packets};
 
     const int frameCount = durationMs * fps / 1000;
     const std::size_t rowBytes = 160U * 4U;
     for (int i = 0; i < frameCount; ++i) {
-        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(rowBytes * 90U);
+        auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(rowBytes * 90U);
         // 每帧变一次颜色：静态画面下编码器不会按 GOP 出关键帧。
         std::memset(buffer->data(), (i * 7) & 0xFF, buffer->size());
-        std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-        planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
-        const media::WpsRecVideoFrame frame(
+        std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+        planes[0] = media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
+        const media::HydrocapVideoFrame frame(
             format,
-            media::WpsRecMediaTime{static_cast<std::int64_t>(i) * 1'000'000'000LL / fps},
+            media::HydrocapMediaTime{static_cast<std::int64_t>(i) * 1'000'000'000LL / fps},
             buffer, planes, 1,
-            media::WpsRecMediaTime{1'000'000'000LL / fps});
+            media::HydrocapMediaTime{1'000'000'000LL / fps});
         if (!encodeSink.onVideoFrame(frame).ok()) {
             return false;
         }
@@ -248,7 +248,7 @@ bool firstPacketPtsNs(const std::filesystem::path& path, AVMediaType kind,
  * @brief 造一段"音频从 0 开始、视频延后 videoDelayMs"的 mp4。
  *
  * 这是专门为"流拷贝把音画各自归零"立的素材。本程序的录制产物就是这个形状：
- * 音频是主时钟从 0 起，视频被整体后移（见 wpsrecrecordingsession.cpp 里
+ * 音频是主时钟从 0 起，视频被整体后移（见 hydrocaprecordingsession.cpp 里
  * kMinVideoOffsetNs 那段）。只造纯视频的话，那条 bug 永远不会被测出来。
  *
  * @param[in] path         输出路径。
@@ -260,32 +260,32 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 
-    port::WpsRecMuxerConfig config;
+    port::HydrocapMuxerConfig config;
     config.path = path;
     config.container = "mp4";
     config.fastStart = false;
 
-    WpsRecLibavMuxer muxer;
+    HydrocapLibavMuxer muxer;
     if (!muxer.open(config).ok()) {
         return false;
     }
 
-    codec::WpsRecLibavVideoEncoder videoEncoder;
-    const media::WpsRecVideoFormat videoFormat{160, 90, media::WpsRecPixelFormat::Bgra,
+    codec::HydrocapLibavVideoEncoder videoEncoder;
+    const media::HydrocapVideoFormat videoFormat{160, 90, media::HydrocapPixelFormat::Bgra,
                                                {g_fps, 1}};
-    port::WpsRecEncoderConfig encoderConfig;
+    port::HydrocapEncoderConfig encoderConfig;
     encoderConfig.zeroLatency = true;
     if (!videoEncoder.open(videoFormat, encoderConfig).ok()) {
         return false;
     }
 
-    media::WpsRecAudioFormat audioFormat;
+    media::HydrocapAudioFormat audioFormat;
     audioFormat.sampleRate = 48000;
     audioFormat.channels = 1;
-    audioFormat.sampleFormat = media::WpsRecSampleFormat::S16;
-    audioFormat.layout = media::WpsRecChannelLayout::Mono;
+    audioFormat.sampleFormat = media::HydrocapSampleFormat::S16;
+    audioFormat.layout = media::HydrocapChannelLayout::Mono;
 
-    codec::WpsRecLibavAudioEncoder audioEncoder("aac", 0);
+    codec::HydrocapLibavAudioEncoder audioEncoder("aac", 0);
     if (!audioEncoder.open(audioFormat, encoderConfig).ok()) {
         return false;
     }
@@ -298,38 +298,38 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
     const int videoIndex = videoStream.value();
     const int audioIndex = audioStream.value();
 
-    struct PacketSink final : public port::IWpsRecPacketSink {
-        port::IWpsRecMuxer& target;
+    struct PacketSink final : public port::IHydrocapPacketSink {
+        port::IHydrocapMuxer& target;
         int index;
-        WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+        HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
         {
-            const media::WpsRecEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
+            const media::HydrocapEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
                                                        packet.size(), packet.pts(), packet.dts(),
                                                        packet.duration(), packet.keyframe());
             return target.writePacket(rewritten);
         }
-        PacketSink(port::IWpsRecMuxer& mux, int stream) : target(mux), index(stream) {}
+        PacketSink(port::IHydrocapMuxer& mux, int stream) : target(mux), index(stream) {}
     } videoPackets{muxer, videoIndex}, audioPackets{muxer, audioIndex};
 
-    struct VideoSink final : public port::IWpsRecVideoFrameSink {
-        codec::WpsRecLibavVideoEncoder& target;
-        port::IWpsRecPacketSink& packets;
-        WpsRecStatus onVideoFrame(const media::WpsRecVideoFrame& frame) override
+    struct VideoSink final : public port::IHydrocapVideoFrameSink {
+        codec::HydrocapLibavVideoEncoder& target;
+        port::IHydrocapPacketSink& packets;
+        HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
         {
             return target.encode(frame, packets);
         }
-        VideoSink(codec::WpsRecLibavVideoEncoder& enc, port::IWpsRecPacketSink& sink)
+        VideoSink(codec::HydrocapLibavVideoEncoder& enc, port::IHydrocapPacketSink& sink)
             : target(enc), packets(sink) {}
     } videoSink{videoEncoder, videoPackets};
 
-    struct AudioSink final : public port::IWpsRecAudioFrameSink {
-        codec::WpsRecLibavAudioEncoder& target;
-        port::IWpsRecPacketSink& packets;
-        WpsRecStatus onAudioFrame(const media::WpsRecAudioFrame& frame) override
+    struct AudioSink final : public port::IHydrocapAudioFrameSink {
+        codec::HydrocapLibavAudioEncoder& target;
+        port::IHydrocapPacketSink& packets;
+        HydrocapStatus onAudioFrame(const media::HydrocapAudioFrame& frame) override
         {
             return target.encode(frame, packets);
         }
-        AudioSink(codec::WpsRecLibavAudioEncoder& enc, port::IWpsRecPacketSink& sink)
+        AudioSink(codec::HydrocapLibavAudioEncoder& enc, port::IHydrocapPacketSink& sink)
             : target(enc), packets(sink) {}
     } audioSink{audioEncoder, audioPackets};
 
@@ -348,14 +348,14 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
     int videoDone = 0;
     for (int b = 0; b < blocks; ++b) {
         // 这一块音频覆盖 [b*20ms, (b+1)*20ms)。
-        auto audioBuffer = media::WpsRecFrameBuffer::allocateUninitialized(
+        auto audioBuffer = media::HydrocapFrameBuffer::allocateUninitialized(
             static_cast<std::size_t>(blockSamples) * sizeof(std::int16_t));
         auto* samples = reinterpret_cast<std::int16_t*>(audioBuffer->data());
         for (std::int64_t s = 0; s < blockSamples; ++s) {
             samples[s] = static_cast<std::int16_t>((b * 13 + s) & 0x3FF);
         }
-        const media::WpsRecAudioFrame audioFrame(
-            audioFormat, media::WpsRecMediaTime{static_cast<std::int64_t>(b) * blockNs},
+        const media::HydrocapAudioFrame audioFrame(
+            audioFormat, media::HydrocapMediaTime{static_cast<std::int64_t>(b) * blockNs},
             audioBuffer, blockSamples);
         if (!audioSink.onAudioFrame(audioFrame).ok()) {
             return false;
@@ -369,14 +369,14 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
             if (pts >= windowEndNs) {
                 break;
             }
-            auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(rowBytes * 90U);
+            auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(rowBytes * 90U);
             std::memset(buffer->data(), (videoDone * 7) & 0xFF, buffer->size());
-            std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+            std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
             planes[0] =
-                media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
-            const media::WpsRecVideoFrame frame(
-                videoFormat, media::WpsRecMediaTime{pts}, buffer, planes, 1,
-                media::WpsRecMediaTime{1'000'000'000LL / g_fps});
+                media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
+            const media::HydrocapVideoFrame frame(
+                videoFormat, media::HydrocapMediaTime{pts}, buffer, planes, 1,
+                media::HydrocapMediaTime{1'000'000'000LL / g_fps});
             if (!videoSink.onVideoFrame(frame).ok()) {
                 return false;
             }
@@ -385,15 +385,15 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
     }
     // 视频延后 200 ms，最后几帧的 pts 超出音频总长，补写完。
     while (videoDone < frameCount) {
-        auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(rowBytes * 90U);
+        auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(rowBytes * 90U);
         std::memset(buffer->data(), (videoDone * 7) & 0xFF, buffer->size());
-        std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
-        planes[0] = media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
+        std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+        planes[0] = media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
         const std::int64_t pts =
             delayNs + static_cast<std::int64_t>(videoDone) * 1'000'000'000LL / g_fps;
-        const media::WpsRecVideoFrame frame(videoFormat, media::WpsRecMediaTime{pts}, buffer,
+        const media::HydrocapVideoFrame frame(videoFormat, media::HydrocapMediaTime{pts}, buffer,
                                            planes, 1,
-                                           media::WpsRecMediaTime{1'000'000'000LL / g_fps});
+                                           media::HydrocapMediaTime{1'000'000'000LL / g_fps});
         if (!videoSink.onVideoFrame(frame).ok()) {
             return false;
         }
@@ -407,7 +407,7 @@ bool makeSourceWithAudio(const std::filesystem::path& path, int durationMs, int 
 /**
  * @brief 永远不取消的观察者。
  */
-class SilentObserver final : public port::IWpsRecProgressObserver {
+class SilentObserver final : public port::IHydrocapProgressObserver {
 public:
     void onProgress(double fraction) override { lastProgress = fraction; }
     [[nodiscard]] bool cancelled() const override { return false; }
@@ -418,7 +418,7 @@ public:
 /**
  * @brief 第一次查询就取消的观察者。
  */
-class CancellingObserver final : public port::IWpsRecProgressObserver {
+class CancellingObserver final : public port::IHydrocapProgressObserver {
 public:
     [[nodiscard]] bool cancelled() const override { return true; }
 };
@@ -429,7 +429,7 @@ public:
  * 拼接器的检查点是确定性的顺序（开跑前 1 次、每段段首 1 次、段内每 64 个包 1 次），
  * 所以"数第几次查询"就能稳定命中"已经写了一部分、但还没写完"的时刻，不必靠 sleep。
  */
-class CountingCancelObserver final : public port::IWpsRecProgressObserver {
+class CountingCancelObserver final : public port::IHydrocapProgressObserver {
 public:
     explicit CountingCancelObserver(int allowCount)
         : m_allowCount(allowCount)
@@ -451,7 +451,7 @@ private:
  */
 std::filesystem::path tempPath(const std::string& name)
 {
-    const auto path = std::filesystem::temp_directory_path() / ("wpsrec-cut-" + name);
+    const auto path = std::filesystem::temp_directory_path() / ("hydrocap-cut-" + name);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
     return path;
@@ -464,16 +464,16 @@ TEST(LibavTranscoderTest, CopyWithoutSeekProducesAPlayableFile){
     const auto source = tempPath("noseek-src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs));
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("noseek.mp4");
-    request.trimEnd = media::WpsRecMediaTime{1'000'000'000};
+    request.trimEnd = media::HydrocapMediaTime{1'000'000'000};
     request.container = "mp4";
     request.copyStreams = true;
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
     ASSERT_TRUE(status.ok()) << status.message();
 
     const int64_t actual = durationMs(request.output);
@@ -490,17 +490,17 @@ TEST(LibavTranscoderTest, TrimKeepsTheRequestedDuration)
     const auto source = tempPath("src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs)) << "造不出测试源";
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("trimmed.mp4");
-    request.trimBegin = media::WpsRecMediaTime{1'000'000'000}; // 1 s
-    request.trimEnd = media::WpsRecMediaTime{2'000'000'000};   // 2 s
+    request.trimBegin = media::HydrocapMediaTime{1'000'000'000}; // 1 s
+    request.trimEnd = media::HydrocapMediaTime{2'000'000'000};   // 2 s
     request.container = "mp4";
     request.copyStreams = true;
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
     ASSERT_TRUE(status.ok()) << status.message();
 
     // FR-B5-3：新文件时长 = 区间时长 ± 100 ms。
@@ -520,21 +520,21 @@ TEST(LibavTranscoderTest, SplitProducesTwoHalvesThatAddUp)
     const int64_t total = durationMs(source);
     ASSERT_GT(total, 0);
 
-    WpsRecLibavTranscoder transcoder;
+    HydrocapLibavTranscoder transcoder;
     SilentObserver observer;
 
-    port::WpsRecTranscodeRequest first;
+    port::HydrocapTranscodeRequest first;
     first.input = source;
     first.output = tempPath("part1.mp4");
-    first.trimEnd = media::WpsRecMediaTime{total / 2 * 1'000'000};
+    first.trimEnd = media::HydrocapMediaTime{total / 2 * 1'000'000};
     first.container = "mp4";
     first.copyStreams = true;
     ASSERT_TRUE(transcoder.run(first, observer).ok());
 
-    port::WpsRecTranscodeRequest second;
+    port::HydrocapTranscodeRequest second;
     second.input = source;
     second.output = tempPath("part2.mp4");
-    second.trimBegin = media::WpsRecMediaTime{total / 2 * 1'000'000};
+    second.trimBegin = media::HydrocapMediaTime{total / 2 * 1'000'000};
     second.container = "mp4";
     second.copyStreams = true;
     ASSERT_TRUE(transcoder.run(second, observer).ok());
@@ -564,9 +564,9 @@ TEST(LibavTranscoderTest, JoinAddsUpTheDurations)
     ASSERT_GT(firstMs, 0);
     ASSERT_GT(secondMs, 0);
 
-    WpsRecLibavSegmentJoiner joiner;
+    HydrocapLibavSegmentJoiner joiner;
     const auto output = tempPath("joined.mp4");
-    port::WpsRecNullProgressObserver observer;
+    port::HydrocapNullProgressObserver observer;
     const auto joined = joiner.join({first, second}, output, observer);
     ASSERT_TRUE(joined.ok()) << joined.status().message();
 
@@ -589,51 +589,51 @@ TEST(LibavTranscoderTest, RejectsMismatchedSegmentsInsteadOfProducingGarbage)
     // 造一个分辨率不同的源。
     const auto big = tempPath("big.mp4");
     {
-        port::WpsRecMuxerConfig config;
+        port::HydrocapMuxerConfig config;
         config.path = big;
         config.container = "mp4";
         config.fastStart = false;
-        WpsRecLibavMuxer muxer;
+        HydrocapLibavMuxer muxer;
         ASSERT_TRUE(muxer.open(config).ok());
-        codec::WpsRecLibavVideoEncoder encoder;
-        const media::WpsRecVideoFormat format{320, 180, media::WpsRecPixelFormat::Bgra, {g_fps, 1}};
-        ASSERT_TRUE(encoder.open(format, port::WpsRecEncoderConfig{}).ok());
+        codec::HydrocapLibavVideoEncoder encoder;
+        const media::HydrocapVideoFormat format{320, 180, media::HydrocapPixelFormat::Bgra, {g_fps, 1}};
+        ASSERT_TRUE(encoder.open(format, port::HydrocapEncoderConfig{}).ok());
         auto stream = muxer.addStream(encoder.parameters());
         ASSERT_TRUE(stream.ok());
         ASSERT_TRUE(muxer.writeHeader().ok());
-        struct Sink final : public port::IWpsRecPacketSink {
-            port::IWpsRecMuxer& target;
+        struct Sink final : public port::IHydrocapPacketSink {
+            port::IHydrocapMuxer& target;
             int index;
-            WpsRecStatus onPacket(const media::WpsRecEncodedPacket& packet) override
+            HydrocapStatus onPacket(const media::HydrocapEncodedPacket& packet) override
             {
-                const media::WpsRecEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
+                const media::HydrocapEncodedPacket rewritten(packet.kind(), index, packet.buffer(),
                                                            packet.size(), packet.pts(), packet.dts(),
                                                            packet.duration(), packet.keyframe());
                 return target.writePacket(rewritten);
             }
 
-            Sink(port::IWpsRecMuxer& mux, int stream) : target(mux), index(stream) {}
+            Sink(port::IHydrocapMuxer& mux, int stream) : target(mux), index(stream) {}
         } sink{muxer, stream.value()};
         const std::size_t rowBytes = 320U * 4U;
         for (int i = 0; i < 15; ++i) {
-            auto buffer = media::WpsRecFrameBuffer::allocateUninitialized(rowBytes * 180U);
+            auto buffer = media::HydrocapFrameBuffer::allocateUninitialized(rowBytes * 180U);
             std::memset(buffer->data(), i * 5, buffer->size());
-            std::array<media::WpsRecPlaneView, media::g_maxVideoPlanes> planes{};
+            std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
             planes[0] =
-                media::WpsRecPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
-            const media::WpsRecVideoFrame frame(
-                format, media::WpsRecMediaTime{static_cast<std::int64_t>(i) * 33'333'333}, buffer,
-                planes, 1, media::WpsRecMediaTime{33'333'333});
+                media::HydrocapPlaneView{buffer->data(), static_cast<std::ptrdiff_t>(rowBytes)};
+            const media::HydrocapVideoFrame frame(
+                format, media::HydrocapMediaTime{static_cast<std::int64_t>(i) * 33'333'333}, buffer,
+                planes, 1, media::HydrocapMediaTime{33'333'333});
             ASSERT_TRUE(encoder.encode(frame, sink).ok());
         }
         ASSERT_TRUE(encoder.flush(sink).ok());
         ASSERT_TRUE(muxer.finalize().ok());
     }
 
-    WpsRecLibavSegmentJoiner joiner;
-    port::WpsRecNullProgressObserver observer;
+    HydrocapLibavSegmentJoiner joiner;
+    port::HydrocapNullProgressObserver observer;
     const auto joined = joiner.join({small, big}, tempPath("bad-join.mp4"), observer);
-    EXPECT_EQ(joined.status().code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_EQ(joined.status().code(), HydrocapErrorCode::InvalidArgument);
 
     std::error_code ignored;
     for (const auto& path : {small, big}) {
@@ -652,10 +652,10 @@ TEST(LibavTranscoderTest, RejectsSegmentsWhoseFrameRateDiffers)
     ASSERT_TRUE(makeSource(slow, 1000, g_fps, 30));
     ASSERT_TRUE(makeSource(fast, 1000, g_fps, 60));
 
-    WpsRecLibavSegmentJoiner joiner;
-    port::WpsRecNullProgressObserver observer;
+    HydrocapLibavSegmentJoiner joiner;
+    port::HydrocapNullProgressObserver observer;
     const auto joined = joiner.join({slow, fast}, tempPath("fps-mismatch.mp4"), observer);
-    EXPECT_EQ(joined.status().code(), WpsRecErrorCode::InvalidArgument);
+    EXPECT_EQ(joined.status().code(), HydrocapErrorCode::InvalidArgument);
     EXPECT_FALSE(std::filesystem::exists(tempPath("fps-mismatch.mp4")));
 
     std::error_code ignored;
@@ -669,16 +669,16 @@ TEST(LibavTranscoderTest, CancelLeavesNoHalfProduct)
     const auto source = tempPath("cancel-src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs));
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("cancelled.mp4");
     request.container = "mp4";
     request.copyStreams = true;
 
     CancellingObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
-    EXPECT_EQ(status.code(), WpsRecErrorCode::Cancelled);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
+    EXPECT_EQ(status.code(), HydrocapErrorCode::Cancelled);
 
     // FR-B5-7：中断后不留半成品，原文件不动。
     std::error_code ignored;
@@ -700,10 +700,10 @@ TEST(LibavTranscoderTest, JoinStopsWhenCancelledAndDeletesTheHalfProduct)
     ASSERT_TRUE(makeSource(second, 1500));
 
     const auto output = tempPath("cancel-joined.mp4");
-    WpsRecLibavSegmentJoiner joiner;
+    HydrocapLibavSegmentJoiner joiner;
     CountingCancelObserver observer(2);
     const auto joined = joiner.join({first, second}, output, observer);
-    EXPECT_EQ(joined.status().code(), WpsRecErrorCode::Cancelled);
+    EXPECT_EQ(joined.status().code(), HydrocapErrorCode::Cancelled);
 
     // FR-B5-7：取消不留半成品；输入段保持原样。
     std::error_code ignored;
@@ -724,18 +724,18 @@ TEST(LibavTranscoderTest, TrimStartingOffKeyframeStillCoversTheWholeRange)
     const auto source = tempPath("offkey-src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs));
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("offkey.mp4");
     // 1.033 s：30 fps 下关键帧在 30 帧边界，这个点故意错开半帧。
-    request.trimBegin = media::WpsRecMediaTime{1'033'000'000};
-    request.trimEnd = media::WpsRecMediaTime{2'033'000'000};
+    request.trimBegin = media::HydrocapMediaTime{1'033'000'000};
+    request.trimEnd = media::HydrocapMediaTime{2'033'000'000};
     request.container = "mp4";
     request.copyStreams = true;
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
     ASSERT_TRUE(status.ok()) << status.message();
 
     // 区间 1 s：允许 ±100 ms（关键帧对齐会把起点往前挪最多一帧）。
@@ -755,15 +755,15 @@ TEST(LibavTranscoderTest, TrimToAVeryShortTailIsFastAndCorrect)
     const auto source = tempPath("tail-src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs));
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("tail.mp4");
-    request.trimBegin = media::WpsRecMediaTime{2'500'000'000};
+    request.trimBegin = media::HydrocapMediaTime{2'500'000'000};
     request.container = "mp4";
     request.copyStreams = true;
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
+    HydrocapLibavTranscoder transcoder;
     ASSERT_TRUE(transcoder.run(request, observer).ok());
 
     const int64_t actual = durationMs(request.output);
@@ -784,18 +784,18 @@ TEST(LibavTranscoderTest, CopyRequestFallsBackToReencodeWhenOffKeyframe)
     const auto source = tempPath("fallback-src.mp4");
     ASSERT_TRUE(makeSource(source, g_sourceMs));
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("fallback.mp4");
     // 1.05 s：故意不在 30 fps 的关键帧边界上（关键帧在 0、0.5、1.0、1.5 s）。
-    request.trimBegin = media::WpsRecMediaTime{1'050'000'000};
-    request.trimEnd = media::WpsRecMediaTime{1'850'000'000};
+    request.trimBegin = media::HydrocapMediaTime{1'050'000'000};
+    request.trimEnd = media::HydrocapMediaTime{1'850'000'000};
     request.container = "mp4";
     request.copyStreams = true; // 调用方要的是拷贝，实现应当降级
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
     ASSERT_TRUE(status.ok()) << status.message();
 
     // 降级后仍然要产出正确的区间：约 800 ms。
@@ -810,23 +810,23 @@ TEST(LibavTranscoderTest, CopyRequestFallsBackToReencodeWhenOffKeyframe)
 
 TEST(LibavTranscoderTest, RejectsMissingSourceAndExistingTarget)
 {
-    WpsRecLibavTranscoder transcoder;
+    HydrocapLibavTranscoder transcoder;
     SilentObserver observer;
 
-    port::WpsRecTranscodeRequest missing;
+    port::HydrocapTranscodeRequest missing;
     missing.input = tempPath("does-not-exist.mp4");
     missing.output = tempPath("out.mp4");
     missing.copyStreams = true;
-    EXPECT_EQ(transcoder.run(missing, observer).code(), WpsRecErrorCode::IoError);
+    EXPECT_EQ(transcoder.run(missing, observer).code(), HydrocapErrorCode::IoError);
 
     const auto source = tempPath("exists-src.mp4");
     ASSERT_TRUE(makeSource(source, 500));
-    port::WpsRecTranscodeRequest exists;
+    port::HydrocapTranscodeRequest exists;
     exists.input = source;
     exists.output = tempPath("exists-out.mp4");
     std::filesystem::copy_file(source, exists.output, std::filesystem::copy_options::overwrite_existing);
     exists.copyStreams = true;
-    EXPECT_EQ(transcoder.run(exists, observer).code(), WpsRecErrorCode::AlreadyExists);
+    EXPECT_EQ(transcoder.run(exists, observer).code(), HydrocapErrorCode::AlreadyExists);
 
     std::error_code ignored;
     std::filesystem::remove(source, ignored);
@@ -838,7 +838,7 @@ TEST(LibavTranscoderTest, StreamCopyKeepsTheAudioVideoOffset)
     // P0「流拷贝把音画各自归零」的回归。
     //
     // 本程序的录制产物就是这个形状：音频是主时钟从 0 起，视频被整体后移
-    // （wpsrecrecordingsession.cpp 里按 videoOriginNs - audioOriginNs 平移，
+    // （hydrocaprecordingsession.cpp 里按 videoOriginNs - audioOriginNs 平移，
     //  阈值 kMinVideoOffsetNs 只有 1 ms，几乎总会生效）。
     //
     // 流拷贝时若"每路各自减去自己的首包时刻"，两路都会被归零，原始偏移被抹掉——
@@ -857,18 +857,18 @@ TEST(LibavTranscoderTest, StreamCopyKeepsTheAudioVideoOffset)
     EXPECT_NEAR(static_cast<double>(srcOffsetNs), static_cast<double>(g_delayMs) * 1e6, 50e6)
         << "素材本身就没带上视频延后，用例前提不成立";
 
-    port::WpsRecTranscodeRequest request;
+    port::HydrocapTranscodeRequest request;
     request.input = source;
     request.output = tempPath("av-offset-out.mp4");
     request.container = "mp4";
     request.copyStreams = true;
     // 不裁剪：trimBegin == 0 时也走流拷贝，这正是报告里点名的路径。
-    request.trimBegin = media::WpsRecMediaTime{0};
-    request.trimEnd = media::WpsRecMediaTime{0};
+    request.trimBegin = media::HydrocapMediaTime{0};
+    request.trimEnd = media::HydrocapMediaTime{0};
 
     SilentObserver observer;
-    WpsRecLibavTranscoder transcoder;
-    const WpsRecStatus status = transcoder.run(request, observer);
+    HydrocapLibavTranscoder transcoder;
+    const HydrocapStatus status = transcoder.run(request, observer);
     ASSERT_TRUE(status.ok()) << std::string(status.message());
 
     std::int64_t outVideoNs = 0;
@@ -898,35 +898,35 @@ TEST(LibavTranscoderTest, TrimOutsideTheSourceFailsInsteadOfWritingAnEmptyFile)
     const auto source = tempPath("beyond-src.mp4");
     ASSERT_TRUE(makeSource(source, 1500));
 
-    WpsRecLibavTranscoder transcoder;
+    HydrocapLibavTranscoder transcoder;
     SilentObserver observer;
 
     // (1) 起点超出文件时长：判定落在非关键帧上 → 走重编码路径。
-    port::WpsRecTranscodeRequest beyond;
+    port::HydrocapTranscodeRequest beyond;
     beyond.input = source;
     beyond.output = tempPath("beyond-out.mp4");
-    beyond.trimBegin = media::WpsRecMediaTime{10'000'000'000};
-    beyond.trimEnd = media::WpsRecMediaTime{12'000'000'000};
+    beyond.trimBegin = media::HydrocapMediaTime{10'000'000'000};
+    beyond.trimEnd = media::HydrocapMediaTime{12'000'000'000};
     beyond.container = "mp4";
     beyond.copyStreams = true;
-    const WpsRecStatus first = transcoder.run(beyond, observer);
-    EXPECT_EQ(first.code(), WpsRecErrorCode::MuxFailed) << first.message();
+    const HydrocapStatus first = transcoder.run(beyond, observer);
+    EXPECT_EQ(first.code(), HydrocapErrorCode::MuxFailed) << first.message();
     EXPECT_FALSE(std::filesystem::exists(beyond.output)) << "失败后不该留下只有文件头的空壳";
 
     // (2) 零长窗口：起点落在关键帧上，走流拷贝路径，一个包都不该写出去。
-    port::WpsRecTranscodeRequest empty;
+    port::HydrocapTranscodeRequest empty;
     empty.input = source;
     empty.output = tempPath("empty-out.mp4");
-    empty.trimBegin = media::WpsRecMediaTime{1'000'000'000};
-    empty.trimEnd = media::WpsRecMediaTime{1'000'000'000};
+    empty.trimBegin = media::HydrocapMediaTime{1'000'000'000};
+    empty.trimEnd = media::HydrocapMediaTime{1'000'000'000};
     empty.container = "mp4";
     empty.copyStreams = true;
-    const WpsRecStatus second = transcoder.run(empty, observer);
-    EXPECT_EQ(second.code(), WpsRecErrorCode::MuxFailed) << second.message();
+    const HydrocapStatus second = transcoder.run(empty, observer);
+    EXPECT_EQ(second.code(), HydrocapErrorCode::MuxFailed) << second.message();
     EXPECT_FALSE(std::filesystem::exists(empty.output));
 
     std::error_code ignored;
     std::filesystem::remove(source, ignored);
 }
 
-} // namespace wpsrec::mux
+} // namespace hydrocap::mux

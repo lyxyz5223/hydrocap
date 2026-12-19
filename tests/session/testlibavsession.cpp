@@ -6,10 +6,10 @@
 // 断言方式是用 libavformat 把文件读回来（流数、编码、分辨率、包数、时长），
 // 而不是跑 ffprobe 进程比对文本——后者会因为 FFmpeg 版本不同而假红。
 
-#include "codec/wpsreclibavencoderfactory.h"
+#include "codec/hydrocaplibavencoderfactory.h"
 #include "fake/fakesession.h"
-#include "mux/wpsreclibavmuxerfactory.h"
-#include "session/wpsrecdefaultsessionfactory.h"
+#include "mux/hydrocaplibavmuxerfactory.h"
+#include "session/hydrocapdefaultsessionfactory.h"
 
 #include <gtest/gtest.h>
 
@@ -34,19 +34,19 @@ extern "C" {
 #include <system_error>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
-using media::WpsRecMediaTime;
-using media::WpsRecPixelFormat;
-using media::WpsRecVideoFormat;
+using media::HydrocapMediaTime;
+using media::HydrocapPixelFormat;
+using media::HydrocapVideoFormat;
 
-constexpr WpsRecVideoFormat kFormat{320, 240, WpsRecPixelFormat::Bgra, {30, 1}};
+constexpr HydrocapVideoFormat kFormat{320, 240, HydrocapPixelFormat::Bgra, {30, 1}};
 
 /**
  * @brief 一条流的回读结果。
  */
-struct WpsRecStreamProbe {
+struct HydrocapStreamProbe {
     int codecId{0};             /**< AVCodecID。 */
     int width{0};               /**< 视频宽。 */
     int height{0};              /**< 视频高。 */
@@ -61,7 +61,7 @@ struct WpsRecStreamProbe {
 /**
  * @brief 回读结果。
  */
-struct WpsRecProbe {
+struct HydrocapProbe {
     bool ok{false};               /**< 是否成功打开并读完。 */
     int streamCount{0};           /**< 流数。 */
     int codecId{0};               /**< 首条流的 AVCodecID。 */
@@ -69,7 +69,7 @@ struct WpsRecProbe {
     int height{0};                /**< 首条流的高。 */
     int packetCount{0};           /**< 读出的总包数。 */
     std::int64_t durationMs{0};   /**< 容器时长。 */
-    std::vector<WpsRecStreamProbe> streams; /**< 每条流各自的读数，索引即流索引。 */
+    std::vector<HydrocapStreamProbe> streams; /**< 每条流各自的读数，索引即流索引。 */
 };
 
 /**
@@ -92,7 +92,7 @@ double toMilliseconds(std::int64_t value, AVRational timebase)
  * @param[in] thresholdMs 阈值（毫秒）。
  * @return 毫秒数；没有这样的包时返回 -1。
  */
-double firstPtsAtLeast(const WpsRecStreamProbe& stream, double thresholdMs)
+double firstPtsAtLeast(const HydrocapStreamProbe& stream, double thresholdMs)
 {
     for (const double ptsMs : stream.ptsMs) {
         if (ptsMs >= thresholdMs) {
@@ -110,7 +110,7 @@ double firstPtsAtLeast(const WpsRecStreamProbe& stream, double thresholdMs)
  * @note 暂停在时间轴上就是一次跳变：接上了，洞就在 anchor 处；没接上，这条流根本
  *       不会有洞（包按累计采样排，间距恒定）——这正是"认不认输入 pts"的判据。
  */
-double largestGapEnd(const WpsRecStreamProbe& stream, double& gapMs)
+double largestGapEnd(const HydrocapStreamProbe& stream, double& gapMs)
 {
     gapMs = 0.0;
     if (stream.ptsMs.size() < 2) {
@@ -134,9 +134,9 @@ double largestGapEnd(const WpsRecStreamProbe& stream, double& gapMs)
  * @param[in] path 文件路径。
  * @return 回读结果；打不开时 ok 为 false。
  */
-WpsRecProbe probe(const std::filesystem::path& path)
+HydrocapProbe probe(const std::filesystem::path& path)
 {
-    WpsRecProbe result;
+    HydrocapProbe result;
     AVFormatContext* context = nullptr;
     // Windows 上 avio 按 UTF-8 解析路径，中文目录直接传 ANSI 会打不开。
     const std::u8string wide = path.u8string();
@@ -240,31 +240,31 @@ public:
     {
         config.audio.enabled = true;
         config.audio.loopback = true;
-        config.audio.format = media::WpsRecAudioFormat{48000, 2, media::WpsRecSampleFormat::S16,
-                                                       media::WpsRecChannelLayout::Stereo};
+        config.audio.format = media::HydrocapAudioFormat{48000, 2, media::HydrocapSampleFormat::S16,
+                                                       media::HydrocapChannelLayout::Stereo};
     }
 
-    test::WpsRecFakeSourceFactory sources;
-    codec::WpsRecLibavEncoderFactory encoders;
-    mux::WpsRecLibavMuxerFactory muxers;
-    session::WpsRecDefaultSessionFactory factory;
-    config::WpsRecRecordingConfig config;
-    std::unique_ptr<port::IWpsRecRecordingSession> session;
-    WpsRecStatus lastError;
+    test::HydrocapFakeSourceFactory sources;
+    codec::HydrocapLibavEncoderFactory encoders;
+    mux::HydrocapLibavMuxerFactory muxers;
+    session::HydrocapDefaultSessionFactory factory;
+    config::HydrocapRecordingConfig config;
+    std::unique_ptr<port::IHydrocapRecordingSession> session;
+    HydrocapStatus lastError;
 };
 
 TEST(LibavSessionTest, ProducesAPlayableFile)
 {
-    LibavHarness harness{std::filesystem::temp_directory_path() / "wpsrec-session-e2e"};
+    LibavHarness harness{std::filesystem::temp_directory_path() / "hydrocap-session-e2e"};
     ASSERT_TRUE(harness.create());
 
-    const WpsRecStatus started = harness.session->start();
-    if (started.code() == WpsRecErrorCode::NotSupported) {
+    const HydrocapStatus started = harness.session->start();
+    if (started.code() == HydrocapErrorCode::NotSupported) {
         GTEST_SKIP() << "本机没有可用的 H.264 编码器：" << started.message();
     }
     ASSERT_TRUE(started.ok()) << started.message();
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     for (int index = 0; index < 15; ++index) {
         ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval * index).ok());
     }
@@ -277,7 +277,7 @@ TEST(LibavSessionTest, ProducesAPlayableFile)
     EXPECT_GT(result.bytes, 1000U) << "只有文件头没有帧数据时不可能有几千字节";
     EXPECT_EQ(result.frameCount, 15U);
 
-    const WpsRecProbe readBack = probe(result.outputPath);
+    const HydrocapProbe readBack = probe(result.outputPath);
     ASSERT_TRUE(readBack.ok) << "产物打不开：finalize 没写对？";
     EXPECT_EQ(readBack.streamCount, 1);
     EXPECT_EQ(readBack.codecId, static_cast<int>(AV_CODEC_ID_H264));
@@ -294,31 +294,31 @@ TEST(LibavSessionTest, WritesVideoAndAudioIntoSeparateStreamsOfOneFile)
     //   * 两条流都在 moov 里（说明两路都真的写了包，不是空的 trak）；
     //   * 音频那一条是 AAC，参数（采样率 / 声道）与协商结果一致；
     //   * 两路的起点都在 0 附近（音频是主时钟，视频不后移）。
-    LibavHarness harness{std::filesystem::temp_directory_path() / "wpsrec-session-e2e-av"};
+    LibavHarness harness{std::filesystem::temp_directory_path() / "hydrocap-session-e2e-av"};
     harness.enableAudio();
     ASSERT_TRUE(harness.create());
 
-    const WpsRecStatus started = harness.session->start();
-    if (started.code() == WpsRecErrorCode::NotSupported) {
+    const HydrocapStatus started = harness.session->start();
+    if (started.code() == HydrocapErrorCode::NotSupported) {
         GTEST_SKIP() << "本机没有可用的编码器：" << started.message();
     }
     ASSERT_TRUE(started.ok()) << started.message();
 
     // 视频：15 帧 @30fps = 500 ms。音频：每块 10 ms，推到 500 ms（首块由 start 预热给出）。
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     for (int index = 0; index < 15; ++index) {
         ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval * index).ok());
     }
     for (int block = 1; block < 50; ++block) {
         ASSERT_TRUE(harness.sources.lastAudioSource()
-                        ->emitFrames(480, WpsRecMediaTime{block * 10'000'000LL})
+                        ->emitFrames(480, HydrocapMediaTime{block * 10'000'000LL})
                         .ok());
     }
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
 
-    const WpsRecProbe readBack = probe(stopped.value().outputPath);
+    const HydrocapProbe readBack = probe(stopped.value().outputPath);
     ASSERT_TRUE(readBack.ok) << "产物打不开";
     ASSERT_EQ(readBack.streamCount, 2) << "音画必须在同一个文件里，各占一条流";
 
@@ -353,17 +353,17 @@ TEST(LibavSessionTest, PauseResumeKeepsBothRealStreamsOnTheSameAnchor)
     // 会话层的 PauseResumePutsBothStreamsOnTheSameAnchor 用的是假编码器：它把输入 pts
     // 原样透传，所以"两路共用 anchor"在那儿必然成立。真 AAC 的包 pts 由编码器自己按
     // 累计采样推导，只认"输入时钟跳变"——这一条才是那个组合的真验证。
-    LibavHarness harness{std::filesystem::temp_directory_path() / "wpsrec-session-e2e-pause"};
+    LibavHarness harness{std::filesystem::temp_directory_path() / "hydrocap-session-e2e-pause"};
     harness.enableAudio();
     ASSERT_TRUE(harness.create());
 
-    const WpsRecStatus started = harness.session->start();
-    if (started.code() == WpsRecErrorCode::NotSupported) {
+    const HydrocapStatus started = harness.session->start();
+    if (started.code() == HydrocapErrorCode::NotSupported) {
         GTEST_SKIP() << "本机没有可用的编码器：" << started.message();
     }
     ASSERT_TRUE(started.ok()) << started.message();
 
-    const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+    const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
     // 第一段：8 帧视频（0..233 ms）+ 15 块音频（0..140 ms）。
     // anchor 取两路"最后一帧 pts + 时长"的最大值 = 233.3 + 33.3 = 266.7 ms。
     for (int index = 0; index < 8; ++index) {
@@ -371,7 +371,7 @@ TEST(LibavSessionTest, PauseResumeKeepsBothRealStreamsOnTheSameAnchor)
     }
     for (int block = 1; block < 15; ++block) {
         ASSERT_TRUE(harness.sources.lastAudioSource()
-                        ->emitFrames(480, WpsRecMediaTime{block * 10'000'000LL})
+                        ->emitFrames(480, HydrocapMediaTime{block * 10'000'000LL})
                         .ok());
     }
 
@@ -384,14 +384,14 @@ TEST(LibavSessionTest, PauseResumeKeepsBothRealStreamsOnTheSameAnchor)
     }
     for (int block = 0; block < 10; ++block) {
         ASSERT_TRUE(harness.sources.lastAudioSource()
-                        ->emitFrames(480, WpsRecMediaTime{block * 10'000'000LL})
+                        ->emitFrames(480, HydrocapMediaTime{block * 10'000'000LL})
                         .ok());
     }
 
     const auto stopped = harness.session->stop();
     ASSERT_TRUE(stopped.ok()) << stopped.status().message();
 
-    const WpsRecProbe readBack = probe(stopped.value().outputPath);
+    const HydrocapProbe readBack = probe(stopped.value().outputPath);
     ASSERT_TRUE(readBack.ok) << "产物打不开";
     ASSERT_EQ(readBack.streamCount, 2);
 
@@ -420,18 +420,18 @@ TEST(LibavSessionTest, PauseResumeKeepsBothRealStreamsOnTheSameAnchor)
 }
 
 TEST(LibavSessionTest, SecondRecordingDoesNotOverwriteTheFirst){
-    LibavHarness harness{std::filesystem::temp_directory_path() / "wpsrec-session-e2e-twice"};
+    LibavHarness harness{std::filesystem::temp_directory_path() / "hydrocap-session-e2e-twice"};
 
     std::filesystem::path firstPath;
     for (int round = 0; round < 2; ++round) {
         ASSERT_TRUE(harness.create());
-        const WpsRecStatus started = harness.session->start();
-        if (started.code() == WpsRecErrorCode::NotSupported) {
+        const HydrocapStatus started = harness.session->start();
+        if (started.code() == HydrocapErrorCode::NotSupported) {
             GTEST_SKIP() << "本机没有可用的 H.264 编码器：" << started.message();
         }
         ASSERT_TRUE(started.ok()) << started.message();
 
-        const WpsRecMediaTime interval = media::frameInterval(kFormat.frameRate);
+        const HydrocapMediaTime interval = media::frameInterval(kFormat.frameRate);
         for (int index = 0; index < 5; ++index) {
             ASSERT_TRUE(harness.sources.lastVideoSource()->emitFrame(interval * index).ok());
         }
@@ -451,15 +451,15 @@ TEST(LibavSessionTest, StopRemovesThePartialFileWhenFinalizeCannotHappen)
 {
     // 这条用例防的是"失败后留下一个不能播的 mp4"：会话在失败路径上必须 abort()。
     // 用假封装器观察 abort 的调用，比在真机上制造磁盘满要可靠得多。
-    test::WpsRecFakeSourceFactory sources;
-    test::WpsRecFakeEncoderFactory encoders;
-    test::WpsRecFakeMuxerFactory muxers;
-    session::WpsRecDefaultSessionFactory factory{sources, encoders, muxers};
+    test::HydrocapFakeSourceFactory sources;
+    test::HydrocapFakeEncoderFactory encoders;
+    test::HydrocapFakeMuxerFactory muxers;
+    session::HydrocapDefaultSessionFactory factory{sources, encoders, muxers};
 
-    config::WpsRecRecordingConfig config;
+    config::HydrocapRecordingConfig config;
     config.video.format = kFormat;
     config.audio.enabled = false;
-    config.output.directory = std::filesystem::temp_directory_path() / "wpsrec-session-e2e-abort";
+    config.output.directory = std::filesystem::temp_directory_path() / "hydrocap-session-e2e-abort";
     config.output.nameTemplate = "abort";
 
     auto created = factory.create(config);
@@ -468,12 +468,12 @@ TEST(LibavSessionTest, StopRemovesThePartialFileWhenFinalizeCannotHappen)
     ASSERT_TRUE(session->start().ok());
 
     muxers.lastMuxer()->failOnWrite(true);
-    EXPECT_EQ(sources.lastVideoSource()->emitFrame(WpsRecMediaTime{0}).code(),
-              WpsRecErrorCode::MuxFailed);
+    EXPECT_EQ(sources.lastVideoSource()->emitFrame(HydrocapMediaTime{0}).code(),
+              HydrocapErrorCode::MuxFailed);
 
     EXPECT_FALSE(session->stop().ok());
     EXPECT_TRUE(muxers.lastMuxer()->aborted());
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

@@ -1,12 +1,12 @@
 // 命名规范守卫：把以下五条约定变成可执行的断言。
-//   1. 文件名全小写连写，且以 wpsrec 开头（wpsrecvideoframe.h）；
-//   2. 类型名 WpsRec / IWpsRec 前缀 + 驼峰；
-//   3. 接口文件（port/ 目录）文件名保留 i 前缀且保留前缀名（iwpsrecencoder.h）；
+//   1. 文件名全小写连写，且以 hydrocap 开头（hydrocapvideoframe.h）；
+//   2. 类型名 Hydrocap / IHydrocap 前缀 + 驼峰；
+//   3. 接口文件（port/ 目录）文件名保留 i 前缀且保留前缀名（ihydrocapencoder.h）；
 //   4. 成员函数首字母小写驼峰，成员变量 m_ / 静态成员 s_，全局变量 g_；
 //   5. 代码里不出现自定义的全小写 + 下划线标识符（std 等第三方名字不在此列）。
 //
 // 手工遵守约定靠不住，于是让 CI 来记这件事：谁新增一个 VideoSource.h 或者一个裸名字的
-// 结构体，这里立刻红。检查范围是 include/wpsrec/**/*.h 与 src/**/*.{h,cpp}；
+// 结构体，这里立刻红。检查范围是 include/hydrocap/**/*.h 与 src/**/*.{h,cpp}；
 // tests/ 与 tools/ 不在此列（测试文件靠 test 前缀被 gtest 发现，工具入口固定叫 main.cpp）。
 
 #include <gtest/gtest.h>
@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace wpsrec {
+namespace hydrocap {
 namespace {
 
 namespace fs = std::filesystem;
@@ -41,7 +41,7 @@ struct HeaderDoc {
  */
 std::vector<HeaderDoc> loadHeaders()
 {
-    const fs::path root{WPSREC_PUBLIC_INCLUDE_DIR};
+    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
     std::vector<fs::path> paths;
 
     if (!fs::exists(root)) {
@@ -87,11 +87,11 @@ bool isCommentLine(const std::string& line)
 /**
  * @brief 判断类型名是否符合"前缀 + 驼峰"约定。
  * @param[in] name 类型名。
- * @return true 表示带 WpsRec 或 IWpsRec 前缀。
+ * @return true 表示带 Hydrocap 或 IHydrocap 前缀。
  */
 bool hasProjectPrefix(const std::string& name)
 {
-    return name.rfind("WpsRec", 0) == 0 || name.rfind("IWpsRec", 0) == 0;
+    return name.rfind("Hydrocap", 0) == 0 || name.rfind("IHydrocap", 0) == 0;
 }
 
 /**
@@ -118,9 +118,9 @@ TEST(NamingConventionTest, AllPublicHeaderFileNamesAreLowercase)
 
 TEST(NamingConventionTest, HeaderDirectoryNamesAreLowercase)
 {
-    // 只检查 include/wpsrec 这一棵树：工程外的上级目录（例如课程目录 ClassExamProject）
+    // 只检查 include/hydrocap 这一棵树：工程外的上级目录（例如课程目录 ClassExamProject）
     // 不归命名规范管，也不该让测试变红。
-    const fs::path root{WPSREC_PUBLIC_INCLUDE_DIR};
+    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
     for (const auto& header : loadHeaders()) {
         for (const auto& part : header.path.lexically_relative(root)) {
             const std::string name = part.string();
@@ -136,25 +136,25 @@ TEST(NamingConventionTest, HeaderDirectoryNamesAreLowercase)
 }
 
 /**
- * @brief 判断文件名是否带工程前缀：wpsrec 开头，接口文件允许 i 前缀。
+ * @brief 判断文件名是否带工程前缀：hydrocap 开头，接口文件允许 i 前缀。
  * @param[in] name 不含路径的文件名。
- * @return true 表示带 wpsrec / iwpsrec 前缀。
+ * @return true 表示带 hydrocap / ihydrocap 前缀。
  */
 bool hasFilePrefix(const std::string& name)
 {
-    return name.rfind("wpsrec", 0) == 0 || name.rfind("iwpsrec", 0) == 0;
+    return name.rfind("hydrocap", 0) == 0 || name.rfind("ihydrocap", 0) == 0;
 }
 
 TEST(NamingConventionTest, PublicHeaderFileNamesCarryProjectPrefix)
 {
-    // include/wpsrec/ 这一层已经有路径前缀，但文件名自己也要带。理由很实际：编译错误、
+    // include/hydrocap/ 这一层已经有路径前缀，但文件名自己也要带。理由很实际：编译错误、
     // 崩溃栈、IDE 的 "Open File" 里看到的只是基名，没有前缀就分不清是哪个库的头。
     std::size_t checked = 0;
     for (const auto& header : loadHeaders()) {
         const std::string name = header.path.filename().string();
         ++checked;
         EXPECT_TRUE(hasFilePrefix(name))
-            << "公共头文件名必须带 wpsrec 前缀（接口为 iwpsrec）：" << header.path.string();
+            << "公共头文件名必须带 hydrocap 前缀（接口为 ihydrocap）：" << header.path.string();
     }
     EXPECT_GT(checked, 20U) << "未扫描到公共头文件，检查 include 根路径是否配置正确";
 }
@@ -186,9 +186,9 @@ std::vector<fs::path> collectFiles(const fs::path& root, const std::vector<std::
 
 TEST(NamingConventionTest, ImplementationFileNamesCarryProjectPrefix)
 {
-    // src/ 下的文件不在 wpsrec/ 目录里，路径帮不了忙，只能靠文件名自己带前缀：
+    // src/ 下的文件不在 hydrocap/ 目录里，路径帮不了忙，只能靠文件名自己带前缀：
     // 否则 #include "capture/framepacer.h" 会把内部实现头伪装成一个通用工具头。
-    const fs::path sourceRoot{WPSREC_SOURCE_DIR};
+    const fs::path sourceRoot{HYDROCAP_SOURCE_DIR};
     const auto files = collectFiles(sourceRoot / "src", {".h", ".cpp"});
 
     std::size_t checked = 0;
@@ -196,16 +196,16 @@ TEST(NamingConventionTest, ImplementationFileNamesCarryProjectPrefix)
         const std::string name = file.filename().string();
         ++checked;
         EXPECT_TRUE(hasFilePrefix(name))
-            << "实现层文件名必须带 wpsrec 前缀（例如 wpsrecframepacer.cpp）：" << file.string();
+            << "实现层文件名必须带 hydrocap 前缀（例如 hydrocapframepacer.cpp）：" << file.string();
     }
-    EXPECT_GT(checked, 5U) << "未扫描到实现层文件，检查 WPSREC_SOURCE_DIR 是否配置正确";
+    EXPECT_GT(checked, 5U) << "未扫描到实现层文件，检查 HYDROCAP_SOURCE_DIR 是否配置正确";
 }
 
 TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)
 {
-    // port/ 目录专放接口，因此文件名必须保留 i 前缀，且不能把 WpsRec 前缀名吃掉：
-    // 接口类型叫 IWpsRecEncoder，文件就叫 iwpsrecencoder.h，一眼能对回类型。
-    const fs::path portRoot = fs::path{WPSREC_PUBLIC_INCLUDE_DIR} / "wpsrec" / "port";
+    // port/ 目录专放接口，因此文件名必须保留 i 前缀，且不能把 Hydrocap 前缀名吃掉：
+    // 接口类型叫 IHydrocapEncoder，文件就叫 ihydrocapencoder.h，一眼能对回类型。
+    const fs::path portRoot = fs::path{HYDROCAP_PUBLIC_INCLUDE_DIR} / "hydrocap" / "port";
 
     std::size_t checked = 0;
     for (const auto& header : loadHeaders()) {
@@ -217,12 +217,12 @@ TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)
         ++checked;
 
         const std::string name = header.path.filename().string();
-        EXPECT_EQ(name.rfind("iwpsrec", 0), 0U)
-            << "接口文件名必须为 iwpsrec<名字>.h（保留 i 前缀与 WpsRec 前缀名）："
+        EXPECT_EQ(name.rfind("ihydrocap", 0), 0U)
+            << "接口文件名必须为 ihydrocap<名字>.h（保留 i 前缀与 Hydrocap 前缀名）："
             << header.path.string();
 
-        EXPECT_NE(header.text.find("class IWpsRec"), std::string::npos)
-            << "port/ 下的文件应声明接口，但没有找到 class IWpsRec…："
+        EXPECT_NE(header.text.find("class IHydrocap"), std::string::npos)
+            << "port/ 下的文件应声明接口，但没有找到 class IHydrocap…："
             << header.path.string();
     }
 
@@ -252,7 +252,7 @@ TEST(NamingConventionTest, EveryTypeDeclarationUsesProjectPrefix)
                 }
                 EXPECT_TRUE(hasProjectPrefix(name))
                     << header.path.string() << ":" << lineNumber << " 类型 " << name
-                    << " 缺少 WpsRec / IWpsRec 前缀";
+                    << " 缺少 Hydrocap / IHydrocap 前缀";
             }
         }
     }
@@ -424,7 +424,7 @@ TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
     // 剩下的 `has_value` 被当成裸标识符，逼得业务代码把 `x.has_value()` 写成
     // `x ? true : false` 来躲检查——那是检查器的 bug，不该让业务代码迁就。
     const std::regex memberAccess(R"((?:->|\.|::)\s*[A-Za-z_][A-Za-z0-9_]*)");
-    // 但 `::` 会连**本工程自己的**类外定义一起抹掉：`void WpsRecFoo::do_thing()` 里
+    // 但 `::` 会连**本工程自己的**类外定义一起抹掉：`void HydrocapFoo::do_thing()` 里
     // 整个 `::do_thing` 被抹，`do_thing` 就不再受检查。所以额外把类外定义的
     // "类名::函数名" 抓出来单独验一遍——只验后半个名字是不是 snake_case。
     const std::regex qualifiedDefinition(R"(\b([A-Za-z_][A-Za-z0-9_]*)::~?([A-Za-z_][A-Za-z0-9_]*)\s*\()");
@@ -437,7 +437,7 @@ TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
     for (const auto& header : loadHeaders()) {
         std::string code = stripCommentsAndLiterals(header.text);
 
-        // 先把"类外定义"的函数名挑出来单独查：`void WpsRecFoo::do_thing() {` 里的
+        // 先把"类外定义"的函数名挑出来单独查：`void HydrocapFoo::do_thing() {` 里的
         // `do_thing` 会被下面的 memberAccess 连 `::` 一起抹掉，不在这里查就漏了。
         {
             std::istringstream rawStream(code);
@@ -504,7 +504,7 @@ TEST(NamingConventionTest, NoSnakeCaseIdentifiers)
 TEST(NamingConventionTest, ClassDataMembersUseMemberPrefix)
 {
     // class / struct 体内（private / protected 区）的数据成员必须 m_ 前缀，静态成员用 s_。
-    // 公开字段的纯值对象（WpsRecVideoFormat 之类）属于 POD，不在本条约束内。
+    // 公开字段的纯值对象（HydrocapVideoFormat 之类）属于 POD，不在本条约束内。
     const std::regex classOpen(R"(^\s*(class|struct)\s+([A-Za-z_][A-Za-z0-9_]*))");
     const std::regex accessSpec(R"(^\s*(public|protected|private)\s*:)");
 
@@ -542,7 +542,7 @@ TEST(NamingConventionTest, ClassDataMembersUseMemberPrefix)
                     if (parseDataMemberLine(line, name, isStatic)) {
                         ++checked;
                         if (top.access == "public") {
-                            // 值对象（WpsRecVideoFormat 之类）的公开字段就是它的对外契约，
+                            // 值对象（HydrocapVideoFormat 之类）的公开字段就是它的对外契约，
                             // 保持 camelCase 才能写 {.width = 1920} 这种可读的聚合初始化。
                             EXPECT_NE(name.rfind("m_", 0), 0U)
                                 << header.path.string() << ":" << lineNumber << " 公开字段 " << name
@@ -641,7 +641,7 @@ TEST(NamingConventionTest, MemberFunctionsAreLowerCamel)
 
 TEST(NamingConventionTest, EnumValuesUseUpperCamel)
 {
-    // 枚举值一律大写驼峰：WpsRecErrorCode::InvalidArgument、WpsRecPixelFormat::Yuv420p。
+    // 枚举值一律大写驼峰：HydrocapErrorCode::InvalidArgument、HydrocapPixelFormat::Yuv420p。
     // 这样"首字母大写的标识符"在库里只有类型名和枚举值两类，扫一眼就能分辨角色。
     const std::regex enumBlock(R"(enum\s+class\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{([^}]*)\})");
     const std::regex valueLine(R"(^\s*([A-Za-z_][A-Za-z0-9_]*))");
@@ -679,9 +679,9 @@ TEST(NamingConventionTest, FakeEventNamesCarryKindPrefix)
     //
     // 边界：正则只认字面量。若将来写成 record(name)（变量/拼接），这条守卫会静默漏掉它。
     // 目前 14 处全是字面量；真需要动态事件名时，得改成运行时登记或让 record 自己校验。跨过去之前先想清楚这一点。
-    const fs::path fakeRoot = fs::path{WPSREC_SOURCE_DIR} / "tests" / "fake";
+    const fs::path fakeRoot = fs::path{HYDROCAP_SOURCE_DIR} / "tests" / "fake";
     const auto files = collectFiles(fakeRoot, {".h"});
-    ASSERT_FALSE(files.empty()) << "未找到替身头文件，检查 WPSREC_SOURCE_DIR 是否配置正确";
+    ASSERT_FALSE(files.empty()) << "未找到替身头文件，检查 HYDROCAP_SOURCE_DIR 是否配置正确";
 
     // 自定义定界符：正则里的 `")` 会提前结束默认的 R"(…)"。
     const std::regex recordCall(R"re(record\("([^"]*)"\))re");
@@ -714,4 +714,4 @@ TEST(NamingConventionTest, FakeEventNamesCarryKindPrefix)
 }
 
 } // namespace
-} // namespace wpsrec
+} // namespace hydrocap

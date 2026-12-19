@@ -1,36 +1,36 @@
-#include "capture/wpsrecframepacer.h"
+#include "capture/hydrocapframepacer.h"
 
 #include <gtest/gtest.h>
 
-namespace wpsrec::capture {
+namespace hydrocap::capture {
 namespace {
 
-using media::WpsRecMediaTime;
-using media::WpsRecRational;
-using media::WpsRecTimebase;
+using media::HydrocapMediaTime;
+using media::HydrocapRational;
+using media::HydrocapTimebase;
 
 /** @brief 30fps 的帧间隔，测试里反复用到。 */
 constexpr std::int64_t g_thirtyFpsInterval = 33'333'333;
 
 TEST(FramePacerTest, IntervalFollowsFrameRate)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
-    EXPECT_EQ(pacer.interval(), WpsRecMediaTime{g_thirtyFpsInterval});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
+    EXPECT_EQ(pacer.interval(), HydrocapMediaTime{g_thirtyFpsInterval});
 
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{60, 1});
-    EXPECT_EQ(pacer.interval(), WpsRecMediaTime{16'666'666});
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{60, 1});
+    EXPECT_EQ(pacer.interval(), HydrocapMediaTime{16'666'666});
 }
 
 TEST(FramePacerTest, PtsIsNormalizedToFrameIndex)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
 
     // 每帧都准点：pts 必须是 n × 间隔，而不是"抓完时的墙钟时间"
     for (std::int64_t index = 0; index < 5; ++index) {
-        EXPECT_EQ(pacer.pts(), WpsRecMediaTime{index * g_thirtyFpsInterval});
-        EXPECT_EQ(pacer.nextDeadline(), WpsRecMediaTime{index * g_thirtyFpsInterval});
+        EXPECT_EQ(pacer.pts(), HydrocapMediaTime{index * g_thirtyFpsInterval});
+        EXPECT_EQ(pacer.nextDeadline(), HydrocapMediaTime{index * g_thirtyFpsInterval});
         EXPECT_EQ(pacer.advance(pacer.nextDeadline()), 0) << "准点出帧不应计为丢帧";
     }
     EXPECT_EQ(pacer.frameIndex(), 5);
@@ -38,26 +38,26 @@ TEST(FramePacerTest, PtsIsNormalizedToFrameIndex)
 
 TEST(FramePacerTest, StartOffsetShiftsDeadlines)
 {
-    const WpsRecMediaTime start{1'000'000'000}; // 录制零点在 1s 处
-    WpsRecFramePacer pacer;
-    pacer.reset(start, WpsRecRational{30, 1});
+    const HydrocapMediaTime start{1'000'000'000}; // 录制零点在 1s 处
+    HydrocapFramePacer pacer;
+    pacer.reset(start, HydrocapRational{30, 1});
 
-    EXPECT_EQ(pacer.pts(), WpsRecMediaTime{0}) << "pts 永远相对零点，与时钟绝对值无关";
+    EXPECT_EQ(pacer.pts(), HydrocapMediaTime{0}) << "pts 永远相对零点，与时钟绝对值无关";
     EXPECT_EQ(pacer.nextDeadline(), start);
 
-    pacer.advance(start + WpsRecMediaTime{g_thirtyFpsInterval});
-    EXPECT_EQ(pacer.pts(), WpsRecMediaTime{g_thirtyFpsInterval});
-    EXPECT_EQ(pacer.nextDeadline(), start + WpsRecMediaTime{g_thirtyFpsInterval});
+    pacer.advance(start + HydrocapMediaTime{g_thirtyFpsInterval});
+    EXPECT_EQ(pacer.pts(), HydrocapMediaTime{g_thirtyFpsInterval});
+    EXPECT_EQ(pacer.nextDeadline(), start + HydrocapMediaTime{g_thirtyFpsInterval});
 }
 
 // 抓屏卡顿（切全屏、GPU 重建）会落后好几格。此时不能老老实实补帧，
 // 否则播放端会看到一段"快放"；正确行为是快进到最近一格并如实上报丢帧数。
 TEST(FramePacerTest, LateTickSkipsFramesInsteadOfCatchingUp)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
 
-    const auto now = WpsRecMediaTime{g_thirtyFpsInterval * 10};
+    const auto now = HydrocapMediaTime{g_thirtyFpsInterval * 10};
     const std::int64_t skipped = pacer.advance(now);
 
     EXPECT_EQ(skipped, 9) << "落后 10 格只应保留当前这一格";
@@ -68,12 +68,12 @@ TEST(FramePacerTest, LateTickSkipsFramesInsteadOfCatchingUp)
 
 TEST(FramePacerTest, SlightlyLateTickDoesNotSkip)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
 
     // 晚 20ms 出帧（还不到一整格）：属于正常抖动，不能丢帧，
     // 否则每次抓屏慢几毫秒就会持续掉帧
-    EXPECT_EQ(pacer.advance(WpsRecMediaTime{20'000'000}), 0);
+    EXPECT_EQ(pacer.advance(HydrocapMediaTime{20'000'000}), 0);
     EXPECT_EQ(pacer.frameIndex(), 1);
 }
 
@@ -82,12 +82,12 @@ TEST(FramePacerTest, SlightlyLateTickDoesNotSkip)
 // 依旧落在整格上（n × 间隔），而不是被这次卡顿带到"永久晚 7ms"的位置。
 TEST(FramePacerTest, SkipAccountsForExactlyTheSlotsThatWereMissed)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
-    const WpsRecMediaTime interval{g_thirtyFpsInterval};
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
+    const HydrocapMediaTime interval{g_thirtyFpsInterval};
 
     // 第 0 帧抓到一半卡了 40ms（比一格多 7ms）：丢掉第 1 格。
-    EXPECT_EQ(pacer.advance(WpsRecMediaTime{40'000'000}), 1);
+    EXPECT_EQ(pacer.advance(HydrocapMediaTime{40'000'000}), 1);
     EXPECT_EQ(pacer.frameIndex(), 2);
     EXPECT_EQ(pacer.nextDeadline(), interval * 2) << "节拍必须仍对齐在整格上";
 
@@ -104,9 +104,9 @@ TEST(FramePacerTest, SkipAccountsForExactlyTheSlotsThatWereMissed)
 // 多算一格会让丢帧率虚高，少算一格会掩盖卡顿。
 TEST(FramePacerTest, FractionalLatenessIsNotRoundedUp)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
-    const WpsRecMediaTime interval{g_thirtyFpsInterval};
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
+    const HydrocapMediaTime interval{g_thirtyFpsInterval};
 
     const auto now = interval * 32 / 10; // 106'666'665ns
     const std::int64_t skipped = pacer.advance(now);
@@ -118,28 +118,28 @@ TEST(FramePacerTest, FractionalLatenessIsNotRoundedUp)
 
 TEST(FramePacerTest, InvalidFrameRateIsInert)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{0, 1});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{0, 1});
 
-    EXPECT_EQ(pacer.interval(), WpsRecMediaTime{0});
-    EXPECT_EQ(pacer.advance(WpsRecMediaTime{1'000'000'000}), 0);
+    EXPECT_EQ(pacer.interval(), HydrocapMediaTime{0});
+    EXPECT_EQ(pacer.advance(HydrocapMediaTime{1'000'000'000}), 0);
     EXPECT_EQ(pacer.frameIndex(), 0) << "帧率非法时不推进，也不假装自己跑过";
 }
 
 TEST(FramePacerTest, PtsNeverGoesBackwards)
 {
-    WpsRecFramePacer pacer;
-    pacer.reset(WpsRecMediaTime{0}, WpsRecRational{30, 1});
+    HydrocapFramePacer pacer;
+    pacer.reset(HydrocapMediaTime{0}, HydrocapRational{30, 1});
 
-    WpsRecMediaTime previous{-1};
+    HydrocapMediaTime previous{-1};
     for (std::int64_t index = 0; index < 100; ++index) {
         const auto pts = pacer.pts();
         EXPECT_GT(pts.count(), previous.count()) << "pts 必须严格递增";
         previous = pts;
         // 一半准点、一半晚到 20ms，模拟抖动
-        pacer.advance(pts + WpsRecMediaTime{index % 2 == 0 ? 0 : 20'000'000});
+        pacer.advance(pts + HydrocapMediaTime{index % 2 == 0 ? 0 : 20'000'000});
     }
 }
 
 } // namespace
-} // namespace wpsrec::capture
+} // namespace hydrocap::capture

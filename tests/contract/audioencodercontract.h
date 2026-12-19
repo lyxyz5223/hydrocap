@@ -16,17 +16,17 @@
  * 且 pts 单调、首包落在输入时间轴上。
  */
 
-#include "wpsrec/media/wpsrecaudioformat.h"
-#include "wpsrec/port/iwpsrecencoder.h"
+#include "hydrocap/media/hydrocapaudioformat.h"
+#include "hydrocap/port/ihydrocapencoder.h"
 
 #include <functional>
 #include <memory>
 #include <string>
 
-namespace wpsrec::test {
+namespace hydrocap::test {
 
 /** @brief 创建一台待测音频编码器的工厂函数。 */
-using WpsRecAudioEncoderFactory = std::function<std::unique_ptr<port::IWpsRecAudioEncoder>()>;
+using HydrocapAudioEncoderFactory = std::function<std::unique_ptr<port::IHydrocapAudioEncoder>()>;
 
 /**
  * @brief 对一台音频编码器执行全部契约断言。
@@ -36,7 +36,7 @@ using WpsRecAudioEncoderFactory = std::function<std::unique_ptr<port::IWpsRecAud
  * @note 断言失败即测试失败；该函数本身不返回状态。
  */
 void runAudioEncoderContract(const std::string& label,
-                             const WpsRecAudioEncoderFactory& factory,
-                             const media::WpsRecAudioFormat& format);
+                             const HydrocapAudioEncoderFactory& factory,
+                             const media::HydrocapAudioFormat& format);
 
-} // namespace wpsrec::test
+} // namespace hydrocap::test

@@ -7,12 +7,12 @@ set(CMAKE_AUTOMOC ON)
 # 采集用 Qt（屏幕）和 WASAPI（声音），编码/封装用 FFmpeg 库（不是 ffmpeg.exe）
 find_package(Qt6 REQUIRED COMPONENTS Gui)
 
-# FFmpeg 开发包：设了 WPSREC_FFMPEG_ROOT（指向含 include/ 与 lib/ 的目录）就优先用它，
+# FFmpeg 开发包：设了 HYDROCAP_FFMPEG_ROOT（指向含 include/ 与 lib/ 的目录）就优先用它，
 # 不设则退回系统默认搜索路径。找不到时由 REQUIRED 当场报错——否则变量会停在
 # `...-NOTFOUND`，一路走到链接阶段才冒出一句看不懂的错。
 set(_ffmpeg_hint_dirs)
-if (DEFINED WPSREC_FFMPEG_ROOT AND NOT "${WPSREC_FFMPEG_ROOT}" STREQUAL "")
-    list(APPEND _ffmpeg_hint_dirs "${WPSREC_FFMPEG_ROOT}")
+if (DEFINED HYDROCAP_FFMPEG_ROOT AND NOT "${HYDROCAP_FFMPEG_ROOT}" STREQUAL "")
+    list(APPEND _ffmpeg_hint_dirs "${HYDROCAP_FFMPEG_ROOT}")
 endif()
 
 find_path(FFMPEG_INCLUDE_DIR libavcodec/avcodec.h
