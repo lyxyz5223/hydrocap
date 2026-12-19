@@ -221,8 +221,21 @@ $CacheFile = Join-Path $BuildDir 'CMakeCache.txt'
 $StampFile = Join-Path $BuildDir 'wpsrec-package.cfg'
 $guiFlag = if ($WantGui) { 'ON' } else { 'OFF' }
 $wantStamp = 'Release' + "`nGUI=$guiFlag" + "`nQt=$QtRoot" + "`nFFmpeg=$FfmpegRoot"
+$configureArgs = @(
+    '-S', $Root, '-B', $BuildDir, '-G', 'Ninja',
+    '-DCMAKE_BUILD_TYPE=Release',
+    '-DWPSREC_BUILD_TESTS=OFF',
+    '-DWPSREC_BUILD_TOOLS=OFF',
+    "-DWPSREC_BUILD_GUI=$guiFlag",
+    '-DWPSREC_WITH_FFMPEG=ON',
+    "-DWPSREC_FFMPEG_ROOT=$FfmpegRoot"
+)
+# 只打 CLI 时不传 Qt 根：src/gui 根本不参与配置，Qt 也就不是构建前提。
+if ($WantGui) { $configureArgs += "-DWPSREC_QT_ROOT=$QtRoot" }
 
-$needConfigure = $Reconfigure -or (-not (Test-Path $CacheFile))
+$needConfigure = $Reconfigure -or (-not (Test-Path $CacheFile)) `
+    -or (-not (Test-Path (Join-Path $BuildDir 'build.ninja'))) `
+    -or (-not (Test-Path (Join-Path $BuildDir 'CMakeFiles/rules.ninja')))
 if (-not $needConfigure) {
     $stampNow = if (Test-Path $StampFile) { (Get-Content $StampFile -Raw) } else { '' }
     if ($stampNow.Trim() -cne $wantStamp.Trim()) {
@@ -238,24 +251,23 @@ if ($needConfigure) {
     }
     Write-Step '[1/6] 配置 pack/build（Release）'
     Invoke-Checked 'cmake configure' {
-        $configureArgs = @(
-            '-S', $Root, '-B', $BuildDir, '-G', 'Ninja',
-            '-DCMAKE_BUILD_TYPE=Release',
-            '-DWPSREC_BUILD_TESTS=OFF',
-            '-DWPSREC_BUILD_TOOLS=OFF',
-            "-DWPSREC_BUILD_GUI=$guiFlag",
-            '-DWPSREC_WITH_FFMPEG=ON',
-            "-DWPSREC_FFMPEG_ROOT=$FfmpegRoot"
-        )
-        # 只打 CLI 时不传 Qt 根：src/gui 根本不参与配置，Qt 也就不是构建前提。
-        if ($WantGui) { $configureArgs += "-DWPSREC_QT_ROOT=$QtRoot" }
         & $CMake @configureArgs | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "cmake 退出码 $LASTEXITCODE" }
+        if (-not (Test-Path (Join-Path $BuildDir 'CMakeFiles/rules.ninja'))) {
+            throw 'cmake 配置后缺少 CMakeFiles/rules.ninja'
+        }
     }
     Set-Content -Path $StampFile -Value $wantStamp -Encoding utf8
 }
 else {
-    Write-Step '[1/6] 配置已存在，跳过'
+    Write-Step '[1/6] 配置已存在，增量刷新'
+    # 不能只靠 ninja 的“Re-running CMake”：新增目标/规则时，ninja 在本次调用里
+    # 重新生成 build.ninja 后仍会报 unknown build rule（例如新加的 wpsrec_media）。
+    # 先显式配置一遍，把 build.ninja 和 CMakeFiles/rules.ninja 都刷新好再构建。
+    Invoke-Checked 'cmake configure' {
+        & $CMake @configureArgs | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "cmake 退出码 $LASTEXITCODE" }
+    }
 }
 
 # ── 2. 构建 ──────────────────────────────────────────────────────────
@@ -319,6 +331,9 @@ function New-PackageDefinition {
     )
     $base = if ($Suffix) { "wpsrecorder-$Suffix-$Version" } else { "wpsrecorder-$Version" }
     $stage = Join-Path $StageDir $Key
+    # Windows PowerShell 5.1 不允许在哈希表字面量里直接写 if 语句作为值，先算出来。
+    $display = if ($HasGui) { 'wpsrecorder 屏幕录制' } else { 'wpsrecorder 命令行' }
+    $exeName = if ($HasGui) { 'wpsrecorder.exe' } else { 'wpsrecorder_cli.exe' }
     [pscustomobject]@{
         Key       = $Key
         Root      = $RootName
@@ -329,8 +344,8 @@ function New-PackageDefinition {
         ZipPath   = Join-Path $PackDir "$base-win64.zip"
         SetupPath = Join-Path $PackDir "$base-setup.exe"
         SetupName = "$base-setup.exe"
-        Display   = if ($HasGui) { 'wpsrecorder 屏幕录制' } else { 'wpsrecorder 命令行' }
-        ExeName   = if ($HasGui) { 'wpsrecorder.exe' } else { 'wpsrecorder_cli.exe' }
+        Display   = $display
+        ExeName   = $exeName
     }
 }
 
@@ -360,7 +375,7 @@ else {
 
 # ── 3. 逐包暂存 ──────────────────────────────────────────────────────
 Write-Step '[3/6] 组装 stage'
-$ffmpegDlls = @('avcodec-62.dll', 'avformat-62.dll', 'avutil-60.dll', 'swscale-9.dll', 'swresample-6.dll')
+$ffmpegDlls = @('avcodec-62.dll', 'avformat-62.dll', 'avfilter-11.dll', 'avutil-60.dll', 'swscale-9.dll', 'swresample-6.dll')
 $vcRuntime = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll',
     'msvcp140_2.dll', 'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll')
 
@@ -420,10 +435,9 @@ function New-PackageStage {
         $lines.Add('图形界面（wpsrecorder.exe）')
         $lines.Add('  - 选目标（显示器 / 自定义区域 / 某个窗口）、帧率、分辨率、音源、容器，点“开始录制”。')
         $lines.Add('  - 录制时主窗口收起、右下角留一个悬浮条（计时 + 暂停 + 停止）。')
-        $lines.Add('  - 停止后自动打开播放器页并展开剪辑面板：裁剪（入点/出点）、')
-        $lines.Add('    拆分（切点列表）、合并（多选清单）三页，产物与 CLI 的 --trim / --split / --join 一致。')
-        $lines.Add('  - 字幕烧录 / 语音识别 / 语音配音需要自备 ffmpeg.exe：放到程序目录下，')
-        $lines.Add('    或设置环境变量 WPSREC_FFMPEG_EXE 指向它（这三个功能不在本包内，其余功能不需要）。')
+        $lines.Add('  - 从录制列表点击“剪辑”，在素材库导入视频或图片，将素材和效果拖到时间线。')
+        $lines.Add('  - 剪辑导出支持 MP4、MKV 和 WebM，可导出整个时间线、区间或选中范围。')
+        $lines.Add('  - 字幕烧录、语音识别与剪辑导出均在进程内完成，无需外部 ffmpeg.exe。')
         $lines.Add('  - 设置落在 %LOCALAPPDATA%\wpsrec\wpsrecorder\settings.ini，重启后仍然生效。')
         $lines.Add('')
     }
@@ -564,6 +578,13 @@ try {
         if ($Pkg.HasGui) {
             $gui = Join-Path $Dir 'wpsrecorder.exe'
             if (-not (Test-Path $gui)) { Write-Fail "缺少 $gui" }
+            # 程序是单实例的：已有 wpsrecorder 在托盘/桌面上运行时，冒烟测试启动的新进程
+            # 会立刻以退出码 0 退出，看起来像“缺 DLL”。先给出准确的原因。
+            $running = @(Get-Process -Name 'wpsrecorder' -ErrorAction SilentlyContinue)
+            if ($running.Count -gt 0) {
+                $pids = ($running | ForEach-Object { $_.Id }) -join ', '
+                Write-Fail "检测到已有 wpsrecorder 正在运行（PID $pids）；请先从托盘退出它，再重新打包验证（单实例机制会让新启动的冒烟进程立刻退出）"
+            }
             $proc = Start-Process -FilePath $gui -WorkingDirectory $Dir -PassThru
             Start-Sleep -Seconds 5
             if ($proc.HasExited) { Write-Fail "GUI 启动后立刻退出（退出码 $($proc.ExitCode)），大概率缺 DLL" }
