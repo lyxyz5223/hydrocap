@@ -1,4 +1,5 @@
 #include "gui/wpsrecannotation.h"
+#include "wpsreciconbutton.h"
 
 #include "gui/wpsrecicons.h"
 #include "wpsrec/media/wpsrecframebuffer.h"
@@ -8,13 +9,17 @@
 #include <QButtonGroup>
 #include <QColorDialog>
 #include <QCloseEvent>
+#include <QFont>
+#include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
 #include <QPolygonF>
 #include <QRegion>
 #include <QResizeEvent>
@@ -480,6 +485,48 @@ void compositeYuv(const media::WpsRecVideoFrame& in, const QImage& overlay, cons
 
 } // namespace
 
+namespace {
+
+constexpr int kSourceTextFontPixels = 48;
+constexpr int kSourceTextPaddingX = 16;
+constexpr int kSourceTextPaddingY = 12;
+constexpr int kSourceTextMaxWidth = 1368;
+constexpr int kSourceTextMaxHeight = 1376;
+
+QFont sourceTextFont(const QString& family, bool bold, int pixelSize)
+{
+    QFont font;
+    if (!family.isEmpty()) {
+        font.setFamily(family);
+    }
+    font.setPixelSize(std::max(1, pixelSize));
+    font.setBold(bold);
+    return font;
+}
+
+} // namespace
+
+QImage renderSourceTextImage(const QString& text, const QString& family, const QColor& color,
+                             bool bold, bool background)
+{
+    const QFont font = sourceTextFont(family, bold, kSourceTextFontPixels);
+    const QFontMetrics metrics(font);
+    const QRect textBounds = metrics.boundingRect(
+        QRect(0, 0, kSourceTextMaxWidth, kSourceTextMaxHeight), Qt::TextWordWrap, text);
+    const QSize size(std::clamp(textBounds.width() + kSourceTextPaddingX * 2, 32, 1400),
+                     std::clamp(textBounds.height() + kSourceTextPaddingY * 2, 24, 1400));
+    QImage image(size, QImage::Format_ARGB32);
+    image.fill(background ? QColor(20, 20, 20, 180) : QColor(Qt::transparent));
+    QPainter painter(&image);
+    painter.setFont(font);
+    painter.setPen(color.isValid() ? color : QColor(Qt::white));
+    painter.drawText(image.rect().adjusted(kSourceTextPaddingX, kSourceTextPaddingY,
+                                           -kSourceTextPaddingX, -kSourceTextPaddingY),
+                     Qt::TextWordWrap, text);
+    painter.end();
+    return image;
+}
+
 std::vector<QRect> sourceLayerRects(const QSize& size,
                                   const QList<WpsRecSourceLayerVisual>& layers)
 {
@@ -630,6 +677,184 @@ private:
     std::vector<std::shared_ptr<media::WpsRecFrameBuffer>> m_buffers;
 };
 
+/**
+ * @brief 把屏幕缓存帧按归一化矩形画到画布上，保留画布上已有的其他内容。
+ * @note 与 ScreenPlacement 的区别：后者从黑底重建整个画面（只能垫在最底层），
+ *       这里是在已有画布上把屏幕叠进去，因此屏幕可以出现在来源列表的任意位置。
+ */
+bool blitScreenFrame(const media::WpsRecVideoFrame& source,
+                     const media::WpsRecVideoFrame& canvas,
+                     const QRectF& placement,
+                     std::optional<media::WpsRecVideoFrame>& output,
+                     std::vector<std::shared_ptr<media::WpsRecFrameBuffer>>& buffers)
+{
+    if (!source.valid() || !canvas.valid() || placement.isEmpty()) {
+        return false;
+    }
+    const auto format = canvas.format();
+    if (source.format().width != format.width || source.format().height != format.height
+        || source.format().pixelFormat != format.pixelFormat) {
+        return false;
+    }
+    if (placement == QRectF(0, 0, 1, 1)) {
+        // 整屏覆盖：下层内容完全被盖住，直接输出缓存帧，省掉一次整帧拷贝。
+        output = source;
+        return true;
+    }
+    output = cloneFrame(canvas, buffers);
+    const bool nv12 = format.pixelFormat == media::WpsRecPixelFormat::Nv12;
+    const bool subsampled = nv12 || format.pixelFormat == media::WpsRecPixelFormat::Yuv420p;
+    for (std::size_t i = 0; i < canvas.planes().size(); ++i) {
+        const bool chroma = i > 0;
+        const int divisor = chroma && subsampled ? 2 : 1;
+        const QSize size((format.width + divisor - 1) / divisor,
+                         (format.height + divisor - 1) / divisor);
+        const auto& srcPlane = source.planes()[i];
+        const auto& destPlane = output->planes()[i];
+        auto* data = const_cast<std::uint8_t*>(destPlane.data);
+        const bool interleavedChroma = nv12 && chroma;
+        QImage::Format imageFormat = QImage::Format_Grayscale8;
+        switch (format.pixelFormat) {
+        case media::WpsRecPixelFormat::Bgra: imageFormat = QImage::Format_RGB32; break;
+        case media::WpsRecPixelFormat::Rgba: imageFormat = QImage::Format_RGBX8888; break;
+        case media::WpsRecPixelFormat::Rgb24: imageFormat = QImage::Format_RGB888; break;
+        default: break;
+        }
+        const QRect target = QTransform::fromScale(size.width(), size.height())
+                                 .mapRect(placement).toRect();
+        const QRect box = target.intersected(QRect(QPoint(), size));
+        if (box.isEmpty()) {
+            continue;
+        }
+        const QImage image(srcPlane.data, size.width(), size.height(), srcPlane.stride, imageFormat);
+        QImage canvasImage(data, size.width(), size.height(), destPlane.stride, imageFormat);
+        if (interleavedChroma) {
+            // UV 是交错存储的，裁切和缩放时始终成对取样。
+            for (int y = box.top(); y <= box.bottom(); ++y) {
+                auto* row = data + y * destPlane.stride;
+                const int sampleY = (y - target.top()) * size.height() / target.height();
+                const auto* src = srcPlane.data + sampleY * srcPlane.stride;
+                for (int x = box.left(); x <= box.right(); ++x) {
+                    const int sampleX = (x - target.left()) * size.width() / target.width();
+                    std::memcpy(row + 2 * x, src + 2 * sampleX, 2);
+                }
+            }
+        } else if (imageFormat == QImage::Format_Grayscale8) {
+            const QImage scaled = image.scaled(target.size(), Qt::IgnoreAspectRatio,
+                                               Qt::SmoothTransformation);
+            if (!scaled.isNull()) {
+                for (int y = box.top(); y <= box.bottom(); ++y) {
+                    auto* row = data + y * destPlane.stride;
+                    const auto* src = scaled.constScanLine(y - target.top());
+                    std::memcpy(row + box.left(), src + box.left() - target.left(), box.width());
+                }
+            }
+        } else {
+            QPainter painter(&canvasImage);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(target, image);
+        }
+    }
+    return true;
+}
+
+class ScreenSnapshotProcessor final : public port::IWpsRecVideoProcessor {
+public:
+    explicit ScreenSnapshotProcessor(std::shared_ptr<WpsRecScreenSnapshot> snapshot)
+        : m_snapshot(std::move(snapshot)) {}
+    std::string_view name() const noexcept override { return "screen-snapshot"; }
+    media::WpsRecVideoFormat outputFormat(const media::WpsRecVideoFormat& in) const override
+    {
+        return in;
+    }
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (in.valid() && m_snapshot != nullptr) {
+            m_snapshot->store(in);
+        }
+        return out.onVideoFrame(in);
+    }
+
+private:
+    std::shared_ptr<WpsRecScreenSnapshot> m_snapshot;
+};
+
+class ScreenBlitProcessor final : public port::IWpsRecVideoProcessor {
+public:
+    ScreenBlitProcessor(std::shared_ptr<WpsRecScreenSnapshot> snapshot, QRectF placement)
+        : m_snapshot(std::move(snapshot)), m_placement(std::move(placement)) {}
+    std::string_view name() const noexcept override { return "screen-blit"; }
+    media::WpsRecVideoFormat outputFormat(const media::WpsRecVideoFormat& in) const override
+    {
+        return in;
+    }
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (!in.valid() || m_snapshot == nullptr) {
+            return out.onVideoFrame(in);
+        }
+        const auto source = m_snapshot->frame();
+        if (!source) {
+            return out.onVideoFrame(in);
+        }
+        std::optional<media::WpsRecVideoFrame> result;
+        if (!blitScreenFrame(*source, in, m_placement, result, m_buffers) || !result) {
+            return out.onVideoFrame(in);
+        }
+        return out.onVideoFrame(*result);
+    }
+
+private:
+    std::shared_ptr<WpsRecScreenSnapshot> m_snapshot;
+    QRectF m_placement;
+    std::vector<std::shared_ptr<media::WpsRecFrameBuffer>> m_buffers;
+};
+
+class ScreenLayerBlitProcessor final : public port::IWpsRecVideoProcessor {
+public:
+    ScreenLayerBlitProcessor(std::shared_ptr<WpsRecScreenSnapshot> snapshot,
+                             const WpsRecSourceLayerVisual& layer)
+        : m_snapshot(std::move(snapshot)), m_layer(layer) {}
+    std::string_view name() const noexcept override { return "screen-layer-blit"; }
+    media::WpsRecVideoFormat outputFormat(const media::WpsRecVideoFormat& in) const override
+    {
+        return in;
+    }
+    WpsRecStatus process(const media::WpsRecVideoFrame& in,
+                         port::IWpsRecVideoFrameSink& out) override
+    {
+        if (!in.valid() || m_snapshot == nullptr || !m_layer.visible) {
+            return out.onVideoFrame(in);
+        }
+        const auto source = m_snapshot->frame();
+        if (!source || !source->valid()) {
+            return out.onVideoFrame(in);
+        }
+        const auto format = in.format();
+        const QSize frameSize(format.width, format.height);
+        const auto rects = sourceLayerRects(frameSize, {m_layer});
+        if (rects.empty() || rects.front().isEmpty()) {
+            return out.onVideoFrame(in);
+        }
+        const QRectF placement(QPointF(rects.front().topLeft().x() / qreal(frameSize.width()),
+                                       rects.front().topLeft().y() / qreal(frameSize.height())),
+                               QSizeF(rects.front().width() / qreal(frameSize.width()),
+                                      rects.front().height() / qreal(frameSize.height())));
+        std::optional<media::WpsRecVideoFrame> result;
+        if (!blitScreenFrame(*source, in, placement, result, m_buffers) || !result) {
+            return out.onVideoFrame(in);
+        }
+        return out.onVideoFrame(*result);
+    }
+
+private:
+    std::shared_ptr<WpsRecScreenSnapshot> m_snapshot;
+    WpsRecSourceLayerVisual m_layer;
+    std::vector<std::shared_ptr<media::WpsRecFrameBuffer>> m_buffers;
+};
+
 class SourceLayers final : public port::IWpsRecVideoProcessor {
 public:
     SourceLayers(QList<WpsRecSourceLayerVisual> layers, bool opaqueBackground)
@@ -694,6 +919,35 @@ private:
 
 } // namespace
 
+void paintSourceLayer(QPainter& painter, const QRectF& bounds,
+                      const WpsRecSourceLayerVisual& layer)
+{
+    const bool hasText = !layer.text.isEmpty() && layer.image.width() > 0
+        && layer.image.height() > 0;
+    if (!hasText || bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+        painter.drawImage(bounds, layer.image);
+        return;
+    }
+    // 文字层不放大 48px 位图，而是按目标矩形重新排版并光栅化，边界保持锐利。
+    const qreal scaleX = bounds.width() / layer.image.width();
+    const qreal scaleY = bounds.height() / layer.image.height();
+    painter.save();
+    painter.setClipRect(bounds, Qt::IntersectClip);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    if (layer.textBackground) {
+        painter.fillRect(bounds, QColor(20, 20, 20, 180));
+    }
+    const int pixelSize = std::max(1, qRound(kSourceTextFontPixels * scaleY));
+    painter.setFont(sourceTextFont(layer.fontFamily, layer.bold, pixelSize));
+    painter.setPen(layer.textColor.isValid() ? layer.textColor : QColor(Qt::white));
+    const QRectF textRect(bounds.left() + kSourceTextPaddingX * scaleX,
+                          bounds.top() + kSourceTextPaddingY * scaleY,
+                          std::max(1.0, bounds.width() - kSourceTextPaddingX * 2.0 * scaleX),
+                          std::max(1.0, bounds.height() - kSourceTextPaddingY * 2.0 * scaleY));
+    painter.drawText(textRect, Qt::TextWordWrap, layer.text);
+    painter.restore();
+}
+
 void paintSourceLayers(QPainter& painter, const QRect& canvas,
                        const QList<WpsRecSourceLayerVisual>& layers, bool clipToCanvas)
 {
@@ -709,7 +963,7 @@ void paintSourceLayers(QPainter& painter, const QRect& canvas,
             const QRectF bounds(rect.translated(canvas.topLeft()));
             painter.save();
             painter.setWorldTransform(sourceLayerTransform(bounds, layers[index].rotation), true);
-            painter.drawImage(bounds, layers[index].image);
+            paintSourceLayer(painter, bounds, layers[index]);
             painter.restore();
         }
     }
@@ -731,6 +985,36 @@ std::shared_ptr<port::IWpsRecVideoProcessor> makeSharedScreenLayers(
     const QRectF& primary, QList<WpsRecSourceLayerVisual> layers)
 {
     return std::make_shared<ScreenPlacement>(primary, std::move(layers));
+}
+
+void WpsRecScreenSnapshot::store(const media::WpsRecVideoFrame& frame)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_frame = frame;
+}
+
+std::optional<media::WpsRecVideoFrame> WpsRecScreenSnapshot::frame() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_frame;
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenSnapshot(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot)
+{
+    return std::make_shared<ScreenSnapshotProcessor>(std::move(snapshot));
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenBlit(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot, const QRectF& placement)
+{
+    return std::make_shared<ScreenBlitProcessor>(std::move(snapshot), placement);
+}
+
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenLayerBlit(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot, const WpsRecSourceLayerVisual& layer)
+{
+    return std::make_shared<ScreenLayerBlitProcessor>(std::move(snapshot), layer);
 }
 
 QVector<QPointF> annotationRectangleCorners(const WpsRecAnnotationStroke& stroke)
@@ -1379,9 +1663,9 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     row->setContentsMargins(padding, padding, padding, padding);
     row->setSpacing(compact ? 2 : 4);
 
-    const QColor iconColor(0xe8, 0xed, 0xf7);
+    const QColor iconColor(0x26, 0x2a, 0x30);
     auto makeTool = [this, iconColor, toolSize](WpsRecIcon which, const QString& tip) {
-        auto* button = new QToolButton(this);
+        auto* button = new WpsRecIconToolButton(this);
         button->setIcon(icon(which, iconColor));
         button->setIconSize(QSize(18, 18));
         button->setToolTip(tip);
@@ -1396,7 +1680,7 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
 
     m_grip = new QLabel(this);
     m_grip->setObjectName(QStringLiteral("annotationGrip"));
-    m_grip->setPixmap(icon(WpsRecIcon::Grip, QColor(0x9a, 0xa6, 0xba)).pixmap(14, 14));
+    m_grip->setPixmap(icon(WpsRecIcon::Grip, QColor(0x8a, 0x91, 0x9c)).pixmap(14, 14));
     m_grip->setAlignment(Qt::AlignCenter);
     m_grip->setFixedSize(14, toolSize);
     m_grip->setToolTip(QStringLiteral("拖动工具栏"));
@@ -1425,11 +1709,11 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     }
     m_penButton->setChecked(true);
 
-    m_colorButton = new QToolButton(this);
+    auto* colorButton = new WpsRecIconToolButton(this, toolSize, 18);
+    m_colorButton = colorButton;
     m_colorButton->setObjectName(QStringLiteral("annotationColorButton"));
     m_colorButton->setToolTip(QStringLiteral("颜色"));
-    m_colorButton->setFixedSize(toolSize, toolSize);
-    m_colorButton->setCursor(Qt::PointingHandCursor);
+    m_colorButton->setAccessibleName(QStringLiteral("颜色"));
     row->addWidget(m_colorButton);
 
     m_widthSpin = new QSpinBox(this);
@@ -1442,7 +1726,8 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     m_widthSpin->setToolTip(QStringLiteral("线宽（按画面比例缩放）"));
     row->addWidget(m_widthSpin, 0, Qt::AlignVCenter);
 
-    m_undoButton = new QToolButton(this);
+    auto* undoButton = new WpsRecIconToolButton(this);
+    m_undoButton = undoButton;
     m_undoButton->setObjectName(QStringLiteral("annotationUndoButton"));
     m_undoButton->setIcon(icon(WpsRecIcon::Undo, iconColor));
     m_undoButton->setIconSize(QSize(18, 18));
@@ -1453,7 +1738,8 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     m_undoButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_undoButton);
 
-    m_clearButton = new QToolButton(this);
+    auto* clearButton = new WpsRecIconToolButton(this);
+    m_clearButton = clearButton;
     m_clearButton->setObjectName(QStringLiteral("annotationClearButton"));
     m_clearButton->setIcon(icon(WpsRecIcon::Trash, iconColor));
     m_clearButton->setIconSize(QSize(18, 18));
@@ -1464,7 +1750,8 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     m_clearButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_clearButton);
 
-    m_closeButton = new QToolButton(this);
+    auto* closeButton = new WpsRecIconToolButton(this);
+    m_closeButton = closeButton;
     m_closeButton->setObjectName(QStringLiteral("annotationCloseButton"));
     m_closeButton->setIcon(icon(WpsRecIcon::Close, iconColor));
     m_closeButton->setIconSize(QSize(18, 18));
@@ -1475,15 +1762,11 @@ WpsRecAnnotationToolbar::WpsRecAnnotationToolbar(QWidget* parent, Mode mode)
     m_closeButton->setCursor(Qt::PointingHandCursor);
     row->addWidget(m_closeButton);
 
-    // 背景由 paintEvent 画：QSS 的 QWidget 规则会递归作用到所有子控件，
-    // 这里只保留按钮/数字框的局部样式，避免把工具按钮也刷成不透明底。
+    // 背景由 paintEvent 画成与主界面一致的浅色卡片；按钮外观统一来自应用级样式表，
+    // 这里只保留数字框的局部样式。
     setStyleSheet(QStringLiteral(
-        "QWidget[annotationTools=\"true\"] QToolButton { background: transparent; border: none;"
-        " border-radius: 5px; padding: 0; }"
-        "QWidget[annotationTools=\"true\"] QToolButton:hover { background: rgba(255,255,255,26); }"
-        "QWidget[annotationTools=\"true\"] QToolButton:checked { background: #3d7eff; }"
-        "QWidget[annotationTools=\"true\"] QSpinBox { color: #e8edf7; background: rgba(255,255,255,12);"
-        " border: 1px solid rgba(255,255,255,30); border-radius: 5px; padding: 1px 2px;"
+        "QWidget[annotationTools=\"true\"] QSpinBox { color: #262a30; background: rgba(0,0,0,6);"
+        " border: 1px solid rgba(0,0,0,30); border-radius: 5px; padding: 1px 2px;"
         " min-width: %1px; max-width: %1px; min-height: %2px; max-height: %2px; font-size: 12px; }"
         "QWidget[annotationTools=\"true\"] QSpinBox QLineEdit { min-width: 0; min-height: 0;"
         " padding: 0; margin: 0; border: 0; background: transparent; }"
@@ -1538,10 +1821,19 @@ void WpsRecAnnotationToolbar::setTool(WpsRecAnnotationTool tool)
 void WpsRecAnnotationToolbar::setColor(const QColor& color)
 {
     m_color = color;
-    m_colorButton->setStyleSheet(
-        QStringLiteral("QToolButton { background: %1; border: 2px solid rgba(255,255,255,80);"
-                       " border-radius: 15px; }")
-            .arg(color.name()));
+    const qreal dpr = m_colorButton->devicePixelRatioF();
+    const int extent = 18;
+    QPixmap swatch(QSize(extent, extent) * dpr);
+    swatch.setDevicePixelRatio(dpr);
+    swatch.fill(Qt::transparent);
+    QPainter painter(&swatch);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setPen(QPen(QColor(0, 0, 0, 90), 1));
+    painter.setBrush(color);
+    painter.drawEllipse(QRectF(1.5, 1.5, extent - 3.0, extent - 3.0));
+    painter.end();
+    m_colorButton->setIcon(QIcon(swatch));
+    m_colorButton->setIconSize(QSize(extent, extent));
 }
 
 void WpsRecAnnotationToolbar::setWidthPixels(int pixels)
@@ -1577,9 +1869,9 @@ void WpsRecAnnotationToolbar::paintEvent(QPaintEvent* event)
     const QRectF body = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     QPainterPath path;
     path.addRoundedRect(body, 10.0, 10.0);
-    // 与录制悬浮条同一套深色底：半透明背景在明亮的录制画面上会让白色图标糊掉。
-    painter.fillPath(path, QColor(28, 28, 30, 235));
-    painter.setPen(QPen(QColor(255, 255, 255, 40), 1.0));
+    // 与录制悬浮条同一套浅色卡片，和主界面的白色主题保持一致。
+    painter.fillPath(path, QColor(255, 255, 255, 242));
+    painter.setPen(QPen(QColor(0, 0, 0, 28), 1.0));
     painter.drawPath(path);
 }
 

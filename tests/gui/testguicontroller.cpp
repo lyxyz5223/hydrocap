@@ -376,6 +376,21 @@ TEST(WpsRecGuiController, FailureTeardownRunsOffUiThread)
  */
 int main(int argc, char** argv)
 {
+    // 界面测试默认离屏运行；需要验证 Win32 事件/真实窗口行为的用例可以显式
+    // 用 WPSREC_GUI_TEST_PLATFORM=windows 在桌面上单独跑（不要作为默认）。
+    const QByteArray platform = qgetenv("WPSREC_GUI_TEST_PLATFORM");
+    qputenv("QT_QPA_PLATFORM",
+            platform.isEmpty() ? QByteArrayLiteral("offscreen") : platform);
+    // 离屏插件用 FreeType 字体库，Windows 上不会自己找系统字体；不指定目录时
+    // 所有文字都会退化成同一个方框，按键帽等文字相关的断言就没法区分内容。
+    if (qEnvironmentVariableIsEmpty("QT_QPA_FONTDIR")) {
+        wchar_t windowsDir[MAX_PATH]{};
+        const UINT length = GetWindowsDirectoryW(windowsDir, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) {
+            const std::filesystem::path fonts = std::filesystem::path{windowsDir} / L"Fonts";
+            qputenv("QT_QPA_FONTDIR", QString::fromWCharArray(fonts.c_str()).toLocal8Bit());
+        }
+    }
     QApplication app(argc, argv);
 
     // session.json 指到临时目录：测试不该覆盖用户真正在用的那一条记录。

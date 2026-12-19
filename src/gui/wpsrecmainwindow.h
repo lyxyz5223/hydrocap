@@ -33,6 +33,8 @@
 #include <QRect>
 #include <QString>
 #include <QElapsedTimer>
+#include <QJsonObject>
+#include <QStringList>
 #include <QTimer>
 #include <QVector>
 
@@ -78,10 +80,12 @@ class WpsRecClickOverlay;
 struct WpsRecGrabbedFrame;
 
 class WpsRecFloatingBar;
+class WpsRecFloatingSurface;
 class WpsRecPlayerPage;
 class WpsRecSessionController;
 class WpsRecResolutionRow;
 class WpsRecCountdownOverlay;
+class WpsRecRegionFrameOverlay;
 struct WpsRecRecordingSettings;
 
 /**
@@ -124,7 +128,7 @@ public:
 
 protected:
     /**
-     * @brief 关窗：正在录就先问一句，确认后同步保存再退出。
+     * @brief 关窗：默认隐藏到托盘（可配置）；真正退出且正在录时先确认。
      * @param[in,out] event 关闭事件。
      */
     void closeEvent(QCloseEvent* event) override;
@@ -132,6 +136,8 @@ protected:
     /** @brief 窗口显示后补一次预览（构造时还没有可见尺寸，抓不了）。 */
     void showEvent(QShowEvent* event) override;
     void hideEvent(QHideEvent* event) override;
+    void changeEvent(QEvent* event) override;
+    bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
     /** @brief 预览标签尺寸变化时重新缩放缓存图（窗口拉大/缩小预览不糊不空）。 */
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -143,10 +149,16 @@ private:
         Region,  /**< 自定义区域；必须先点"选择"框一次。 */
         Window,  /**< 指定窗口；必须先点"选择"选一个。 */
     };
+    /** @brief 快捷键录制工具栏选中的目标方式。 */
+    enum class HotkeyRecordMode { Full, Region, Window, CurrentConfig };
 
     void buildUi();
     void buildMenu();
     void buildTray();
+    bool registerCaptureShortcuts(const QString& screenshot, const QString& recording,
+                                  bool initial = false);
+    void showQuickCaptureBar(bool recording);
+    void showIndependentScreenshot();
     void connectSignals();
 
     /** @brief 重新枚举显示器与音频设备，尽量保留当前选择。 */
@@ -204,9 +216,27 @@ private:
      *       拿到之后把下拉框切到"窗口"那一项并清掉区域。
      */
     void chooseWindow();
+    [[nodiscard]] quintptr pickCaptureWindow();
 
     /** @brief 按当前录制模式刷新"选择"按钮的文案/图标/可用性。 */
     void updateTargetModeUi();
+
+    /** @brief 按当前模式/目标/开关同步录制范围提示框的显隐与位置。 */
+    void syncRegionFrame();
+    /** @brief 返回当前正在使用的窗口目标句柄；非窗口目标返回 0。 */
+    [[nodiscard]] quintptr activeTargetWindowHandle() const;
+    /** @brief 按当前状态决定是否需要监听目标窗口的位置变化。 */
+    void refreshTargetWindowWatch();
+    /** @brief 把窗口移动事件合并到一次刷新，避免拖动时每个事件都重排窗口。 */
+    void scheduleTargetFollow();
+    /** @brief 让范围框、倒计时、录制工具栏与标注层跟上目标窗口的新位置。 */
+    void followTargetGeometry();
+    [[nodiscard]] QRect mainTargetRect() const;
+    [[nodiscard]] QRect hotkeyTargetRect(HotkeyRecordMode mode) const;
+    [[nodiscard]] bool hotkeyTargetReady(HotkeyRecordMode mode) const;
+    void chooseHotkeyRegion();
+    void chooseHotkeyWindow();
+    void clearHotkeyOverride();
 
     /** @brief 预览显示节拍，从采集源读取最新可用帧。 */
     void refreshPreview();
@@ -259,6 +289,8 @@ private:
     void applySourceProfile(const WpsRecRecordingSettings& settings);
     /** @brief 打开录制历史（左侧列表 + 右侧播放器）；选中后播放。 */
     void showRecordingList();
+    /** @brief 从主菜单进入剪辑页：有选中录制时带入，没有选中时打开空项目。 */
+    void openEditor();
     void openRecordingFromDisk();
     void openRecording(const QString& file);
     /** @brief 从托盘/悬浮条把窗口叫回来。 */
@@ -292,6 +324,13 @@ private:
     /** @brief 后台 prepare 完成：失败复位，成功进入倒计时或立即开始。 */
     void onPrepareFinished();
 
+    /**
+     * @brief 用户从菜单/托盘请求退出：关窗，并在窗口隐藏时也真正结束进程。
+     * @note 主窗口隐藏（录制时最小化到托盘）时 QWidget::close() 不会触发
+     *       lastWindowClosed，必须由这里显式退出事件循环。
+     */
+    void quitApplication();
+
     /** @brief prepare 成功后的公共收尾：清零计时、收窗口、倒计时/立即开始。 */
     void continueAfterPrepare();
 
@@ -318,10 +357,10 @@ private:
     void tickCountdown();
 
     /**
-     * @brief 倒计时期间用 `SetWinEventHook` 盯着窗口的位置变化。
-     * @note 只在窗口模式、倒计时真的在跑时挂；区域/整屏目标固定，不需要事件。
-     *       用进程外钩子而不是轮询：窗口拖动/缩放是用户动作，事件到了才重算，
-     *       倒计时那三秒里不会每 100ms 空转一次。
+     * @brief 用 `SetWinEventHook` 盯着窗口目标的位置变化。
+     * @note 窗口被拖动/缩放时，范围框、倒计时、悬浮条都必须跟着走；只在窗口目标
+     *       存在且需要显示时才挂。用进程外钩子而不是轮询：窗口移动是用户动作，
+     *       事件到了才重算，不会每 100ms 空转一次。
      */
     void startCountdownWindowWatch();
 
@@ -329,7 +368,7 @@ private:
     void stopCountdownWindowWatch();
 
     /**
-     * @brief 收到目标窗口的位置变化事件后，把倒计时叠层挪过去。
+     * @brief 收到目标窗口的位置变化事件后，安排一次跟随刷新。
      * @param[in] window 事件里的 HWND（按整数传，头文件不引入 windows.h）。
      * @note 由 WinEvent 回调通过元对象系统排队调用，保证落在 GUI 线程。
      */
@@ -382,6 +421,10 @@ private:
 
     WpsRecSessionController* m_controller{nullptr}; /**< 会话控制器，Qt 父子关系持有。 */
     WpsRecFloatingBar* m_floatingBar{nullptr};      /**< 录制期间的悬浮条。 */
+    std::unique_ptr<WpsRecFloatingSurface> m_quickCaptureBar;
+    std::unique_ptr<QDialog> m_independentScreenshot;
+    QString m_screenshotShortcut;
+    QString m_recordingShortcut;
     WpsRecPlayerPage* m_playerPage{nullptr};        /**< 播放器窗口，第一次用时才建。 */
     QSystemTrayIcon* m_tray{nullptr};               /**< 托盘图标，系统没有托盘时为空。 */
     runtime::WpsRecRuntime& m_runtime;              /**< 组合根，不拥有；预览/截图与设备枚举都从它取。 */
@@ -407,6 +450,7 @@ private:
     QSlider* m_volumeSlider{nullptr};        /**< 增益 0~200%。 */
     QLabel* m_volumeLabel{nullptr};          /**< 增益读数。 */
     QCheckBox* m_cursorCheck{nullptr};       /**< 画面里是否画光标。 */
+    QCheckBox* m_regionFrameCheck{nullptr};  /**< 是否显示录制区域提示框。 */
     QComboBox* m_backendCombo{nullptr};      /**< 抓取方式：自动 / GDI / DXGI。 */
     QComboBox* m_encoderCombo{nullptr};      /**< 编码方式：自动 / 软件 / 硬件。 */
     QCheckBox* m_clickHighlightCheck{nullptr}; /**< 是否把点击画成光圈。 */
@@ -431,11 +475,17 @@ private:
     bool m_screenshotInFlight{false};
     QFutureWatcher<QString>* m_prepareWatcher{nullptr};
     bool m_prepareInFlight{false};
+    bool m_quitAfterPrepare{false};
     QVBoxLayout* m_workspaceLayout{nullptr};
     QDockWidget* m_sourcesDock{nullptr};
     enum class SourceKind { Screen, Microphone, SystemAudio, Camera, Cursor, Click, Text, Image, Drawing };
     bool sourceHidden(SourceKind kind, qsizetype layer = -1) const;
     bool sourceLocked(SourceKind kind, qsizetype layer = -1) const;
+    bool sourceKindHidden(SourceKind kind) const;
+    QString sourceKindKey(SourceKind kind) const;
+    SourceKind sourceKindFromKey(const QString& key, bool* ok = nullptr) const;
+    QString sourceDefaultName(SourceKind kind) const;
+    bool sourceIsLayerKind(SourceKind kind) const;
     void setSourceState(SourceKind kind, qsizetype layer, bool lock, bool enabled,
                         bool commit = true);
     QListWidgetItem* selectedSourceItem() const;
@@ -449,6 +499,17 @@ private:
     void editScreenSource();
     void openSettingsPage(std::optional<SourceKind> source);
     void removeSelectedSource();
+    struct SourceSpec {
+        SourceKind kind;
+        qsizetype layer;
+    };
+    [[nodiscard]] QList<SourceSpec> sourceSpecs() const;
+    [[nodiscard]] QStringList sourceOrderTokens() const;
+    void loadSourceOrder(const QStringList& tokens);
+    void reconcileSourceOrder();
+    void selectSourceSpec(const SourceSpec& spec);
+    void moveSourceRow(int from, int to);
+    [[nodiscard]] bool sourceBaseEnabled(SourceKind kind) const;
     QList<WpsRecSourceLayerVisual> sourceLayerVisuals() const;
     void syncPreviewLayers();
     void selectPreviewLayer(qsizetype index);
@@ -487,18 +548,29 @@ private:
         bool hidden{false};
         bool locked{false};
     };
+    QJsonObject sourceLayerConfig(const SourceLayer& layer) const;
+    SourceLayer makeExtraSource(SourceKind kind) const;
+    void editExtraSource(qsizetype layerIndex);
+    qsizetype m_drawingEditLayer{-1};
+    QStringList m_savedPrimaryDrawing;
     QList<SourceLayer> m_sourceLayers;
+    bool m_screenSourceEnabled{true};
+    QList<SourceSpec> m_sourceOrder;
+    int m_dragSourceRow{-1};
     bool m_sourcesVisible{true};
     QScrollArea* m_paramsScroll{nullptr};
     QDialog* m_screenSourceEditor{nullptr};
     QPushButton* m_openFolderButton{nullptr}; /**< 打开保存目录；不依赖是否已有成品。 */
     QPushButton* m_settingsButton{nullptr};  /**< 打开设置窗口。 */
     QPushButton* m_recordingListButton{nullptr}; /**< 打开录制历史。 */
+    QPushButton* m_editorButton{nullptr};        /**< 打开剪辑窗口。 */
     QToolButton* m_modeButton{nullptr};      /**< 简洁/高级模式切换。 */
 
     QWidget* m_previewBox{nullptr};
     WpsRecCountdownOverlay* m_countdownOverlay{nullptr}; /**< 录制区域上的倒计时。 */
-    QColor m_countdownBackground{31, 36, 48};           /**< 倒计时叠层背景色。 */
+    WpsRecRegionFrameOverlay* m_regionFrameOverlay{nullptr}; /**< 录制范围提示框。 */
+    bool m_regionFrameVisible{true};                      /**< 是否显示录制范围提示框。 */
+    QColor m_countdownBackground{255, 255, 255};        /**< 倒计时叠层背景色（默认白色）。 */
 
     class PreviewCanvas;
     PreviewCanvas* m_previewLabel{nullptr};
@@ -564,11 +636,11 @@ private:
     QLabel* m_stateText{nullptr};            /**< 状态文案。 */
     QLabel* m_elapsedLabel{nullptr};         /**< 计时。 */
     QLabel* m_metricsLabel{nullptr};         /**< 帧数 / 丢帧 / 体积 / 帧率。 */
-    QLabel* m_resultLabel{nullptr};          /**< 已保存的文件名。 */
-    QPushButton* m_playResultButton{nullptr};
+    bool m_recordInputActivity{false};
     QLabel* m_hintLabel{nullptr};            /**< 即时提示（截图结果、预览失败等）。 */
 
     QTimer m_countdownTimer;                 /**< 倒计时刷新节拍。 */
+    QTimer m_targetFollowTimer;              /**< 目标窗口移动事件的合并刷新定时器。 */
     QElapsedTimer m_countdownClock;          /**< 倒计时起点；按真实经过时间算剩余秒数。 */
     int m_countdownTotal{0};                 /**< 本次倒计时总秒数。 */
     int m_countdownLeft{0};                  /**< 还剩几秒。 */
@@ -604,6 +676,7 @@ private:
      *       刚拖动过的悬浮条重新摆回目标区域，也会让 minimize-to-tray 多走一次 hide()。
      */
     bool m_recordingWindowStateEntered{false};
+    bool m_floatingBarUserPositioned{false}; /**< 本次录制用户手动拖过悬浮条，不再自动跟随。 */
     bool m_excludedFromCapture{false};       /**< "不最小化"模式下给窗口加了 WDA，保存要清掉。 */
     WpsRecMinimizeMode m_minimizeMode{WpsRecMinimizeMode::Tray}; /**< 开始时窗口去向。 */
     bool m_advancedMode{false};              /**< 当前是否高级模式；默认简洁。 */
@@ -615,6 +688,13 @@ private:
      *       窗口始终持有同一个对象，用来在开始/停止时开关设备。
      */
     std::shared_ptr<WpsRecCameraOverlay> m_camera;
+    struct ExtraCamera {
+        std::shared_ptr<WpsRecCameraOverlay> overlay;
+        qsizetype layer{-1};
+        QString deviceId;
+        WpsRecCameraOptions options{};
+    };
+    mutable std::vector<ExtraCamera> m_extraCameras;
     bool m_cameraEnabled{false};          /**< 是否启用画中画。 */
     QString m_cameraDeviceId;             /**< 摄像头设备 id；空为默认。 */
     WpsRecCameraOptions m_cameraOptions{}; /**< 位置/大小/镜像。 */
@@ -651,6 +731,15 @@ private:
      * `start()` 会直接拒绝。所以它同时决定"开始"能不能点、关窗要不要再问一句。
      */
     bool m_teardownPending{false};
+    HotkeyRecordMode m_hotkeyRecordMode{HotkeyRecordMode::Full};
+    QRect m_hotkeyRegion;          /**< 快捷键录屏区域的物理坐标。 */
+    QString m_hotkeyWindowId;      /**< 快捷键录屏窗口句柄。 */
+    int m_hotkeyScreenIndex{0};    /**< 快捷键全屏录制的显示器序号。 */
+    bool m_hotkeyOverrideActive{false}; /**< 本次快捷键录制使用独立目标/非完整配置。 */
+    bool m_quickBarStartPending{false}; /**< 当前这次 startRecording 是否由快捷键工具栏发起。 */
+    bool m_hotkeyBarRecording{false};   /**< 正在录制/准备中的这一轮由快捷键工具栏发起。 */
+    bool m_quitRequested{false};   /**< 显式退出，关闭按钮不再隐藏到托盘。 */
+    bool m_closeToTray{true};      /**< 点击关闭按钮时隐藏到托盘。 */
 
     /** @brief 录制期间是否暂停，用于按钮文案与悬浮条。 */
     bool m_paused{false};

@@ -14,6 +14,7 @@ add_executable(wpsrec_gui_tests
     testguimainwindow.cpp
     testguiplayerpage.cpp
     testguiresolutionrow.cpp
+    testguiregionframeoverlay.cpp
     testguiscreengeometry.cpp
     testguisettings.cpp
     testguisettingsdialog.cpp
@@ -48,5 +49,17 @@ if (WPSREC_WINDEPLOYQT)
         COMMENT "部署 Qt 运行库到 wpsrec_gui_tests 所在目录")
 endif()
 
+# windeployqt 默认只带 windows 平台插件；界面测试走离屏，需要把 qoffscreen 一并带上。
+set(WPSREC_QT_PLATFORM_DIR "${Qt6_DIR}/../../../plugins/platforms")
+if (EXISTS "${WPSREC_QT_PLATFORM_DIR}/qoffscreen.dll")
+    add_custom_command(TARGET wpsrec_gui_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:wpsrec_gui_tests>/platforms"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${WPSREC_QT_PLATFORM_DIR}/qoffscreen.dll"
+                "$<TARGET_FILE_DIR:wpsrec_gui_tests>/platforms/qoffscreen.dll"
+        COMMENT "部署 Qt 离屏平台插件到 wpsrec_gui_tests 所在目录")
+endif()
+
 include(GoogleTest)
-gtest_discover_tests(wpsrec_gui_tests DISCOVERY_TIMEOUT 60)
+gtest_discover_tests(wpsrec_gui_tests DISCOVERY_TIMEOUT 60
+    PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

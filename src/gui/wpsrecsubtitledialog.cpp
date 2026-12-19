@@ -1,9 +1,10 @@
 #include "gui/wpsrecsubtitledialog.h"
 
 #include "gui/wpsrecffmpeg.h"
+#include "gui/wpsreciconbutton.h"
 #include "gui/wpsrecsubtitle.h"
 
-#include <QComboBox>
+#include "wpsreccombobox.h"
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -15,6 +16,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include "wpsrecerrornotice.h"
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -91,7 +93,7 @@ void WpsRecSubtitleDialog::buildUi()
     footer->addWidget(m_statusLabel, 1);
     footer->addWidget(m_progress);
 
-    auto* closeButton = new QPushButton(tr("关闭"), this);
+    auto* closeButton = new WpsRecFlatButton(tr("关闭"), this);
     closeButton->setObjectName(QStringLiteral("subtitleCloseButton"));
     connect(closeButton, &QPushButton::clicked, this, &QDialog::reject);
     footer->addWidget(closeButton);
@@ -121,15 +123,15 @@ QWidget* WpsRecSubtitleDialog::buildSubtitlePage()
     layout->addWidget(m_table, 1);
 
     auto* row = new QHBoxLayout();
-    m_addButton = new QPushButton(tr("添加字幕"), page);
+    m_addButton = new WpsRecFlatButton(tr("添加字幕"), page);
     m_addButton->setObjectName(QStringLiteral("addCueButton"));
-    m_removeButton = new QPushButton(tr("删除选中"), page);
+    m_removeButton = new WpsRecFlatButton(tr("删除选中"), page);
     m_removeButton->setObjectName(QStringLiteral("removeCueButton"));
-    m_importButton = new QPushButton(tr("导入 SRT…"), page);
+    m_importButton = new WpsRecFlatButton(tr("导入 SRT…"), page);
     m_importButton->setObjectName(QStringLiteral("importSrtButton"));
-    m_saveButton = new QPushButton(tr("保存 SRT…"), page);
+    m_saveButton = new WpsRecFlatButton(tr("保存 SRT…"), page);
     m_saveButton->setObjectName(QStringLiteral("saveSrtButton"));
-    m_burnButton = new QPushButton(tr("导出带字幕的视频…"), page);
+    m_burnButton = new WpsRecFlatButton(tr("导出带字幕的视频…"), page);
     m_burnButton->setObjectName(QStringLiteral("burnSubtitlesButton"));
     m_burnButton->setDefault(true);
     row->addWidget(m_addButton);
@@ -163,13 +165,13 @@ QWidget* WpsRecSubtitleDialog::buildTranscribePage()
     m_modelEdit->setMinimumWidth(500);
     m_modelEdit->setObjectName(QStringLiteral("whisperModelEdit"));
     m_modelEdit->setPlaceholderText(tr("ggml-base.bin / ggml-small.bin 等 whisper.cpp 模型"));
-    auto* browse = new QPushButton(tr("浏览…"), page);
+    auto* browse = new WpsRecFlatButton(tr("浏览…"), page);
     browse->setObjectName(QStringLiteral("browseWhisperModelButton"));
     modelRow->addWidget(m_modelEdit, 1);
     modelRow->addWidget(browse);
     form->addRow(tr("模型文件"), modelRow);
 
-    m_languageCombo = new QComboBox(page);
+    m_languageCombo = new WpsRecComboBox(page);
     m_languageCombo->setObjectName(QStringLiteral("whisperLanguageCombo"));
     m_languageCombo->addItem(tr("自动识别"), QStringLiteral("auto"));
     m_languageCombo->addItem(tr("中文"), QStringLiteral("zh"));
@@ -187,7 +189,7 @@ QWidget* WpsRecSubtitleDialog::buildTranscribePage()
 
     auto* row = new QHBoxLayout();
     row->addStretch(1);
-    m_transcribeButton = new QPushButton(tr("开始识别"), page);
+    m_transcribeButton = new WpsRecFlatButton(tr("开始识别"), page);
     m_transcribeButton->setObjectName(QStringLiteral("transcribeButton"));
     row->addWidget(m_transcribeButton);
     layout->addLayout(row);
@@ -226,7 +228,7 @@ QWidget* WpsRecSubtitleDialog::buildVoicePage()
     layout->addWidget(m_voiceText, 1);
 
     auto* row = new QHBoxLayout();
-    auto* fillButton = new QPushButton(tr("使用字幕文本"), page);
+    auto* fillButton = new WpsRecFlatButton(tr("使用字幕文本"), page);
     fillButton->setObjectName(QStringLiteral("fillVoiceFromCuesButton"));
     auto* volumeLabel = new QLabel(tr("原声保留"), page);
     m_volumeSpin = new QDoubleSpinBox(page);
@@ -240,7 +242,7 @@ QWidget* WpsRecSubtitleDialog::buildVoicePage()
     row->addWidget(volumeLabel);
     row->addWidget(m_volumeSpin);
     row->addStretch(1);
-    m_voiceButton = new QPushButton(tr("生成配音并导出…"), page);
+    m_voiceButton = new WpsRecFlatButton(tr("生成配音并导出…"), page);
     m_voiceButton->setObjectName(QStringLiteral("voiceoverButton"));
     row->addWidget(m_voiceButton);
     layout->addLayout(row);
@@ -328,13 +330,13 @@ void WpsRecSubtitleDialog::importSrt()
     }
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
-        QMessageBox::warning(this, tr("导入失败"), tr("无法读取文件：%1").arg(path));
+        showErrorNotice(this, tr("导入失败"), tr("无法读取文件：%1").arg(path));
         return;
     }
     QString error;
     const auto parsed = parseSrt(QString::fromUtf8(file.readAll()), &error);
     if (parsed.isEmpty()) {
-        QMessageBox::warning(this, tr("导入失败"), error);
+        showErrorNotice(this, tr("导入失败"), error);
         return;
     }
     setCues(parsed);
@@ -346,7 +348,7 @@ void WpsRecSubtitleDialog::saveSrt()
     const auto list = cues();
     const QString problem = validateSubtitles(list);
     if (!problem.isEmpty()) {
-        QMessageBox::warning(this, tr("暂无法保存"), problem);
+        showErrorNotice(this, tr("暂无法保存"), problem);
         return;
     }
     QString path = QFileDialog::getSaveFileName(
@@ -360,7 +362,7 @@ void WpsRecSubtitleDialog::saveSrt()
     }
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QMessageBox::warning(this, tr("保存失败"), tr("无法写入文件：%1").arg(path));
+        showErrorNotice(this, tr("保存失败"), tr("无法写入文件：%1").arg(path));
         return;
     }
     file.write(renderSrt(list).toUtf8());
@@ -372,7 +374,7 @@ void WpsRecSubtitleDialog::burnSubtitles()
     const auto list = cues();
     const QString problem = validateSubtitles(list);
     if (!problem.isEmpty()) {
-        QMessageBox::warning(this, tr("无法导出带字幕的视频"), problem);
+        showErrorNotice(this, tr("无法导出带字幕的视频"), problem);
         return;
     }
     QString path = QFileDialog::getSaveFileName(
@@ -385,7 +387,7 @@ void WpsRecSubtitleDialog::burnSubtitles()
         path += QStringLiteral(".mp4");
     }
     if (QFileInfo(path) == QFileInfo(m_videoPath)) {
-        QMessageBox::warning(this, tr("不能覆盖原视频"), tr("请更换文件名。"));
+        showErrorNotice(this, tr("不能覆盖原视频"), tr("请更换文件名。"));
         return;
     }
     m_action = Action::Burn;
@@ -396,11 +398,11 @@ void WpsRecSubtitleDialog::startTranscription()
 {
     const QString model = m_modelEdit->text().trimmed();
     if (model.isEmpty()) {
-        QMessageBox::warning(this, tr("缺少模型"), tr("请先选择 whisper.cpp 的 ggml 模型文件。"));
+        showErrorNotice(this, tr("缺少模型"), tr("请先选择 whisper.cpp 的 ggml 模型文件。"));
         return;
     }
     if (!QFileInfo::exists(model)) {
-        QMessageBox::warning(this, tr("找不到模型"), model);
+        showErrorNotice(this, tr("找不到模型"), model);
         return;
     }
     QString path = QFileDialog::getSaveFileName(
@@ -421,7 +423,7 @@ void WpsRecSubtitleDialog::startVoiceover()
 {
     const QString text = m_voiceText->toPlainText().trimmed();
     if (text.isEmpty()) {
-        QMessageBox::warning(this, tr("未输入文本"), tr("请先输入旁白文本。"));
+        showErrorNotice(this, tr("未输入文本"), tr("请先输入旁白文本。"));
         return;
     }
     QString path = QFileDialog::getSaveFileName(
@@ -434,7 +436,7 @@ void WpsRecSubtitleDialog::startVoiceover()
         path += QStringLiteral(".mp4");
     }
     if (QFileInfo(path) == QFileInfo(m_videoPath)) {
-        QMessageBox::warning(this, tr("不能覆盖原视频"), tr("请更换文件名。"));
+        showErrorNotice(this, tr("不能覆盖原视频"), tr("请更换文件名。"));
         return;
     }
     m_action = Action::Voiceover;
@@ -480,7 +482,7 @@ void WpsRecSubtitleDialog::showFinished(bool ok, const QString& outputPath,
     if (!ok) {
         if (error != tr("已取消")) {
             m_statusLabel->setText(error);
-            QMessageBox::warning(this, tr("未完成"), error);
+            showErrorNotice(this, tr("未完成"), error);
         } else {
             m_statusLabel->setText(tr("已取消。"));
         }
@@ -500,6 +502,7 @@ void WpsRecSubtitleDialog::showFinished(bool ok, const QString& outputPath,
             }
         }
         m_statusLabel->setText(tr("识别结果已写入 %1，但读回字幕失败。").arg(outputPath));
+        showErrorNotice(this, tr("读取字幕失败"), m_statusLabel->text());
         return;
     }
 

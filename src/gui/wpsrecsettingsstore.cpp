@@ -77,7 +77,7 @@ WpsRecRecordingSettings sanitizeSettings(WpsRecRecordingSettings settings)
     }
     // 颜色可能被手改配置写成空串/乱码；无效值退回默认，而不是画一块透明背景。
     if (!settings.countdownBackground.isValid()) {
-        settings.countdownBackground = QColor(31, 36, 48);
+        settings.countdownBackground = QColor(255, 255, 255);
     }
     settings.countdownBackground.setAlpha(255);
     // 光圈的两个颜色同理：拿出来是给渲染器当字节用的，无效值会让整圈变成黑或者透明。
@@ -247,6 +247,8 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
                             file.value(QStringLiteral("regionY"), 0).toInt(),
                             file.value(QStringLiteral("regionWidth"), 0).toInt(),
                             file.value(QStringLiteral("regionHeight"), 0).toInt());
+    settings.regionFrameVisible =
+        file.value(QStringLiteral("regionFrameVisible"), settings.regionFrameVisible).toBool();
     settings.frameRate = file.value(QStringLiteral("frameRate"), settings.frameRate).toInt();
     settings.resolutionWidth =
         file.value(QStringLiteral("resolutionWidth"), settings.resolutionWidth).toInt();
@@ -289,6 +291,7 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
         default: settings.encoderPreference = port::WpsRecEncoderPreference::Auto; break;
         }
     }
+    settings.recordInputActivity = file.value(QStringLiteral("recordInputActivity"), false).toBool();
     settings.clickHighlight =
         file.value(QStringLiteral("clickHighlight"), settings.clickHighlight).toBool();
     settings.showClickHighlightOnScreen = file.value(QStringLiteral("showClickHighlightOnScreen"),
@@ -314,6 +317,10 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
         file.value(QStringLiteral("audioDeviceId2"), settings.audioDeviceId2).toString();
     settings.volume = file.value(QStringLiteral("volume"), settings.volume).toDouble();
     settings.directory = file.value(QStringLiteral("directory"), settings.directory).toString();
+    settings.screenshotShortcut =
+        file.value(QStringLiteral("screenshotShortcut"), settings.screenshotShortcut).toString();
+    settings.recordingShortcut =
+        file.value(QStringLiteral("recordingShortcut"), settings.recordingShortcut).toString();
     settings.nameTemplate = file.value(QStringLiteral("nameTemplate"), settings.nameTemplate).toString();
     settings.container = file.value(QStringLiteral("container"), settings.container).toString();
     settings.countdownSeconds =
@@ -322,8 +329,16 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
         QColor(file.value(QStringLiteral("countdownBackground"),
                           settings.countdownBackground.name())
                    .toString());
+    // 旧版本默认背景是深色 #1f2430，现在统一成白底黑字。只迁移旧默认值，
+    // 用户自己选过的其他颜色保持不动。
+    if (settings.countdownBackground.name().compare(QStringLiteral("#1f2430"),
+                                                    Qt::CaseInsensitive)
+        == 0) {
+        settings.countdownBackground = QColor(255, 255, 255);
+    }
     settings.minimizeMode = static_cast<WpsRecMinimizeMode>(
         file.value(QStringLiteral("minimizeMode"), static_cast<int>(settings.minimizeMode)).toInt());
+    settings.closeToTray = file.value(QStringLiteral("closeToTray"), settings.closeToTray).toBool();
     settings.advancedMode =
         file.value(QStringLiteral("advancedMode"), settings.advancedMode).toBool();
     settings.inheritFullSources = file.value(QStringLiteral("inheritFullSources"), false).toBool();
@@ -342,6 +357,8 @@ WpsRecRecordingSettings WpsRecSettingsStore::load()
     settings.previewSnapping = file.value(QStringLiteral("previewSnapping"), true).toBool();
     settings.fullDrawingEnabled = file.value(QStringLiteral("fullDrawingEnabled"), false).toBool();
     settings.fullDrawingStrokes = file.value(QStringLiteral("fullDrawingStrokes")).toStringList();
+    settings.fullScreenEnabled = file.value(QStringLiteral("fullScreenEnabled"), true).toBool();
+    settings.fullSourceOrder = file.value(QStringLiteral("fullSourceOrder")).toStringList();
     settings.floatingBarHighBand =
         file.value(QStringLiteral("floatingBarHighBand"), settings.floatingBarHighBand)
             .toBool();
@@ -394,6 +411,7 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("regionY"), normalized.region.y());
     file.setValue(QStringLiteral("regionWidth"), normalized.region.width());
     file.setValue(QStringLiteral("regionHeight"), normalized.region.height());
+    file.setValue(QStringLiteral("regionFrameVisible"), normalized.regionFrameVisible);
     file.setValue(QStringLiteral("frameRate"), normalized.frameRate);
     file.setValue(QStringLiteral("resolutionWidth"), normalized.resolutionWidth);
     file.setValue(QStringLiteral("resolutionHeight"), normalized.resolutionHeight);
@@ -404,6 +422,7 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("captureBackend"), static_cast<int>(normalized.captureBackend));
     file.setValue(QStringLiteral("encoderPreference"),
                   static_cast<int>(normalized.encoderPreference));
+    file.setValue(QStringLiteral("recordInputActivity"), normalized.recordInputActivity);
     file.setValue(QStringLiteral("clickHighlight"), normalized.clickHighlight);
     file.setValue(QStringLiteral("showClickHighlightOnScreen"), normalized.showClickHighlightOnScreen);
     file.setValue(QStringLiteral("clickHighlightRadius"), normalized.clickHighlightRadius);
@@ -418,12 +437,15 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("audioDeviceId2"), normalized.audioDeviceId2);
     file.setValue(QStringLiteral("volume"), normalized.volume);
     file.setValue(QStringLiteral("directory"), normalized.directory);
+    file.setValue(QStringLiteral("screenshotShortcut"), normalized.screenshotShortcut);
+    file.setValue(QStringLiteral("recordingShortcut"), normalized.recordingShortcut);
     file.setValue(QStringLiteral("nameTemplate"), normalized.nameTemplate);
     file.setValue(QStringLiteral("container"), normalized.container);
     file.setValue(QStringLiteral("countdownSeconds"), normalized.countdownSeconds);
     file.setValue(QStringLiteral("countdownBackground"),
                   normalized.countdownBackground.name(QColor::HexRgb));
     file.setValue(QStringLiteral("minimizeMode"), static_cast<int>(normalized.minimizeMode));
+    file.setValue(QStringLiteral("closeToTray"), normalized.closeToTray);
     file.setValue(QStringLiteral("advancedMode"), normalized.advancedMode);
     file.setValue(QStringLiteral("inheritFullSources"), normalized.inheritFullSources);
     file.setValue(QStringLiteral("fullSourceLayers"), normalized.fullSourceLayers);
@@ -435,6 +457,8 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("previewSnapping"), normalized.previewSnapping);
     file.setValue(QStringLiteral("fullDrawingEnabled"), normalized.fullDrawingEnabled);
     file.setValue(QStringLiteral("fullDrawingStrokes"), normalized.fullDrawingStrokes);
+    file.setValue(QStringLiteral("fullScreenEnabled"), normalized.fullScreenEnabled);
+    file.setValue(QStringLiteral("fullSourceOrder"), normalized.fullSourceOrder);
     file.setValue(QStringLiteral("floatingBarHighBand"), normalized.floatingBarHighBand);
     file.setValue(QStringLiteral("cameraEnabled"), normalized.cameraEnabled);
     file.setValue(QStringLiteral("cameraPreview"), normalized.cameraPreview);
@@ -483,6 +507,8 @@ bool WpsRecSettingsStore::save(const WpsRecRecordingSettings& settings,
         inactive.fullScreenPlacement = QRectF(0, 0, 1, 1);
         inactive.fullDrawingEnabled = false;
         inactive.fullDrawingStrokes.clear();
+        inactive.fullScreenEnabled = true;
+        inactive.fullSourceOrder.clear();
         writeSettings(file, QStringLiteral("inactiveSources"), inactive);
     }
     file.sync();

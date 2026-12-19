@@ -386,6 +386,9 @@ TEST(AnnotationOverlay, DrawsAMouseStrokeIntoTheCompositedFrame)
 #ifdef Q_OS_WIN
 TEST(AnnotationOverlay, EmptyCanvasReceivesNativeMouseHits)
 {
+    if (QApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "原生窗口命中测试只在 Windows 上有意义";
+    }
     // 覆盖层是分层窗口：如果整块画布 alpha 全为 0，Windows 的命中测试会直接
     // 把鼠标交给下层窗口，用户一笔都画不出来。这里用 WindowFromPoint 复现
     // 真实的系统命中测试，而不是 QTest 直接投递事件。
@@ -654,6 +657,49 @@ TEST(AnnotationOverlay, SourceLayersAppearInPreviewAndRecording)
     EXPECT_NEAR(recordedPixel[2], previewPixel.red(), 1);
     EXPECT_NEAR(recordedPixel[0], previewPixel.blue(), 1);
     EXPECT_EQ(pixelAt(sink.frames.front(), 5, 5)[2], 0);
+}
+
+TEST(AnnotationOverlay, ScaledTextLayerIsRerenderedInsteadOfUpscalingItsBitmap)
+{
+    const QString text = QStringLiteral("文字叠加层清晰测试");
+    const QColor color(Qt::white);
+    const QImage base = renderSourceTextImage(text, QString(), color, true, true);
+    ASSERT_FALSE(base.isNull());
+    WpsRecSourceLayerVisual visual;
+    visual.image = base;
+    visual.text = text;
+    visual.textColor = color;
+    visual.bold = true;
+    visual.textBackground = true;
+
+    const QSizeF scaled(base.width() * 2.0, base.height() * 2.0);
+    QImage vectorImage(scaled.toSize(), QImage::Format_ARGB32);
+    vectorImage.fill(Qt::black);
+    QPainter vectorPainter(&vectorImage);
+    paintSourceLayer(vectorPainter, QRectF(QPointF(0, 0), scaled), visual);
+    vectorPainter.end();
+
+    QImage bitmapImage(vectorImage.size(), QImage::Format_ARGB32);
+    bitmapImage.fill(Qt::black);
+    QPainter bitmapPainter(&bitmapImage);
+    bitmapPainter.setRenderHint(QPainter::SmoothPixmapTransform);
+    bitmapPainter.drawImage(QRectF(QPointF(0, 0), scaled), base);
+    bitmapPainter.end();
+
+    const auto maxHorizontalDelta = [](const QImage& image) {
+        int maximum = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 1; x < image.width(); ++x) {
+                const int left = image.pixelColor(x - 1, y).red();
+                const int right = image.pixelColor(x, y).red();
+                maximum = std::max(maximum, std::abs(right - left));
+            }
+        }
+        return maximum;
+    };
+    EXPECT_NE(vectorImage, bitmapImage);
+    // 位图放大后笔画边缘被插值摊平，重新排版渲染的文字边缘仍能一步从背景跳到前景。
+    EXPECT_GT(maxHorizontalDelta(vectorImage), maxHorizontalDelta(bitmapImage));
 }
 
 TEST(AnnotationOverlay, RotatedAndScaledLayersMatchRecordedPixels)

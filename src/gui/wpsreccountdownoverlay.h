@@ -89,7 +89,7 @@ private:
     int m_seconds{0};       /**< 剩余秒数。 */
     int m_startSeconds{0};  /**< 本次倒计时的起始秒数（进度环按它算）。 */
     QRect m_targetRect;     /**< 目标区域（逻辑坐标）。 */
-    QColor m_backgroundColor{31, 36, 48}; /**< 背景色（绘制时加半透明）。 */
+    QColor m_backgroundColor{255, 255, 255}; /**< 背景色（默认白底；绘制时加半透明）。 */
     QPropertyAnimation* m_fadeAnimation{nullptr}; /**< 每秒一跳的淡入。 */
 };
 

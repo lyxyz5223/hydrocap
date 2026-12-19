@@ -1,0 +1,4 @@
+<!-- Adapted from Lucide list-video (v0.468.0). See LICENSE.lucide. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{{color}}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 6H3 M10 11H3 M7 15v6 M4 18h6 M15 10l6 4-6 4z"/>
+</svg>

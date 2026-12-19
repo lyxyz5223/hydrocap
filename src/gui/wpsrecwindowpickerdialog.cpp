@@ -1,6 +1,7 @@
 #include "gui/wpsrecwindowpickerdialog.h"
 
 #include "gui/wpsrecicons.h"
+#include "gui/wpsreciconbutton.h"
 #include "gui/wpsrecwindowcandidates.h"
 
 #include <QCheckBox>
@@ -40,10 +41,10 @@ WpsRecWindowPickerDialog::WpsRecWindowPickerDialog(QWidget* parent)
     root->addWidget(m_hideCurrentCheck);
 
     auto* bottom = new QHBoxLayout();
-    auto* refresh = new QPushButton(tr("刷新"), this);
+    auto* refresh = new WpsRecFlatButton(tr("刷新"), this);
     refresh->setObjectName(QStringLiteral("windowPickerRefreshButton"));
     refresh->setIcon(icon(WpsRecIcon::Refresh));
-    auto* clickPick = new QPushButton(tr("点击选择…"), this);
+    auto* clickPick = new WpsRecFlatButton(tr("点击选择…"), this);
     clickPick->setObjectName(QStringLiteral("windowPickerClickPickButton"));
     clickPick->setToolTip(tr("将鼠标移至目标窗口并单击选中；按 Esc 取消"));
     clickPick->setIcon(icon(WpsRecIcon::Crop));

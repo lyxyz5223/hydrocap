@@ -161,6 +161,12 @@ struct WpsRecRecordingSettings {
      */
     QRect region;
 
+    /**
+     * @brief 是否在屏幕上显示录制范围提示框（整屏、区域、窗口录制都出现）。
+     * @note 提示框排除出画面捕获，不会被录进视频。
+     */
+    bool regionFrameVisible{true};
+
     /** 目标帧率。采集端按这个节奏抓，达不到就按实际值报 fps。 */
     int frameRate{g_defaultFrameRate};
 
@@ -203,6 +209,7 @@ struct WpsRecRecordingSettings {
 
     /** 是否把点击画成光圈录进画面（FR-B6-5）。 */
     bool clickHighlight{false};
+    bool recordInputActivity{false};
     bool showClickHighlightOnScreen{false};
 
     /** 光圈外圈半径（像素）。 */
@@ -248,6 +255,8 @@ struct WpsRecRecordingSettings {
 
     /** 输出目录。 */
     QString directory;
+    QString screenshotShortcut{QStringLiteral("Ctrl+Shift+F9")};
+    QString recordingShortcut{QStringLiteral("Ctrl+Shift+F10")};
 
     /** 文件名模板，占位符 `{date}` / `{time}` 由会话层替换。 */
     QString nameTemplate;
@@ -263,10 +272,12 @@ struct WpsRecRecordingSettings {
      * @note 只存 RGB；绘制时统一加半透明，避免用户选的颜色把数字“压”得看不见。
      *       默认深蓝灰，在浅色桌面和深色桌面都能托住白色数字。
      */
-    QColor countdownBackground{31, 36, 48};
+    QColor countdownBackground{255, 255, 255};
 
     /** 开始录制时主窗口的去向。 */
     WpsRecMinimizeMode minimizeMode{WpsRecMinimizeMode::Tray};
+    /** 点击主窗口关闭按钮时隐藏到托盘；显式“退出”仍真正退出。 */
+    bool closeToTray{true};
 
     /** true 表示上次退出时处于高级模式；下次打开按它恢复（默认简洁）。 */
     bool advancedMode{false};
@@ -280,6 +291,10 @@ struct WpsRecRecordingSettings {
     bool previewSnapping{true};
     bool fullDrawingEnabled{false};
     QStringList fullDrawingStrokes;
+    /** 屏幕采集基础源是否启用（移除后为 false，仍保留副本图层）。 */
+    bool fullScreenEnabled{true};
+    /** 高级模式来源列表的顺序（越靠前图层越靠底），元素格式 "base:<kind>" 或 "layer:<kind>:<序号>"。 */
+    QStringList fullSourceOrder;
 
     /// 实验功能：尝试用 Windows window band 把悬浮条放到任务栏之上。
     bool floatingBarHighBand{false};

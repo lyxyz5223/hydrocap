@@ -1,6 +1,8 @@
 #include "gui/wpsrecplayerpage.h"
+#include "wpsreciconbutton.h"
 
 #include "gui/wpsrecicons.h"
+#include "gui/wpsreceditorwindow.h"
 #include "gui/wpsrecsubtitledialog.h"
 #include "wpsrec/port/iwpsrecfactories.h"
 
@@ -8,22 +10,33 @@
 #include <QAudio>
 #include <QAudioOutput>
 #include <QCloseEvent>
-#include <QComboBox>
+#include "wpsreccombobox.h"
 #include <QDateTime>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
 #include <QMediaPlayer>
+#include "wpsrecerrornotice.h"
 #include <QMessageBox>
 #include <QPalette>
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -158,10 +171,115 @@ private:
 
 } // namespace
 
-WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
-    : QDialog(parent)
+class WpsRecEditTimeline final : public QWidget {
+public:
+    explicit WpsRecEditTimeline(QMediaPlayer& player, QWidget* parent)
+        : QWidget(parent), m_player(player)
+    {
+        setMinimumHeight(150);
+        setAccessibleName(tr("视频与输入事件时间线"));
+        connect(&player, &QMediaPlayer::positionChanged, this, [this] { update(); });
+        connect(&player, &QMediaPlayer::durationChanged, this, [this] { update(); });
+    }
+
+    QList<qint64> clicks;
+    QList<qint64> keys;
+    const std::vector<port::WpsRecClickFocus>* focus{nullptr};
+    QSpinBox* trimBegin{nullptr};
+    QSpinBox* trimEnd{nullptr};
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        const int span = std::max(1, width() - labelWidth - 8);
+        const qint64 duration = std::max<qint64>(1, m_player.duration());
+        const auto x = [span, duration](qint64 ms) {
+            return labelWidth + static_cast<int>(span * std::clamp(ms, qint64(0), duration)
+                                                 / double(duration));
+        };
+        painter.fillRect(rect(), palette().base());
+        painter.setPen(palette().text().color());
+        const int divisions = std::max(1, span / 105);
+        for (int tick = 0; tick < divisions; ++tick) {
+            const int px = labelWidth + span * tick / divisions;
+            painter.drawLine(px, 18, px, 24);
+            painter.drawText(px + 4, 15, formatClock(duration * tick / divisions));
+        }
+        const int rowHeight = std::max(29, (height() - 25) / 4);
+        const QStringList names{tr("视频"), tr("鼠标点击"), tr("键盘活动"), tr("点击聚焦")};
+        for (int row = 0; row < names.size(); ++row) {
+            const int y = 24 + row * rowHeight;
+            painter.fillRect(labelWidth, y + 1, span, rowHeight - 3, palette().alternateBase());
+            painter.setPen(palette().text().color());
+            painter.drawText(QRect(4, y, labelWidth - 4, 24), Qt::AlignVCenter, names[row]);
+        }
+        if (m_player.duration() <= 0) {
+            return;
+        }
+        const int clipHeight = rowHeight - 10;
+        painter.fillRect(labelWidth, 29, span, clipHeight, palette().highlight());
+        if (trimBegin && trimEnd && trimEnd->value() > trimBegin->value()) {
+            const int begin = x(trimBegin->value());
+            const int end = x(trimEnd->value());
+            painter.fillRect(labelWidth, 29, begin - labelWidth, clipHeight, QColor(0, 0, 0, 110));
+            painter.fillRect(end, 29, labelWidth + span - end, clipHeight, QColor(0, 0, 0, 110));
+            painter.fillRect(begin, 29, 2, clipHeight, palette().highlightedText());
+            painter.fillRect(end - 2, 29, 2, clipHeight, palette().highlightedText());
+        }
+        painter.setPen(palette().highlightedText().color());
+        painter.drawText(QRect(labelWidth + 8, 29, span - 16, clipHeight),
+                         Qt::AlignVCenter, painter.fontMetrics().elidedText(
+                             QFileInfo(m_player.source().toLocalFile()).fileName(),
+                             Qt::ElideRight, std::max(0, span - 16)));
+        for (const auto ms : clicks) {
+            painter.fillRect(x(ms), 29 + rowHeight, 3, clipHeight, QColor(38, 166, 154));
+        }
+        for (const auto ms : keys) {
+            painter.fillRect(x(ms), 29 + 2 * rowHeight, 2, clipHeight, QColor(126, 87, 194));
+        }
+        if (focus) {
+            for (const auto& effect : *focus) {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(effect.time).count();
+                painter.fillRect(x(ms), 29 + 3 * rowHeight, std::max(2, x(ms + 800) - x(ms)), clipHeight,
+                                 QColor(239, 147, 53));
+            }
+        }
+        painter.setPen(palette().text().color());
+        painter.drawLine(x(m_player.position()), 0, x(m_player.position()), height());
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            scrub(event->position().x());
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (event->buttons().testFlag(Qt::LeftButton)) {
+            scrub(event->position().x());
+        }
+    }
+
+private:
+    void scrub(double position)
+    {
+        const double fraction = std::clamp((position - labelWidth)
+            / std::max(1, width() - labelWidth - 8), 0.0, 1.0);
+        m_player.setPosition(static_cast<qint64>(fraction * m_player.duration()));
+    }
+
+    static constexpr int labelWidth = 82;
+    QMediaPlayer& m_player;
+};
+
+WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent, bool editorMode)
+    : QDialog(parent, Qt::Window | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
+      m_editorMode(editorMode)
 {
-    setWindowTitle(tr("播放器"));
+    setWindowTitle(m_editorMode ? tr("录制剪辑") : tr("播放器"));
     resize(1100, 650);
 
     m_player = new QMediaPlayer(this);
@@ -182,6 +300,48 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_video->setStyleSheet(QStringLiteral("background:#000;"));
     videoLayout->addWidget(m_video);
     m_player->setVideoOutput(m_video);
+    if (m_editorMode) {
+        auto* preview = new QLabel(m_video);
+        preview->setAttribute(Qt::WA_TransparentForMouseEvents);
+        preview->setAlignment(Qt::AlignCenter);
+        preview->hide();
+        connect(m_video->videoSink(), &QVideoSink::videoFrameChanged, preview, [this, preview](const QVideoFrame& frame) {
+            const auto time = std::chrono::duration_cast<media::WpsRecMediaTime>(
+                std::chrono::microseconds(frame.startTime() >= 0
+                    ? frame.startTime() : m_player->position() * 1000));
+            const auto match = std::upper_bound(m_clickFocus.begin(), m_clickFocus.end(), time,
+                [](auto position, const auto& effect) { return position < effect.time; });
+            if (!frame.isValid() || match == m_clickFocus.begin()
+                || time - std::prev(match)->time >= std::chrono::milliseconds(800)) {
+                preview->hide();
+                return;
+            }
+            const QSize size = frame.size().scaled(m_video->size(), Qt::KeepAspectRatio);
+            if (size.isEmpty()) {
+                preview->hide();
+                return;
+            }
+            QPixmap image(size);
+            image.fill(Qt::transparent);
+            {
+                const auto& focus = *std::prev(match);
+                const QPointF center(focus.x * image.width(), focus.y * image.height());
+                const qreal radius = std::min(image.width(), image.height()) / 12.0;
+                QPainter painter(&image);
+                painter.setRenderHint(QPainter::Antialiasing);
+                QPainterPath shade;
+                shade.addRect(QRectF(image.rect()));
+                shade.addEllipse(center, radius, radius);
+                painter.fillPath(shade, QColor(0, 0, 0, 128));
+                painter.setPen(QPen(Qt::white, 2));
+                painter.drawEllipse(center, radius, radius);
+            }
+            preview->setGeometry(m_video->rect());
+            preview->setPixmap(image);
+            preview->raise();
+            preview->show();
+        });
+    }
 
     m_pathLabel = new QLabel(this);
     m_pathLabel->setObjectName(QStringLiteral("playerPathLabel"));
@@ -195,7 +355,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_timeLabel = new QLabel(QStringLiteral("00:00 / 00:00"), this);
     m_timeLabel->setObjectName(QStringLiteral("playerTimeLabel"));
 
-    m_playButton = new QPushButton(this);
+    m_playButton = new WpsRecIconButton(this);
     m_playButton->setObjectName(QStringLiteral("playerPlayButton"));
     m_playButton->setIcon(icon(WpsRecIcon::Play));
     m_playButton->setIconSize(QSize(18, 18));
@@ -210,7 +370,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_volumeSlider->setFixedWidth(90);
     m_volumeSlider->setToolTip(tr("音量"));
 
-    m_muteButton = new QPushButton(this);
+    m_muteButton = new WpsRecIconButton(this);
     m_muteButton->setObjectName(QStringLiteral("playerMuteButton"));
     m_muteButton->setIcon(icon(WpsRecIcon::Volume));
     m_muteButton->setIconSize(QSize(18, 18));
@@ -218,7 +378,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_muteButton->setToolTip(tr("静音 / 取消静音"));
     m_muteButton->setAccessibleName(tr("静音"));
 
-    m_speedCombo = new QComboBox(this);
+    m_speedCombo = new WpsRecComboBox(this);
     m_speedCombo->setObjectName(QStringLiteral("playerSpeedCombo"));
     m_speedCombo->setMinimumWidth(88);
     for (const double speed : {0.5, 1.0, 1.5, 2.0}) {
@@ -226,7 +386,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     }
     m_speedCombo->setCurrentIndex(1);
 
-    m_fullscreenButton = new QPushButton(this);
+    m_fullscreenButton = new WpsRecIconButton(this);
     m_fullscreenButton->setObjectName(QStringLiteral("playerFullscreenButton"));
     m_fullscreenButton->setIcon(icon(WpsRecIcon::Expand));
     m_fullscreenButton->setIconSize(QSize(18, 18));
@@ -234,13 +394,11 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_fullscreenButton->setToolTip(tr("全屏（F11，Esc 退出）"));
     m_fullscreenButton->setAccessibleName(tr("全屏"));
 
-    // 「剪辑」是控件条上的一个开关，不是另开一页：录制结束自动弹到这一页，用户接着
-    // 就能掐头尾 / 切段 / 拼段，不必先去找菜单。做成 checkable 让"展开与否"在按钮上看得见。
-    m_editToggleButton = new QPushButton(tr("剪辑"), this);
+    m_editToggleButton = new WpsRecFlatButton(tr("剪辑"), this);
     m_editToggleButton->setObjectName(QStringLiteral("playerEditToggleButton"));
-    m_editToggleButton->setCheckable(true);
-    m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪 / 拆分 / 合并"));
-    auto* subtitleButton = new QPushButton(tr("字幕"), this);
+    m_editToggleButton->setCheckable(m_editorMode);
+    m_editToggleButton->setToolTip(tr("打开独立剪辑窗口"));
+    auto* subtitleButton = new WpsRecFlatButton(tr("字幕"), this);
     subtitleButton->setObjectName(QStringLiteral("playerSubtitleButton"));
     subtitleButton->setToolTip(tr("编辑字幕、语音识别、生成配音"));
 
@@ -277,7 +435,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_trimBeginSpin->setSingleStep(100);
     m_trimBeginSpin->setFocusPolicy(Qt::ClickFocus);
     m_trimBeginSpin->setValue(0);
-    m_trimUseBeginButton = new QPushButton(tr("使用当前位置"), trimTab);
+    m_trimUseBeginButton = new WpsRecFlatButton(tr("使用当前位置"), trimTab);
     m_trimUseBeginButton->setObjectName(QStringLiteral("playerTrimUseBeginButton"));
     m_trimUseBeginButton->setToolTip(tr("将当前播放位置设为起点"));
 
@@ -291,11 +449,11 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_trimEndSpin->setSingleStep(100);
     m_trimEndSpin->setFocusPolicy(Qt::ClickFocus);
     m_trimEndSpin->setValue(0);
-    m_trimUseEndButton = new QPushButton(tr("使用当前位置"), trimTab);
+    m_trimUseEndButton = new WpsRecFlatButton(tr("使用当前位置"), trimTab);
     m_trimUseEndButton->setObjectName(QStringLiteral("playerTrimUseEndButton"));
     m_trimUseEndButton->setToolTip(tr("将当前播放位置设为终点"));
 
-    m_trimExportButton = new QPushButton(tr("导出片段"), trimTab);
+    m_trimExportButton = new WpsRecFlatButton(tr("导出片段"), trimTab);
     m_trimExportButton->setObjectName(QStringLiteral("playerTrimExportButton"));
     m_trimExportButton->setToolTip(tr("将起止区间另存为新文件"));
 
@@ -314,6 +472,66 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     trimLayout->addWidget(m_trimExportButton);
     trimLayout->addWidget(m_trimStatusLabel, 1);
     m_editTabs->addTab(trimTab, tr("裁剪"));
+    if (m_editorMode) {
+        auto* focusTab = new QWidget(m_editTabs);
+        auto* layout = new QHBoxLayout(focusTab);
+        auto* sourceColumn = new QVBoxLayout();
+        auto* effectColumn = new QVBoxLayout();
+        auto* add = new WpsRecFlatButton(tr("添加选中点击聚焦"), focusTab);
+        auto* remove = new WpsRecFlatButton(tr("移除选中聚焦"), focusTab);
+        add->setObjectName(QStringLiteral("editorAddClickFocus"));
+        remove->setObjectName(QStringLiteral("editorRemoveClickFocus"));
+        m_clickEvents = new QListWidget(focusTab);
+        m_clickEvents->setObjectName(QStringLiteral("editorClickEvents"));
+        m_focusEvents = new QListWidget(focusTab);
+        m_focusEvents->setObjectName(QStringLiteral("editorFocusEffects"));
+        for (auto* list : {m_clickEvents, m_focusEvents}) {
+            list->setMinimumHeight(55);
+            list->setMaximumHeight(105);
+            connect(list, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
+                m_player->setPosition(item->data(Qt::UserRole).toLongLong());
+            });
+        }
+        sourceColumn->addWidget(new QLabel(tr("鼠标点击"), focusTab));
+        sourceColumn->addWidget(m_clickEvents);
+        sourceColumn->addWidget(add);
+        effectColumn->addWidget(new QLabel(tr("点击聚焦（0.8 秒）"), focusTab));
+        effectColumn->addWidget(m_focusEvents);
+        effectColumn->addWidget(remove);
+        auto* exportFocus = new WpsRecFlatButton(tr("设置范围并导出"), focusTab);
+        effectColumn->addWidget(exportFocus);
+        connect(exportFocus, &QPushButton::clicked, this, [this, trimTab] {
+            m_editTabs->setCurrentWidget(trimTab);
+        });
+        layout->addLayout(sourceColumn);
+        layout->addLayout(effectColumn);
+        m_editTabs->addTab(focusTab, tr("点击聚焦"));
+        connect(add, &QPushButton::clicked, this, [this] {
+            const auto* item = m_clickEvents->currentItem();
+            if (!item || !item->data(Qt::UserRole).isValid()) {
+                return;
+            }
+            const qint64 ms = item->data(Qt::UserRole).toLongLong();
+            const auto time = std::chrono::milliseconds(ms);
+            const port::WpsRecClickFocus effect{time, item->data(Qt::UserRole + 1).toDouble(),
+                                                item->data(Qt::UserRole + 2).toDouble()};
+            const auto position = std::upper_bound(m_clickFocus.begin(), m_clickFocus.end(), time,
+                [](auto t, const auto& entry) { return t < entry.time; });
+            if (position != m_clickFocus.begin() && std::prev(position)->time == time) {
+                return;
+            }
+            m_clickFocus.insert(position, effect);
+            refreshFocusTrack();
+            m_player->setPosition(ms);
+        });
+        connect(remove, &QPushButton::clicked, this, [this] {
+            const int row = m_focusEvents->currentRow();
+            if (row >= 0) {
+                m_clickFocus.erase(m_clickFocus.begin() + row);
+                refreshFocusTrack();
+            }
+        });
+    }
 
     // ---- 拆分页 -------------------------------------------------------
     auto* splitTab = new QWidget(m_editTabs);
@@ -334,15 +552,15 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_splitPointSpin->setSuffix(QStringLiteral(" ms"));
     m_splitPointSpin->setSingleStep(100);
     m_splitPointSpin->setFocusPolicy(Qt::ClickFocus);
-    m_splitAddButton = new QPushButton(tr("添加切点"), splitTab);
+    m_splitAddButton = new WpsRecFlatButton(tr("添加切点"), splitTab);
     m_splitAddButton->setObjectName(QStringLiteral("playerSplitAddButton"));
     m_splitAddButton->setToolTip(tr("把切点加进下面的列表；切点表示“从这里切开”"));
-    m_splitUsePositionButton = new QPushButton(tr("取当前位置"), splitTab);
+    m_splitUsePositionButton = new WpsRecFlatButton(tr("取当前位置"), splitTab);
     m_splitUsePositionButton->setObjectName(QStringLiteral("playerSplitUsePositionButton"));
     m_splitUsePositionButton->setToolTip(tr("把当前播放位置填进切点框"));
-    m_splitRemoveButton = new QPushButton(tr("删除选中"), splitTab);
+    m_splitRemoveButton = new WpsRecFlatButton(tr("删除选中"), splitTab);
     m_splitRemoveButton->setObjectName(QStringLiteral("playerSplitRemoveButton"));
-    m_splitClearButton = new QPushButton(tr("清空"), splitTab);
+    m_splitClearButton = new WpsRecFlatButton(tr("清空"), splitTab);
     m_splitClearButton->setObjectName(QStringLiteral("playerSplitClearButton"));
 
     splitRow->addWidget(splitPointLabel);
@@ -363,7 +581,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_splitPreviewLabel = new QLabel(splitTab);
     m_splitPreviewLabel->setObjectName(QStringLiteral("playerSplitPreviewLabel"));
     m_splitPreviewLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_splitExportButton = new QPushButton(tr("导出分段"), splitTab);
+    m_splitExportButton = new WpsRecFlatButton(tr("导出分段"), splitTab);
     m_splitExportButton->setObjectName(QStringLiteral("playerSplitExportButton"));
     m_splitExportButton->setToolTip(tr("按切点把当前文件切成 N 段，写进同名 _parts 目录"));
     m_splitStatusLabel = new QLabel(splitTab);
@@ -393,16 +611,16 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
 
     auto* joinButtons = new QHBoxLayout();
     joinButtons->setSpacing(6);
-    m_joinAddCurrentButton = new QPushButton(tr("添加当前文件"), joinTab);
+    m_joinAddCurrentButton = new WpsRecFlatButton(tr("添加当前文件"), joinTab);
     m_joinAddCurrentButton->setObjectName(QStringLiteral("playerJoinAddCurrentButton"));
-    m_joinAddSelectedButton = new QPushButton(tr("添加所选录制"), joinTab);
+    m_joinAddSelectedButton = new WpsRecFlatButton(tr("添加所选录制"), joinTab);
     m_joinAddSelectedButton->setObjectName(QStringLiteral("playerJoinAddSelectedButton"));
     m_joinAddSelectedButton->setToolTip(tr("左侧历史里按住 Ctrl 可以多选"));
-    m_joinRemoveButton = new QPushButton(tr("移除"), joinTab);
+    m_joinRemoveButton = new WpsRecFlatButton(tr("移除"), joinTab);
     m_joinRemoveButton->setObjectName(QStringLiteral("playerJoinRemoveButton"));
-    m_joinUpButton = new QPushButton(tr("上移"), joinTab);
+    m_joinUpButton = new WpsRecFlatButton(tr("上移"), joinTab);
     m_joinUpButton->setObjectName(QStringLiteral("playerJoinUpButton"));
-    m_joinDownButton = new QPushButton(tr("下移"), joinTab);
+    m_joinDownButton = new WpsRecFlatButton(tr("下移"), joinTab);
     m_joinDownButton->setObjectName(QStringLiteral("playerJoinDownButton"));
     joinButtons->addWidget(m_joinAddCurrentButton);
     joinButtons->addWidget(m_joinAddSelectedButton);
@@ -419,7 +637,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_joinOutputEdit->setObjectName(QStringLiteral("playerJoinOutputEdit"));
     m_joinOutputEdit->setPlaceholderText(tr("合并后另存为…"));
     m_joinOutputEdit->setFocusPolicy(Qt::ClickFocus);
-    m_joinExportButton = new QPushButton(tr("合并"), joinTab);
+    m_joinExportButton = new WpsRecFlatButton(tr("合并"), joinTab);
     m_joinExportButton->setObjectName(QStringLiteral("playerJoinExportButton"));
     m_joinExportButton->setToolTip(tr("按列表顺序合并视频。各段的分辨率、帧率和编码设置须一致。"));
     m_joinStatusLabel = new QLabel(joinTab);
@@ -483,6 +701,8 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     controls->addWidget(m_fullscreenButton);
     controls->addWidget(m_editToggleButton);
     controls->addWidget(subtitleButton);
+    m_editToggleButton->setVisible(!m_editorMode);
+    subtitleButton->setVisible(m_editorMode);
 
     // 左侧录制历史 + 右侧播放区：列表和播放器在同一个窗口里，点列表项播放不会把列表关掉。
     m_playlistPanel = new QWidget(this);
@@ -502,8 +722,9 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_playlist->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_playlist->setMinimumWidth(200);
     m_playlist->setMaximumWidth(280);
-    m_playlist->setToolTip(tr("双击条目开始播放；合并时按住 Ctrl 可多选"));
-    m_refreshPlaylistButton = new QPushButton(m_playlistPanel);
+    m_playlist->setToolTip(m_editorMode ? tr("双击条目预览，合并时按住 Ctrl 可多选")
+                                  : tr("双击条目播放，选中后可打开剪辑窗口"));
+    m_refreshPlaylistButton = new WpsRecIconButton(m_playlistPanel);
     m_refreshPlaylistButton->setObjectName(QStringLiteral("playerPlaylistRefreshButton"));
     m_refreshPlaylistButton->setIcon(icon(WpsRecIcon::Refresh));
     m_refreshPlaylistButton->setIconSize(QSize(16, 16));
@@ -514,22 +735,46 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     playlistLayout->addWidget(m_playlist, 1);
     playlistLayout->addWidget(m_refreshPlaylistButton);
 
-    auto* playerColumn = new QVBoxLayout();
+    auto* root = new QVBoxLayout(this);
+    auto* playerHost = new QWidget(this);
+    auto* playerColumn = new QVBoxLayout(playerHost);
     playerColumn->setContentsMargins(0, 0, 0, 0);
     playerColumn->addWidget(m_videoArea, 1);
     playerColumn->addWidget(m_pathLabel);
-    // 剪辑条夹在画面和控件条之间：展开时贴着播放控件，收起时高度为 0，布局自己就收上去。
-    playerColumn->addWidget(m_editPanel);
     playerColumn->addWidget(m_controlsBar);
 
     auto* content = new QHBoxLayout();
     content->setSpacing(10);
-    content->addWidget(m_playlistPanel);
-    content->addLayout(playerColumn, 1);
     m_contentLayout = content;
-
-    auto* root = new QVBoxLayout(this);
-    root->addLayout(content, 1);
+    content->addWidget(m_playlistPanel);
+    content->addWidget(playerHost, 1);
+    if (m_editorMode) {
+        resize(1380, 840);
+        auto* workspace = new QSplitter(Qt::Vertical, this);
+        workspace->setChildrenCollapsible(false);
+        auto* upper = new QWidget(workspace);
+        upper->setLayout(content);
+        m_editPanel->setMinimumWidth(320);
+        m_editPanel->setMaximumWidth(420);
+        content->addWidget(m_editPanel);
+        m_timeline = new WpsRecEditTimeline(*m_player, workspace);
+        m_timeline->focus = &m_clickFocus;
+        m_timeline->trimBegin = m_trimBeginSpin;
+        m_timeline->trimEnd = m_trimEndSpin;
+        for (auto* mark : {m_trimBeginSpin, m_trimEndSpin}) {
+            connect(mark, &QSpinBox::valueChanged, m_timeline, [this] { m_timeline->update(); });
+        }
+        workspace->addWidget(upper);
+        workspace->addWidget(m_timeline);
+        workspace->setStretchFactor(0, 3);
+        workspace->setStretchFactor(1, 1);
+        workspace->setSizes({610, 175});
+        root->addWidget(workspace, 1);
+        m_editToggleButton->setChecked(true);
+        m_editPanel->show();
+    } else {
+        root->addLayout(content, 1);
+    }
     connect(m_playButton, &QPushButton::clicked, this, &WpsRecPlayerPage::togglePlay);
     connect(m_player, &QMediaPlayer::durationChanged, this, &WpsRecPlayerPage::onDurationChanged);
     connect(m_player, &QMediaPlayer::positionChanged, this, &WpsRecPlayerPage::onPositionChanged);
@@ -549,8 +794,7 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     connect(m_refreshPlaylistButton, &QPushButton::clicked, this,
             &WpsRecPlayerPage::reloadPlaylist);
 
-    connect(m_editToggleButton, &QPushButton::toggled, this,
-            &WpsRecPlayerPage::onEditToggleClicked);
+    connect(m_editToggleButton, &QPushButton::clicked, this, &WpsRecPlayerPage::showEditPanel);
     connect(subtitleButton, &QPushButton::clicked, this, [this] {
         if (m_currentFile.isEmpty()) {
             QMessageBox::information(this, tr("未打开视频"), tr("请先打开录制文件。"));
@@ -630,15 +874,13 @@ WpsRecPlayerPage::WpsRecPlayerPage(QWidget* parent)
     m_video->installEventFilter(this);
     m_video->setFocusPolicy(Qt::StrongFocus);
 
-    // 放不出来时说清原因：`errorString` 至少能区分"文件坏了"和"没有解码器"，
-    // 而这两者用户能做的事完全不同（重录 / 装解码包）。
+    // 媒体出错后保留文件信息，同时显示错误详情。
     connect(m_player, &QMediaPlayer::errorOccurred, this,
             [this](QMediaPlayer::Error error, const QString& errorString) {
                 if (error == QMediaPlayer::NoError) {
                     return;
                 }
-                QMessageBox::warning(this, tr("无法播放"),
-                                     tr("无法播放该文件：%1").arg(errorString));
+                showErrorNotice(this, tr("无法播放预览"), errorString);
             });
 
     // 控件初值与音频出口对齐：QAudioOutput 默认 1.0，这里显式走一遍，免得以后
@@ -672,11 +914,18 @@ WpsRecPlayerPage::~WpsRecPlayerPage()
     // 而一个 joinable 的 std::thread 在析构时直接 std::terminate。子控件此刻还在
     //（要到 ~QWidget 才随父销毁），所以和关窗共用同一条清理路径，不另开一份。
     abortEditJob();
+    // 剪辑窗口没有父窗口（避免被系统当作 owned 窗口折叠到左下角），需要手动释放。
+    delete m_editorWindow;
+    m_editorWindow = nullptr;
 }
 
 void WpsRecPlayerPage::setPostProcessFactory(port::IWpsRecPostProcessFactory* factory)
 {
     m_postProcessFactory = factory;
+    if (!m_editorMode) {
+        m_editToggleButton->setEnabled(true);
+        return;
+    }
     // 入口的可用性完全取决于后端在不在，所以在这里一次定死，而不是每次点击再判断：
     // 按钮灰着 + tooltip 说明原因，比让用户点开、设好刀口再被一句"不支持"打回来好。
     if (factory == nullptr) {
@@ -685,36 +934,93 @@ void WpsRecPlayerPage::setPostProcessFactory(port::IWpsRecPostProcessFactory* fa
         // 后端被撤掉时把已经展开的面板一并收起来，免得留一个点不动的空面板。
         if (m_editToggleButton->isChecked()) {
             m_editToggleButton->setChecked(false);
+            m_editPanel->hide();
         }
     } else {
+        if (m_editorMode) {
+            m_editToggleButton->setChecked(true);
+            m_editPanel->setVisible(!isFullScreen());
+        }
         m_editToggleButton->setEnabled(m_editJob == EditJob::None);
-        m_editToggleButton->setToolTip(tr("展开剪辑面板，裁剪 / 拆分 / 合并"));
+        m_editToggleButton->setToolTip(tr("打开独立剪辑窗口"));
     }
     setEditControlsEnabled(m_editJob == EditJob::None);
 }
 
 void WpsRecPlayerPage::showEditPanel()
 {
-    if (m_editToggleButton == nullptr || !m_editToggleButton->isEnabled()) {
+    if (m_editorMode) {
         return;
     }
-    // 只翻按钮，面板可见性由 onEditToggleClicked 统一负责，两个入口不会各写一套。
-    m_editToggleButton->setChecked(true);
-    // 面板刚打开时补一次刀口范围：如果媒体早就解析完了，onDurationChanged 不会再发，
-    // 不补的话两个框还停在 0..0，填什么都填不进去。
-    applyTrimRange(m_player->duration());
+    const QList<QListWidgetItem*> selected = m_playlist->selectedItems();
+    // 列表刚填好时 view 会把第一项设成 current；那不是用户的选择。
+    // 只有用户真正选中的条目才带进剪辑页，否则进去就是空项目。
+    const auto* item = selected.isEmpty() ? nullptr : selected.first();
+    const QString file = item ? item->data(Qt::UserRole).toString() : QString();
+    if (!m_editorWindow) {
+        // 不挂在播放器窗口下面：有 owner 的窗口最小化时会折叠到左下角，无法正常进任务栏。
+        m_editorWindow = new WpsRecEditorWindow(nullptr);
+    }
+    releasePlayback();
+    m_editorWindow->openRecording(file, m_recordingsDirectory);
 }
 
-void WpsRecPlayerPage::onEditToggleClicked(bool checked)
+void WpsRecPlayerPage::loadInputEvents()
 {
-    if (m_editPanel == nullptr) {
-        return;
+    m_timeline->clicks.clear();
+    m_timeline->keys.clear();
+    m_clickEvents->clear();
+    m_clickFocus.clear();
+    refreshFocusTrack();
+
+    QFile file(m_currentFile + QStringLiteral(".input.json"));
+    if (file.open(QIODevice::ReadOnly)) {
+        const auto document = QJsonDocument::fromJson(file.readAll()).object();
+        const auto events = document.value(QStringLiteral("events")).toArray();
+        if (document.value(QStringLiteral("version")).toInt() == 1) {
+            for (const auto& value : events) {
+                const auto event = value.toObject();
+                const qint64 ms = event.value(QStringLiteral("ms")).toInteger(-1);
+                if (ms < 0) {
+                    continue;
+                }
+                const auto kind = event.value(QStringLiteral("kind")).toString();
+                if (kind == QStringLiteral("key")) {
+                    m_timeline->keys.append(ms);
+                } else if (kind == QStringLiteral("click")) {
+                    const double x = event.value(QStringLiteral("x")).toDouble(-1);
+                    const double y = event.value(QStringLiteral("y")).toDouble(-1);
+                    if (x < 0 || x > 1 || y < 0 || y > 1) {
+                        continue;
+                    }
+                    m_timeline->clicks.append(ms);
+                    auto* item = new QListWidgetItem(
+                        tr("%1.%2").arg(formatClock(ms)).arg(ms % 1000, 3, 10, QLatin1Char('0')),
+                        m_clickEvents);
+                    item->setData(Qt::UserRole, ms);
+                    item->setData(Qt::UserRole + 1, x);
+                    item->setData(Qt::UserRole + 2, y);
+                }
+            }
+        }
     }
-    m_editPanel->setVisible(checked);
-    if (checked) {
-        applyTrimRange(m_player->duration());
-        updateSplitPreview();
+    if (m_clickEvents->count() == 0) {
+        auto* empty = new QListWidgetItem(tr("无鼠标点击记录"), m_clickEvents);
+        empty->setFlags(Qt::NoItemFlags);
     }
+}
+
+void WpsRecPlayerPage::refreshFocusTrack()
+{
+    m_focusEvents->clear();
+    for (const auto& effect : m_clickFocus) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(effect.time).count();
+        auto* item = new QListWidgetItem(
+            tr("%1.%2").arg(formatClock(ms)).arg(ms % 1000, 3, 10, QLatin1Char('0')),
+            m_focusEvents);
+        item->setData(Qt::UserRole, QVariant::fromValue<qint64>(ms));
+    }
+    m_timeline->update();
 }
 
 void WpsRecPlayerPage::applyTrimRange(qint64 duration)
@@ -944,7 +1250,8 @@ void WpsRecPlayerPage::startSplitExport()
         request.container = (suffix == QStringLiteral("mkv")) ? std::string("mkv")
                                                              : std::string("mp4");
         // 拆分只是换刀口，画面本身不该被重压一遍；入点不在关键帧上时由转码器自己降级。
-        request.copyStreams = true;
+        request.clickFocus = m_clickFocus;
+        request.copyStreams = request.clickFocus.empty();
         requests.push_back(std::move(request));
     }
 
@@ -1316,6 +1623,7 @@ void WpsRecPlayerPage::finishTrimResult()
             m_trimStatusLabel->setText(tr("已取消导出"));
         } else {
             m_trimStatusLabel->setText(tr("导出失败：%1").arg(editStatusText(m_editResult)));
+            showErrorNotice(this, tr("导出失败"), editStatusText(m_editResult));
         }
         return;
     }
@@ -1361,6 +1669,9 @@ void WpsRecPlayerPage::finishSplitOrJoinResult(EditJob job)
             m_splitStatusLabel->setText(message);
         } else {
             m_joinStatusLabel->setText(message);
+        }
+        if (m_editResult.code() != WpsRecErrorCode::Cancelled) {
+            showErrorNotice(this, split ? tr("拆分失败") : tr("合并失败"), message);
         }
         m_editOutputs.clear();
         return;
@@ -1538,8 +1849,9 @@ void WpsRecPlayerPage::startTrimExport()
     request.trimBegin = std::chrono::milliseconds(begin);
     request.trimEnd = std::chrono::milliseconds(end);
     request.container = container;
-    // 录制的剪辑绝大多数只是掐头尾，轨道本身不用重编码：流拷贝既快又不会二次损失画质。
-    request.copyStreams = true;
+    // 点击聚焦需要修改视频帧，因此启用效果时必须重编码。
+    request.clickFocus = m_clickFocus;
+    request.copyStreams = request.clickFocus.empty();
 
     WpsRecResult<std::unique_ptr<port::IWpsRecTranscoder>> created =
         m_postProcessFactory->createTranscoder();
@@ -1564,7 +1876,7 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
 {
     const QFileInfo info(filePath);
     if (!info.exists() || !info.isFile()) {
-        QMessageBox::warning(this, tr("无法播放"), tr("文件不存在：%1")
+        showErrorNotice(this, tr("无法播放"), tr("文件不存在：%1")
                                                       .arg(QDir::toNativeSeparators(filePath)));
         return;
     }
@@ -1599,6 +1911,7 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
         }
     }
 
+    const bool fileChanged = m_currentFile != absolutePath;
     m_currentFile = absolutePath;
     // 文件不在当前列表目录里（例如从"打开录制…"选了别处的文件）时，列表跟着换目录；
     // 已在列表里则只改选中，不重扫、不丢滚动位置。
@@ -1660,6 +1973,9 @@ void WpsRecPlayerPage::openFile(const QString& filePath)
     // 合并清单是跨文件挑选的，不随"当前播放哪一个"清空；只刷新默认输出名。
 
     m_pathLabel->setText(QDir::toNativeSeparators(info.absoluteFilePath()));
+    if (m_editorMode && fileChanged) {
+        loadInputEvents();
+    }
     m_player->setSource(QUrl::fromLocalFile(info.absoluteFilePath()));
     m_player->play();
 
@@ -1724,6 +2040,12 @@ void WpsRecPlayerPage::reloadPlaylist()
         empty->setFlags(Qt::NoItemFlags);
     }
     selectCurrentInPlaylist();
+    if (m_currentFile.isEmpty()) {
+        // QListWidget 在填入条目后默认会把第一项设为 current（在界面上看起来就是选中了第一项）。
+        // 还没打开过任何录制时，这份“默认选中”不能当成用户选择，否则点剪辑会把第一项自动带进去。
+        m_playlist->clearSelection();
+        m_playlist->setCurrentItem(nullptr);
+    }
 }
 
 void WpsRecPlayerPage::selectCurrentInPlaylist()
@@ -1847,6 +2169,9 @@ void WpsRecPlayerPage::toggleFullscreen()
         // 先把控件条放回来再退出全屏：反过来的话中间会闪一帧没有控件的画面。
         m_controlsBar->show();
         m_pathLabel->show();
+        if (m_timeline) {
+            m_timeline->show();
+        }
         if (m_playlistPanel != nullptr) {
             m_playlistPanel->show();
         }
@@ -1891,6 +2216,9 @@ void WpsRecPlayerPage::toggleFullscreen()
     }
     // 剪辑条也是"chrome"，全屏时一起收起。开关状态留着不动，退出全屏时按它恢复，
     // 这样用户在全屏里只是想看画面，回来的时候摆着的还是原来那一套。
+    if (m_timeline) {
+        m_timeline->hide();
+    }
     if (m_editPanel != nullptr) {
         m_editPanel->hide();
     }

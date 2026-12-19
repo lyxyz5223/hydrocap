@@ -1,6 +1,7 @@
 #include "gui/wpsrecwindowpickeroverlay.h"
 
 #include "gui/wpsrecscreengeometry.h"
+#include "gui/wpsrectargetframe.h"
 #include "gui/wpsrecwindowcandidates.h"
 
 #include <QByteArray>
@@ -149,9 +150,7 @@ void WpsRecWindowPickerOverlay::paintEvent(QPaintEvent*)
         // 但整块浮层都能接住点击。
         painter.fillRect(m_highlight, QColor(0, 0, 0, 1));
 
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(255, 196, 0), 2, Qt::DashLine));
-        painter.drawRect(m_highlight.adjusted(1, 1, -1, -1));
+        paintTargetFrame(painter, m_highlight);
 
         // 标题 + 大小，贴着高亮区左上角；放不下就夹到屏幕内。
         QFont labelFont = font();

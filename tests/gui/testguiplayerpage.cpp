@@ -23,7 +23,9 @@
  */
 
 #include "gui/wpsrecffmpeg.h"
+#include "wpsrectestffmpeg.h"
 #include "gui/wpsrecplayerpage.h"
+#include "gui/wpsreceditorwindow.h"
 #include "mux/wpsreclibavmuxerfactory.h"
 
 #include "guieventpump.h"
@@ -31,16 +33,39 @@
 
 #include <QApplication>
 #include <QAudioOutput>
+#include <QColor>
+#include <QCheckBox>
 #include <QComboBox>
+#include <cstring>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMediaPlayer>
+#include <QPair>
+#include <QPalette>
+#include <QFileDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QDropEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDragLeaveEvent>
+#include <QMimeData>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QWheelEvent>
+#include <QMenu>
+#include <QContextMenuEvent>
+#include <QMouseEvent>
+#include <QTimer>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -87,6 +112,12 @@ struct WpsRecPlayerPageTestAccess {
      * 这个状态没有对应的公开查询接口，只能从接缝里读。
      */
     static bool editFinished(WpsRecPlayerPage& page) { return page.m_editFinished.load(); }
+
+    /** @brief 独立剪辑窗口不再挂在播放器的 QObject 树里，测试从这里取。 */
+    static wpsrec::gui::WpsRecEditorWindow* editorWindow(WpsRecPlayerPage& page)
+    {
+        return page.m_editorWindow;
+    }
 };
 
 } // namespace wpsrec::gui
@@ -792,77 +823,110 @@ bool waitWithoutPumping(Predicate done, int timeoutMs = 2000)
     return done();
 }
 
-TEST(WpsRecGuiPlayer, EditEntryFollowsTheBackendAvailability)
+TEST(WpsRecGuiPlayer, EditEntryOpensASeparateWindow)
 {
-    WpsRecPlayerPage page;
-    auto* toggle = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
-    auto* panel = page.findChild<QWidget*>(QStringLiteral("playerEditPanel"));
-    ASSERT_NE(toggle, nullptr) << "控件条上要有「剪辑」入口";
-    ASSERT_NE(panel, nullptr);
-    EXPECT_EQ(toggle->text(), QStringLiteral("剪辑"));
-    EXPECT_TRUE(toggle->isCheckable()) << "展开与否要能在按钮上看出来";
-    // 用 isHidden() 而不是 isVisible()：窗口还没 show()，isVisible() 对任何子控件都恒为
-    // false，那样断言等于没写。isHidden() 查的是"有没有被显式 hide()"。
-    EXPECT_TRUE(panel->isHidden()) << "面板默认收起";
-
-    // 没接后端时入口是灰的：让人点开、设好刀口、最后才被一句"不支持"打回来最糟。
-    EXPECT_FALSE(toggle->isEnabled()) << "没有剪辑后端时不该让人点进去";
-    EXPECT_EQ(toggle->toolTip(), QStringLiteral("当前版本不支持视频剪辑"));
-
-    page.setPostProcessFactory(nullptr);
-    EXPECT_FALSE(toggle->isEnabled()) << "显式传 nullptr 同样是不提供剪辑能力";
-
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    [[maybe_unused]] WpsRecAutoDismissModal dismisser;
     WpsRecFakePostProcessFactory factory;
+    WpsRecPlayerPage page;
+    auto* entry = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    auto* panel = page.findChild<QWidget*>(QStringLiteral("playerEditPanel"));
+    ASSERT_NE(entry, nullptr);
+    ASSERT_NE(panel, nullptr);
+    EXPECT_FALSE(entry->isCheckable());
+    EXPECT_TRUE(entry->isEnabled());
     page.setPostProcessFactory(&factory);
-    EXPECT_TRUE(toggle->isEnabled()) << "接上后端之后入口必须放开";
-    EXPECT_FALSE(toggle->toolTip().contains(QStringLiteral("没有可用的剪辑后端")));
+    EXPECT_TRUE(entry->isEnabled());
+    const auto input = openFakeRecording(page, dir, QStringLiteral("demo.mp4"));
+    ASSERT_FALSE(input.isEmpty());
 
-    // 点一下展开、再点一下收起：面板可见性只跟着这一个开关走。
-    page.show();
-    QCoreApplication::processEvents();
-    toggle->click();
-    QCoreApplication::processEvents();
-    EXPECT_TRUE(panel->isVisible()) << "勾上之后剪辑条要露出来";
-    toggle->click();
-    QCoreApplication::processEvents();
-    EXPECT_FALSE(panel->isVisible()) << "再点一下收起，画面位置还回去";
-
-    page.close();
+    entry->click();
+    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(page);
+    ASSERT_NE(editor, nullptr);
+    EXPECT_TRUE(editor->isWindow());
+    for (const auto* window : {static_cast<QDialog*>(&page), static_cast<QDialog*>(editor)}) {
+        EXPECT_TRUE(window->windowFlags().testFlag(Qt::WindowMinimizeButtonHint));
+        EXPECT_TRUE(window->windowFlags().testFlag(Qt::WindowMaximizeButtonHint));
+    }
+    EXPECT_TRUE(editor->isVisible());
+    EXPECT_TRUE(panel->isHidden());
+    EXPECT_EQ(editor->findChild<QWidget*>(QStringLiteral("playerEditPanel")), nullptr);
+    auto* assets = editor->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* effects = editor->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_EQ(assets->count(), 1);
+    EXPECT_EQ(assets->item(0)->data(Qt::UserRole).toString(), input);
+    EXPECT_EQ(effects->count(), 6);
+    EXPECT_NE(editor->findChild<QWidget*>(QStringLiteral("editorTimeline")), nullptr);
+    auto* exportButton = editor->findChild<QPushButton*>(QStringLiteral("editorExport"));
+    auto* status = editor->findChild<QLabel*>(QStringLiteral("editorStatus"));
+    auto* timelineScroll = editor->findChild<QWidget*>(QStringLiteral("editorTimelineScroll"));
+    ASSERT_NE(exportButton, nullptr);
+    ASSERT_NE(status, nullptr);
+    ASSERT_NE(timelineScroll, nullptr);
+    EXPECT_GT(exportButton->y(), timelineScroll->mapTo(editor, timelineScroll->rect().bottomLeft()).y());
+    EXPECT_EQ(exportButton->geometry().center().y(), status->geometry().center().y());
+    EXPECT_GT(exportButton->x(), status->x());
+    auto* tools = editor->findChild<QWidget*>(QStringLiteral("editorToolGroup"));
+    auto* transport = editor->findChild<QWidget*>(QStringLiteral("editorPlaybackControls"));
+    ASSERT_NE(tools, nullptr);
+    ASSERT_NE(transport, nullptr);
+    auto* select = tools->findChild<QPushButton*>(QStringLiteral("editorSelectTool"));
+    auto* scissors = tools->findChild<QPushButton*>(QStringLiteral("editorScissorsTool"));
+    ASSERT_NE(select, nullptr);
+    ASSERT_NE(scissors, nullptr);
+    EXPECT_TRUE(select->isChecked());
+    scissors->click();
+    EXPECT_TRUE(scissors->isChecked());
+    EXPECT_FALSE(select->isChecked());
+    scissors->click();
+    EXPECT_TRUE(scissors->isChecked());
+    for (const auto* button : transport->findChildren<QPushButton*>()) {
+        EXPECT_FALSE(button->isCheckable());
+    }
+    EXPECT_EQ(transport->findChildren<QPushButton*>().size(), 3);
 }
 
-/**
- * @brief 撤掉剪辑后端时，已经展开的面板要跟着收起。
- *
- * 主窗口在运行时重建/断开后端时会调 `setPostProcessFactory(nullptr)`；如果只把入口
- * 置灰、不收起面板，用户会留下一个点不动、也关不掉的空面板。这里还钉住
- * `showEditPanel()` 在无后端时不能绕过开关把面板重新撑开。
- */
-TEST(WpsRecGuiPlayer, RemovingTheBackendCollapsesTheOpenPanel)
+TEST(WpsRecGuiPlayer, EditWithoutSelectionOpensAnEmptyProject)
 {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString unselected = dir.filePath(QStringLiteral("unselected.mp4"));
+    QFile file(unselected);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("not a real video");
+    file.close();
+
     WpsRecFakePostProcessFactory factory;
     WpsRecPlayerPage page;
     page.setPostProcessFactory(&factory);
-
-    auto* toggle = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
-    auto* panel = page.findChild<QWidget*>(QStringLiteral("playerEditPanel"));
-    ASSERT_NE(toggle, nullptr);
-    ASSERT_NE(panel, nullptr);
-
-    page.show();
-    QCoreApplication::processEvents();
-    toggle->click();
-    QCoreApplication::processEvents();
-    ASSERT_TRUE(panel->isVisible()) << "前提：面板已经展开";
-
-    page.setPostProcessFactory(nullptr);
-    EXPECT_FALSE(toggle->isChecked()) << "后端没了，开关不能还停在勾上";
-    EXPECT_TRUE(panel->isHidden()) << "已展开的面板要跟着收起，不能留一个空壳";
-
-    page.showEditPanel();
-    EXPECT_TRUE(panel->isHidden()) << "没有后端时 showEditPanel() 不能把面板重新撑开";
-    EXPECT_FALSE(toggle->isChecked());
-
-    page.close();
+    page.setRecordingsDirectory(dir.path());
+    auto* list = page.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_EQ(list->count(), 1);
+    EXPECT_TRUE(list->selectedItems().isEmpty()) << "还没选录制时，列表不能默认选中第一项";
+    // QListWidget 会把第一项设成 current（界面上像被选中）；这里模拟这份默认 current，
+    // 但把真正的选中清掉：进入剪辑页仍然必须是空项目。
+    list->setCurrentItem(list->item(0));
+    list->clearSelection();
+    ASSERT_NE(list->currentItem(), nullptr);
+    ASSERT_TRUE(list->selectedItems().isEmpty());
+    auto* entry = page.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(page);
+    ASSERT_NE(editor, nullptr);
+    auto* time = editor->findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* assets = editor->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* preview = editor->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    ASSERT_NE(time, nullptr);
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(assets->count(), 1);
+    EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:00.000"));
+    EXPECT_EQ(preview->text(), QStringLiteral("将素材拖到轨道开始剪辑"));
 }
 
 TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
@@ -874,7 +938,7 @@ TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
     // 真播放的文件加载失败会弹模态提示；下面要转事件循环等导出线程，先挂好自动点掉。
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     const QString input = openFakeRecording(page, dir, QStringLiteral("demo.mp4"));
     ASSERT_FALSE(input.isEmpty());
@@ -889,7 +953,6 @@ TEST(WpsRecGuiPlayer, TrimExportPassesTheCutPointsDown)
     ASSERT_NE(status, nullptr);
     EXPECT_EQ(exportButton->text(), QStringLiteral("导出片段"));
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(1000);
     end->setValue(3000);
@@ -940,7 +1003,7 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnEmptyRange)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("range.mp4")).isEmpty());
 
@@ -953,7 +1016,6 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnEmptyRange)
     ASSERT_NE(exportButton, nullptr);
     ASSERT_NE(status, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(3000);
     end->setValue(3000);
@@ -978,7 +1040,7 @@ TEST(WpsRecGuiPlayer, TrimExportRefusesToOverwrite)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("taken.mp4")).isEmpty());
 
@@ -997,7 +1059,6 @@ TEST(WpsRecGuiPlayer, TrimExportRefusesToOverwrite)
     ASSERT_NE(exportButton, nullptr);
     ASSERT_NE(status, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(2000);
@@ -1029,7 +1090,7 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
     factory.setBlockUntilCancelled(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("interrupted.mp4")).isEmpty());
 
@@ -1044,7 +1105,6 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
     ASSERT_NE(status, nullptr);
     ASSERT_NE(toggle, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(1000);
     end->setValue(3000);
@@ -1069,7 +1129,6 @@ TEST(WpsRecGuiPlayer, ClosingDuringTrimExportRestoresTheEditControls)
     // 不只是表面恢复：重新打开同一份文件、再导出一次，必须真的能跑完。
     factory.setBlockUntilCancelled(false);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("interrupted.mp4")).isEmpty());
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(2000);
@@ -1096,9 +1155,8 @@ TEST(WpsRecGuiPlayer, TrimExportMapsTheSourceExtensionToItsContainer)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
-    page.showEditPanel();
 
     auto* begin = page.findChild<QSpinBox*>(QStringLiteral("playerTrimBeginSpin"));
     auto* end = page.findChild<QSpinBox*>(QStringLiteral("playerTrimEndSpin"));
@@ -1150,7 +1208,7 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("notes.txt")).isEmpty());
 
@@ -1163,7 +1221,6 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
     ASSERT_NE(exportButton, nullptr);
     ASSERT_NE(status, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(2000);
@@ -1189,7 +1246,7 @@ TEST(WpsRecGuiPlayer, TrimExportRejectsAnUnsupportedSourceExtension)
  */
 TEST(WpsRecGuiPlayer, EditControlsKeepFocusAwayFromSpace)
 {
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
 
     // 这几个按钮都带文字，没法并进 NoControlStealsTheSpaceKey 那条"纯图标按钮"的循环，
     // 但空格同样不能落到它们身上：拿到焦点之后空格会去点最后一个用鼠标按过的按钮。
@@ -1247,10 +1304,9 @@ TEST(WpsRecGuiPlayer, SplitExportSendsEveryBoundaryToTheTranscoder)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("clip.mp4")).isEmpty());
-    page.showEditPanel();
 
     addSplitPointAt(page, 4000);
     addSplitPointAt(page, 2000);
@@ -1333,10 +1389,9 @@ TEST(WpsRecGuiPlayer, SplitStopsAtTheFailingSegment)
     factory.setFailTranscodeCall(2);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("failing.mp4")).isEmpty());
-    page.showEditPanel();
 
     auto* list = page.findChild<QListWidget*>(QStringLiteral("playerSplitList"));
     auto* exportButton = page.findChild<QPushButton*>(QStringLiteral("playerSplitExportButton"));
@@ -1381,10 +1436,9 @@ TEST(WpsRecGuiPlayer, SplitReportsAnUncreatableOutputDirectory)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("blocked.mp4")).isEmpty());
-    page.showEditPanel();
     addSplitPointAt(page, 2000);
 
     // 关键：`<源主名>_parts` 已经是一个普通文件，mkpath() 必然失败。
@@ -1424,10 +1478,9 @@ TEST(WpsRecGuiPlayer, OutOfRangeSplitPointIsDroppedWhenDurationArrives)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("six.mp4")).isEmpty());
-    page.showEditPanel();
 
     auto* pointSpin = page.findChild<QSpinBox*>(QStringLiteral("playerSplitPointSpin"));
     auto* list = page.findChild<QListWidget*>(QStringLiteral("playerSplitList"));
@@ -1465,10 +1518,9 @@ TEST(WpsRecGuiPlayer, SplitExportRejectsAnEmptyPointList)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("nopoints.mp4")).isEmpty());
-    page.showEditPanel();
 
     auto* exportButton = page.findChild<QPushButton*>(QStringLiteral("playerSplitExportButton"));
     auto* status = page.findChild<QLabel*>(QStringLiteral("playerSplitStatusLabel"));
@@ -1493,10 +1545,9 @@ TEST(WpsRecGuiPlayer, SplitExportRefusesToOverwriteAnExistingPart)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("taken.mp4")).isEmpty());
-    page.showEditPanel();
     addSplitPointAt(page, 2000);
 
     // 转码器不覆盖已存在的文件；界面要在派活之前就拦下，并说清是哪一段。
@@ -1528,7 +1579,7 @@ TEST(WpsRecGuiPlayer, JoinExportSendsSegmentsInListOrder)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1590,7 +1641,7 @@ TEST(WpsRecGuiPlayer, CancelJoinRemovesTheOutputFile)
     factory.setBlockJoinUntilCancelled(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1666,7 +1717,7 @@ TEST(WpsRecGuiPlayer, CancellingKeepsTheCancellingStatusUntilTheWorkerStops)
     factory.setBlockJoinUntilCancelled(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("second.mp4")).isEmpty());
@@ -1737,7 +1788,7 @@ TEST(WpsRecGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
     factory.setBlockUntilCancelled(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("old.mp4")).isEmpty());
 
@@ -1752,7 +1803,6 @@ TEST(WpsRecGuiPlayer, SwitchingFilesCancelsTheRunningTrimExport)
     ASSERT_NE(status, nullptr);
     ASSERT_NE(toggle, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(1500);
@@ -1790,7 +1840,7 @@ TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
     factory.setBlockUntilCancelled(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     const QString path = openFakeRecording(page, dir, QStringLiteral("same.mp4"));
     ASSERT_FALSE(path.isEmpty());
@@ -1804,7 +1854,6 @@ TEST(WpsRecGuiPlayer, ReopeningTheSameFileDoesNotCancelTheExport)
     ASSERT_NE(exportButton, nullptr);
     ASSERT_NE(status, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(1500);
@@ -1852,7 +1901,7 @@ TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
     factory.setMaterializeTranscodeOutput(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     page.setRecordingsDirectory(dir.path());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("old.mp4")).isEmpty());
@@ -1868,7 +1917,6 @@ TEST(WpsRecGuiPlayer, SwitchingFilesAfterTheExportFinishedKeepsItsResult)
     ASSERT_NE(status, nullptr);
     ASSERT_NE(playlist, nullptr);
 
-    page.showEditPanel();
     allowTrimRange(begin, end);
     begin->setValue(0);
     end->setValue(1500);
@@ -1933,7 +1981,7 @@ TEST(WpsRecGuiPlayer, JoinedMovInTheRecordingsDirectoryShowsUpInHistory)
     factory.setMaterializeJoinOutput(true);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     page.setRecordingsDirectory(dir.path());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("first.mp4")).isEmpty());
@@ -1989,7 +2037,7 @@ TEST(WpsRecGuiPlayer, JoinExportNeedsAtLeastTwoSegments)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("solo.mp4")).isEmpty());
 
@@ -2027,7 +2075,7 @@ TEST(WpsRecGuiPlayer, JoinFailureForMismatchedCodecsIsExplainedInChinese)
     factory.setJoinError(wpsrec::WpsRecErrorCode::InvalidArgument);
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("a.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("b.mp4")).isEmpty());
@@ -2071,7 +2119,7 @@ TEST(WpsRecGuiPlayer, JoinExportRejectsANonVideoOutputExtension)
     WpsRecFakePostProcessFactory factory;
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
 
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&factory);
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("one.mp4")).isEmpty());
     ASSERT_FALSE(openFakeRecording(page, dir, QStringLiteral("two.mp4")).isEmpty());
@@ -2159,12 +2207,2580 @@ bool hasAudioStream(const QString& ffprobe, const QString& path)
     return !QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed().isEmpty();
 }
 
+TEST(WpsRecGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    const QString diagnosticSource = qEnvironmentVariable("WPSREC_EDITOR_DIAGNOSTIC_SOURCE");
+    if (ffmpeg.isEmpty() && diagnosticSource.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor integration test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = diagnosticSource.isEmpty()
+        ? dir.filePath(QStringLiteral("中文录制 % # source.mp4"))
+        : QFileInfo(diagnosticSource).absoluteFilePath();
+    if (diagnosticSource.isEmpty()) {
+        QString error;
+        ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+    }
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000))
+        << listPlayer->errorString().toStdString();
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto& editor = *editorWindow;
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* exportButton = editor.findChild<QPushButton*>(QStringLiteral("editorExport"));
+    auto* media = editor.findChild<QMediaPlayer*>();
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(exportButton, nullptr);
+    ASSERT_NE(media, nullptr);
+    ASSERT_EQ(media->source().toLocalFile(), source);
+    ASSERT_EQ(media->error(), QMediaPlayer::NoError);
+    ASSERT_TRUE(wpsrec::test::spinUntil([media] { return media->isSeekable(); }, 8000));
+    // Opening the editor must show the first frame without pressing play.
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+        << "preview did not render the initial frame";
+    // Auto-fit runs once after opening; restore the fixed zoom used by the coordinates below.
+    if (auto* timelineZoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"))) {
+        timelineZoom->setValue(86);
+        wpsrec::test::pumpEvents();
+    }
+    auto* play = editor.findChild<QPushButton*>(QStringLiteral("editorPlay"));
+    ASSERT_NE(play, nullptr);
+    auto* backward = editor.findChild<QPushButton*>(QStringLiteral("editorSeekBackward"));
+    auto* forward = editor.findChild<QPushButton*>(QStringLiteral("editorSeekForward"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(backward, nullptr);
+    ASSERT_NE(forward, nullptr);
+    ASSERT_NE(time, nullptr);
+    EXPECT_TRUE(play->text().isEmpty());
+    EXPECT_FALSE(play->icon().isNull());
+    const QString initialTime = time->text();
+    forward->click();
+    EXPECT_NE(time->text(), initialTime);
+    backward->click();
+    EXPECT_EQ(time->text(), initialTime);
+    play->click();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+        << media->errorString().toStdString();
+    ASSERT_EQ(media->source().toLocalFile(), source);
+    ASSERT_EQ(media->error(), QMediaPlayer::NoError);
+    if (!diagnosticSource.isEmpty()) {
+        // Exercise the entire original-media playback path. An automatic proxy switch fails this check.
+        bool leftOriginal = false;
+        QString errorText;
+        const auto sourceConnection = QObject::connect(media, &QMediaPlayer::sourceChanged, &editor,
+            [&](const QUrl& url) { leftOriginal |= url.toLocalFile() != source; });
+        const auto errorConnection = QObject::connect(media, &QMediaPlayer::errorOccurred, &editor,
+            [&](QMediaPlayer::Error error, const QString& message) {
+                if (error != QMediaPlayer::NoError) {
+                    errorText = message;
+                }
+            });
+        const bool completed = wpsrec::test::spinUntil([&] {
+            return leftOriginal || !errorText.isEmpty()
+                || (media->duration() > 0 && media->position() >= media->duration() - 100);
+        }, std::clamp<int>(int(media->duration() + 10000), 10000, 120000));
+        QObject::disconnect(sourceConnection);
+        QObject::disconnect(errorConnection);
+        EXPECT_TRUE(completed) << "preview did not reach the end";
+        EXPECT_FALSE(leftOriginal) << "preview switched to a substitute file";
+        EXPECT_TRUE(errorText.isEmpty()) << errorText.toStdString();
+        EXPECT_EQ(media->source().toLocalFile(), source);
+        EXPECT_EQ(media->error(), QMediaPlayer::NoError);
+        return;
+    }
+    const auto originalUrl = media->source();
+    media->errorOccurred(QMediaPlayer::FormatError,
+                         QStringLiteral("Invalid data found when processing input"));
+    ASSERT_TRUE(wpsrec::test::spinUntil([media, originalUrl] {
+        return media->source() != originalUrl && media->isSeekable()
+            && media->error() == QMediaPlayer::NoError;
+    }, 15000));
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000))
+        << "position=" << media->position() << " duration=" << media->duration()
+        << " state=" << int(media->playbackState()) << " status=" << int(media->mediaStatus())
+        << " valid sink frame=" << media->videoSink()->videoFrame().isValid()
+        << " error=" << media->errorString().toStdString();
+    play->click();
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* split = editor.findChild<QPushButton*>(QStringLiteral("editorSplit"));
+    auto* merge = editor.findChild<QPushButton*>(QStringLiteral("editorMerge"));
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(split, nullptr);
+    ASSERT_NE(merge, nullptr);
+    const auto seekOnRuler = [track](QPoint point) {
+        QMouseEvent down(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &down);
+        QMouseEvent up(QEvent::MouseButtonRelease, point, track->mapToGlobal(point),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &up);
+    };
+    seekOnRuler(QPoint(151, 12));
+    split->click();
+    merge->click();
+    seekOnRuler(QPoint(108, 12));
+    auto* addTrack = editor.findChild<QPushButton*>(QStringLiteral("editorAddTrack"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    ASSERT_NE(addTrack, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    const int originalHeight = track->minimumHeight();
+    addTrack->click();
+    EXPECT_GT(track->minimumHeight(), originalHeight);
+
+    const auto dropEffect = [track](int kind, QPoint point) {
+        QMimeData payload;
+        payload.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(kind));
+        QDragEnterEvent enter(point, Qt::CopyAction, &payload, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        QDropEvent drop(point, Qt::CopyAction, &payload, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &drop);
+        return drop.isAccepted();
+    };
+    EXPECT_TRUE(dropEffect(1, QPoint(108, 95)));
+    // 同轨道已占用时，新效果应自动落到下一条可用轨道，而不是被拒绝。
+    EXPECT_TRUE(dropEffect(2, QPoint(108, 95)));
+
+    const QPoint edge(110, 95);
+    QMouseEvent hover(QEvent::MouseMove, edge, track->mapToGlobal(edge),
+                      Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &hover);
+    EXPECT_EQ(track->cursor().shape(), Qt::SizeHorCursor);
+    bool editMenuFound = false;
+    QTimer::singleShot(0, track, [&] {
+        if (auto* menu = track->findChild<QMenu*>()) {
+            for (auto* action : menu->actions()) {
+                editMenuFound |= action->text() == QStringLiteral("编辑效果…");
+            }
+            menu->close();
+        }
+    });
+    QContextMenuEvent menuEvent(QContextMenuEvent::Mouse, edge, track->mapToGlobal(edge));
+    QApplication::sendEvent(track, &menuEvent);
+    EXPECT_TRUE(editMenuFound);
+
+    bool clipSplitMenuFound = false;
+    QTimer::singleShot(0, track, [&] {
+        if (auto* menu = track->findChild<QMenu*>()) {
+            for (auto* action : menu->actions()) {
+                clipSplitMenuFound |= action->text() == QStringLiteral("在此剪开");
+            }
+            menu->close();
+        }
+    });
+    const QPoint clipMenuPoint(150, 50);
+    QContextMenuEvent clipMenuEvent(QContextMenuEvent::Mouse, clipMenuPoint,
+                                    track->mapToGlobal(clipMenuPoint));
+    QApplication::sendEvent(track, &clipMenuEvent);
+    EXPECT_TRUE(clipSplitMenuFound);
+
+    const auto wheel = [track](int amount, Qt::KeyboardModifiers modifiers) {
+        const QPoint at(240, 35);
+        QWheelEvent event(at, track->mapToGlobal(at), {}, QPoint(0, amount),
+                          Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(track, &event);
+    };
+    const int initialZoom = zoom->value();
+    wheel(1200, Qt::ControlModifier);
+    EXPECT_GT(zoom->value(), initialZoom);
+    wpsrec::test::pumpEvents();
+    EXPECT_GT(scroll->horizontalScrollBar()->maximum(), 0);
+    const qint64 anchorMs = qRound64((240.0 - 108.0) * 1000.0 / initialZoom);
+    const int expectedOffset = 108 + int(qRound64(anchorMs * zoom->value() / 1000.0)) - 240;
+    EXPECT_EQ(scroll->horizontalScrollBar()->value(), expectedOffset);
+    scroll->horizontalScrollBar()->setValue(0);
+    wheel(-120, Qt::ShiftModifier);
+    EXPECT_GT(scroll->horizontalScrollBar()->value(), 0);
+    zoom->setValue(initialZoom);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    // Hovering a block must paint a highlight, not only change the cursor.
+    const QPoint clearPoint(700, 400);
+    QMouseEvent clearHover(QEvent::MouseMove, clearPoint, track->mapToGlobal(clearPoint),
+                           Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &clearHover);
+    const QImage plainTrack = track->grab().toImage();
+    const QPoint bodyPoint(150, 95);
+    QMouseEvent bodyHover(QEvent::MouseMove, bodyPoint, track->mapToGlobal(bodyPoint),
+                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &bodyHover);
+    EXPECT_EQ(track->cursor().shape(), Qt::ArrowCursor);
+    EXPECT_NE(track->grab().toImage(), plainTrack);
+
+    // With both effects removed, inserting the focus effect changes the actual monitor image.
+    auto* remove = editor.findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    ASSERT_NE(remove, nullptr);
+    seekOnRuler(QPoint(118, 95));
+    remove->click();
+    seekOnRuler(QPoint(118, 140));
+    remove->click();
+    seekOnRuler(QPoint(108, 12));
+    const QImage before = preview->pixmap().toImage();
+    effects->itemDoubleClicked(effects->item(1));
+    const QImage after = preview->pixmap().toImage();
+    ASSERT_EQ(after.size(), before.size());
+    EXPECT_NE(after, before);
+
+    const auto exportAndCheck = [&](int format, int scope, const QString& suffix, double duration) {
+        const QString output = dir.filePath(QStringLiteral("edited.") + suffix);
+        QTimer acceptDialogs;
+        int stage = 0;
+        QObject::connect(&acceptDialogs, &QTimer::timeout, &editor, [&] {
+            auto* modal = QApplication::activeModalWidget();
+            if (stage == 0 && modal && modal->windowTitle() == QStringLiteral("导出选项")) {
+                auto* formatList = modal->findChild<QComboBox*>(QStringLiteral("editorExportFormat"));
+                auto* scopeList = modal->findChild<QComboBox*>(QStringLiteral("editorExportScope"));
+                if (formatList && scopeList) {
+                    formatList->setCurrentIndex(format);
+                    scopeList->setCurrentIndex(scope);
+                    if (scope == 1) {
+                        const auto fields = modal->findChildren<QDoubleSpinBox*>();
+                        if (fields.size() == 2) {
+                            fields[0]->setValue(0.25);
+                            fields[1]->setValue(1.75);
+                        }
+                    }
+                    ++stage;
+                    modal->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+                }
+            } else if (stage == 1) {
+                if (auto* file = qobject_cast<QFileDialog*>(modal)) {
+                    file->setDirectory(QFileInfo(output).absolutePath());
+                    file->selectFile(output);
+                    if (auto* nameEdit = file->findChild<QLineEdit*>(
+                            QStringLiteral("fileNameEdit"))) {
+                        nameEdit->setText(QFileInfo(output).fileName());
+                    }
+                    ++stage;
+                    QMetaObject::invokeMethod(file, "accept", Qt::QueuedConnection);
+                }
+            }
+        });
+        acceptDialogs.start(20);
+        QTimer modalDeadline;
+        modalDeadline.setSingleShot(true);
+        QObject::connect(&modalDeadline, &QTimer::timeout, &editor, [] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                dialog->reject();
+            }
+        });
+        modalDeadline.start(5000);
+        exportButton->click();
+        acceptDialogs.stop();
+        modalDeadline.stop();
+        ASSERT_EQ(stage, 2);
+        ASSERT_TRUE(wpsrec::test::spinUntil([exportButton] {
+            return exportButton->toolTip() == QStringLiteral("导出…");
+        }, 45000));
+        QStringList feedback;
+        for (auto* label : editor.findChildren<QLabel*>()) {
+            feedback.append(label->text());
+        }
+        ASSERT_TRUE(QFileInfo::exists(output)) << feedback.join(QLatin1Char(' ')).toStdString();
+        const QString ffprobe = QFileInfo(ffmpeg).absoluteDir().filePath(QStringLiteral("ffprobe.exe"));
+        if (QFileInfo::exists(ffprobe)) {
+            EXPECT_NEAR(probeDuration(ffprobe, output).toDouble(), duration, 0.20);
+            EXPECT_TRUE(hasAudioStream(ffprobe, output));
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(exportAndCheck(0, 2, QStringLiteral("mp4"), 1.0));
+    ASSERT_NO_FATAL_FAILURE(exportAndCheck(1, 0, QStringLiteral("mkv"), 6.0));
+    ASSERT_NO_FATAL_FAILURE(exportAndCheck(2, 1, QStringLiteral("webm"), 1.5));
+
+    // Dragging on the ruler must keep the playhead visible by scrolling automatically.
+    zoom->setValue(600);
+    wpsrec::test::pumpEvents();
+    ASSERT_GT(scroll->horizontalScrollBar()->maximum(), 0);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    {
+        const QPoint from(200, 12);
+        const QPoint to(1270, 12);
+        QMouseEvent down(QEvent::MouseButtonPress, from, track->mapToGlobal(from),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &down);
+        QMouseEvent move(QEvent::MouseMove, to, track->mapToGlobal(to),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        wpsrec::test::pumpEvents();
+        EXPECT_GT(scroll->horizontalScrollBar()->value(), 0);
+        QMouseEvent up(QEvent::MouseButtonRelease, to, track->mapToGlobal(to),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &up);
+    }
+    zoom->setValue(initialZoom);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    // Trimming the left edge must move the clip start while keeping its right edge fixed.
+    seekOnRuler(QPoint(108, 12));
+    {
+        const QPoint from(108, 50);
+        const QPoint to(194, 50);
+        QMouseEvent down(QEvent::MouseButtonPress, from, track->mapToGlobal(from),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &down);
+        QMouseEvent move(QEvent::MouseMove, to, track->mapToGlobal(to),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        QMouseEvent up(QEvent::MouseButtonRelease, to, track->mapToGlobal(to),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &up);
+    }
+    wpsrec::test::pumpEvents();
+    ASSERT_NO_FATAL_FAILURE(exportAndCheck(0, 0, QStringLiteral("trim.mp4"), 6.0));
+
+    // Scissors mode cuts at the position where the drag is released.
+    auto* selectTool = editor.findChild<QPushButton*>(QStringLiteral("editorSelectTool"));
+    auto* scissorsTool = editor.findChild<QPushButton*>(QStringLiteral("editorScissorsTool"));
+    ASSERT_NE(selectTool, nullptr);
+    ASSERT_NE(scissorsTool, nullptr);
+    scissorsTool->click();
+    {
+        const QPoint from(237, 50);
+        const QPoint to(280, 50);
+        QMouseEvent down(QEvent::MouseButtonPress, from, track->mapToGlobal(from),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &down);
+        QMouseEvent move(QEvent::MouseMove, to, track->mapToGlobal(to),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        QMouseEvent up(QEvent::MouseButtonRelease, to, track->mapToGlobal(to),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &up);
+    }
+    selectTool->click();
+    seekOnRuler(QPoint(366, 50));
+    remove->click();
+    wpsrec::test::pumpEvents();
+    ASSERT_NO_FATAL_FAILURE(exportAndCheck(0, 0, QStringLiteral("scissors.mp4"), 2.0));
+}
+
+TEST(WpsRecGuiPlayer, EditorTimelineInteractionRegressions)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor interaction test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("interaction-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto& editor = *editorWindow;
+
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* addTrack = editor.findChild<QPushButton*>(QStringLiteral("editorAddTrack"));
+    auto* remove = editor.findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    auto* selectTool = editor.findChild<QPushButton*>(QStringLiteral("editorSelectTool"));
+    auto* scissorsTool = editor.findChild<QPushButton*>(QStringLiteral("editorScissorsTool"));
+    auto* timeLabel = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(addTrack, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_NE(selectTool, nullptr);
+    ASSERT_NE(scissorsTool, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    zoom->setValue(86);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    const auto send = [track](QEvent::Type type, const QPoint& point,
+                              Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+    };
+    const auto pressRelease = [&](const QPoint& point) {
+        send(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto drag = [&](const QPoint& from, const QPoint& to) {
+        send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto seekOnRuler = [&](const QPoint& point) { pressRelease(point); };
+    const auto triggerMenu = [&](const QPoint& point, const QString& actionText) {
+        bool found = false;
+        QTimer::singleShot(0, track, [&] {
+            if (auto* menu = track->findChild<QMenu*>()) {
+                for (auto* action : menu->actions()) {
+                    if (action->text() == actionText) {
+                        found = true;
+                        action->trigger();
+                        break;
+                    }
+                }
+                menu->close();
+            }
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, point, track->mapToGlobal(point));
+        QApplication::sendEvent(track, &event);
+        return found;
+    };
+
+    const auto isEffectPurple = [](const QColor& color) {
+        return color.red() >= 80 && color.red() <= 130
+            && color.green() >= 60 && color.green() <= 110
+            && color.blue() >= 140 && color.blue() <= 200;
+    };
+    const auto purpleAtRow = [track, &isEffectPurple](int y) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int startX = qRound(108 * dpr);
+        const int yPx = qRound(y * dpr);
+        for (int x = startX; x < image.width(); ++x) {
+            if (isEffectPurple(image.pixelColor(x, yPx))) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Removing a track must keep the active track pointing at the same remaining track.
+    addTrack->click();
+    addTrack->click();
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(50, 140));
+    wpsrec::test::pumpEvents();
+    const int fullHeight = track->height();
+    ASSERT_TRUE(triggerMenu(QPoint(50, 95), QStringLiteral("删除轨道")));
+    wpsrec::test::pumpEvents();
+    EXPECT_LT(track->height(), fullHeight);
+    seekOnRuler(QPoint(108, 12));
+    wpsrec::test::pumpEvents();
+    effects->itemDoubleClicked(effects->item(0));
+    wpsrec::test::pumpEvents();
+    EXPECT_TRUE(purpleAtRow(95));
+    EXPECT_FALSE(purpleAtRow(140));
+    remove->click();
+    wpsrec::test::pumpEvents();
+
+    // Resizing the window must recompute how much height the timeline gets.
+    for (int i = 0; i < 5; ++i) {
+        addTrack->click();
+    }
+    wpsrec::test::pumpEvents();
+    editor.resize(1320, 640);
+    wpsrec::test::pumpEvents();
+    const int compactHeight = scroll->height();
+    editor.resize(1320, 940);
+    wpsrec::test::pumpEvents();
+    EXPECT_GT(scroll->height(), compactHeight);
+    editor.resize(1320, 850);
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(50, 95));
+    wpsrec::test::pumpEvents();
+
+    const auto purpleRange = [track, &isEffectPurple]() {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int startX = qRound(108 * dpr);
+        const int yPx = qRound(95 * dpr);
+        int first = -1;
+        int last = -1;
+        for (int x = startX; x < image.width(); ++x) {
+            if (isEffectPurple(image.pixelColor(x, yPx))) {
+                const int logicalX = qRound(x / dpr);
+                if (first < 0) {
+                    first = logicalX;
+                }
+                last = logicalX;
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+
+    // Switching to scissors and dragging must not move a previously selected effect.
+    seekOnRuler(QPoint(108, 12));
+    wpsrec::test::pumpEvents();
+    effects->itemDoubleClicked(effects->item(0));
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(650, 50));
+    wpsrec::test::pumpEvents();
+    const auto initialPurple = purpleRange();
+    ASSERT_GE(initialPurple.first, 108);
+    ASSERT_LT(initialPurple.second, 220);
+    pressRelease(QPoint(130, 95));
+    wpsrec::test::pumpEvents();
+    scissorsTool->click();
+    wpsrec::test::pumpEvents();
+    drag(QPoint(150, 50), QPoint(190, 50));
+    wpsrec::test::pumpEvents();
+    selectTool->click();
+    wpsrec::test::pumpEvents();
+    const auto afterScissors = purpleRange();
+    EXPECT_EQ(afterScissors.first, initialPurple.first);
+    EXPECT_EQ(afterScissors.second, initialPurple.second);
+    pressRelease(QPoint(130, 95));
+    wpsrec::test::pumpEvents();
+    remove->click();
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(purpleRange().first, -1);
+    EXPECT_TRUE(timeLabel->text().endsWith(QStringLiteral("/ 00:06.000")))
+        << timeLabel->text().toStdString();
+
+    // A narrow effect must be hit at its drawn minimum width, and its middle must not resize it.
+    seekOnRuler(QPoint(108, 12));
+    wpsrec::test::pumpEvents();
+    effects->itemDoubleClicked(effects->item(0));
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(130, 95));
+    wpsrec::test::pumpEvents();
+    drag(QPoint(192, 95), QPoint(117, 95));
+    wpsrec::test::pumpEvents();
+    zoom->setValue(12);
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(110, 95));
+    wpsrec::test::pumpEvents();
+    remove->click();
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(purpleRange().first, -1);
+    zoom->setValue(86);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    // Pressing in an empty part of the material row must start scrubbing, not seek once.
+    seekOnRuler(QPoint(108, 12));
+    wpsrec::test::pumpEvents();
+    drag(QPoint(650, 50), QPoint(500, 50));
+    wpsrec::test::pumpEvents();
+    EXPECT_TRUE(timeLabel->text().startsWith(QStringLiteral("00:04")))
+        << timeLabel->text().toStdString();
+}
+
+TEST(WpsRecGuiPlayer, EditorGapAndExportRegressions)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor gap test";
+    }
+    const QString ffprobe = QFileInfo(ffmpeg).absoluteDir().filePath(QStringLiteral("ffprobe.exe"));
+    if (!QFileInfo::exists(ffprobe)) {
+        GTEST_SKIP() << "ffprobe.exe is required for the editor gap test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("gap-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto& editor = *editorWindow;
+
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* exportButton = editor.findChild<QPushButton*>(QStringLiteral("editorExport"));
+    auto* media = editor.findChild<QMediaPlayer*>();
+    auto* play = editor.findChild<QPushButton*>(QStringLiteral("editorPlay"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(exportButton, nullptr);
+    ASSERT_NE(media, nullptr);
+    ASSERT_NE(play, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    zoom->setValue(86);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    const auto send = [track](QEvent::Type type, const QPoint& point,
+                              Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+    };
+    const auto pressRelease = [&](const QPoint& point) {
+        send(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto drag = [&](const QPoint& from, const QPoint& to) {
+        send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto seekOnRuler = [&](const QPoint& point) { pressRelease(point); };
+
+    seekOnRuler(QPoint(108, 12));
+    wpsrec::test::pumpEvents();
+    effects->itemDoubleClicked(effects->item(1));
+    wpsrec::test::pumpEvents();
+    drag(QPoint(400, 50), QPoint(572, 50));
+    wpsrec::test::pumpEvents();
+    seekOnRuler(QPoint(151, 12));
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
+    play->click();
+    ASSERT_TRUE(wpsrec::test::spinUntil(
+        [preview] { return preview->text().contains(QStringLiteral("空白区间")); }, 6000))
+        << preview->text().toStdString();
+    play->click();
+    wpsrec::test::pumpEvents();
+
+    // Exporting a range that is not a whole number of frames must keep audio and video aligned.
+    const QString output = dir.filePath(QStringLiteral("range-aligned.mp4"));
+    QTimer acceptDialogs;
+    int stage = 0;
+    QObject::connect(&acceptDialogs, &QTimer::timeout, &editor, [&] {
+        auto* modal = QApplication::activeModalWidget();
+        if (stage == 0 && modal && modal->windowTitle() == QStringLiteral("导出选项")) {
+            auto* formatList = modal->findChild<QComboBox*>(QStringLiteral("editorExportFormat"));
+            auto* scopeList = modal->findChild<QComboBox*>(QStringLiteral("editorExportScope"));
+            if (formatList && scopeList) {
+                formatList->setCurrentIndex(0);
+                scopeList->setCurrentIndex(1);
+                const auto fields = modal->findChildren<QDoubleSpinBox*>();
+                if (fields.size() == 2) {
+                    fields[0]->setValue(2.0);
+                    fields[1]->setValue(3.05);
+                }
+                ++stage;
+                modal->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            }
+        } else if (stage == 1) {
+            if (auto* file = qobject_cast<QFileDialog*>(modal)) {
+                file->setDirectory(QFileInfo(output).absolutePath());
+                file->selectFile(output);
+                if (auto* nameEdit = file->findChild<QLineEdit*>(
+                        QStringLiteral("fileNameEdit"))) {
+                    nameEdit->setText(QFileInfo(output).fileName());
+                }
+                ++stage;
+                QMetaObject::invokeMethod(file, "accept", Qt::QueuedConnection);
+            }
+        }
+    });
+    acceptDialogs.start(20);
+    exportButton->click();
+    acceptDialogs.stop();
+    ASSERT_EQ(stage, 2);
+    ASSERT_TRUE(wpsrec::test::spinUntil([exportButton] {
+        return exportButton->toolTip() == QStringLiteral("导出…");
+    }, 45000));
+    ASSERT_TRUE(QFileInfo::exists(output));
+    const auto streamDuration = [&](const QString& stream) {
+        QProcess process;
+        process.start(ffprobe, {QStringLiteral("-v"), QStringLiteral("error"),
+                                QStringLiteral("-select_streams"), stream,
+                                QStringLiteral("-show_entries"), QStringLiteral("stream=duration"),
+                                QStringLiteral("-of"), QStringLiteral("default=nw=1:nk=1"), output});
+        if (!process.waitForFinished(15000) || process.exitCode() != 0) {
+            return -1.0;
+        }
+        return QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed().toDouble();
+    };
+    const double videoSeconds = streamDuration(QStringLiteral("v:0"));
+    const double audioSeconds = streamDuration(QStringLiteral("a:0"));
+    ASSERT_GT(videoSeconds, 0.0);
+    ASSERT_GT(audioSeconds, 0.0);
+    EXPECT_NEAR(videoSeconds, 1.05, 0.10);
+    EXPECT_NEAR(audioSeconds, 1.05, 0.10);
+    EXPECT_LT(std::abs(videoSeconds - audioSeconds), 0.05);
+
+    // Dragging a clip across the playhead must not reload the media while the mouse is down.
+    seekOnRuler(QPoint(323, 12));
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return media->source().toLocalFile() == source
+            && (media->mediaStatus() == QMediaPlayer::LoadedMedia
+                || media->mediaStatus() == QMediaPlayer::BufferedMedia);
+    }, 10000));
+    int reloads = 0;
+    const auto reloadConnection = QObject::connect(
+        media, &QMediaPlayer::sourceChanged, &editor, [&](const QUrl&) { ++reloads; });
+    send(QEvent::MouseButtonPress, QPoint(400, 50), Qt::LeftButton, Qt::LeftButton);
+    wpsrec::test::pumpEvents();
+    send(QEvent::MouseMove, QPoint(600, 50), Qt::NoButton, Qt::LeftButton);
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(reloads, 0);
+    send(QEvent::MouseButtonRelease, QPoint(600, 50), Qt::LeftButton, Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    QObject::disconnect(reloadConnection);
+}
+
+TEST(WpsRecGuiPlayer, EditorMultiVideoTracksAndDropPreview)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor multi-track test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("preview-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto& editor = *editorWindow;
+
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* addVideoTrack = editor.findChild<QPushButton*>(QStringLiteral("editorAddVideoTrack"));
+    auto* play = editor.findChild<QPushButton*>(QStringLiteral("editorPlay"));
+    auto* timeLabel = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(addVideoTrack, nullptr);
+    ASSERT_NE(play, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    zoom->setValue(300);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    const int scrollLeft = scroll->horizontalScrollBar()->value();
+
+    const int heightBefore = track->height();
+    addVideoTrack->click();
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(track->height(), heightBefore + 45);
+
+    const auto scanRow = [track](int y, bool purple) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int yPx = qRound(y * dpr);
+        const QColor highlight = track->palette().color(QPalette::Highlight);
+        int first = -1;
+        int last = -1;
+        for (int x = qRound(108 * dpr); x < image.width(); ++x) {
+            const QColor color = image.pixelColor(x, yPx);
+            if (color == highlight) {
+                continue;
+            }
+            const bool hit = purple ? (color.blue() - color.red() > 30
+                                       && color.blue() - color.green() > 20
+                                       && color.blue() > 100 && color.red() < 220)
+                : (color.blue() - color.red() > 30 && color.blue() - color.green() > 15
+                   && color.blue() > 85 && color.red() < 225);
+            if (hit) {
+                if (first < 0) {
+                    first = qRound(x / dpr);
+                }
+                last = qRound(x / dpr);
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+
+    const auto clickPoint = [track](const QPoint& point) {
+        QMouseEvent down(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &down);
+        QMouseEvent up(QEvent::MouseButtonRelease, point, track->mapToGlobal(point),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &up);
+    };
+    const int widthBefore = track->width();
+    QMimeData asset;
+    asset.setData(QStringLiteral("application/x-hydrocap-asset"), source.toUtf8());
+    const QPoint videoPoint(scrollLeft + 400, 95);
+    QDragEnterEvent assetEnter(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton,
+                               Qt::NoModifier);
+    QApplication::sendEvent(track, &assetEnter);
+    EXPECT_TRUE(assetEnter.isAccepted());
+    QDragMoveEvent assetMove(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton,
+                             Qt::NoModifier);
+    QApplication::sendEvent(track, &assetMove);
+    EXPECT_TRUE(assetMove.isAccepted());
+    wpsrec::test::pumpEvents();
+    EXPECT_GT(track->width(), widthBefore);
+    const auto ghost = scanRow(81, false);
+    EXPECT_NEAR(ghost.first, scrollLeft + 400, 4);
+    EXPECT_NEAR(ghost.second, scrollLeft + 400 + 1800, 4);
+
+    const QPoint wrongPoint(scrollLeft + 400, 140);
+    QDragMoveEvent wrongRow(wrongPoint, Qt::CopyAction, &asset, Qt::LeftButton,
+                            Qt::NoModifier);
+    QApplication::sendEvent(track, &wrongRow);
+    EXPECT_FALSE(wrongRow.isAccepted());
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(track->width(), widthBefore);
+
+    QDragMoveEvent backOnVideo(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton,
+                               Qt::NoModifier);
+    QApplication::sendEvent(track, &backOnVideo);
+    EXPECT_TRUE(backOnVideo.isAccepted());
+    QDropEvent drop(videoPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    EXPECT_TRUE(drop.isAccepted());
+    wpsrec::test::pumpEvents();
+    clickPoint(QPoint(scrollLeft + 800, 140));
+    wpsrec::test::pumpEvents();
+    const auto placed = scanRow(81, false);
+    EXPECT_NEAR(placed.first, ghost.first, 4);
+    EXPECT_NEAR(placed.second, ghost.second, 4);
+    EXPECT_NEAR(placed.second - placed.first, ghost.second - ghost.first, 8);
+
+    QMimeData effect;
+    effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+    const QPoint effectPoint(scrollLeft + 250, 140);
+    QDragEnterEvent effectEnter(effectPoint, Qt::CopyAction, &effect, Qt::LeftButton,
+                                Qt::NoModifier);
+    QApplication::sendEvent(track, &effectEnter);
+    EXPECT_TRUE(effectEnter.isAccepted());
+    QDragMoveEvent effectMove(effectPoint, Qt::CopyAction, &effect, Qt::LeftButton,
+                              Qt::NoModifier);
+    QApplication::sendEvent(track, &effectMove);
+    EXPECT_TRUE(effectMove.isAccepted());
+    wpsrec::test::pumpEvents();
+    const auto effectGhost = scanRow(126, true);
+    EXPECT_NEAR(effectGhost.first, scrollLeft + 250, 4);
+    EXPECT_NEAR(effectGhost.second, scrollLeft + 550, 4);
+    QDropEvent effectDrop(effectPoint, Qt::CopyAction, &effect, Qt::LeftButton,
+                          Qt::NoModifier);
+    QApplication::sendEvent(track, &effectDrop);
+    EXPECT_TRUE(effectDrop.isAccepted());
+    wpsrec::test::pumpEvents();
+    clickPoint(QPoint(scrollLeft + 800, 140));
+    wpsrec::test::pumpEvents();
+    const auto effectPlaced = scanRow(126, true);
+    EXPECT_NEAR(effectPlaced.first, effectGhost.first, 4);
+    EXPECT_NEAR(effectPlaced.second, effectGhost.second, 4);
+    EXPECT_NEAR(effectPlaced.second - effectPlaced.first,
+                effectGhost.second - effectGhost.first, 8);
+
+    // Playing near the right edge of a zoomed timeline must scroll and advance the clock.
+    zoom->setValue(600);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    const auto sendRuler = [track](QPoint point) {
+        QMouseEvent down(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &down);
+        QMouseEvent up(QEvent::MouseButtonRelease, point, track->mapToGlobal(point),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &up);
+    };
+    sendRuler(QPoint(scroll->horizontalScrollBar()->value() + 1188, 12));
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 5000));
+    const auto timeMs = [](const QString& text) {
+        const QString first = text.section(QLatin1Char('/'), 0, 0).trimmed();
+        const int colon = first.indexOf(QLatin1Char(':'));
+        if (colon < 0) {
+            return qint64(-1);
+        }
+        return first.left(colon).toLongLong() * 60000
+            + qint64(qRound(first.mid(colon + 1).toDouble() * 1000.0));
+    };
+    const QString beforePlay = timeLabel->text();
+    play->click();
+    qint64 lastTime = timeMs(timeLabel->text());
+    qint64 maxJumpBack = 0;
+    bool advanced = false;
+    const auto sampleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    while (std::chrono::steady_clock::now() < sampleDeadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        const qint64 nowTime = timeMs(timeLabel->text());
+        if (lastTime >= 0 && nowTime >= 0) {
+            if (lastTime - nowTime > maxJumpBack) {
+                maxJumpBack = lastTime - nowTime;
+            }
+            advanced |= nowTime > lastTime;
+            lastTime = nowTime;
+        } else if (nowTime >= 0) {
+            lastTime = nowTime;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    EXPECT_LE(maxJumpBack, 5) << maxJumpBack;
+    EXPECT_TRUE(advanced);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return scroll->horizontalScrollBar()->value() > 0 && timeLabel->text() != beforePlay;
+    }, 6000)) << timeLabel->text().toStdString();
+    play->click();
+    wpsrec::test::pumpEvents();
+}
+
+TEST(WpsRecGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor first-drop test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("first-drop.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editor = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editor, nullptr);
+    auto* track = editor->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* time = editor->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(time, nullptr);
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:00.000"));
+
+    // 空项目里第一个素材没有已有内容限制，拖到 3 秒处就应该落在 3 秒处。
+    QMimeData asset;
+    asset.setData(QStringLiteral("application/x-hydrocap-asset"), source.toUtf8());
+    const QPoint point(scroll->horizontalScrollBar()->value() + 108 + 3 * 86, 50);
+    QDragEnterEvent enter(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &enter);
+    EXPECT_TRUE(enter.isAccepted());
+    QDragMoveEvent move(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &move);
+    EXPECT_TRUE(move.isAccepted());
+    QDropEvent drop(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    EXPECT_TRUE(drop.isAccepted());
+    wpsrec::test::pumpEvents();
+
+    EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:09.000"));
+}
+
+TEST(WpsRecGuiPlayer, EditorInteractionsPreservePlayhead)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor interaction test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("interaction-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto& editor = *editorWindow;
+
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* addVideo = editor.findChild<QPushButton*>(QStringLiteral("editorAddVideoTrack"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(time, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(addVideo, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+    zoom->setValue(86);
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+
+    const auto send = [track](QEvent::Type type, const QPoint& point,
+                              Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+    };
+    const auto pressRelease = [&](const QPoint& point) {
+        send(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+        wpsrec::test::pumpEvents();
+    };
+    const auto dropMime = [&](const QString& format, const QByteArray& data, const QPoint& point) {
+        QMimeData mime;
+        mime.setData(format, data);
+        QDragEnterEvent enter(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        QDragMoveEvent move(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        QDropEvent drop(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &drop);
+        wpsrec::test::pumpEvents();
+        return drop.isAccepted();
+    };
+    const int left = scroll->horizontalScrollBar()->value() + 108;
+
+    // 点击轨道上已有的素材不应移动播放头。
+    pressRelease(QPoint(left + 86, 12));
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
+    pressRelease(QPoint(left + 300, 50));
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
+
+    // 添加视频轨道后把素材拖到新轨道的 2 秒处：应显示轨道放置预览，且不移动播放头。
+    addVideo->click();
+    wpsrec::test::pumpEvents();
+    EXPECT_TRUE(dropMime(QStringLiteral("application/x-hydrocap-asset"), source.toUtf8(),
+                        QPoint(left + 2 * 86, 95)));
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
+    EXPECT_TRUE(time->text().endsWith(QStringLiteral("/ 00:08.000"))) << time->text().toStdString();
+
+    // 效果拖到效果轨道也不应移动播放头；点击已有素材/效果同样保持时间头。
+    const QPoint effectPoint(left + 4 * 86, 140);
+    EXPECT_TRUE(dropMime(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0),
+                        effectPoint));
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000"))) << time->text().toStdString();
+    effects->itemDoubleClicked(effects->item(0));
+    wpsrec::test::pumpEvents();
+    pressRelease(QPoint(left + 129, 12));
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:01.500"))) << time->text().toStdString();
+    pressRelease(QPoint(left + 129, 140));
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.500"))) << time->text().toStdString();
+}
+
+TEST(WpsRecGuiPlayer, EditorClickSnapDistanceScalesWithZoom)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor snap test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("snap-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+    QFile sidecar(source + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1000,"x":0.5,"y":0.5}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    const auto purpleRange = [track](int y) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int yPx = qRound(y * dpr);
+        const QColor highlight = track->palette().color(QPalette::Highlight);
+        int first = -1;
+        int last = -1;
+        for (int x = qRound(108 * dpr); x < image.width(); ++x) {
+            const QColor color = image.pixelColor(x, yPx);
+            if (color == highlight) {
+                continue;
+            }
+            if (color.blue() - color.red() > 30 && color.blue() - color.green() > 20
+                && color.blue() > 100 && color.red() < 220) {
+                if (first < 0) {
+                    first = qRound(x / dpr);
+                }
+                last = qRound(x / dpr);
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+    const auto dragEffectTo = [&](const QPoint& point) {
+        QMimeData effect;
+        effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+        QDragEnterEvent enter(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        EXPECT_TRUE(enter.isAccepted());
+        QDragMoveEvent move(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        EXPECT_TRUE(move.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+    const auto leaveDrag = [&] {
+        QDragLeaveEvent leave;
+        QApplication::sendEvent(track, &leave);
+        wpsrec::test::pumpEvents();
+    };
+
+    zoom->setValue(100);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    // 100px/s 时 8px 约等于 80ms：指针在 1050ms 仍会吸附到 1000ms 的点击点。
+    dragEffectTo(QPoint(108 + 105, 95));
+    auto ghost = purpleRange(95);
+    EXPECT_NEAR(ghost.first, 108 + 100, 4);
+    leaveDrag();
+
+    zoom->setValue(500);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    // 500px/s 时 8px 只有 16ms：同样 50ms 的偏差不应再吸附。
+    dragEffectTo(QPoint(108 + 525, 95));
+    ghost = purpleRange(95);
+    EXPECT_NEAR(ghost.first, 108 + 525, 4);
+    leaveDrag();
+}
+
+TEST(WpsRecGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor material snap test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("material-snap-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* addVideoTrack = editorWindow->findChild<QPushButton*>(QStringLiteral("editorAddVideoTrack"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(addVideoTrack, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    const auto scanClipRow = [track]() {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int yPx = qRound(81 * dpr);
+        const QColor highlight = track->palette().color(QPalette::Highlight);
+        int first = -1;
+        int last = -1;
+        for (int x = qRound(108 * dpr); x < image.width(); ++x) {
+            const QColor color = image.pixelColor(x, yPx);
+            if (color == highlight) {
+                continue;
+            }
+            if (color.blue() - color.red() > 30 && color.blue() - color.green() > 15
+                && color.blue() > 85 && color.red() < 225) {
+                if (first < 0) {
+                    first = qRound(x / dpr);
+                }
+                last = qRound(x / dpr);
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point,
+                                   Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    QMimeData asset;
+    asset.setData(QStringLiteral("application/x-hydrocap-asset"), source.toUtf8());
+    const auto dragTo = [&](const QPoint& point) {
+        QDragEnterEvent enter(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        QDragMoveEvent move(point, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        EXPECT_TRUE(move.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+    const auto leaveDrag = [&] {
+        QDragLeaveEvent leave;
+        QApplication::sendEvent(track, &leave);
+        wpsrec::test::pumpEvents();
+    };
+
+    zoom->setValue(100);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    addVideoTrack->click();
+    wpsrec::test::pumpEvents();
+
+    // 把素材放到第二条视频轨道，再把它的右边缘从 6 s 裁到 3 s（100 px/s → x=408）。
+    const QPoint dropPoint(108, 95);
+    QDragEnterEvent enter(dropPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &enter);
+    QDragMoveEvent move(dropPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &move);
+    wpsrec::test::pumpEvents();
+    QDropEvent drop(dropPoint, Qt::CopyAction, &asset, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    EXPECT_TRUE(drop.isAccepted());
+    wpsrec::test::pumpEvents();
+
+    sendMouse(QEvent::MouseButtonPress, QPoint(706, 95), Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, QPoint(406, 95), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(406, 95), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    // 点一下空的效果轨道，清掉选中/悬浮样式（悬浮会提亮颜色并遮住左右把手）。
+    sendMouse(QEvent::MouseButtonPress, QPoint(800, 140), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(800, 140), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    EXPECT_NEAR(scanClipRow().second, 408, 4);
+
+    // 100 px/s：8px ≈ 80ms。指针在新片段终点后 60ms（6px）→ 应吸附到 3000ms，
+    // 预览终点 = 3000 + 6000ms = 9000ms → x=1008。
+    dragTo(QPoint(108 + 306, 95));
+    auto ghost = scanClipRow();
+    EXPECT_NEAR(ghost.second, 108 + 900, 4);
+    leaveDrag();
+
+    zoom->setValue(500);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    // 500 px/s：8px 只有 16ms。同样偏差 60ms（30px）→ 不应再吸附，留在 3060ms，
+    // 预览终点 = 3060 + 6000 = 9060ms → x=4638。
+    dragTo(QPoint(108 + 1530, 95));
+    ghost = scanClipRow();
+    EXPECT_NEAR(ghost.second, 108 + 4530, 4);
+    leaveDrag();
+}
+
+TEST(WpsRecGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor effect library test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("effects-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+    QFile sidecar(source + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1200,"x":0.5,"y":0.5}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* remove = editorWindow->findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    ASSERT_EQ(effects->count(), 6);
+    const QStringList names{
+        QStringLiteral("放大"), QStringLiteral("圆圈聚焦"), QStringLiteral("按键显示"),
+        QStringLiteral("区域马赛克"), QStringLiteral("点击闪光"), QStringLiteral("文字标注")};
+    for (int i = 0; i < effects->count(); ++i) {
+        EXPECT_EQ(effects->item(i)->text(), names.at(i));
+        EXPECT_FALSE(effects->item(i)->data(Qt::UserRole + 1).toString().isEmpty())
+            << "效果描述不能为空: " << names.at(i).toStdString();
+    }
+
+    // 统一缩放到 86 px/s。点击点位于 1200 ms，播放头放在约 1256 ms：
+    // 插入时会吸附到 1200 ms，重新定位到 1256 ms 后效果正处于入场动画内。
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    const auto seekPreviewPoint = [&] {
+        sendMouse(QEvent::MouseButtonPress, QPoint(108 + 108, 12), Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, QPoint(108 + 108, 12), Qt::NoButton);
+        wpsrec::test::pumpEvents();
+    };
+    const QImage beforeSeek = preview->pixmap().toImage();
+    ASSERT_FALSE(beforeSeek.isNull());
+    seekPreviewPoint();
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return !preview->pixmap().isNull() && preview->pixmap().toImage() != beforeSeek;
+    }, 4000)) << "跳到 1256ms 之后预览没有换成对应的画面";
+    const QImage baseline = preview->pixmap().toImage();
+    ASSERT_FALSE(baseline.isNull());
+
+    for (int i = 0; i < effects->count(); ++i) {
+        effects->itemDoubleClicked(effects->item(i));
+        wpsrec::test::pumpEvents();
+        seekPreviewPoint();
+        ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+            return !preview->pixmap().isNull() && preview->pixmap().toImage() != baseline;
+        }, 4000)) << "效果没有改变预览: " << names.at(i).toStdString();
+        EXPECT_TRUE(remove->isEnabled());
+        remove->click();
+        ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+            return !preview->pixmap().isNull() && preview->pixmap().toImage() == baseline;
+        }, 4000)) << "删除效果后预览没有恢复: " << names.at(i).toStdString();
+    }
+}
+
+TEST(WpsRecGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor asset library test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString video = dir.filePath(QStringLiteral("alpha.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, video, &error)) << error.toStdString();
+    const QString imagePath = dir.filePath(QStringLiteral("beta.png"));
+    QImage still(160, 90, QImage::Format_RGB32);
+    still.fill(QColor("#c0392b"));
+    ASSERT_TRUE(still.save(imagePath));
+    QFile notes(dir.filePath(QStringLiteral("notes.txt")));
+    ASSERT_TRUE(notes.open(QIODevice::WriteOnly));
+    notes.write("not media");
+    notes.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* list = recordings.findChild<QListWidget*>(QStringLiteral("playerPlaylist"));
+    ASSERT_NE(list, nullptr);
+    EXPECT_TRUE(list->selectedItems().isEmpty());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* search = editorWindow->findChild<QLineEdit*>(QStringLiteral("editorMediaSearch"));
+    auto* filter = editorWindow->findChild<QComboBox*>(QStringLiteral("editorMediaFilter"));
+    auto* time = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(search, nullptr);
+    ASSERT_NE(filter, nullptr);
+    ASSERT_NE(time, nullptr);
+    ASSERT_EQ(assets->count(), 2) << "目录里的视频和图片应进入素材库，非媒体文件不应进入";
+
+    const auto findItem = [assets](const QString& name) -> QListWidgetItem* {
+        for (int i = 0; i < assets->count(); ++i) {
+            if (assets->item(i)->text() == name) {
+                return assets->item(i);
+            }
+        }
+        return nullptr;
+    };
+    auto* videoItem = findItem(QStringLiteral("alpha.mp4"));
+    auto* imageItem = findItem(QStringLiteral("beta.png"));
+    ASSERT_NE(videoItem, nullptr);
+    ASSERT_NE(imageItem, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return !videoItem->data(Qt::UserRole + 2).value<QImage>().isNull()
+            && !imageItem->data(Qt::UserRole + 2).value<QImage>().isNull();
+    }, 12000)) << "素材缩略图没有生成";
+    EXPECT_EQ(videoItem->data(Qt::UserRole + 4).toInt(), 1);
+    EXPECT_EQ(imageItem->data(Qt::UserRole + 4).toInt(), 2);
+    EXPECT_TRUE(videoItem->data(Qt::UserRole + 3).toString().contains(QStringLiteral("×")));
+    EXPECT_TRUE(videoItem->data(Qt::UserRole + 3).toString().contains(QStringLiteral("秒")));
+    EXPECT_TRUE(imageItem->data(Qt::UserRole + 3).toString().contains(QStringLiteral("图片")));
+    EXPECT_TRUE(videoItem->toolTip().contains(QStringLiteral("alpha.mp4")));
+
+    filter->setCurrentIndex(1);
+    wpsrec::test::pumpEvents();
+    EXPECT_FALSE(videoItem->isHidden());
+    EXPECT_TRUE(imageItem->isHidden());
+    filter->setCurrentIndex(2);
+    wpsrec::test::pumpEvents();
+    EXPECT_TRUE(videoItem->isHidden());
+    EXPECT_FALSE(imageItem->isHidden());
+    filter->setCurrentIndex(0);
+    search->setText(QStringLiteral("beta"));
+    wpsrec::test::pumpEvents();
+    EXPECT_TRUE(videoItem->isHidden());
+    EXPECT_FALSE(imageItem->isHidden());
+    search->clear();
+    wpsrec::test::pumpEvents();
+    EXPECT_FALSE(videoItem->isHidden());
+
+    assets->itemDoubleClicked(imageItem);
+    ASSERT_TRUE(wpsrec::test::spinUntil([time] {
+        return time->text().contains(QStringLiteral("/ 00:04.000"));
+    }, 4000)) << "图片素材应能按 4 秒默认时长加入时间线";
+}
+
+TEST(WpsRecGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor theme test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("theme-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* remove = editorWindow->findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    // 深色主题下，时间线和效果列表的背景都必须跟随 palette 变暗，而不是写死颜色。
+    QPalette dark = editorWindow->palette();
+    dark.setColor(QPalette::Window, QColor("#1b1f27"));
+    dark.setColor(QPalette::WindowText, QColor("#e8edf5"));
+    dark.setColor(QPalette::Base, QColor("#202631"));
+    dark.setColor(QPalette::AlternateBase, QColor("#252c38"));
+    dark.setColor(QPalette::Text, QColor("#e8edf5"));
+    dark.setColor(QPalette::Button, QColor("#2a3140"));
+    dark.setColor(QPalette::ButtonText, QColor("#e8edf5"));
+    dark.setColor(QPalette::Highlight, QColor("#3d9be9"));
+    dark.setColor(QPalette::HighlightedText, Qt::white);
+    editorWindow->setPalette(dark);
+    wpsrec::test::pumpEvents();
+    const QImage darkTimeline = track->grab().toImage();
+    const qreal timelineDpr = darkTimeline.devicePixelRatio();
+    const QColor timelineBackground =
+        darkTimeline.pixelColor(qRound(500 * timelineDpr), qRound(81 * timelineDpr));
+    EXPECT_LT(timelineBackground.lightness(), 110) << "时间线背景没有跟随深色主题";
+    auto* tabs = editorWindow->findChild<QTabWidget*>();
+    ASSERT_NE(tabs, nullptr);
+    tabs->setCurrentIndex(1);
+    wpsrec::test::pumpEvents();
+    const QImage darkEffects = effects->grab().toImage();
+    const QColor effectsBackground = darkEffects.pixelColor(2, 2);
+    EXPECT_LT(effectsBackground.lightness(), 110) << "效果库列表背景没有跟随深色主题";
+
+    // 效果图标必须统一为单色（灰阶），不能仍然带各自的彩色底。
+    effects->scrollToItem(effects->item(effects->count() - 1));
+    wpsrec::test::pumpEvents();
+    const QRect lastItem = effects->visualItemRect(effects->item(effects->count() - 1));
+    ASSERT_TRUE(lastItem.isValid());
+    const QRectF iconRect(lastItem.left() + 14, lastItem.top() + (lastItem.height() - 38) / 2.0,
+                          38, 38);
+    const QImage effectsImage = effects->grab().toImage();
+    const qreal effectsDpr = effectsImage.devicePixelRatio();
+    int sampled = 0;
+    int colored = 0;
+    for (int dx = 4; dx <= 34; dx += 5) {
+        for (int dy = 4; dy <= 34; dy += 5) {
+            const QColor sample = effectsImage.pixelColor(
+                qRound((iconRect.left() + dx) * effectsDpr),
+                qRound((iconRect.top() + dy) * effectsDpr));
+            const int spread = std::max({sample.red(), sample.green(), sample.blue()})
+                - std::min({sample.red(), sample.green(), sample.blue()});
+            // 主题底色和选中描边允许带一点色偏，但不能像旧版那样整块图标按效果着色。
+            if (spread > 30) {
+                ++colored;
+            }
+            ++sampled;
+        }
+    }
+    EXPECT_GT(sampled, 0);
+    EXPECT_LT(colored * 4, sampled) << "效果库图标仍然带彩色";
+
+    // 预览界面直接编辑：选中效果后拖动预览上的控制点，预览画面必须跟着改变。
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    sendMouse(QEvent::MouseButtonPress, QPoint(108, 12), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(108, 12), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    effects->itemDoubleClicked(effects->item(0));
+    wpsrec::test::pumpEvents();
+    sendMouse(QEvent::MouseButtonPress, QPoint(151, 12), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(151, 12), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+    const QImage beforeDrag = preview->pixmap().toImage();
+    const QPoint center = preview->rect().center();
+    const auto sendPreviewMouse = [preview](QEvent::Type type, const QPoint& point,
+                                            Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    sendPreviewMouse(QEvent::MouseButtonPress, center, Qt::LeftButton);
+    sendPreviewMouse(QEvent::MouseMove, center + QPoint(20, 12), Qt::LeftButton);
+    wpsrec::test::pumpEvents();
+    const QImage midDrag = preview->pixmap().toImage();
+    sendPreviewMouse(QEvent::MouseMove, center + QPoint(50, 30), Qt::LeftButton);
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview, &midDrag] {
+        return !preview->pixmap().isNull() && preview->pixmap().toImage() != midDrag;
+    }, 4000)) << "预览拖动在第一次移动后中断";
+    sendPreviewMouse(QEvent::MouseButtonRelease, center + QPoint(50, 30), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+
+    // 点击空白处清除效果选中并重新定位，再通过时间线选中效果，随后应能继续在预览上拖动。
+    sendMouse(QEvent::MouseButtonPress, QPoint(700, 95), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(700, 95), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    sendMouse(QEvent::MouseButtonPress, QPoint(151, 12), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(151, 12), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] {
+        return !preview->pixmap().isNull();
+    }, 4000));
+    const QImage beforeSelect = preview->pixmap().toImage();
+    sendMouse(QEvent::MouseButtonPress, QPoint(150, 95), Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, QPoint(150, 95), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    sendPreviewMouse(QEvent::MouseButtonPress, center, Qt::LeftButton);
+    sendPreviewMouse(QEvent::MouseMove, center + QPoint(30, 18), Qt::LeftButton);
+    sendPreviewMouse(QEvent::MouseButtonRelease, center + QPoint(30, 18), Qt::NoButton);
+    wpsrec::test::pumpEvents();
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview, &beforeSelect] {
+        return !preview->pixmap().isNull() && preview->pixmap().toImage() != beforeSelect;
+    }, 4000)) << "通过时间线重新选中效果后，无法在预览上拖动";
+    remove->click();
+    wpsrec::test::pumpEvents();
+}
+
+TEST(WpsRecGuiPlayer, EditorEffectDropOnVideoPicksAvailableTrack)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor effect drop test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("effect-drop-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    const QPoint videoPoint(280, 50);
+    const QPoint effectPoint(280, 95);
+    QMimeData effect;
+    effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+
+    const auto scanRow = [track](int y) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int yPx = qRound(y * dpr);
+        const QColor highlight = track->palette().color(QPalette::Highlight);
+        int first = -1;
+        int last = -1;
+        for (int x = qRound(108 * dpr); x < image.width(); ++x) {
+            const QColor color = image.pixelColor(x, yPx);
+            if (color == highlight) {
+                continue;
+            }
+            if (color.blue() - color.red() > 30 && color.blue() - color.green() > 20
+                && color.blue() > 100 && color.red() < 220) {
+                if (first < 0) {
+                    first = qRound(x / dpr);
+                }
+                last = qRound(x / dpr);
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+    const auto dragPreview = [&](const QPoint& point) {
+        QDragEnterEvent enter(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        EXPECT_TRUE(enter.isAccepted());
+        QDragMoveEvent move(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        EXPECT_TRUE(move.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+    const auto dropAt = [&](const QPoint& point) {
+        QDropEvent drop(point, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &drop);
+        EXPECT_TRUE(drop.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+
+    const QString timeBefore = timeLabel->text();
+    // 拖到视频块上：第一条效果轨道为空，预览/落点应自动放到效果轨道。
+    dragPreview(videoPoint);
+    EXPECT_EQ(track->height(), 118);
+    const auto firstGhost = scanRow(95);
+    EXPECT_GE(firstGhost.first, 0);
+    EXPECT_NEAR(firstGhost.first, 280, 6);
+    dropAt(videoPoint);
+    EXPECT_EQ(track->height(), 118);
+    EXPECT_GE(scanRow(95).first, 0);
+    EXPECT_EQ(timeLabel->text(), timeBefore);
+
+    // 原有效果轨道在同一时段已占用：再拖到效果轨道时自动选下一轨道，预览不改变布局高度。
+    dragPreview(effectPoint);
+    EXPECT_EQ(track->height(), 118);
+    EXPECT_GE(scanRow(95).first, 0);
+    dropAt(effectPoint);
+    EXPECT_EQ(track->height(), 163);
+    EXPECT_GE(scanRow(140).first, 0);
+    EXPECT_EQ(timeLabel->text(), timeBefore);
+
+    // 两条效果轨道都被占用：拖到视频块上时预览第三条效果轨道，放下后真正新增。
+    dragPreview(videoPoint);
+    EXPECT_EQ(track->height(), 163);
+    EXPECT_GE(scanRow(140).first, 0);
+    dropAt(videoPoint);
+    EXPECT_EQ(track->height(), 208);
+    EXPECT_GE(scanRow(185).first, 0);
+    EXPECT_EQ(timeLabel->text(), timeBefore);
+}
+
+TEST(WpsRecGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor click-drop test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("zoom-clicks-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    QFile sidecar(source + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"click","ms":1000,"x":0.25,"y":0.25},)"
+                  R"({"kind":"click","ms":1500,"x":0.5,"y":0.5},)"
+                  R"({"kind":"click","ms":1800,"x":0.75,"y":0.75}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    QMimeData effect;
+    effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+    const QPoint videoPoint(280, 50);
+    const auto scanRow = [track](int y) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int yPx = qRound(y * dpr);
+        const QColor highlight = track->palette().color(QPalette::Highlight);
+        int first = -1;
+        int last = -1;
+        for (int x = qRound(108 * dpr); x < image.width(); ++x) {
+            const QColor color = image.pixelColor(x, yPx);
+            if (color == highlight) {
+                continue;
+            }
+            if (color.blue() - color.red() > 30 && color.blue() - color.green() > 20
+                && color.blue() > 100 && color.red() < 220) {
+                if (first < 0) {
+                    first = qRound(x / dpr);
+                }
+                last = qRound(x / dpr);
+            }
+        }
+        return QPair<int, int>(first, last);
+    };
+
+    const QString timeBefore = timeLabel->text();
+    QDragEnterEvent enter(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &enter);
+    ASSERT_TRUE(enter.isAccepted());
+    QDragMoveEvent move(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &move);
+    ASSERT_TRUE(move.isAccepted());
+    wpsrec::test::pumpEvents();
+
+    // 三个点击添加三个放大效果，全部放在同一轨道；
+    // 相邻点击重叠时缩短前一个效果，而不是额外增加轨道。
+    EXPECT_EQ(track->height(), 118);
+    const auto firstGhost = scanRow(95);
+    ASSERT_GE(firstGhost.first, 0);
+    EXPECT_NEAR(firstGhost.first, 194, 8);
+
+    QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    ASSERT_TRUE(drop.isAccepted());
+    wpsrec::test::pumpEvents();
+    EXPECT_EQ(track->height(), 118);
+    const auto droppedRow = scanRow(95);
+    EXPECT_NEAR(droppedRow.first, 194, 8);
+    EXPECT_NEAR(droppedRow.second, 349, 8);
+    EXPECT_EQ(timeLabel->text(), timeBefore);
+}
+
+TEST(WpsRecGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required for the editor event drop test";
+    }
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("events-source.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    QFile sidecar(source + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"click","ms":1000,"x":0.25,"y":0.25},)"
+                  R"({"kind":"click","ms":1500,"x":0.5,"y":0.5},)"
+                  R"({"kind":"key","ms":2600},)"
+                  R"({"kind":"key","ms":2900}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(QFileInfo(source).absolutePath());
+    recordings.openFile(source);
+    auto* listPlayer = recordings.findChild<QMediaPlayer*>();
+    ASSERT_NE(listPlayer, nullptr);
+    const auto hasFrame = [](QMediaPlayer* decoder) {
+        return decoder->videoSink() && decoder->videoSink()->videoFrame().isValid();
+    };
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return hasFrame(listPlayer); }, 8000));
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    const QPoint videoPoint(280, 50);
+    const auto drag = [&](const QMimeData& mime) {
+        QDragEnterEvent enter(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &enter);
+        ASSERT_TRUE(enter.isAccepted());
+        QDragMoveEvent move(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &move);
+        ASSERT_TRUE(move.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+    const auto drop = [&](const QMimeData& mime) {
+        QDropEvent event(videoPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+        ASSERT_TRUE(event.isAccepted());
+        wpsrec::test::pumpEvents();
+    };
+    const auto coloredAt = [&](int time, int effectTrack) {
+        const QImage image = track->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const int x = qRound((108 + time * 86.0 / 1000.0 + 20) * dpr);
+        const int y = qRound((28 + (1 + effectTrack) * 45 + 10) * dpr);
+        if (x < 0 || x >= image.width() || y < 0 || y >= image.height()) {
+            return false;
+        }
+        return image.pixelColor(x, y).hsvSaturation() > 60;
+    };
+
+    const QString timeBefore = timeLabel->text();
+    QMimeData circle;
+    circle.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(1));
+    drag(circle);
+    EXPECT_EQ(track->height(), 118);
+    drop(circle);
+    EXPECT_EQ(track->height(), 118);
+    EXPECT_TRUE(coloredAt(1100, 0));
+    EXPECT_TRUE(coloredAt(1600, 0));
+    EXPECT_FALSE(coloredAt(1100, 1));
+
+    QMimeData key;
+    key.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(2));
+    drag(key);
+    EXPECT_EQ(track->height(), 118);
+    drop(key);
+    EXPECT_EQ(track->height(), 118);
+    EXPECT_TRUE(coloredAt(3200, 0));
+    EXPECT_TRUE(coloredAt(3000, 0));
+    EXPECT_EQ(timeLabel->text(), timeBefore);
+}
+
+TEST(WpsRecGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString imagePath = dir.filePath(QStringLiteral("pixels.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    for (int y = 0; y < still.height(); ++y) {
+        auto* line = reinterpret_cast<QRgb*>(still.scanLine(y));
+        for (int x = 0; x < still.width(); ++x) {
+            line[x] = (((x / 8) + (y / 8)) % 2 == 0) ? qRgb(30, 90, 180) : qRgb(230, 140, 40);
+        }
+    }
+    ASSERT_TRUE(still.save(imagePath));
+    QFile sidecar(imagePath + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"move","ms":800,"x":0.25,"y":0.25},)"
+                  R"({"kind":"move","ms":1000,"x":0.25,"y":0.25},)"
+                  R"({"kind":"move","ms":1300,"x":0.75,"y":0.75},)"
+                  R"({"kind":"click","ms":1000,"x":0.5,"y":0.5},)"
+                  R"({"kind":"key","ms":1000,"key":"A","vk":65},)"
+                  R"({"kind":"key","ms":1500,"key":"B","vk":66}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* remove = editorWindow->findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+        return assets->count() == 1
+            && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
+    }, 12000)) << "图片素材缩略图没有生成";
+    assets->itemDoubleClicked(assets->item(0));
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    const auto seekTo = [&](qint64 ms) {
+        const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
+        sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
+        wpsrec::test::pumpEvents();
+    };
+    const auto frame = [preview] {
+        return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
+    };
+    const auto diffBounds = [](const QImage& before, const QImage& after) {
+        if (before.size() != after.size() || before.isNull()) {
+            return QRect();
+        }
+        QRect bounds;
+        for (int y = 0; y < before.height(); ++y) {
+            const auto* a = reinterpret_cast<const QRgb*>(before.constScanLine(y));
+            const auto* b = reinterpret_cast<const QRgb*>(after.constScanLine(y));
+            for (int x = 0; x < before.width(); ++x) {
+                if (qAbs(qRed(a[x]) - qRed(b[x])) + qAbs(qGreen(a[x]) - qGreen(b[x]))
+                        + qAbs(qBlue(a[x]) - qBlue(b[x])) > 24) {
+                    bounds |= QRect(x, y, 1, 1);
+                }
+            }
+        }
+        return bounds;
+    };
+    const auto waitChanged = [&](const QImage& reference) {
+        return wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+            && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) != reference; },
+            4000);
+    };
+    const auto waitRestored = [&](const QImage& reference) {
+        return wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+            && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) == reference; },
+            4000);
+    };
+
+    seekTo(1100);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return timeLabel->text().startsWith(QStringLiteral("00:01")); },
+                                        3000));
+    const QImage base = frame();
+    ASSERT_FALSE(base.isNull());
+
+    const double sourceAspect = 320.0 / 180.0;
+    double frameWidth = base.width();
+    double frameHeight = base.height();
+    if (frameWidth / frameHeight > sourceAspect) {
+        frameWidth = frameHeight * sourceAspect;
+    } else {
+        frameHeight = frameWidth / sourceAspect;
+    }
+    const QRectF frameRect((base.width() - frameWidth) / 2.0,
+                           (base.height() - frameHeight) / 2.0,
+                           frameWidth, frameHeight);
+    const auto framePixel = [&](double x, double y) {
+        return QPoint(int(qRound(frameRect.left() + x * frameRect.width())),
+                      int(qRound(frameRect.top() + y * frameRect.height())));
+    };
+    const auto similarColor = [](const QColor& a, const QColor& b) {
+        return qAbs(a.red() - b.red()) + qAbs(a.green() - b.green())
+            + qAbs(a.blue() - b.blue()) <= 24;
+    };
+
+    // 圆圈聚焦跟随鼠标位置移动，不再固定在最近一次点击处。
+    seekTo(1050);
+    effects->itemDoubleClicked(effects->item(1));
+    ASSERT_TRUE(waitChanged(base)) << "圆圈聚焦没有改变预览";
+    seekTo(1100);
+    ASSERT_TRUE(waitChanged(base));
+    const QImage circleA = frame();
+    const QPoint focusA = framePixel(5.0 / 12.0, 5.0 / 12.0);
+    const QPoint focusB = framePixel(0.75, 0.75);
+    const QPoint corner = framePixel(0.1, 0.1);
+    EXPECT_TRUE(similarColor(base.pixelColor(focusA), circleA.pixelColor(focusA)))
+        << "聚焦圆圈中心应跟随鼠标位置";
+    EXPECT_FALSE(similarColor(base.pixelColor(corner), circleA.pixelColor(corner)))
+        << "聚焦圆圈外应该被压暗";
+    seekTo(1450);
+    const QImage circleB = frame();
+    EXPECT_TRUE(similarColor(base.pixelColor(focusB), circleB.pixelColor(focusB)))
+        << "聚焦圆圈应继续跟随鼠标移动到新位置";
+    EXPECT_FALSE(similarColor(base.pixelColor(focusA), circleB.pixelColor(focusA)));
+    remove->click();
+    ASSERT_TRUE(waitRestored(base));
+
+    // 区域马赛克应围绕点击点渲染，而不是贴在左上角。
+    seekTo(1050);
+    effects->itemDoubleClicked(effects->item(3));
+    ASSERT_TRUE(waitChanged(base)) << "区域马赛克没有改变预览";
+    seekTo(1100);
+    ASSERT_TRUE(waitChanged(base));
+    const QImage mosaic = frame();
+    const QRect mosaicBounds = diffBounds(base, mosaic);
+    ASSERT_FALSE(mosaicBounds.isEmpty());
+    const QPoint mosaicCenter = framePixel(5.0 / 12.0, 5.0 / 12.0);
+    EXPECT_NEAR(mosaicBounds.center().x(), mosaicCenter.x(), 24);
+    EXPECT_NEAR(mosaicBounds.center().y(), mosaicCenter.y(), 24);
+    EXPECT_GT(mosaicBounds.left(), base.width() / 4) << "区域马赛克不应出现在左上角";
+    remove->click();
+    ASSERT_TRUE(waitRestored(base));
+
+    // 点击闪光应产生足够明显的扩散亮环。
+    seekTo(1050);
+    effects->itemDoubleClicked(effects->item(4));
+    ASSERT_TRUE(waitChanged(base)) << "点击闪光没有改变预览";
+    seekTo(1100);
+    ASSERT_TRUE(waitChanged(base));
+    const QImage flash = frame();
+    const QRect flashBounds = diffBounds(base, flash);
+    ASSERT_FALSE(flashBounds.isEmpty());
+    // 点击闪光也和圆圈一样跟随鼠标；1100ms 处于 1000ms(.25,.25) 到 1300ms(.75,.75)
+    // 之间，鼠标位置是 (5/12, 5/12)。
+    const QPoint flashCenter = framePixel(5.0 / 12.0, 5.0 / 12.0);
+    EXPECT_NEAR(flashBounds.center().x(), flashCenter.x(), 24);
+    EXPECT_NEAR(flashBounds.center().y(), flashCenter.y(), 24);
+    EXPECT_GT(flashBounds.left(), base.width() / 4) << "点击闪光不应出现在左上角";
+    EXPECT_GT(flashBounds.width(), 90);
+    remove->click();
+    ASSERT_TRUE(waitRestored(base));
+
+    // 按键显示是按键帽，并随着不同的按键名称变化。
+    seekTo(900);
+    effects->itemDoubleClicked(effects->item(2));
+    seekTo(1100);
+    ASSERT_TRUE(waitChanged(base)) << "按键显示没有改变预览";
+    const QImage keyA = frame();
+    const QRect keyBounds = diffBounds(base, keyA);
+    ASSERT_FALSE(keyBounds.isEmpty());
+    EXPECT_NEAR(keyBounds.center().x(), base.width() / 2, 24);
+    EXPECT_GT(keyBounds.center().y(), base.height() * 3 / 4);
+    seekTo(1600);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return !preview->pixmap().isNull()
+        && preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32) != keyA; }, 4000))
+        << "不同的按键名称没有刷新按键帽";
+    remove->click();
+    ASSERT_TRUE(waitRestored(base));
+
+    // 文字标注在画面中央，和底部按键帽是两种完全不同的效果。
+    seekTo(1100);
+    effects->itemDoubleClicked(effects->item(5));
+    ASSERT_TRUE(waitChanged(base)) << "文字标注没有改变预览";
+    seekTo(1100);
+    ASSERT_TRUE(waitChanged(base));
+    const QImage label = frame();
+    const QRect labelBounds = diffBounds(base, label);
+    ASSERT_FALSE(labelBounds.isEmpty());
+    EXPECT_NEAR(labelBounds.center().x(), base.width() / 2, 24);
+    EXPECT_NEAR(labelBounds.center().y(), base.height() / 2, 30);
+    EXPECT_NE(label, keyA);
+}
+
+TEST(WpsRecGuiPlayer, EditorEffectFollowCanBeDisabled)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString imagePath = dir.filePath(QStringLiteral("follow.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    for (int y = 0; y < still.height(); ++y) {
+        auto* line = reinterpret_cast<QRgb*>(still.scanLine(y));
+        for (int x = 0; x < still.width(); ++x) {
+            line[x] = (((x / 8) + (y / 8)) % 2 == 0) ? qRgb(30, 90, 180) : qRgb(230, 140, 40);
+        }
+    }
+    ASSERT_TRUE(still.save(imagePath));
+    QFile sidecar(imagePath + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"move","ms":800,"x":0.25,"y":0.25},)"
+                  R"({"kind":"click","ms":1000,"x":0.5,"y":0.5},)"
+                  R"({"kind":"move","ms":1300,"x":0.75,"y":0.75}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+        return assets->count() == 1
+            && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
+    }, 12000));
+    assets->itemDoubleClicked(assets->item(0));
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    const auto seekTo = [&](qint64 ms) {
+        const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
+        sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
+        wpsrec::test::pumpEvents();
+    };
+    const auto frame = [preview] {
+        return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
+    };
+    const auto similarColor = [](const QColor& a, const QColor& b) {
+        return qAbs(a.red() - b.red()) + qAbs(a.green() - b.green())
+            + qAbs(a.blue() - b.blue()) <= 24;
+    };
+
+    seekTo(1000);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return timeLabel->text().startsWith(QStringLiteral("00:01"));
+    }, 3000));
+    wpsrec::test::pumpEvents();
+    const QImage base = frame();
+    ASSERT_FALSE(base.isNull());
+
+    effects->itemDoubleClicked(effects->item(1));
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return frame() != base; }, 4000));
+
+    const double sourceAspect = 320.0 / 180.0;
+    double frameWidth = base.width();
+    double frameHeight = base.height();
+    if (frameWidth / frameHeight > sourceAspect) {
+        frameWidth = frameHeight * sourceAspect;
+    } else {
+        frameHeight = frameWidth / sourceAspect;
+    }
+    const QRectF frameRect((base.width() - frameWidth) / 2.0,
+                           (base.height() - frameHeight) / 2.0, frameWidth, frameHeight);
+    const QPoint focusB(int(qRound(frameRect.left() + 0.75 * frameRect.width())),
+                        int(qRound(frameRect.top() + 0.75 * frameRect.height())));
+
+    seekTo(1300);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] {
+        return frame() != base
+            && similarColor(base.pixelColor(focusB), frame().pixelColor(focusB));
+    }, 4000)) << "圆圈聚焦应继续跟随鼠标轨迹";
+    const QImage following = frame();
+
+    QTimer modal;
+    bool dialogFound = false;
+    QObject::connect(&modal, &QTimer::timeout, &modal, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) {
+            return;
+        }
+        auto* follow = dialog->findChild<QCheckBox*>(QStringLiteral("editorEffectFollow"));
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        if (!follow || !buttons) {
+            return;
+        }
+        follow->setChecked(false);
+        dialogFound = true;
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    modal.start(20);
+    const QPoint effectPoint(210, 95);
+    QMouseEvent doubleClick(QEvent::MouseButtonDblClick, QPointF(effectPoint),
+                            QPointF(track->mapToGlobal(effectPoint)), Qt::LeftButton,
+                            Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &doubleClick);
+    modal.stop();
+    ASSERT_TRUE(dialogFound);
+    seekTo(1300);
+    ASSERT_TRUE(wpsrec::test::spinUntil([&] { return frame() != following; }, 4000))
+        << "取消跟随后预览应固定在点击位置";
+    const QImage fixed = frame();
+    EXPECT_FALSE(similarColor(base.pixelColor(focusB), fixed.pixelColor(focusB)))
+        << "取消跟随后圆圈应固定在点击位置，不再高亮鼠标当前点";
+}
+
+TEST(WpsRecGuiPlayer, EditorAutoEffectChainAnimationDefaults)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString imagePath = dir.filePath(QStringLiteral("chain.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    for (int y = 0; y < still.height(); ++y) {
+        auto* line = reinterpret_cast<QRgb*>(still.scanLine(y));
+        for (int x = 0; x < still.width(); ++x) {
+            line[x] = (((x / 8) + (y / 8)) % 2 == 0) ? qRgb(30, 90, 180) : qRgb(230, 140, 40);
+        }
+    }
+    ASSERT_TRUE(still.save(imagePath));
+    QFile sidecar(imagePath + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"move","ms":0,"x":0.5,"y":0.5},)"
+                  R"({"kind":"click","ms":1000,"x":0.25,"y":0.25},)"
+                  R"({"kind":"click","ms":1800,"x":0.75,"y":0.75},)"
+                  R"({"kind":"click","ms":3200,"x":0.5,"y":0.5}]})");
+    sidecar.close();
+
+    wpsrec::gui::WpsRecPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = wpsrec::gui::WpsRecPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* preview = editorWindow->findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_TRUE(wpsrec::test::spinUntil([assets] {
+        return assets->count() == 1
+            && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
+    }, 12000));
+    assets->itemDoubleClicked(assets->item(0));
+    ASSERT_TRUE(wpsrec::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 4000));
+
+    zoom->setValue(86);
+    wpsrec::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    wpsrec::test::pumpEvents();
+    const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &event);
+    };
+    const auto seekTo = [&](qint64 ms) {
+        const int x = 108 + int(qRound64(ms * 86.0 / 1000.0));
+        sendMouse(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
+        wpsrec::test::pumpEvents();
+    };
+    const auto frame = [preview] {
+        return preview->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
+    };
+    const auto sameImage = [](const QImage& a, const QImage& b) {
+        if (a.size() != b.size() || a.format() != b.format() || a.isNull()) {
+            return a.isNull() && b.isNull();
+        }
+        for (int y = 0; y < a.height(); ++y) {
+            const size_t bytes = size_t(a.width()) * sizeof(QRgb);
+            if (std::memcmp(a.constScanLine(y), b.constScanLine(y), bytes) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const QPoint videoPoint(200, 50);
+    QMimeData effect;
+    effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+    QDragEnterEvent enter(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &enter);
+    ASSERT_TRUE(enter.isAccepted());
+    QDragMoveEvent move(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &move);
+    ASSERT_TRUE(move.isAccepted());
+    QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    ASSERT_TRUE(drop.isAccepted());
+    wpsrec::test::pumpEvents();
+
+    // 自动生成的连续片段：只有第一段保留开始动画，和下一段紧挨着的片段
+    // 默认关闭退出动画；中间有空档或最后一段保留退出动画。
+    seekTo(1100);
+    const QImage firstStarting = frame();
+    seekTo(1300);
+    const QImage firstFull = frame();
+    EXPECT_FALSE(sameImage(firstStarting, firstFull)) << "开始动画默认应保持开启";
+    seekTo(1700);
+    const QImage firstEnd = frame();
+    EXPECT_TRUE(sameImage(firstEnd, firstFull)) << "连续的中间动画默认不应在片段尾部淡出";
+    seekTo(1900);
+    const QImage secondStarting = frame();
+    seekTo(2300);
+    const QImage secondFull = frame();
+    EXPECT_TRUE(sameImage(secondStarting, secondFull)) << "与上一段连续的自动片段默认不应有开始动画";
+    // 这一段与下一段之间有空档，应保留退出动画。
+    seekTo(2700);
+    const QImage secondEnd = frame();
+    EXPECT_FALSE(sameImage(secondEnd, secondFull)) << "与下一段有空档时应保留退出动画";
+    // 最后一段保留开始动画和退出动画。
+    seekTo(3300);
+    const QImage thirdStarting = frame();
+    seekTo(3500);
+    const QImage thirdFull = frame();
+    EXPECT_FALSE(sameImage(thirdStarting, thirdFull)) << "最后一段的开始动画应保持开启";
+    seekTo(3900);
+    const QImage thirdEnd = frame();
+    EXPECT_FALSE(sameImage(thirdEnd, thirdFull)) << "最后一段应保留退出动画";
+
+    // 属性对话框可以重新打开退出动画。
+    QTimer modal;
+    bool dialogFound = false;
+    QObject::connect(&modal, &QTimer::timeout, &modal, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) {
+            return;
+        }
+        auto* exitAnimation = dialog->findChild<QCheckBox*>(
+            QStringLiteral("editorEffectExitAnimation"));
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        if (!exitAnimation || !buttons) {
+            return;
+        }
+        exitAnimation->setChecked(true);
+        dialogFound = true;
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    modal.start(20);
+    const QPoint effectPoint(210, 95);
+    QMouseEvent doubleClick(QEvent::MouseButtonDblClick, QPointF(effectPoint),
+                            QPointF(track->mapToGlobal(effectPoint)), Qt::LeftButton,
+                            Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &doubleClick);
+    modal.stop();
+    ASSERT_TRUE(dialogFound);
+    seekTo(1700);
+    EXPECT_FALSE(sameImage(frame(), firstFull)) << "启用退出动画后片段尾部应当淡出";
+
+    // 属性对话框可以重新打开连续片段的开始动画。
+    QTimer enterModal;
+    bool enterDialogFound = false;
+    bool enterInitiallyChecked = false;
+    QObject::connect(&enterModal, &QTimer::timeout, &enterModal, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) {
+            return;
+        }
+        auto* enterAnimation = dialog->findChild<QCheckBox*>(
+            QStringLiteral("editorEffectEnterAnimation"));
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        if (!enterAnimation || !buttons) {
+            return;
+        }
+        enterInitiallyChecked = enterAnimation->isChecked();
+        enterAnimation->setChecked(true);
+        enterDialogFound = true;
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    enterModal.start(20);
+    const QPoint secondEffectPoint(306, 95);
+    QMouseEvent secondDoubleClick(QEvent::MouseButtonDblClick, QPointF(secondEffectPoint),
+                                  QPointF(track->mapToGlobal(secondEffectPoint)), Qt::LeftButton,
+                                  Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &secondDoubleClick);
+    enterModal.stop();
+    ASSERT_TRUE(enterDialogFound);
+    EXPECT_FALSE(enterInitiallyChecked) << "与上一段连续的片段开始动画应默认关闭";
+    seekTo(1900);
+    EXPECT_FALSE(sameImage(frame(), secondFull)) << "重新开启开始动画后片段起始处应有动画";
+}
+
+TEST(WpsRecGuiPlayer, RealBackendRendersClickFocus)
+{
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        GTEST_SKIP() << "ffmpeg.exe is required to generate and inspect the clip";
+    }
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString source = dir.filePath(QStringLiteral("focus-source.mp4"));
+    const QString output = dir.filePath(QStringLiteral("focus-output.mp4"));
+    QString error;
+    ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
+
+    wpsrec::mux::WpsRecLibavPostProcessFactory backend;
+    auto transcoder = backend.createTranscoder();
+    ASSERT_TRUE(transcoder.ok());
+    wpsrec::port::WpsRecTranscodeRequest request;
+    request.input = source.toStdWString();
+    request.output = output.toStdWString();
+    request.trimEnd = std::chrono::milliseconds(1500);
+    request.clickFocus.push_back({std::chrono::milliseconds(200), .5, .5});
+    wpsrec::port::WpsRecNullProgressObserver observer;
+    const auto status = transcoder.value()->run(request, observer);
+    ASSERT_TRUE(status.ok()) << status.message();
+
+    const auto grayFrame = [&ffmpeg](const QString& path) {
+        QProcess process;
+        process.start(ffmpeg, {QStringLiteral("-v"), QStringLiteral("error"),
+                               QStringLiteral("-ss"), QStringLiteral("0.4"),
+                               QStringLiteral("-i"), path, QStringLiteral("-frames:v"),
+                               QStringLiteral("1"), QStringLiteral("-pix_fmt"),
+                               QStringLiteral("gray"), QStringLiteral("-f"),
+                               QStringLiteral("rawvideo"), QStringLiteral("pipe:1")});
+        if (!process.waitForFinished(15000) || process.exitCode() != 0) {
+            return QByteArray();
+        }
+        return process.readAllStandardOutput();
+    };
+    const QByteArray original = grayFrame(source);
+    const QByteArray focused = grayFrame(output);
+    constexpr int width = 320;
+    ASSERT_EQ(original.size(), width * 240);
+    ASSERT_EQ(focused.size(), original.size());
+    constexpr int center = 120 * width + 160;
+    EXPECT_NEAR(static_cast<unsigned char>(focused[center]),
+                static_cast<unsigned char>(original[center]), 10);
+    const auto averageCorner = [](const QByteArray& image) {
+        int sum = 0;
+        for (int row = 0; row < 40; ++row) {
+            for (int col = 0; col < 40; ++col) {
+                sum += static_cast<unsigned char>(image[row * width + col]);
+            }
+        }
+        return sum / 1600.0;
+    };
+    EXPECT_LT(averageCorner(focused), averageCorner(original) * 0.75);
+}
+
 TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
 {
     // 本文件其余用例用假后端钉"界面递下去的请求"；这一条反过来，用真转码器/拼接器钉
     // "请求能变成盘上可播放的文件"——输出目录、`_partN` 命名、末尾 0 哨兵、合并顺序
     // 任何一处写错，假后端都看不出来。
-    const QString ffmpeg = wpsrec::gui::WpsRecFfmpegRunner::resolveFfmpegExecutable();
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "找不到 ffmpeg.exe，跳过真文件链路";
     }
@@ -2182,10 +4798,18 @@ TEST(WpsRecGuiPlayer, RealBackendSplitsAndJoinsOnDisk)
 
     [[maybe_unused]] WpsRecAutoDismissModal dismisser;
     wpsrec::mux::WpsRecLibavPostProcessFactory backend;
-    WpsRecPlayerPage page;
+    WpsRecPlayerPage page(nullptr, true);
     page.setPostProcessFactory(&backend);
     page.openFile(source);
-    page.showEditPanel();
+    auto* previewPlayer = page.findChild<QMediaPlayer*>();
+    ASSERT_NE(previewPlayer, nullptr);
+    ASSERT_NE(previewPlayer->videoSink(), nullptr);
+    bool decodedFrame = false;
+    const auto frameConnection = QObject::connect(previewPlayer->videoSink(), &QVideoSink::videoFrameChanged, &page,
+        [&decodedFrame](const QVideoFrame& frame) { decodedFrame |= frame.isValid(); });
+    const bool previewWorked = wpsrec::test::spinUntil([&decodedFrame] { return decodedFrame; }, 10000);
+    QObject::disconnect(frameConnection);
+    ASSERT_TRUE(previewWorked) << previewPlayer->errorString().toStdString();
 
     auto* splitSpin = page.findChild<QSpinBox*>(QStringLiteral("playerSplitPointSpin"));
     auto* splitExport = page.findChild<QPushButton*>(QStringLiteral("playerSplitExportButton"));

@@ -12,8 +12,13 @@ TEST(WpsRecIconsTest, EveryIconRenders)
          {WpsRecIcon::Play, WpsRecIcon::Pause, WpsRecIcon::Stop, WpsRecIcon::Record,
           WpsRecIcon::Settings, WpsRecIcon::Video, WpsRecIcon::Crop, WpsRecIcon::Resolution,
           WpsRecIcon::Timer, WpsRecIcon::List, WpsRecIcon::Folder, WpsRecIcon::Camera,
-          WpsRecIcon::Refresh, WpsRecIcon::Expand, WpsRecIcon::Minimize, WpsRecIcon::Eye,
-          WpsRecIcon::Close, WpsRecIcon::Trash}) {
+          WpsRecIcon::Refresh, WpsRecIcon::Expand, WpsRecIcon::Minimize,
+          WpsRecIcon::ChevronDown, WpsRecIcon::ChevronUp, WpsRecIcon::Eye,
+          WpsRecIcon::Close, WpsRecIcon::Trash, WpsRecIcon::Scissors, WpsRecIcon::Download,
+          WpsRecIcon::FolderOpen, WpsRecIcon::Rewind, WpsRecIcon::FastForward, WpsRecIcon::Cursor,
+          WpsRecIcon::ListVideo, WpsRecIcon::VideoTrackPlus, WpsRecIcon::ListPlus,
+          WpsRecIcon::ScissorsDashed, WpsRecIcon::Merge, WpsRecIcon::RangeStart,
+          WpsRecIcon::RangeEnd, WpsRecIcon::Warning, WpsRecIcon::RecordStop}) {
         EXPECT_FALSE(icon(which).isNull()) << iconName(which);
     }
 }
@@ -27,6 +32,17 @@ TEST(WpsRecIconsTest, ColorChangesTheRenderedPixmap)
     const QImage darkImage = dark.pixmap(24, 24).toImage();
     const QImage redImage = red.pixmap(24, 24).toImage();
     EXPECT_NE(darkImage, redImage) << "两份颜色应渲染出不同像素";
+}
+
+TEST(WpsRecIconsTest, RendersAtTheRequestedDevicePixelRatio)
+{
+    const auto glyph = icon(WpsRecIcon::Record);
+    for (const qreal scale : {1.25, 1.5, 2.0}) {
+        const QSize extent(60, 60);
+        const QPixmap image = glyph.pixmap(extent, scale);
+        EXPECT_EQ(image.size(), extent * scale);
+        EXPECT_DOUBLE_EQ(image.devicePixelRatio(), scale);
+    }
 }
 
 TEST(WpsRecIconsTest, AppIconIsNotTheGenericOne)

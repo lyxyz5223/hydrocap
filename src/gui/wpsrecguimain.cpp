@@ -12,6 +12,7 @@
  */
 
 #include "gui/wpsrecicons.h"
+#include "gui/wpsreclogging.h"
 #include "gui/wpsrecmainwindow.h"
 #include "gui/wpsrecsettingsstore.h"
 #include "ipc/wpsreclirecovery.h"
@@ -20,6 +21,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include "wpsrecerrornotice.h"
 #include <QMessageBox>
 #include <QObject>
 
@@ -27,6 +29,12 @@
 #include <utility>
 
 namespace {
+
+struct StartupNotice {
+    bool present{false};
+    QString summary;
+    QString details;
+};
 
 /**
  * @brief 启动时把上次留下的 `.part` 补写完整，并把结果告诉用户。
@@ -37,29 +45,44 @@ namespace {
  * @note 调用方必须已经拿着录制锁：没有它，这里可能把"另一进程正在写的那份 `.part`"
  *       当成残骸挪走。
  */
-void recoverLeftovers(const QString& directory, wpsrec::port::IWpsRecMuxerFactory& muxers)
+StartupNotice recoverLeftovers(const QString& directory,
+                               wpsrec::port::IWpsRecMuxerFactory& muxers)
 {
     const wpsrec::ipc::WpsRecRecoveryReport report = wpsrec::ipc::recoverStaleParts(
         std::filesystem::path(directory.toStdWString()), muxers,
         wpsrec::ipc::WpsRecRecoveryPolicy::Keep, nullptr);
 
     if (report.recovered == 0 && report.conflicts == 0 && report.failed == 0) {
-        return;
+        return {};
     }
 
-    QString text = QObject::tr("检测到上次录制未正常结束：\n\n已修复 %1 个\n"
-                               "与已有文件冲突、两份都保留 %2 个\n修复失败 %3 个")
-                       .arg(report.recovered)
-                       .arg(report.conflicts)
-                       .arg(report.failed);
+    // 消息条收起只有一行：状态分三档，完整统计放在展开内容里。
+    QString status;
+    if (report.failed == 0 && report.conflicts == 0) {
+        status = QObject::tr("全部修复成功");
+    } else if (report.recovered > 0 || report.conflicts > 0) {
+        status = QObject::tr("部分修复失败");
+    } else {
+        status = QObject::tr("全部修复失败");
+    }
+
+    StartupNotice notice;
+    notice.present = true;
+    notice.summary = QObject::tr("检测到非正常退出，%1").arg(status);
+    notice.details = QObject::tr("已修复 %1 个\n"
+                                 "与已有文件冲突、两份都保留 %2 个\n"
+                                 "修复失败 %3 个")
+                         .arg(report.recovered)
+                         .arg(report.conflicts)
+                         .arg(report.failed);
     if (report.conflicts > 0) {
         // 这条命令能跑，正是因为本窗口空闲时不再占着录制锁。
         // 目录必须带上：`--recover` 的 `--dir` 默认是当前工作目录，写漏了用户敲的就是
         // 另一个目录，只会看到 recovered=0，那些 .part 还留在默认输出目录里。
-        text += QObject::tr("\n\n冲突项可通过命令行处理，例如：\n%1")
+        notice.details += QObject::tr("\n\n冲突项可通过命令行处理，例如：\n%1")
                     .arg(wpsrec::gui::recoveryCommandHint(directory));
     }
-    QMessageBox::information(nullptr, QObject::tr("wpsrecorder"), text);
+    return notice;
 }
 
 /**
@@ -67,24 +90,25 @@ void recoverLeftovers(const QString& directory, wpsrec::port::IWpsRecMuxerFactor
  * @param[in] directory 输出目录。
  * @param[in] muxers    封装器工厂。
  */
-void recoverIfIdle(const QString& directory, wpsrec::port::IWpsRecMuxerFactory& muxers)
+StartupNotice recoverIfIdle(const QString& directory,
+                            wpsrec::port::IWpsRecMuxerFactory& muxers)
 {
     wpsrec::ipc::WpsRecSessionLock lock;
     switch (lock.acquire()) {
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Acquired:
-        recoverLeftovers(directory, muxers);
-        break;
+        return recoverLeftovers(directory, muxers);
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Busy:
         // 有别的录制在跑（多半是 `wpsrecorder_cli --start`）。此刻扫 `.part` 只会
         // 把它正在写的那份当残骸，什么也不做才是对的。
         break;
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Failed:
-        QMessageBox::warning(nullptr, QObject::tr("wpsrecorder"),
+        wpsrec::gui::showBlockingErrorNotice(nullptr, QObject::tr("wpsrecorder"),
                              QObject::tr("无法确认是否已有录制在运行（错误码 %1），"
                                          "已跳过上次残留文件的检查。")
                                  .arg(static_cast<int>(lock.lastError())));
         break;
     }
+    return {};
 }
 
 } // namespace
@@ -96,6 +120,9 @@ int main(int argc, char* argv[])
     // 不设 applicationDisplayName：Qt 在 Windows 上会把它缀到每个顶层窗口标题后面，
     // 窗口标题本身已经写着 wpsrecorder，结果就是"wpsrecorder — 屏幕录制 - wpsrecorder"。
     QApplication::setOrganizationName(QStringLiteral("wpsrec"));
+    // 尽可能早地装上日志：之后启动、录制、剪辑各阶段的 qInfo/qWarning 都会落盘，
+    // 崩溃时也会往同一个文件追加调用栈。
+    wpsrec::gui::WpsRecLogging::install();
     // 程序图标：设成"应用程序级"的那一份，所有顶层窗口（主窗口、悬浮条、标注层、
     // 倒计时叠层、对话框）自动继承，不必一个个 setWindowIcon。
     // 与 exe 里的图标资源是同一张图（assets/wpsrecappicon.*，同一个脚本生成）。
@@ -111,7 +138,48 @@ int main(int argc, char* argv[])
         // 不要在 QSpinBox 上设 padding：样式表会重算子控件矩形，编辑框会盖住上下箭头，
         // 点击箭头落进输入框，表现为"点加号没反应、点减号位置乱跳"。
         "QSpinBox, QDoubleSpinBox { min-width: 96px; }"
-        "QPushButton { min-height: 28px; }"));
+        // 扁平按钮统一外观：静态时完全透明、无边框；悬停出现一块圆角填充，按下加深，
+        // 选中/开关用主色实底。所有 WpsRecIconButton / WpsRecIconToolButton /
+        // WpsRecFlatButton / WpsRecFlatToolButton（以及 QDialogButtonBox 等内部按钮）
+        // 都走这套规则，调用点不再各写各的样式表。深色工具条上的按钮另带 wpsrecDark
+        // 属性，悬停改用白色半透明。
+        "QPushButton { min-height: 28px; padding: 4px 12px; border: none; border-radius: 6px;"
+        " background: transparent; }"
+        "QToolButton { border: none; border-radius: 6px; background: transparent; }"
+        "QPushButton[wpsrecIcon=\"true\"], QToolButton[wpsrecIcon=\"true\"] { padding: 0px; border-radius: 8px; }"
+        // 悬停才显示填充；焦点不改变底色，否则点击后（或录制结束后焦点转移时）
+        // 会有一个按钮一直挂着灰底，看起来像被选中。
+        "QPushButton:hover:enabled, QToolButton:hover:enabled {"
+        " background: rgba(0, 0, 0, 18); }"
+        "QPushButton:pressed, QToolButton:pressed { background: rgba(0, 0, 0, 36); }"
+        "QPushButton[wpsrecPrimary=\"true\"] { background: rgba(61, 126, 255, 40); }"
+        "QPushButton[wpsrecPrimary=\"true\"]:hover:enabled { background: rgba(61, 126, 255, 64); }"
+        "QPushButton[wpsrecPrimary=\"true\"]:pressed { background: rgba(61, 126, 255, 88); }"
+        "QPushButton[wpsrecPrimary=\"true\"]:disabled { background: rgba(61, 126, 255, 20); }"
+        // 浅色底上的选中状态用主色半透明填充，深色图标依然清楚；深色工具条另用实底。
+        // 选中和悬停必须能分清：选中是蓝色，悬停是灰色。
+        "QPushButton:checked, QToolButton:checked { background: rgba(61, 126, 255, 42); }"
+        "QPushButton:checked:hover:enabled, QToolButton:checked:hover:enabled { background: rgba(61, 126, 255, 66); }"
+        "QPushButton:checked:pressed, QToolButton:checked:pressed { background: rgba(61, 126, 255, 92); }"
+        "QPushButton:disabled, QToolButton:disabled { background: transparent; color: rgba(0, 0, 0, 95); }"
+        // 来源列表每一行的可见/锁定按钮是靠图标表达状态的开关，选中状态不能染成主色底。
+        "QToolButton[wpsrecRowToggle=\"true\"]:checked { background: transparent; }"
+        "QToolButton[wpsrecRowToggle=\"true\"]:checked:hover:enabled {"
+        " background: rgba(0, 0, 0, 18); }"
+        "QToolButton[wpsrecRowToggle=\"true\"]:checked:pressed {"
+        " background: rgba(0, 0, 0, 36); }"
+        "QPushButton[wpsrecDark=\"true\"]:hover:enabled, QToolButton[wpsrecDark=\"true\"]:hover:enabled {"
+        " background: rgba(255, 255, 255, 22); }"
+        "QPushButton[wpsrecDark=\"true\"]:pressed, QToolButton[wpsrecDark=\"true\"]:pressed {"
+        " background: rgba(255, 255, 255, 40); }"
+        "QPushButton[wpsrecDark=\"true\"]:checked, QToolButton[wpsrecDark=\"true\"]:checked {"
+        " background: #3d7eff; }"
+        "QPushButton[wpsrecDark=\"true\"]:checked:hover:enabled, QToolButton[wpsrecDark=\"true\"]:checked:hover:enabled {"
+        " background: #2f6be0; }"
+        "QPushButton[wpsrecDark=\"true\"]:checked:pressed, QToolButton[wpsrecDark=\"true\"]:checked:pressed {"
+        " background: #2759c7; }"
+        "QPushButton[wpsrecDark=\"true\"]:disabled, QToolButton[wpsrecDark=\"true\"]:disabled {"
+        " color: rgba(255, 255, 255, 110); }"));
 
     // 窗口单实例。它和"录制独占"是两件事：这里只回答"是不是已经开了一个窗口"。
     wpsrec::ipc::WpsRecSessionLock windowLock;
@@ -125,7 +193,7 @@ int main(int argc, char* argv[])
         return 0;
     case wpsrec::ipc::WpsRecSessionLock::Outcome::Failed:
         // 建不出互斥体和"已经有一个窗口"是两回事，提示必须分开。
-        QMessageBox::critical(nullptr, QObject::tr("wpsrecorder"),
+        wpsrec::gui::showBlockingErrorNotice(nullptr, QObject::tr("wpsrecorder"),
                               QObject::tr("无法建立单实例锁（错误码 %1）。")
                                   .arg(static_cast<int>(windowLock.lastError())));
         return 1;
@@ -143,7 +211,7 @@ int main(int argc, char* argv[])
 
     auto created = wpsrec::runtime::createRuntime(std::move(clickHooks));
     if (!created.ok()) {
-        QMessageBox::critical(nullptr, QObject::tr("wpsrecorder"),
+        wpsrec::gui::showBlockingErrorNotice(nullptr, QObject::tr("wpsrecorder"),
                               QObject::tr("无法启动录制功能：%1")
                                   .arg(QString::fromUtf8(created.status().message().data(),
                                                          int(created.status().message().size()))));
@@ -163,16 +231,21 @@ int main(int argc, char* argv[])
     const bool directoryReady = QDir().mkpath(directory) || QDir(directory).exists();
     if (!directoryReady) {
         // 不装作没事：扫描一个不存在的目录恒为 0，用户要等到点"开始"才知道写不进去。
-        QMessageBox::warning(nullptr, QObject::tr("wpsrecorder"),
+        wpsrec::gui::showBlockingErrorNotice(nullptr, QObject::tr("wpsrecorder"),
                              QObject::tr("无法创建保存目录：%1\n"
                                          "请在窗口中选择可写目录。")
                                  .arg(QDir::toNativeSeparators(directory)));
-    } else {
-        recoverIfIdle(directory, *runtime->muxers);
     }
 
     wpsrec::gui::WpsRecMainWindow window(*runtime, settingsStore, loaded, clickHotspot);
     window.show();
+    if (directoryReady) {
+        const StartupNotice notice = recoverIfIdle(directory, *runtime->muxers);
+        if (notice.present) {
+            // 窗口已经显示，消息条才有宿主可依附。
+            wpsrec::gui::showExpandableErrorNotice(&window, notice.summary, notice.details);
+        }
+    }
 
     return QApplication::exec();
 }

@@ -10,18 +10,48 @@
  * 这是有意的降级（不能因为画不出悬浮条就不让录）。
  */
 
+#include <QColor>
 #include <QPixmap>
 #include <QWidget>
 
+class QHBoxLayout;
 class QLabel;
 class QPushButton;
 
 namespace wpsrec::gui {
 
 /**
+ * @brief 悬浮工具条的公共外观底座。
+ *
+ * 录制时的悬浮条、快捷键录屏工具条、独立截图编辑器的工具栏都用这同一个底座，
+ * 保证高度、圆角、白底描边、内边距和按钮/图标尺寸一致。
+ */
+class WpsRecFloatingSurface : public QWidget {
+public:
+    static constexpr int kHeight = 52;
+    static constexpr int kRadius = 12;
+    static constexpr int kButtonSize = 34;
+    static constexpr int kGlyphSize = 18;
+
+    /** @brief 悬浮条图标的统一颜色：浅色底上的深色线条。 */
+    [[nodiscard]] static QColor iconColor();
+
+    explicit WpsRecFloatingSurface(QWidget* parent = nullptr, Qt::WindowFlags flags = {});
+
+    /** @brief 给工具条内容的水平布局套上统一的内边距和间距。 */
+    static void configureRow(QHBoxLayout* row);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    QPixmap m_background; /**< 圆角背景缓存，避免每次重绘都走抗锯齿路径。 */
+};
+
+/**
  * @brief 悬浮的录制控制条。
  */
-class WpsRecFloatingBar final : public QWidget {
+class WpsRecFloatingBar final : public WpsRecFloatingSurface {
     Q_OBJECT
 
 public:
@@ -69,8 +99,10 @@ signals:
     /** @brief 双击了悬浮条（用于把主窗口叫回来）。 */
     void restoreRequested();
 
+    /** @brief 用户手动拖动了悬浮条；之后本次录制不再自动跟随目标窗口。 */
+    void dragged();
+
 protected:
-    void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -80,9 +112,6 @@ protected:
 private:
     /** @brief 把自己排除出屏幕捕获；不支持时静默保留现状。 */
     void excludeFromCapture();
-
-    /** @brief 重建圆角背景缓存；尺寸变化时才需要。 */
-    void rebuildBackground();
 
     /**
      * @brief 把拖动目标位置夹进当前屏幕的工作区，避免压到任务栏。
@@ -104,7 +133,6 @@ private:
     bool m_dragging{false};        /**< 是否正在拖动窗口。 */
     QPoint m_dragOffset;           /**< 按下点相对窗口左上角的偏移。 */
     QPoint m_pressGlobal;          /**< 按下时的全局坐标，用于拖动阈值。 */
-    QPixmap m_background;          /**< 圆角背景缓存，避免每次重绘都走抗锯齿路径。 */
 };
 
 } // namespace wpsrec::gui

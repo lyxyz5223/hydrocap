@@ -1,126 +1,86 @@
+/**
+ * @file wpsrecffmpeg.cpp
+ * @brief 进阶功能的进程内实现：字幕烧录/语音识别/配音混音都调用 WpsRecMediaEngine（libavfilter），
+ *        不启动 ffmpeg.exe。配音文本的语音合成仍使用 Windows 自带的 PowerShell 系统语音。
+ */
+
 #include "gui/wpsrecffmpeg.h"
 
 #include "gui/wpsrecsubtitle.h"
+#include "media/wpsrecmediaengine.h"
 
-#include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
-#include <QTextStream>
+#include <QtConcurrent>
 
-#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <string>
+#include <utility>
 
 namespace wpsrec::gui {
+
 namespace {
 
-QString quotedError(const QString& stderrText, const QString& fallback)
+QString engineErrorText(const std::string& error, const QString& fallback)
 {
-    QString text = stderrText.trimmed();
-    if (text.isEmpty()) {
+    if (error.empty()) {
         return fallback;
     }
-    // ffmpeg 的 error 日志通常就一两行，取最后几行足够定位问题。
-    const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    const int first = static_cast<int>(std::max<qsizetype>(0, lines.size() - 4));
-    text = lines.mid(first).join(QLatin1Char('\n')).trimmed();
-    return text.isEmpty() ? fallback : text;
+    return QString::fromUtf8(error.c_str());
 }
 
-/** @brief 滤镜参数里的 Windows 路径：正斜杠 + 转义冒号，避免被当成选项分隔符。 */
-QString escapeFilterPath(QString path)
-{
-    path = QDir::fromNativeSeparators(path);
-    path.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    path.replace(QLatin1Char(':'), QStringLiteral("\\:"));
-    path.replace(QLatin1Char('\''), QStringLiteral("\\'"));
-    return path;
-}
+const char* const kSubtitleForceStyle =
+    "FontName=Microsoft YaHei,FontSize=20,PrimaryColour=&H00FFFFFF,"
+    "OutlineColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=24";
 
-bool looksLikeMp4(const QString& path)
-{
-    const QString suffix = QFileInfo(path).suffix().toLower();
-    return suffix == QStringLiteral("mp4") || suffix == QStringLiteral("mov");
-}
-
-/**
- * @brief 挑一个当前 ffmpeg 真正带得动的 H.264 编码器。
- *
- * 发行版差异很大：官方 gyan 构建带 libx264，这个共享包却只有 libopenh264 与
- * MediaFoundation。写死 libx264 会在后一种机器上直接失败，所以先问一次 `-encoders`。
- */
-QStringList burnVideoEncoderArguments(const QString& ffmpeg)
-{
-    static QString cachedFor;
-    static QStringList cached;
-    if (!cached.isEmpty() && cachedFor == ffmpeg) {
-        return cached;
-    }
-
-    QProcess probe;
-    probe.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-encoders")});
-    probe.waitForFinished(8000);
-    const QString encoders = QString::fromLocal8Bit(probe.readAllStandardOutput());
-    if (encoders.contains(QStringLiteral("libx264"))) {
-        cached = {QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-preset"),
-                  QStringLiteral("veryfast"), QStringLiteral("-crf"), QStringLiteral("20")};
-    } else if (encoders.contains(QStringLiteral("h264_mf"))) {
-        cached = {QStringLiteral("-c:v"), QStringLiteral("h264_mf"), QStringLiteral("-b:v"),
-                  QStringLiteral("8M")};
-    } else if (encoders.contains(QStringLiteral("libopenh264"))) {
-        cached = {QStringLiteral("-c:v"), QStringLiteral("libopenh264"), QStringLiteral("-b:v"),
-                  QStringLiteral("8M")};
-    } else {
-        // 最后兜底：MPEG-4 part 2 几乎所有构建都有，画质差一点但总比导不出来好。
-        cached = {QStringLiteral("-c:v"), QStringLiteral("mpeg4"), QStringLiteral("-q:v"),
-                  QStringLiteral("3")};
-    }
-    cachedFor = ffmpeg;
-    return cached;
-}
+QString kSpeechScript = QStringLiteral(
+    "param([string]$TextPath, [string]$WavPath)\n"
+    "$ErrorActionPreference = 'Stop'\n"
+    "Add-Type -AssemblyName System.Speech\n"
+    "$text = [System.IO.File]::ReadAllText($TextPath, [System.Text.Encoding]::UTF8)\n"
+    "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+    "$synth.SetOutputToWaveFile($WavPath)\n"
+    "$synth.Speak($text)\n"
+    "$synth.Dispose()\n");
 
 } // namespace
 
-WpsRecFfmpegRunner::WpsRecFfmpegRunner(QObject* parent)
-    : QObject(parent)
-    , m_process(new QProcess(this))
+WpsRecFfmpegRunner::WpsRecFfmpegRunner(QObject* parent) : QObject(parent)
 {
-    m_process->setProcessChannelMode(QProcess::SeparateChannels);
-    connect(m_process, &QProcess::finished, this, &WpsRecFfmpegRunner::onProcessFinished);
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            finishWithError(tr("无法启动 ffmpeg：%1").arg(m_process->errorString()));
+    m_watcher = new QFutureWatcher<TaskResult>(this);
+    QObject::connect(m_watcher, &QFutureWatcher<TaskResult>::finished, this, [this] {
+        m_running = false;
+        m_temp.reset();
+        const TaskResult result = m_watcher->result();
+        if (!result.ok) {
+            m_lastError = result.error;
         }
+        emit finished(result.ok, result.output, result.error);
     });
 }
 
 WpsRecFfmpegRunner::~WpsRecFfmpegRunner()
 {
-    if (m_process->state() != QProcess::NotRunning) {
-        m_process->kill();
-        m_process->waitForFinished(2000);
+    if (m_cancel) {
+        m_cancel->store(true);
     }
-}
-
-QString WpsRecFfmpegRunner::resolveFfmpegExecutable()
-{
-    const QString fromEnv = qEnvironmentVariable("WPSREC_FFMPEG_EXE");
-    if (!fromEnv.isEmpty() && QFileInfo::exists(fromEnv)) {
-        return QDir::cleanPath(fromEnv);
+    if (m_watcher != nullptr) {
+        QObject::disconnect(m_watcher, nullptr, this, nullptr);
+        if (m_watcher->isRunning()) {
+            m_watcher->waitForFinished();
+        }
     }
-    const QString besideExe =
-        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ffmpeg.exe"));
-    if (QFileInfo::exists(besideExe)) {
-        return besideExe;
-    }
-    return QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
 }
 
 bool WpsRecFfmpegRunner::isRunning() const noexcept
 {
-    return m_process->state() != QProcess::NotRunning;
+    return m_running;
 }
 
 QString WpsRecFfmpegRunner::lastError() const
@@ -128,359 +88,242 @@ QString WpsRecFfmpegRunner::lastError() const
     return m_lastError;
 }
 
+void WpsRecFfmpegRunner::finishWithError(const QString& message)
+{
+    m_lastError = message;
+    emit finished(false, QString(), message);
+}
+
+void WpsRecFfmpegRunner::startWorker(
+    const QString& description,
+    std::function<TaskResult(const std::shared_ptr<std::atomic_bool>&)> work)
+{
+    if (m_running) {
+        finishWithError(QStringLiteral("已有任务正在进行，请稍候。"));
+        return;
+    }
+    m_running = true;
+    m_lastError.clear();
+    m_cancel = std::make_shared<std::atomic_bool>(false);
+    emit started(description);
+    const std::shared_ptr<std::atomic_bool> cancel = m_cancel;
+    m_watcher->setFuture(QtConcurrent::run(
+        [cancel, work = std::move(work)] { return work(cancel); }));
+}
+
 void WpsRecFfmpegRunner::burnSubtitles(const QString& inputPath,
                                        const QVector<WpsRecSubtitleCue>& cues,
                                        const QString& outputPath)
 {
-    if (isRunning()) {
+    if (m_running) {
+        finishWithError(QStringLiteral("已有任务正在进行，请稍候。"));
         return;
     }
-    if (!QFileInfo::exists(inputPath)) {
-        emit finished(false, {}, tr("未找到输入文件：%1").arg(inputPath));
+    if (inputPath.isEmpty() || !QFileInfo::exists(inputPath)) {
+        finishWithError(QStringLiteral("找不到要处理的视频文件。"));
         return;
     }
-    const QString problem = validateSubtitles(cues);
-    if (!problem.isEmpty()) {
-        emit finished(false, {}, problem);
+    const QString validation = validateSubtitles(cues);
+    if (!validation.isEmpty()) {
+        finishWithError(validation);
         return;
     }
-    const QString ffmpeg = resolveFfmpegExecutable();
-    if (ffmpeg.isEmpty()) {
-        emit finished(false, {}, tr("未找到 ffmpeg.exe。请将其放入程序目录，或设置 WPSREC_FFMPEG_EXE。"));
-        return;
-    }
-
-    m_lastError.clear();
-    m_cancelled = false;
-    m_burnInput = inputPath;
-    m_expectedOutput = outputPath;
     m_temp = std::make_unique<QTemporaryDir>();
     if (!m_temp->isValid()) {
-        finishWithError(tr("无法创建临时目录"));
+        finishWithError(QStringLiteral("无法创建临时目录。"));
         return;
     }
-    QFile srt(QDir(m_temp->path()).filePath(QStringLiteral("subtitles.srt")));
-    if (!srt.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        finishWithError(tr("无法写入临时字幕文件"));
+    const QString srtPath = m_temp->filePath(QStringLiteral("subtitles.srt"));
+    QFile srtFile(srtPath);
+    if (!srtFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        finishWithError(QStringLiteral("无法写入字幕临时文件。"));
         return;
     }
-    srt.write(renderSrt(cues).toUtf8());
-    srt.close();
+    srtFile.write(renderSrt(cues).toUtf8());
+    srtFile.close();
 
-    QStringList args{
-        QStringLiteral("-y"),
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-i"),
-        inputPath,
-        QStringLiteral("-vf"),
-        QStringLiteral("subtitles=subtitles.srt:force_style='FontName=Microsoft YaHei,"
-                       "FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,"
-                       "BorderStyle=1,Outline=2,Shadow=0,MarginV=24'"),
-        QStringLiteral("-map"),
-        QStringLiteral("0:v:0"),
-        QStringLiteral("-map"),
-        QStringLiteral("0:a?"),
-    };
-    args += burnVideoEncoderArguments(ffmpeg);
-    args << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p") << QStringLiteral("-c:a")
-         << QStringLiteral("copy");
-    if (looksLikeMp4(outputPath)) {
-        args << QStringLiteral("-movflags") << QStringLiteral("+faststart");
-    }
-    args << outputPath;
-
-    m_task = Task::Burn;
-    emit started(tr("正在烧录字幕…"));
-    startFfmpeg(args, Task::Burn, outputPath, m_temp->path());
+    const QString output = outputPath;
+    startWorker(QStringLiteral("正在烧录字幕…"),
+                [inputPath, srtPath, output](const std::shared_ptr<std::atomic_bool>& cancel) {
+                    TaskResult result;
+                    std::string error;
+                    const bool ok = media::WpsRecMediaEngine::burnSubtitles(
+                        inputPath.toStdString(), srtPath.toStdString(), kSubtitleForceStyle,
+                        output.toStdString(),
+                        [cancel] { return cancel->load(std::memory_order_relaxed); }, &error);
+                    if (!ok) {
+                        result.error =
+                            QStringLiteral("字幕烧录失败：") +
+                            engineErrorText(error, QStringLiteral("未知错误。"));
+                        return result;
+                    }
+                    if (!QFileInfo::exists(output) || QFileInfo(output).size() <= 0) {
+                        result.error = QStringLiteral("字幕烧录失败：没有生成输出文件。");
+                        return result;
+                    }
+                    result.ok = true;
+                    result.output = output;
+                    return result;
+                });
 }
 
 void WpsRecFfmpegRunner::transcribe(const QString& inputPath, const QString& modelPath,
                                     const QString& language, const QString& outputSrtPath)
 {
-    if (isRunning()) {
+    if (m_running) {
+        finishWithError(QStringLiteral("已有任务正在进行，请稍候。"));
         return;
     }
-    if (!QFileInfo::exists(inputPath)) {
-        emit finished(false, {}, tr("未找到输入文件：%1").arg(inputPath));
+    if (inputPath.isEmpty() || !QFileInfo::exists(inputPath)) {
+        finishWithError(QStringLiteral("找不到要识别的音视频文件。"));
         return;
     }
-    if (!QFileInfo::exists(modelPath)) {
-        emit finished(false, {}, tr("未找到 whisper 模型文件：%1").arg(modelPath));
+    if (modelPath.isEmpty() || !QFileInfo::exists(modelPath)) {
+        finishWithError(QStringLiteral("找不到 Whisper 模型文件，请先在设置里下载模型。"));
         return;
     }
-    const QString ffmpeg = resolveFfmpegExecutable();
-    if (ffmpeg.isEmpty()) {
-        emit finished(false, {}, tr("未找到 ffmpeg.exe。请将其放入程序目录，或设置 WPSREC_FFMPEG_EXE。"));
+    if (outputSrtPath.isEmpty()) {
+        finishWithError(QStringLiteral("没有指定字幕输出路径。"));
         return;
     }
-
-    m_lastError.clear();
-    m_cancelled = false;
-    m_expectedOutput = outputSrtPath;
-    m_finalOutput = outputSrtPath;
-    m_temp = std::make_unique<QTemporaryDir>();
-    if (!m_temp->isValid()) {
-        finishWithError(tr("无法创建临时目录"));
-        return;
-    }
-    const QString tempSrt = QDir(m_temp->path()).filePath(QStringLiteral("transcript.srt"));
-
-    QString lang = language.trimmed();
-    if (lang.isEmpty()) {
-        lang = QStringLiteral("auto");
-    }
-    // 统一走 CPU：ffmpeg 的 whisper 在 Vulkan 后端上会因显存不足直接异常退出，
-    // 而普通录屏机器的显卡/驱动差异很大，不能把识别成功押在 GPU 上。
-    const QString filter =
-        QStringLiteral("whisper=model='%1':language=%2:destination=transcript.srt:format=srt:"
-                       "use_gpu=false")
-            .arg(escapeFilterPath(modelPath), lang);
-
-    QStringList args{
-        QStringLiteral("-y"),
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-i"),
-        inputPath,
-        QStringLiteral("-vn"),
-        QStringLiteral("-af"),
-        filter,
-        QStringLiteral("-f"),
-        QStringLiteral("null"),
-        QStringLiteral("-"),
-    };
-
-    // ffmpeg 写的 transcript.srt 在临时目录里；成功后再复制到用户选的位置。
-    m_task = Task::Transcribe;
-    emit started(tr("正在识别语音，首次加载模型耗时较长…"));
-    startFfmpeg(args, Task::Transcribe, tempSrt, m_temp->path());
+    const QString model = modelPath;
+    const QString lang = language.trimmed().isEmpty() ? QStringLiteral("auto") : language.trimmed();
+    const QString output = outputSrtPath;
+    startWorker(QStringLiteral("正在识别语音，首次加载模型耗时较长…"),
+                [inputPath, model, lang, output](const std::shared_ptr<std::atomic_bool>& cancel) {
+                    TaskResult result;
+                    std::string error;
+                    const bool ok = media::WpsRecMediaEngine::transcribe(
+                        inputPath.toStdString(), model.toStdString(), lang.toStdString(),
+                        output.toStdString(),
+                        [cancel] { return cancel->load(std::memory_order_relaxed); }, &error);
+                    if (!ok) {
+                        result.error =
+                            QStringLiteral("语音识别失败：") +
+                            engineErrorText(error, QStringLiteral("未知错误。"));
+                        return result;
+                    }
+                    if (!QFileInfo::exists(output) || QFileInfo(output).size() <= 0) {
+                        result.error = QStringLiteral(
+                            "识别已完成，但未生成字幕文件。请检查音轨与模型设置。");
+                        return result;
+                    }
+                    result.ok = true;
+                    result.output = output;
+                    return result;
+                });
 }
 
 void WpsRecFfmpegRunner::synthesizeVoiceover(const QString& inputPath, const QString& text,
                                              const QString& outputPath, double originalVolume)
 {
-    if (isRunning()) {
+    if (m_running) {
+        finishWithError(QStringLiteral("已有任务正在进行，请稍候。"));
         return;
     }
-    if (!QFileInfo::exists(inputPath)) {
-        emit finished(false, {}, tr("未找到输入文件：%1").arg(inputPath));
+    if (inputPath.isEmpty() || !QFileInfo::exists(inputPath)) {
+        finishWithError(QStringLiteral("找不到要配音的视频文件。"));
         return;
     }
     if (text.trimmed().isEmpty()) {
-        emit finished(false, {}, tr("请先输入配音文本"));
+        finishWithError(QStringLiteral("配音文本为空。"));
         return;
     }
-    m_originalVolume = std::clamp(originalVolume, 0.0, 1.0);
-    startSpeech(inputPath, text, outputPath, m_originalVolume);
-}
-
-void WpsRecFfmpegRunner::startSpeech(const QString& inputPath, const QString& text,
-                                     const QString& outputPath, double originalVolume)
-{
-    m_lastError.clear();
-    m_cancelled = false;
-    m_burnInput = inputPath;
-    m_expectedOutput = outputPath;
-    m_originalVolume = originalVolume;
+    if (outputPath.isEmpty()) {
+        finishWithError(QStringLiteral("没有指定输出路径。"));
+        return;
+    }
     m_temp = std::make_unique<QTemporaryDir>();
     if (!m_temp->isValid()) {
-        finishWithError(tr("无法创建临时目录"));
+        finishWithError(QStringLiteral("无法创建临时目录。"));
         return;
     }
-
-    const QString textPath = QDir(m_temp->path()).filePath(QStringLiteral("voice.txt"));
-    QFile textFile(textPath);
-    if (!textFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        finishWithError(tr("无法写入临时文本文件"));
-        return;
-    }
-    textFile.write(text.toUtf8());
-    textFile.close();
-
-    const QString scriptPath = QDir(m_temp->path()).filePath(QStringLiteral("speak.ps1"));
-    QFile script(scriptPath);
-    if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        finishWithError(tr("无法写入临时语音脚本"));
-        return;
-    }
-    const QByteArray ps = QByteArrayLiteral(
-        "param([string]$TextPath, [string]$WavPath)\n"
-        "Add-Type -AssemblyName System.Speech\n"
-        "$text = [System.IO.File]::ReadAllText($TextPath, [System.Text.Encoding]::UTF8)\n"
-        "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
-        "$synth.SetOutputToWaveFile($WavPath)\n"
-        "$synth.Speak($text)\n"
-        "$synth.Dispose()\n");
-    script.write(ps);
-    script.close();
-
-    const QString powershell = QStandardPaths::findExecutable(QStringLiteral("powershell.exe"));
-    if (powershell.isEmpty()) {
-        finishWithError(tr("找不到 Windows PowerShell，无法调用系统语音"));
-        return;
-    }
-    const QString wavPath = QDir(m_temp->path()).filePath(QStringLiteral("voice.wav"));
-    m_task = Task::Voiceover;
-    emit started(tr("正在合成配音…"));
-    m_process->setProgram(powershell);
-    m_process->setArguments({QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"),
-                             QStringLiteral("Bypass"), QStringLiteral("-File"), scriptPath,
-                             QStringLiteral("-TextPath"), textPath, QStringLiteral("-WavPath"),
-                             wavPath});
-    m_process->setWorkingDirectory(m_temp->path());
-    m_process->start();
-}
-
-void WpsRecFfmpegRunner::runMixStep(const QString& inputPath, const QString& wavPath,
-                                    const QString& outputPath, double originalVolume)
-{
-    const QString ffmpeg = resolveFfmpegExecutable();
-    if (ffmpeg.isEmpty()) {
-        finishWithError(tr("未找到 ffmpeg.exe。请将其放入程序目录，或设置 WPSREC_FFMPEG_EXE。"));
-        return;
-    }
-    const QString ffprobe = QStandardPaths::findExecutable(
-        QStringLiteral("ffprobe"),
-        {QFileInfo(ffmpeg).absolutePath()});
-    bool hasAudio = true;
-    if (!ffprobe.isEmpty()) {
-        QProcess probe;
-        probe.start(ffprobe, {QStringLiteral("-v"), QStringLiteral("error"),
-                              QStringLiteral("-select_streams"), QStringLiteral("a"),
-                              QStringLiteral("-show_entries"), QStringLiteral("stream=index"),
-                              QStringLiteral("-of"), QStringLiteral("csv=p=0"), inputPath});
-        probe.waitForFinished(8000);
-        hasAudio = !probe.readAllStandardOutput().trimmed().isEmpty();
-    }
-
-    QStringList args{
-        QStringLiteral("-y"),
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-i"),
-        inputPath,
-        QStringLiteral("-i"),
-        wavPath,
-        QStringLiteral("-map"),
-        QStringLiteral("0:v:0"),
-    };
-    if (hasAudio) {
-        const QString bg = QString::number(originalVolume, 'f', 3);
-        args << QStringLiteral("-filter_complex")
-             << QStringLiteral("[0:a]volume=%1[bg];[1:a]volume=1.0[voice];"
-                               "[bg][voice]amix=inputs=2:duration=first:dropout_transition=0[a]")
-                    .arg(bg)
-             << QStringLiteral("-map") << QStringLiteral("[a]");
-    } else {
-        args << QStringLiteral("-map") << QStringLiteral("1:a:0");
-    }
-    args << QStringLiteral("-c:v") << QStringLiteral("copy") << QStringLiteral("-c:a")
-         << QStringLiteral("aac") << QStringLiteral("-b:a") << QStringLiteral("192k")
-         << QStringLiteral("-shortest");
-    if (looksLikeMp4(outputPath)) {
-        args << QStringLiteral("-movflags") << QStringLiteral("+faststart");
-    }
-    args << outputPath;
-
-    m_task = Task::Voiceover;
-    m_expectedOutput = outputPath;
-    emit started(tr("正在将配音混入视频…"));
-    startFfmpeg(args, Task::Voiceover, outputPath, m_temp->path());
-}
-
-void WpsRecFfmpegRunner::startFfmpeg(const QStringList& arguments, Task task,
-                                     const QString& expectedOutput, const QString& workDir)
-{
-    m_task = task;
-    m_expectedOutput = expectedOutput;
-    m_process->setProgram(resolveFfmpegExecutable());
-    m_process->setArguments(arguments);
-    m_process->setWorkingDirectory(workDir);
-    m_process->start();
-}
-
-void WpsRecFfmpegRunner::onProcessFinished(int exitCode, int status)
-{
-    if (m_task == Task::None) {
-        return;
-    }
-
-    if (m_cancelled) {
-        finishWithError(tr("已取消"));
-        return;
-    }
-    if (status == QProcess::CrashExit) {
-        finishWithError(quotedError(QString::fromLocal8Bit(m_process->readAllStandardError()),
-                                    tr("ffmpeg 异常退出")));
-        return;
-    }
-
-    if (m_task == Task::Voiceover && m_temp != nullptr
-        && m_process->program().endsWith(QStringLiteral("powershell.exe"), Qt::CaseInsensitive)) {
-        const QString wav = QDir(m_temp->path()).filePath(QStringLiteral("voice.wav"));
-        if (exitCode != 0 || QFileInfo(wav).size() <= 44) {
-            finishWithError(quotedError(QString::fromLocal8Bit(m_process->readAllStandardError()),
-                                        tr("系统语音未生成有效的 WAV 文件")));
+    const QString textPath = m_temp->filePath(QStringLiteral("voice.txt"));
+    const QString scriptPath = m_temp->filePath(QStringLiteral("speak.ps1"));
+    const QString wavPath = m_temp->filePath(QStringLiteral("voice.wav"));
+    {
+        QFile textFile(textPath);
+        if (!textFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            finishWithError(QStringLiteral("无法写入配音临时文本。"));
             return;
         }
-        runMixStep(m_burnInput, wav, m_expectedOutput, m_originalVolume);
-        return;
-    }
-
-    if (exitCode != 0) {
-        finishWithError(quotedError(QString::fromLocal8Bit(m_process->readAllStandardError()),
-                                    tr("ffmpeg 退出码 %1").arg(exitCode)));
-        return;
-    }
-
-    if (m_task == Task::Transcribe) {
-        const QString finalPath = m_finalOutput;
-        const QString tempSrt = m_temp ? QDir(m_temp->path()).filePath(QStringLiteral("transcript.srt"))
-                                       : QString();
-        if (tempSrt.isEmpty() || !QFileInfo::exists(tempSrt) || QFileInfo(tempSrt).size() == 0) {
-            finishWithError(tr("识别已完成，但未生成字幕文件。请检查音轨与模型设置。"));
+        textFile.write(text.toUtf8());
+        textFile.close();
+        QFile scriptFile(scriptPath);
+        if (!scriptFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            finishWithError(QStringLiteral("无法写入配音临时脚本。"));
             return;
         }
-        QFile::remove(finalPath);
-        if (!QFile::copy(tempSrt, finalPath)) {
-            finishWithError(tr("无法写入识别结果：%1").arg(finalPath));
-            return;
-        }
-        finishWithSuccess(finalPath);
-        return;
+        scriptFile.write(kSpeechScript.toUtf8());
+        scriptFile.close();
     }
 
-    if (!QFileInfo::exists(m_expectedOutput) || QFileInfo(m_expectedOutput).size() == 0) {
-        finishWithError(tr("ffmpeg 未生成输出文件"));
-        return;
-    }
-    finishWithSuccess(m_expectedOutput);
-}
-
-void WpsRecFfmpegRunner::finishWithError(const QString& message)
-{
-    m_task = Task::None;
-    m_lastError = message;
-    m_temp.reset();
-    emit finished(false, {}, message);
-}
-
-void WpsRecFfmpegRunner::finishWithSuccess(const QString& outputPath)
-{
-    m_task = Task::None;
-    m_lastError.clear();
-    m_temp.reset();
-    emit finished(true, outputPath, {});
+    const QString input = inputPath;
+    const QString output = outputPath;
+    const double volume = originalVolume;
+    startWorker(QStringLiteral("正在合成配音…"),
+                [input, output, volume, textPath, scriptPath, wavPath](
+                    const std::shared_ptr<std::atomic_bool>& cancel) {
+                    TaskResult result;
+                    const QString powershell =
+                        QStandardPaths::findExecutable(QStringLiteral("powershell.exe"));
+                    if (powershell.isEmpty()) {
+                        result.error = QStringLiteral("找不到 Windows PowerShell，无法进行系统语音合成。");
+                        return result;
+                    }
+                    QProcess shell;
+                    shell.start(powershell, {QStringLiteral("-NoProfile"),
+                                             QStringLiteral("-ExecutionPolicy"),
+                                             QStringLiteral("Bypass"),
+                                             QStringLiteral("-File"), scriptPath,
+                                             QStringLiteral("-TextPath"), textPath,
+                                             QStringLiteral("-WavPath"), wavPath});
+                    if (!shell.waitForStarted(5000)) {
+                        result.error = QStringLiteral("无法启动 Windows PowerShell 进行系统语音合成。");
+                        return result;
+                    }
+                    while (!shell.waitForFinished(100)) {
+                        if (cancel->load(std::memory_order_relaxed)) {
+                            shell.kill();
+                            shell.waitForFinished(2000);
+                            result.error = QStringLiteral("已取消。");
+                            return result;
+                        }
+                    }
+                    if (shell.exitStatus() != QProcess::NormalExit || shell.exitCode() != 0 ||
+                        !QFileInfo::exists(wavPath) || QFileInfo(wavPath).size() <= 44) {
+                        const QString detail =
+                            QString::fromLocal8Bit(shell.readAllStandardError()).trimmed();
+                        result.error = QStringLiteral("系统语音未生成有效的 WAV 文件。") +
+                                       (detail.isEmpty() ? QString()
+                                                         : QStringLiteral(" ") + detail);
+                        return result;
+                    }
+                    std::string error;
+                    const bool ok = media::WpsRecMediaEngine::synthesizeVoiceover(
+                        input.toStdString(), wavPath.toStdString(), output.toStdString(), volume,
+                        [cancel] { return cancel->load(std::memory_order_relaxed); }, &error);
+                    if (!ok) {
+                        result.error =
+                            QStringLiteral("配音混音失败：") +
+                            engineErrorText(error, QStringLiteral("未知错误。"));
+                        return result;
+                    }
+                    if (!QFileInfo::exists(output) || QFileInfo(output).size() <= 0) {
+                        result.error = QStringLiteral("配音混音失败：没有生成输出文件。");
+                        return result;
+                    }
+                    result.ok = true;
+                    result.output = output;
+                    return result;
+                });
 }
 
 void WpsRecFfmpegRunner::cancel()
 {
-    if (m_process->state() == QProcess::NotRunning) {
-        return;
+    if (m_running && m_cancel) {
+        m_cancel->store(true);
     }
-    m_cancelled = true;
-    m_process->kill();
 }
 
 } // namespace wpsrec::gui

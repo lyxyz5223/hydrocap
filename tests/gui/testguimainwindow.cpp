@@ -10,7 +10,7 @@
  *   * **不 show() 窗口**。`setEnabled` / `setText` / `hide` 都不依赖可见性，断言可见性
  *     用 `isHidden()`（它反映"显式隐藏"，与父窗口是否显示无关）。真 show 会让窗口在
  *     桌面上闪，还会把点击塞进真实的窗口消息队列。
- *   * **弹框必须有人关**。`QMessageBox::warning` 是同步阻塞的，用例里先用
+ *   * **提示需要捕获**。确认框会阻塞，用例里先用
  *     `WpsRecMessageBoxCloser` 挂一个定时器，框一出现就点掉并记下正文；否则测试会一直
  *     卡在模态循环里。
  */
@@ -20,22 +20,33 @@
 #include "../fake/fakesources.h"
 
 #include "gui/wpsreccountdownoverlay.h"
+#include "gui/wpsrecannotation.h"
+#include "gui/wpsreceditorwindow.h"
+#include "gui/wpsrecerrornotice.h"
 #include "gui/wpsrecfloatingbar.h"
 #include "gui/wpsrecmainwindow.h"
+#include "gui/wpsrecplayerpage.h"
+#include "gui/wpsrecregionframeoverlay.h"
 #include "gui/wpsrecsettingsstore.h"
+#include "gui/wpsrecscreenshoteditor.h"
 #include "runtime/wpsrecruntime.h"
 
 #include <QAction>
+#include <QClipboard>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QDockWidget>
 #include <QTabWidget>
 #include <QListWidget>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QKeyEvent>
 #include <QContextMenuEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPlainTextEdit>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
@@ -82,6 +93,19 @@ using wpsrec::test::pumpEvents;
 using wpsrec::test::spinUntil;
 using wpsrec::test::WpsRecFakeGuiSession;
 using wpsrec::test::WpsRecFakeGuiSessionFactory;
+
+/** @brief 播放器/剪辑窗口已不挂在主窗口的 QObject 树里，从顶层窗口里找。 */
+template <typename T>
+T* findTopLevelWindow()
+{
+    const QWidgetList windows = QApplication::topLevelWidgets();
+    for (QWidget* window : windows) {
+        if (auto* typed = qobject_cast<T*>(window)) {
+            return typed;
+        }
+    }
+    return nullptr;
+}
 
 /**
  * @brief 固定返回一块 1920×1080 显示器的设备枚举器。
@@ -143,6 +167,26 @@ private:
     {
         auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
         if (box == nullptr) {
+            for (auto* window : QApplication::topLevelWidgets()) {
+                auto* message = window->findChild<QPlainTextEdit*>(QStringLiteral("wpsrecErrorMessage"));
+                if (message != nullptr && !message->parentWidget()->isHidden()) {
+                    m_texts.push_back(message->toPlainText());
+                    if (window == QApplication::activeModalWidget()) {
+                        window->close();
+                    } else {
+                        message->parentWidget()->hide();
+                    }
+                    return;
+                }
+                auto* strip = window->objectName() == QStringLiteral("wpsrecErrorStrip")
+                                  ? window
+                                  : window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+                if (strip != nullptr && !strip->isHidden()) {
+                    m_texts.push_back(strip->property("wpsrecErrorMessage").toString());
+                    strip->hide();
+                    return;
+                }
+            }
             return;
         }
         m_texts.push_back(box->text());
@@ -263,6 +307,9 @@ struct WindowHarness {
         // TestDir 下，调用方显式给了 settingsPath 的持久化用例保持它们自己的路径。
         if (settingsPath.isEmpty()) {
             loaded.settings.directory = tempDir.filePath(QStringLiteral("recordings"));
+            // 默认用例走的是“关窗真正退出”的老路径；关闭到托盘的行为由
+            // CloseToTrayHidesMainWindowAndRangeFrame 用显式配置单独覆盖。
+            loaded.settings.closeToTray = false;
         }
         window = std::make_unique<WpsRecMainWindow>(runtime, store, loaded, clickHotspot);
 
@@ -277,7 +324,6 @@ struct WindowHarness {
         stateText = require<QLabel>(QStringLiteral("stateText"));
         elapsed = require<QLabel>(QStringLiteral("elapsedLabel"));
         metrics = require<QLabel>(QStringLiteral("metricsLabel"));
-        result = require<QLabel>(QStringLiteral("resultLabel"));
         resolution = require<QLabel>(QStringLiteral("resolutionLabel"));
     }
 
@@ -305,7 +351,7 @@ struct WindowHarness {
         return start != nullptr && pause != nullptr && browse != nullptr
                && openFolder != nullptr
                && directoryEdit != nullptr && stateDot != nullptr && stateText != nullptr
-               && elapsed != nullptr && metrics != nullptr && result != nullptr;
+               && elapsed != nullptr && metrics != nullptr;
     }
 
     template <typename T>
@@ -350,7 +396,6 @@ struct WindowHarness {
     QLabel* stateText{nullptr};
     QLabel* elapsed{nullptr};
     QLabel* metrics{nullptr};
-    QLabel* result{nullptr};
     QLabel* resolution{nullptr};
 };
 
@@ -373,6 +418,245 @@ wpsrec::port::WpsRecSessionStats statsOf(long long elapsedMs, std::uint64_t fram
 }
 
 // ── 1. 初始：就绪，只有"开始"能点 ──────────────────────────────────────
+TEST(WpsRecGuiWindow, FileMenuOpensTheEditor)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* action = harness.window->findChild<QAction*>(QStringLiteral("videoEditorAction"));
+    ASSERT_NE(action, nullptr);
+    EXPECT_EQ(action->text(), QStringLiteral("剪辑…"));
+    EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "简洁模式不显示菜单，剪辑入口在工具栏/托盘";
+    action->trigger();
+    pumpEvents();
+    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    ASSERT_NE(editor, nullptr);
+    auto* time = editor->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(time, nullptr);
+    EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:00.000"));
+    editor->close();
+}
+
+TEST(WpsRecGuiWindow, PlayerAndEditorWindowsAreIndependentTopLevelWindows)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+
+    auto* history = harness.window->findChild<QPushButton*>(QStringLiteral("recordingListButton"));
+    ASSERT_NE(history, nullptr);
+    history->click();
+    pumpEvents();
+    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    ASSERT_NE(player, nullptr);
+    EXPECT_EQ(player->parent(), nullptr)
+        << "播放器不能有父窗口：有 owner 的窗口会被系统当成工具窗口，最小化后折叠到左下角";
+
+    auto* edit = harness.window->findChild<QPushButton*>(QStringLiteral("editorButton"));
+    ASSERT_NE(edit, nullptr);
+    edit->click();
+    pumpEvents();
+    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    ASSERT_NE(editor, nullptr);
+    EXPECT_EQ(editor->parent(), nullptr)
+        << "剪辑窗口不能有父窗口：有 owner 的窗口最小化后折叠到左下角";
+
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(player->winId()), GW_OWNER), nullptr);
+        EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(editor->winId()), GW_OWNER), nullptr);
+    }
+}
+
+TEST(WpsRecGuiWindow, ClosingPlayerAndEditorWithHiddenMainWindowKeepsApplicationAlive)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    // 常驻托盘：最后一个可见窗口关闭时不能触发 Qt 的自动退出。
+    EXPECT_FALSE(QApplication::quitOnLastWindowClosed());
+
+    harness.window->show();
+    pumpEvents();
+    harness.window->hide();
+    pumpEvents();
+    ASSERT_TRUE(harness.window->isHidden());
+
+    auto* edit = harness.window->findChild<QPushButton*>(QStringLiteral("editorButton"));
+    ASSERT_NE(edit, nullptr);
+    edit->click();
+    pumpEvents();
+    auto* editor = findTopLevelWindow<wpsrec::gui::WpsRecEditorWindow>();
+    ASSERT_NE(editor, nullptr);
+    editor->show();
+    pumpEvents();
+
+    auto* history = harness.window->findChild<QPushButton*>(QStringLiteral("recordingListButton"));
+    ASSERT_NE(history, nullptr);
+    history->click();
+    pumpEvents();
+    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    ASSERT_NE(player, nullptr);
+    player->show();
+    pumpEvents();
+
+    bool lastWindowClosed = false;
+    QObject::connect(qApp, &QGuiApplication::lastWindowClosed, [&] { lastWindowClosed = true; });
+    editor->close();
+    player->close();
+    pumpEvents();
+    EXPECT_FALSE(lastWindowClosed) << "主窗口隐藏到托盘时关掉播放器/剪辑窗口不能退出程序";
+
+    bool eventLoopAlive = false;
+    QTimer::singleShot(0, [&] { eventLoopAlive = true; });
+    pumpEvents();
+    EXPECT_TRUE(eventLoopAlive);
+    EXPECT_TRUE(harness.window->isHidden());
+}
+
+TEST(WpsRecGuiWindow, ErrorStripExpandsAndCopiesFullText)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+
+    const QString longMessage = QStringLiteral("这是一条很长的错误消息，用来确认消息条在放不下时会提供展开按钮，并且可以把完整内容复制到剪贴板。").repeated(3);
+    const QString fullText = QStringLiteral("剪辑提示：") + longMessage;
+    wpsrec::gui::showErrorNotice(harness.window.get(), QStringLiteral("剪辑提示"), longMessage);
+    pumpEvents();
+
+    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+    ASSERT_NE(strip, nullptr);
+    EXPECT_FALSE(strip->isHidden());
+    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
+    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorCopy"));
+    auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
+    ASSERT_NE(toggle, nullptr);
+    ASSERT_NE(copy, nullptr);
+    ASSERT_NE(text, nullptr);
+    EXPECT_TRUE(toggle->isVisible()) << "放不下的长消息要能展开";
+    EXPECT_FALSE(text->wordWrap());
+    const int collapsedHeight = strip->height();
+
+    toggle->click();
+    pumpEvents();
+    EXPECT_FALSE(toggle->isHidden());
+    EXPECT_EQ(toggle->accessibleName(), QStringLiteral("收起消息"));
+    EXPECT_TRUE(text->wordWrap());
+    EXPECT_EQ(text->text(), fullText);
+    EXPECT_GT(strip->height(), collapsedHeight);
+    EXPECT_TRUE(text->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
+
+    copy->click();
+    pumpEvents();
+    EXPECT_EQ(QApplication::clipboard()->text(), fullText);
+
+    toggle->click();
+    pumpEvents();
+    EXPECT_FALSE(text->wordWrap());
+    EXPECT_EQ(strip->height(), collapsedHeight);
+    EXPECT_EQ(toggle->accessibleName(), QStringLiteral("展开完整消息"));
+}
+
+TEST(WpsRecGuiWindow, ErrorStripElidedTextAlwaysShowsToggle)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    const QString samples[] = {
+        QStringLiteral("消息文本测试内容").repeated(20),
+        QStringLiteral("无法创建保存目录：Z:/AVeryLongDirectoryNameWithMixedLatinCharactersAndNumbers_1234567890_abcdefghijklmnopqrstuvwxyz/ABC/def_XYZ/0123456789/FinalSegment"),
+    };
+    for (int hostWidth : {420, 480, 640, 800, 1080, 1400, 1920}) {
+        harness.window->resize(hostWidth, 600);
+        pumpEvents();
+        for (const QString& source : samples) {
+            for (int length = 1; length <= 160; ++length) {
+                const QString message = source.left(length);
+                wpsrec::gui::showErrorNotice(harness.window.get(), QStringLiteral("测试"), message);
+                pumpEvents();
+                auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+                ASSERT_NE(strip, nullptr);
+                auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
+                auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
+                ASSERT_NE(toggle, nullptr);
+                ASSERT_NE(text, nullptr);
+                const bool elided = text->text().endsWith(QChar(0x2026));
+                if (elided && !toggle->isVisible()) {
+                    ADD_FAILURE() << "hostWidth=" << hostWidth << " length=" << length
+                                  << " stripW=" << strip->width()
+                                  << " labelW=" << text->width();
+                }
+                if (!elided && toggle->isVisible() && !text->wordWrap()) {
+                    ADD_FAILURE() << "toggle shown but text fits: hostWidth=" << hostWidth
+                                  << " length=" << length << " stripW=" << strip->width();
+                }
+            }
+        }
+    }
+}
+
+TEST(WpsRecGuiWindow, ExpandableNoticeKeepsToggleAndShowsFullDetails)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+
+    // 摘要本身很短也必须提供展开按钮，因为完整统计在详情里。
+    const QString summary = QStringLiteral("检测到非正常退出，部分修复失败");
+    const QString details = QStringLiteral(
+        "已修复 2 个\n与已有文件冲突、两份都保留 1 个\n修复失败 1 个\n\n"
+        "冲突项可通过命令行处理，例如：\nwpsrecorder_cli --recover --keep --dir F:\\wpsrec");
+    wpsrec::gui::showExpandableErrorNotice(harness.window.get(), summary, details);
+    pumpEvents();
+
+    auto* strip = harness.window->findChild<QWidget*>(QStringLiteral("wpsrecErrorStrip"));
+    ASSERT_NE(strip, nullptr);
+    EXPECT_FALSE(strip->isHidden());
+    auto* toggle = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorToggle"));
+    auto* copy = strip->findChild<QToolButton*>(QStringLiteral("wpsrecErrorCopy"));
+    auto* text = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorText"));
+    auto* icon = strip->findChild<QLabel*>(QStringLiteral("wpsrecErrorIcon"));
+    ASSERT_NE(toggle, nullptr);
+    ASSERT_NE(copy, nullptr);
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(icon, nullptr);
+    EXPECT_LT(toggle->geometry().left(), icon->geometry().left())
+        << "展开/收起按钮应在警告图标左侧";
+    EXPECT_EQ(text->text(), summary) << "收起时只显示一行摘要";
+    EXPECT_TRUE(toggle->isVisible()) << "有完整统计时必须显示展开按钮";
+    EXPECT_FALSE(text->wordWrap());
+    const QImage collapsedArrow = toggle->icon().pixmap(14, 14).toImage();
+    const int collapsedHeight = strip->height();
+
+    toggle->click();
+    pumpEvents();
+    EXPECT_EQ(toggle->accessibleName(), QStringLiteral("收起消息"));
+    EXPECT_NE(toggle->icon().pixmap(14, 14).toImage(), collapsedArrow)
+        << "展开后图标应换成上箭头";
+    EXPECT_TRUE(text->wordWrap());
+    EXPECT_EQ(text->text(), summary + QStringLiteral("\n\n") + details);
+    EXPECT_GT(strip->height(), collapsedHeight);
+    EXPECT_TRUE(text->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
+
+    copy->click();
+    pumpEvents();
+    EXPECT_EQ(QApplication::clipboard()->text(),
+              summary + QStringLiteral("\n\n") + details)
+        << "复制的是展开后的完整消息";
+
+    toggle->click();
+    pumpEvents();
+    EXPECT_EQ(text->text(), summary);
+    EXPECT_FALSE(text->wordWrap());
+    EXPECT_EQ(strip->height(), collapsedHeight);
+
+    // 普通短消息（无详情）继续沿用原行为：放得下就不出现展开按钮。
+    wpsrec::gui::showErrorNotice(harness.window.get(), QString(), QStringLiteral("短消息"));
+    pumpEvents();
+    EXPECT_FALSE(toggle->isVisible());
+    EXPECT_EQ(text->text(), QStringLiteral("短消息"));
+}
+
 TEST(WpsRecGuiWindow, StartsIdleWithOnlyStartEnabled)
 {
     WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
@@ -380,31 +664,323 @@ TEST(WpsRecGuiWindow, StartsIdleWithOnlyStartEnabled)
 
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
     EXPECT_TRUE(harness.start->isEnabled());
-    EXPECT_EQ(harness.start->text(), QStringLiteral("开始录制"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("开始录制"));
     EXPECT_TRUE(harness.pause->isHidden()) << "不录制时暂停按钮不该出现";
+    harness.window->show();
+    pumpEvents();
+    auto* screenshot = harness.require<QPushButton>(QStringLiteral("screenshotButton"));
+    ASSERT_NE(screenshot, nullptr);
+    auto* settings = harness.require<QPushButton>(QStringLiteral("settingsButton"));
+    ASSERT_NE(settings, nullptr);
+    EXPECT_EQ(settings->style(), screenshot->style());
+    EXPECT_EQ(settings->styleSheet(), screenshot->styleSheet());
+    for (const auto& name : {QStringLiteral("recordingListButton"), QStringLiteral("editorButton"),
+                             QStringLiteral("openFolderButton")}) {
+        auto* button = harness.require<QPushButton>(name);
+        ASSERT_NE(button, nullptr);
+        EXPECT_EQ(button->size(), screenshot->size());
+    }
+    EXPECT_EQ(harness.start->width(), screenshot->width() * 2);
+    EXPECT_EQ(harness.start->height(), screenshot->height() * 2);
+    EXPECT_LE(qAbs(harness.start->mapTo(harness.window->centralWidget(), harness.start->rect().center()).x()
+                   - harness.window->centralWidget()->rect().center().x()), 1);
+    EXPECT_EQ(screenshot->x() - harness.start->geometry().right() - 1, 8);
     EXPECT_TRUE(harness.directoryEdit->isEnabled());
     EXPECT_TRUE(harness.browse->isEnabled());
     EXPECT_FALSE(harness.openFolder->isHidden()) << "简洁模式也保留'打开文件夹'";
-    EXPECT_TRUE(harness.result->isHidden());
+    EXPECT_EQ(harness.window->findChild<QLabel*>(QStringLiteral("resultLabel")), nullptr);
+    for (QPushButton* button : harness.window->findChildren<QPushButton*>()) {
+        EXPECT_NE(button->text(), QStringLiteral("播放录制"));
+    }
     EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 屏幕录制"));
     EXPECT_TRUE(harness.stateDot->styleSheet().contains(QStringLiteral("#9e9e9e")))
         << "就绪状态灯应当是灰色";
 }
 
+TEST(WpsRecGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
+{
+    if (QGuiApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "Requires a native Windows window";
+    }
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    ASSERT_TRUE(spinUntil([&] { return harness.window->isVisible(); }));
+    const auto findBar = [](const QString& name) -> QWidget* {
+        for (auto* window : QApplication::topLevelWidgets()) {
+            if (window->objectName() == name && window->isVisible()) {
+                return window;
+            }
+        }
+        return nullptr;
+    };
+    const auto window = reinterpret_cast<HWND>(harness.window->winId());
+    SendMessageW(window, WM_HOTKEY, 101, 0);
+    const auto screenshotName = QStringLiteral("independentScreenshotEditor");
+    ASSERT_TRUE(spinUntil([&] { return findBar(screenshotName) != nullptr; }));
+    auto* screenshot = findBar(screenshotName);
+    const auto buttons = screenshot->findChildren<QPushButton*>();
+    ASSERT_EQ(buttons.size(), 9);
+    for (const auto* button : buttons) {
+        EXPECT_TRUE(button->text().isEmpty());
+        EXPECT_FALSE(button->icon().isNull());
+        EXPECT_EQ(button->size(), QSize(wpsrec::gui::WpsRecFloatingSurface::kButtonSize,
+                                       wpsrec::gui::WpsRecFloatingSurface::kButtonSize));
+    }
+    auto* modeBar = screenshot->findChild<QWidget*>(QStringLiteral("screenshotModeBar"));
+    auto* editBar = screenshot->findChild<QWidget*>(QStringLiteral("screenshotEditBar"));
+    ASSERT_NE(modeBar, nullptr);
+    ASSERT_NE(editBar, nullptr);
+    EXPECT_EQ(modeBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    EXPECT_EQ(editBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(modeBar), nullptr);
+    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(editBar), nullptr);
+    auto* screenshotRegion = screenshot->findChild<QPushButton*>(QStringLiteral("screenshotRegionMode"));
+    auto* screenshotFull = screenshot->findChild<QPushButton*>(QStringLiteral("screenshotFullMode"));
+    auto* screenshotCurrent =
+        screenshot->findChild<QPushButton*>(QStringLiteral("screenshotCurrentConfigMode"));
+    ASSERT_NE(screenshotRegion, nullptr);
+    ASSERT_NE(screenshotFull, nullptr);
+    ASSERT_NE(screenshotCurrent, nullptr);
+    EXPECT_TRUE(screenshotCurrent->text().isEmpty());
+    EXPECT_FALSE(screenshotCurrent->toolTip().isEmpty());
+    EXPECT_TRUE(screenshotRegion->isChecked());
+    auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
+    const int originalTarget = target->currentIndex();
+    screenshotFull->click();
+    EXPECT_EQ(target->currentIndex(), originalTarget);
+    target->setCurrentIndex(target->findData(QStringLiteral("region")));
+    SendMessageW(window, WM_HOTKEY, 102, 0);
+    const auto recordingName = QStringLiteral("quickRecordingBar");
+    ASSERT_TRUE(spinUntil([&] { return findBar(recordingName) != nullptr; }));
+    EXPECT_EQ(findBar(screenshotName), nullptr);
+    EXPECT_EQ(harness.factory->created(), 0);
+    auto* quickBar = findBar(recordingName);
+    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(quickBar), nullptr);
+    EXPECT_EQ(quickBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    auto* full = quickBar->findChild<QPushButton*>(QStringLiteral("quickFullScreen"));
+    ASSERT_NE(full, nullptr);
+    EXPECT_EQ(full->size(), QSize(wpsrec::gui::WpsRecFloatingSurface::kButtonSize,
+                                  wpsrec::gui::WpsRecFloatingSurface::kButtonSize));
+    auto* currentConfig =
+        quickBar->findChild<QPushButton*>(QStringLiteral("quickCurrentConfig"));
+    ASSERT_NE(currentConfig, nullptr);
+    EXPECT_TRUE(currentConfig->text().isEmpty());
+    EXPECT_FALSE(currentConfig->toolTip().isEmpty());
+    full->click();
+    // 快捷键工具栏选择录制方式只对本次录制生效，不改主界面目标。
+    EXPECT_EQ(target->currentData().toString(), QStringLiteral("region"));
+    auto* action = quickBar->findChild<QPushButton*>(QStringLiteral("quickCapture"));
+    ASSERT_NE(action, nullptr);
+    action->click();
+    EXPECT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("正在录制"); }));
+    EXPECT_EQ(findBar(recordingName), nullptr);
+    EXPECT_FALSE(harness.window->isVisible()) << "快捷键录制开始时主窗口按设置隐藏";
+    auto* floating = findBar(QStringLiteral("floatingBar"));
+    ASSERT_NE(floating, nullptr);
+    auto* stop = floating->findChild<QPushButton*>(QStringLiteral("floatingStopButton"));
+    ASSERT_NE(stop, nullptr);
+    stop->click();
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("已完成"); }));
+    EXPECT_FALSE(harness.window->isVisible())
+        << "快捷键录屏结束后不应把隐藏的主窗口弹出来";
+    auto* player = findTopLevelWindow<wpsrec::gui::WpsRecPlayerPage>();
+    ASSERT_NE(player, nullptr);
+    EXPECT_TRUE(spinUntil([&] { return player->isVisible(); }))
+        << "快捷键录屏结束后应打开录制列表";
+}
+
+TEST(WpsRecGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnotations)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto* screen = QGuiApplication::primaryScreen();
+    ASSERT_NE(screen, nullptr);
+    QImage desktop(screen->size(), QImage::Format_RGB32);
+    desktop.fill(Qt::white);
+    wpsrec::gui::WpsRecScreenshotEditor editor(
+        *screen, desktop, directory.path(), [] { return wpsrec::gui::WpsRecGrabbedFrame{}; });
+    editor.show();
+    auto* modeBar = editor.findChild<QWidget*>(QStringLiteral("screenshotModeBar"));
+    auto* editBar = editor.findChild<QWidget*>(QStringLiteral("screenshotEditBar"));
+    ASSERT_NE(modeBar, nullptr);
+    ASSERT_NE(editBar, nullptr);
+    EXPECT_EQ(modeBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    EXPECT_EQ(editBar->height(), wpsrec::gui::WpsRecFloatingSurface::kHeight);
+    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(modeBar), nullptr);
+    EXPECT_NE(dynamic_cast<wpsrec::gui::WpsRecFloatingSurface*>(editBar), nullptr);
+    const auto drag = [&editor](QPoint start, QPoint end) {
+        QMouseEvent press(QEvent::MouseButtonPress, start, editor.mapToGlobal(start),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&editor, &press);
+        QMouseEvent move(QEvent::MouseMove, end, editor.mapToGlobal(end),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&editor, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, end, editor.mapToGlobal(end),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&editor, &release);
+    };
+    drag({50, 80}, {149, 179});
+    auto* pen = editor.findChild<QPushButton*>(QStringLiteral("screenshotPen"));
+    auto* save = editor.findChild<QPushButton*>(QStringLiteral("screenshotSave"));
+    ASSERT_NE(pen, nullptr);
+    ASSERT_NE(save, nullptr);
+    ASSERT_TRUE(save->isVisible());
+    pen->click();
+    drag({80, 110}, {120, 110});
+    drag({149, 130}, {199, 130});
+    save->click();
+    const auto files = QDir(directory.path()).entryList({QStringLiteral("*.png")}, QDir::Files);
+    ASSERT_EQ(files.size(), 1);
+    const QImage saved(QDir(directory.path()).filePath(files.front()));
+    ASSERT_EQ(saved.size(), QSize(150, 100));
+    EXPECT_EQ(saved.pixelColor(50, 30), QColor(225, 45, 59));
+    EXPECT_EQ(saved.pixelColor(140, 30), QColor(Qt::white));
+}
+
+TEST(WpsRecGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto* screen = QGuiApplication::primaryScreen();
+    ASSERT_NE(screen, nullptr);
+    QImage desktop(screen->size(), QImage::Format_RGB32);
+    desktop.fill(Qt::white);
+    const QRect globalTarget(screen->geometry().topLeft() + QPoint(30, 40), QSize(120, 90));
+    int targetCalls = 0;
+    int frameCalls = 0;
+    wpsrec::gui::WpsRecScreenshotEditor editor(
+        *screen, desktop, directory.path(),
+        [] {
+            ADD_FAILURE() << "使用当前配置截图不应立即抓取窗口";
+            return wpsrec::gui::WpsRecGrabbedFrame{};
+        },
+        [&] {
+            ++targetCalls;
+            return globalTarget;
+        }, [&] {
+            ++frameCalls;
+            QImage composed(globalTarget.size(), QImage::Format_RGB32);
+            composed.fill(QColor(12, 34, 56));
+            return wpsrec::gui::WpsRecGrabbedFrame{composed, QString{}};
+        });
+    editor.show();
+    pumpEvents();
+#ifdef Q_OS_WIN
+    // “使用当前配置”要重新抓屏，截图编辑器自己必须先被排除出捕获。
+    if (QApplication::platformName() == QStringLiteral("windows")) {
+        DWORD affinity = WDA_NONE;
+        ASSERT_TRUE(GetWindowDisplayAffinity(reinterpret_cast<HWND>(editor.winId()), &affinity));
+        EXPECT_EQ(affinity, WDA_EXCLUDEFROMCAPTURE);
+    }
+#endif
+    auto* current = editor.findChild<QPushButton*>(QStringLiteral("screenshotCurrentConfigMode"));
+    ASSERT_NE(current, nullptr);
+    EXPECT_TRUE(current->text().isEmpty());
+    EXPECT_FALSE(current->toolTip().isEmpty());
+    EXPECT_EQ(targetCalls, 0) << "打开编辑器时不应读取或应用主界面目标";
+    EXPECT_EQ(frameCalls, 0) << "打开编辑器时不应提前生成合成画面";
+    current->click();
+    pumpEvents();
+    EXPECT_EQ(targetCalls, 1);
+    EXPECT_EQ(frameCalls, 1);
+    EXPECT_TRUE(current->isChecked());
+    EXPECT_FALSE(editor.isHidden()) << "点击后只展示范围，不立即截图";
+    auto* copy = editor.findChild<QPushButton*>(QStringLiteral("screenshotCopy"));
+    ASSERT_NE(copy, nullptr);
+    copy->click();
+    const QImage captured = QApplication::clipboard()->image();
+    ASSERT_EQ(captured.size(), globalTarget.size());
+    EXPECT_EQ(captured.pixelColor(0, 0), QColor(12, 34, 56))
+        << "使用当前配置截图应保存配置合成后的画面（含图层）";
+}
+
+TEST(WpsRecGuiWindow, ScreenshotEditorWindowModeKeepsTheChosenWindowRect)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto* screen = QGuiApplication::primaryScreen();
+    ASSERT_NE(screen, nullptr);
+    QImage desktop(screen->geometry().size(), QImage::Format_RGB32);
+    desktop.fill(Qt::white);
+    const QRect globalWindow(screen->geometry().topLeft() + QPoint(60, 70), QSize(220, 140));
+    wpsrec::gui::WpsRecScreenshotEditor editor(
+        *screen, desktop, directory.path(), [&] {
+            wpsrec::gui::WpsRecGrabbedFrame frame;
+            frame.image = QImage(globalWindow.size(), QImage::Format_RGB32);
+            frame.image.fill(QColor(220, 40, 40));
+            frame.screenRect = globalWindow;
+            return frame;
+        });
+    editor.show();
+    pumpEvents();
+    auto* windowMode = editor.findChild<QPushButton*>(QStringLiteral("screenshotWindowMode"));
+    ASSERT_NE(windowMode, nullptr);
+    windowMode->click();
+    pumpEvents();
+
+    QImage rendered(editor.size(), QImage::Format_RGB32);
+    rendered.fill(Qt::transparent);
+    {
+        QPainter painter(&rendered);
+        editor.render(&painter);
+    }
+    const QRect local = globalWindow.translated(-screen->geometry().topLeft());
+    EXPECT_EQ(rendered.pixelColor(local.center()), QColor(220, 40, 40))
+        << "窗口截图的选择区域应落在被选窗口原来的屏幕位置上";
+    EXPECT_NE(rendered.pixelColor(QPoint(4, editor.height() - 4)), QColor(220, 40, 40))
+        << "选区之外的桌面应被遮罩压暗";
+
+    auto* copy = editor.findChild<QPushButton*>(QStringLiteral("screenshotCopy"));
+    ASSERT_NE(copy, nullptr);
+    copy->click();
+    const QImage captured = QApplication::clipboard()->image();
+    ASSERT_EQ(captured.size(), globalWindow.size());
+    EXPECT_EQ(captured.pixelColor(captured.rect().center()), QColor(220, 40, 40));
+}
+
 // ── 2. 点开始：输入被锁，状态与标题都转成录制中 ────────────────────────
 TEST(WpsRecGuiWindow, StartLocksInputsAndShowsRecording)
 {
-    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString settingsPath = QDir(directory.path()).filePath(QStringLiteral("settings.ini"));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = directory.path();
+    settings.minimizeMode = wpsrec::gui::WpsRecMinimizeMode::None;
+    ASSERT_TRUE(wpsrec::gui::WpsRecSettingsStore(settingsPath).save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
     ASSERT_TRUE(harness.ready());
-
-    harness.clickStart();
+    harness.window->show();
     pumpEvents();
+    const QRect idleButtonBar = harness.start->parentWidget()->geometry();
+    const QSize idleIcon = harness.start->iconSize();
 
-    EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"));
+    const auto clickAt = [&](const QPoint& position) {
+        const QPoint global = harness.start->mapToGlobal(position);
+        QMouseEvent press(QEvent::MouseButtonPress, position, global,
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(harness.start, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, position, global,
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(harness.start, &release);
+        pumpEvents();
+    };
+    clickAt(harness.start->rect().center());
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("正在录制"); }));
+    pumpEvents();
+    ASSERT_TRUE(harness.window->isVisible());
+    EXPECT_EQ(harness.start->parentWidget()->geometry(), idleButtonBar);
+    EXPECT_EQ(harness.start->iconSize(), idleIcon);
+
     EXPECT_TRUE(harness.start->isEnabled()) << "录制中主按钮要能点停止";
-    EXPECT_EQ(harness.start->text(), QStringLiteral("停止"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("停止录制"));
     EXPECT_FALSE(harness.pause->isHidden()) << "录制中暂停按钮要出现";
     EXPECT_TRUE(harness.pause->isEnabled());
+    auto* screenshot = harness.require<QPushButton>(QStringLiteral("screenshotButton"));
+    ASSERT_NE(screenshot, nullptr);
+    EXPECT_EQ(harness.pause->size(), screenshot->size());
+    EXPECT_EQ(screenshot->width(), screenshot->height());
     EXPECT_FALSE(harness.directoryEdit->isEnabled()) << "录制中改目录只会误导用户";
     EXPECT_FALSE(harness.browse->isEnabled());
     EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 正在录制"));
@@ -509,14 +1085,14 @@ TEST(WpsRecGuiWindow, StopShowsResultAndRestoresMetrics)
     // stopRecording() 同步把那一行改成保存提示；这条提示不能在保存结束后留在屏幕上。
     EXPECT_EQ(harness.metrics->text(), QStringLiteral("正在保存录制，请稍候…"));
 
-    ASSERT_TRUE(spinUntil([&] { return !harness.result->isHidden(); })) << "保存没有走到 onFinished";
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("已完成"); }))
+        << "保存没有走到 onFinished";
 
     EXPECT_FALSE(harness.openFolder->isHidden());
-    EXPECT_TRUE(harness.result->text().contains(QStringLiteral("fake-output.mp4")));
     EXPECT_EQ(harness.metrics->text(), beforeStop) << "保存结束后要换回最后一组统计";
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("已完成"));
     EXPECT_TRUE(harness.start->isEnabled());
-    EXPECT_EQ(harness.start->text(), QStringLiteral("开始录制"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("开始录制"));
     EXPECT_TRUE(harness.pause->isHidden()) << "保存后暂停按钮要收起";
     EXPECT_TRUE(harness.directoryEdit->isEnabled());
     EXPECT_EQ(harness.window->windowTitle(), QStringLiteral("wpsrecorder — 屏幕录制"));
@@ -537,10 +1113,13 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
     harness.window->show();
     pumpEvents();
     ASSERT_TRUE(harness.window->isVisible());
+    const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
     const auto handle = reinterpret_cast<HWND>(harness.window->winId());
     DWORD affinity = WDA_EXCLUDEFROMCAPTURE;
-    ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
-    EXPECT_EQ(affinity, WDA_NONE) << "完整模式空闲时应允许其他程序截图";
+    if (nativeWindows) {
+        ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
+        EXPECT_EQ(affinity, WDA_NONE) << "完整模式空闲时应允许其他程序截图";
+    }
 
     harness.clickStart();
     pumpEvents();
@@ -566,14 +1145,16 @@ TEST(WpsRecGuiWindow, StopShowsSavingInMainWindowBeforeFinish)
     EXPECT_EQ(harness.metrics->text(), QStringLiteral("正在保存录制，请稍候…"));
 
     session->releaseStop();
-    ASSERT_TRUE(spinUntil([&] { return !harness.result->isHidden(); }));
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("已完成"); }));
 
     EXPECT_FALSE(bar->isVisible());
     EXPECT_TRUE(harness.window->isVisible());
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("已完成"));
     EXPECT_TRUE(harness.openFolder->isVisible());
-    ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
-    EXPECT_EQ(affinity, WDA_NONE) << "录制结束后应恢复主窗口的截图权限";
+    if (nativeWindows) {
+        ASSERT_TRUE(GetWindowDisplayAffinity(handle, &affinity));
+        EXPECT_EQ(affinity, WDA_NONE) << "录制结束后应恢复主窗口的截图权限";
+    }
 
     harness.window->close();
 }
@@ -588,11 +1169,12 @@ TEST(WpsRecGuiWindow, StartFailureReturnsToIdleWithOneWarning)
     harness.clickStart();
     pumpEvents(12);
 
-    ASSERT_EQ(closer.texts().size(), 1u) << "开始失败只该弹一个框（曾经会弹两个）";
+    ASSERT_TRUE(spinUntil([&] { return !closer.texts().empty(); }));
+    ASSERT_EQ(closer.texts().size(), 1u) << "开始失败只该显示一条提示";
     EXPECT_EQ(closer.texts().front(), QStringLiteral("fake: 输出目录不可写（start 阶段失败）"));
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪")) << "失败的 start 不该把状态留在准备中";
     EXPECT_TRUE(harness.start->isEnabled());
-    EXPECT_EQ(harness.start->text(), QStringLiteral("开始录制"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("开始录制"));
     EXPECT_TRUE(harness.pause->isHidden());
     EXPECT_TRUE(harness.directoryEdit->isEnabled());
 }
@@ -627,6 +1209,7 @@ TEST(WpsRecGuiWindow, DirectoryFailureWarnsWithoutCreatingSession)
     std::error_code removeError;
     std::filesystem::remove(blocker, removeError);
 
+    ASSERT_TRUE(spinUntil([&] { return !closer.texts().empty(); }));
     ASSERT_EQ(closer.texts().size(), 1u);
     EXPECT_TRUE(closer.texts().front().contains(QStringLiteral("创建失败")))
         << "文案要看得出是目录问题，实际是：" << closer.texts().front().toStdString();
@@ -657,7 +1240,7 @@ TEST(WpsRecGuiWindow, MidRecordingFailureShowsFailedState)
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("失败"));
     EXPECT_EQ(harness.metrics->text(), QStringLiteral("已停止（失败）"));
     EXPECT_TRUE(harness.start->isEnabled()) << "失败是终态，用户要能直接重来";
-    EXPECT_EQ(harness.start->text(), QStringLiteral("开始录制"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("开始录制"));
     EXPECT_TRUE(harness.pause->isHidden());
 }
 
@@ -872,6 +1455,7 @@ TEST(WpsRecGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
 {
     WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
+    const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
 
     harness.clickStart();
     pumpEvents();
@@ -881,8 +1465,10 @@ TEST(WpsRecGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
     ASSERT_NE(bar, nullptr);
     EXPECT_EQ(bar->parentWidget(), nullptr)
         << "有父窗口的 tool window 会跟着主窗口一起最小化";
-    EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(bar->winId()), GW_OWNER), nullptr)
-        << "Win32 owner 也会跟着 owner 最小化";
+    if (nativeWindows) {
+        EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(bar->winId()), GW_OWNER), nullptr)
+            << "Win32 owner 也会跟着 owner 最小化";
+    }
 
     // 当前目标是整屏遥测器里的 monitor:0，与主屏几何一致。
     const QRect target = QGuiApplication::primaryScreen()->geometry();
@@ -897,8 +1483,12 @@ TEST(WpsRecGuiWindow, FloatingBarIsIndependentAndSitsInsideCaptureArea)
     harness.window->showMinimized();
     pumpEvents();
     EXPECT_TRUE(harness.window->isMinimized());
-    EXPECT_TRUE(IsWindowVisible(reinterpret_cast<HWND>(bar->winId())))
-        << "主窗口最小化后悬浮条被一起最小化了";
+    if (nativeWindows) {
+        EXPECT_TRUE(IsWindowVisible(reinterpret_cast<HWND>(bar->winId())))
+            << "主窗口最小化后悬浮条被一起最小化了";
+    } else {
+        EXPECT_TRUE(bar->isVisible());
+    }
 
     harness.clickStart();
     pumpEvents();
@@ -944,7 +1534,7 @@ TEST(WpsRecGuiWindow, TrayStartIsIgnoredWhileRecording)
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("正在录制"))
         << "录制中被拒绝后界面不能被复位";
     EXPECT_TRUE(harness.start->isEnabled()) << "主按钮仍然是可点的'停止'";
-    EXPECT_EQ(harness.start->text(), QStringLiteral("停止"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("停止录制"));
     EXPECT_FALSE(harness.pause->isHidden()) << "暂停按钮也要还在";
 }
 
@@ -971,7 +1561,7 @@ TEST(WpsRecGuiWindow, TrayStartDoesNotRestartCountdown)
     ASSERT_TRUE(harness.stateText->text().contains(QStringLiteral("秒后开始")))
         << harness.stateText->text().toStdString();
     EXPECT_TRUE(harness.start->isEnabled()) << "倒计时期间主按钮必须是可用的取消入口";
-    EXPECT_EQ(harness.start->text(), QStringLiteral("停止"));
+    EXPECT_EQ(harness.start->toolTip(), QStringLiteral("停止录制"));
 
     // 等它真走掉一秒（5 → 4）：只有文字真的变了，"有没有被重置"才可区分。
     ASSERT_TRUE(spinUntil(
@@ -1019,6 +1609,12 @@ TEST(WpsRecGuiWindow, SettingsSurviveRestart)
     const QString settingsPath = QDir(outputRoot.path()).filePath(QStringLiteral("settings.ini"));
     const QString outputDirectory = QDir::toNativeSeparators(
         QDir(outputRoot.path()).filePath(QStringLiteral("recordings")));
+    {
+        wpsrec::gui::WpsRecRecordingSettings initial;
+        initial.closeToTray = false;
+        wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+        ASSERT_TRUE(store.save(initial)) << store.lastError().toStdString();
+    }
 
     {
         WindowHarness first(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
@@ -1127,7 +1723,8 @@ TEST(WpsRecGuiWindow, SaveFailureIsVisibleInHintAndWarning)
     harness.clickStart();
     pumpEvents(2);
 
-    ASSERT_EQ(closer.texts().size(), 1u) << "保存失败必须弹框提醒，不能只写一行容易被忽略的提示";
+    ASSERT_TRUE(spinUntil([&] { return !closer.texts().empty(); }));
+    ASSERT_EQ(closer.texts().size(), 1u) << "保存失败必须显示浮动提示";
     EXPECT_TRUE(closer.texts().front().contains(QStringLiteral("未能写入配置文件")))
         << "弹框内容：" << closer.texts().front().toStdString();
     EXPECT_FALSE(hint->isHidden()) << "保存失败后提示行必须出现";
@@ -1159,7 +1756,7 @@ TEST(WpsRecGuiWindow, ImmediatePrepareFailureKeepsTheWindowVisible)
     EXPECT_TRUE(harness.window->isVisible())
         << "prepare 失败时应留在主窗口，而不是先隐藏再弹错";
     EXPECT_EQ(harness.stateText->text(), QStringLiteral("就绪"));
-    EXPECT_FALSE(closer.texts().empty()) << "prepare 失败必须提示";
+    EXPECT_TRUE(spinUntil([&] { return !closer.texts().empty(); })) << "prepare 失败必须提示";
 }
 
 TEST(WpsRecGuiWindow, PrepareKeepsTheUiResponsive)
@@ -1242,6 +1839,121 @@ TEST(WpsRecGuiWindow, RegionTargetSurvivesRestart)
         << harness.resolution->text().toStdString();
     EXPECT_TRUE(harness.resolution->text().contains(QStringLiteral("600")))
         << harness.resolution->text().toStdString();
+}
+
+TEST(WpsRecGuiWindow, RegionFrameCheckboxControlsThePromptOverlay)
+{
+    TestDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
+
+    wpsrec::gui::WpsRecRecordingSettings saved;
+    saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
+    saved.regionEnabled = true;
+    saved.region = QRect(80, 90, 400, 300);
+    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
+
+    {
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+        ASSERT_TRUE(harness.ready());
+        harness.window->show();
+        QCoreApplication::processEvents();
+
+        auto* check = harness.require<QCheckBox>(QStringLiteral("regionFrameCheck"));
+        ASSERT_NE(check, nullptr);
+        EXPECT_TRUE(check->isChecked()) << "录制范围提示框选项默认开启";
+
+        auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+            QStringLiteral("regionFrameOverlay"));
+        ASSERT_NE(frame, nullptr);
+        EXPECT_TRUE(frame->isVisible()) << "区域模式下应显示提示框";
+        EXPECT_FALSE(frame->targetRect().isEmpty());
+        EXPECT_EQ(frame->frameBounds(), frame->targetRect());
+
+        auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
+        ASSERT_NE(target, nullptr);
+        int monitorIndex = -1;
+        for (int i = 0; i < target->count(); ++i) {
+            if (target->itemData(i).toString().startsWith(QStringLiteral("monitor:"))) {
+                monitorIndex = i;
+                break;
+            }
+        }
+        if (monitorIndex >= 0) {
+            target->setCurrentIndex(monitorIndex);
+            QCoreApplication::processEvents();
+            EXPECT_TRUE(frame->isVisible()) << "整屏录制也要显示提示框";
+            EXPECT_FALSE(frame->targetRect().isEmpty());
+        }
+        const int windowIndex = target->findData(QStringLiteral("window"));
+        if (windowIndex >= 0) {
+            target->setCurrentIndex(windowIndex);
+            QCoreApplication::processEvents();
+            EXPECT_FALSE(frame->isVisible()) << "还没选窗口时不该画范围框";
+        }
+        const int regionIndex = target->findData(QStringLiteral("region"));
+        ASSERT_GE(regionIndex, 0);
+        target->setCurrentIndex(regionIndex);
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(frame->isVisible()) << "切回区域模式后提示框应重新出现";
+
+        check->setChecked(false);
+        QCoreApplication::processEvents();
+        EXPECT_FALSE(frame->isVisible()) << "关掉选项后提示框应立即收起";
+
+        // 关闭窗口时保存配置；重启后选项与提示框都保持关闭。
+        harness.window->close();
+        QCoreApplication::processEvents();
+        EXPECT_FALSE(wpsrec::gui::WpsRecSettingsStore(settingsPath).load().regionFrameVisible);
+    }
+
+    WindowHarness restored(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(restored.ready());
+    restored.window->show();
+    QCoreApplication::processEvents();
+    auto* restoredCheck = restored.require<QCheckBox>(QStringLiteral("regionFrameCheck"));
+    ASSERT_NE(restoredCheck, nullptr);
+    EXPECT_FALSE(restoredCheck->isChecked());
+    auto* restoredFrame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+        QStringLiteral("regionFrameOverlay"));
+    ASSERT_NE(restoredFrame, nullptr);
+    EXPECT_FALSE(restoredFrame->isVisible()) << "关掉选项后重启不应再显示提示框";
+
+    restoredCheck->setChecked(true);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(restoredFrame->isVisible()) << "重新开启后提示框应重新出现";
+}
+
+TEST(WpsRecGuiWindow, CloseToTrayHidesMainWindowAndRangeFrame)
+{
+    TestDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString settingsPath = QDir(root.path()).filePath(QStringLiteral("settings.ini"));
+    wpsrec::gui::WpsRecRecordingSettings saved;
+    saved.directory = QDir(root.path()).filePath(QStringLiteral("out"));
+    saved.regionEnabled = true;
+    saved.region = QRect(80, 90, 400, 300);
+    wpsrec::gui::WpsRecSettingsStore store(settingsPath);
+    ASSERT_TRUE(store.save(saved)) << store.lastError().toStdString();
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    QCoreApplication::processEvents();
+    auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+        QStringLiteral("regionFrameOverlay"));
+    ASSERT_NE(frame, nullptr);
+    EXPECT_TRUE(frame->isVisible());
+
+    harness.window->close();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(harness.window->isHidden()) << "默认关闭窗口只是隐藏到托盘";
+    EXPECT_FALSE(frame->isVisible()) << "主窗口收进托盘后不应再显示录制范围框";
+
+    harness.window->show();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(frame->isVisible()) << "主窗口重新显示后范围框应回来";
 }
 
 TEST(WpsRecGuiWindow, SwitchingAwayFromWindowDropsTheSavedWindowId)
@@ -1423,7 +2135,6 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     auto* preview = harness.require<QWidget>(QStringLiteral("previewBox"));
     auto* screenshot = harness.require<QPushButton>(QStringLiteral("screenshotButton"));
     auto* openFolder = harness.require<QPushButton>(QStringLiteral("openFolderButton"));
-    auto* result = harness.require<QLabel>(QStringLiteral("resultLabel"));
     auto* refreshTargets = harness.require<QPushButton>(QStringLiteral("refreshTargetsButton"));
     auto* resolutionLabel = harness.require<QLabel>(QStringLiteral("resolutionLabel"));
     auto* listButton = harness.require<QPushButton>(QStringLiteral("recordingListButton"));
@@ -1438,7 +2149,6 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     ASSERT_NE(preview, nullptr);
     ASSERT_NE(screenshot, nullptr);
     ASSERT_NE(openFolder, nullptr);
-    ASSERT_NE(result, nullptr);
     ASSERT_NE(refreshTargets, nullptr);
     ASSERT_NE(resolutionLabel, nullptr);
     ASSERT_NE(listButton, nullptr);
@@ -1446,12 +2156,14 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     ASSERT_NE(selectTarget, nullptr);
 
     // 简洁模式只留用户点名的项：录制/暂停/停止、截图、格式、区域、分辨率、倒计时、
-    // 录制历史按钮、设置、状态/计时。预览、上次成品、菜单栏都不显示。
+    // 录制历史按钮、设置、状态/计时。预览、上次成品不显示；简洁模式不占菜单栏高度。
     EXPECT_FALSE(resolution->parentWidget()->isHidden()) << "分辨率属于简洁模式";
     EXPECT_FALSE(countdown->isHidden()) << "倒计时属于简洁模式";
     EXPECT_FALSE(container->isHidden()) << "视频格式属于简洁模式";
     EXPECT_FALSE(listButton->isHidden()) << "录制历史按钮属于简洁模式";
-    EXPECT_EQ(listButton->text(), QStringLiteral("录制历史"));
+    EXPECT_TRUE(listButton->text().isEmpty());
+    EXPECT_FALSE(listButton->icon().isNull());
+    EXPECT_EQ(listButton->toolTip(), QStringLiteral("查看并回放已录制的文件"));
     EXPECT_FALSE(settingsButton->isHidden()) << "设置按钮属于简洁模式";
     EXPECT_FALSE(selectTarget->isHidden()) << "选择按钮属于录制模式";
     EXPECT_TRUE(fps->isHidden()) << "简洁模式不显示帧率";
@@ -1460,11 +2172,12 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     EXPECT_FALSE(screenshot->isHidden()) << "截图在简洁模式也必须能点";
     EXPECT_TRUE(screenshot->isEnabled()) << "空闲时截图可用";
     EXPECT_FALSE(openFolder->isHidden()) << "简洁模式也保留打开文件夹";
-    EXPECT_EQ(openFolder->text(), QStringLiteral("打开文件夹"));
-    EXPECT_TRUE(result->isHidden()) << "简洁模式不显示成品路径";
+    EXPECT_TRUE(openFolder->text().isEmpty());
+    EXPECT_FALSE(openFolder->icon().isNull());
+    EXPECT_EQ(openFolder->toolTip(), QStringLiteral("打开文件保存目录"));
     EXPECT_TRUE(refreshTargets->isHidden()) << "简洁模式不显示刷新目标";
     EXPECT_TRUE(resolutionLabel->isHidden()) << "简洁模式不显示原生尺寸提示";
-    EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "简洁模式不显示菜单栏";
+    EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "简洁模式隐藏菜单栏，剪辑入口在工具栏与托盘";
     EXPECT_LE(harness.window->width(), 560) << "简洁模式应该是小工具，不能铺满屏幕";
     EXPECT_LE(harness.window->height(), 480) << "简洁模式不应该占满屏幕高度";
 
@@ -1484,13 +2197,12 @@ TEST(WpsRecGuiWindow, SimpleModeKeepsOnlyTheRequestedControls)
     EXPECT_FALSE(settingsButton->isHidden());
     // 打开文件夹跟有没有成品无关：还没录过也应该能先看看文件放哪；结果行仍只在录完后出现。
     EXPECT_FALSE(openFolder->isHidden()) << "高级模式打开文件夹应始终可见";
-    EXPECT_EQ(openFolder->text(), QStringLiteral("打开文件夹"));
-    EXPECT_TRUE(result->isHidden());
+    EXPECT_EQ(openFolder->toolTip(), QStringLiteral("打开文件保存目录"));
 
     harness.setAdvancedMode(false);
     EXPECT_TRUE(fps->isHidden()) << "切回简洁应重新收起";
     EXPECT_TRUE(preview->isHidden());
-    EXPECT_TRUE(harness.window->menuBar()->isHidden());
+    EXPECT_TRUE(harness.window->menuBar()->isHidden()) << "切回简洁应重新隐藏菜单栏";
 }
 
 TEST(WpsRecGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
@@ -1691,6 +2403,59 @@ TEST(WpsRecGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
     EXPECT_FALSE(sources->isHidden());
     harness.setAdvancedMode(false);
     EXPECT_TRUE(sources->isHidden());
+}
+
+TEST(WpsRecGuiWindow, NonLayerSourcesCanBeAddedMoreThanOnceAndPersist)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+    ASSERT_TRUE(list && add && add->menu());
+    const auto trigger = [add](const QString& text) {
+        for (auto* action : add->menu()->actions()) {
+            if (action->text() == text) {
+                action->trigger();
+                return true;
+            }
+        }
+        return false;
+    };
+    const int originalCount = list->count();
+    const auto texts = [list] {
+        QStringList names;
+        for (int row = 0; row < list->count(); ++row) {
+            names << list->item(row)->text();
+        }
+        return names;
+    };
+    ASSERT_TRUE(trigger(QStringLiteral("麦克风")));
+    EXPECT_EQ(list->count(), originalCount + 1);
+    ASSERT_TRUE(trigger(QStringLiteral("麦克风")));
+    EXPECT_EQ(list->count(), originalCount + 2);
+    EXPECT_TRUE(texts().contains(QStringLiteral("麦克风 2")));
+    ASSERT_TRUE(trigger(QStringLiteral("点击光圈")));
+    EXPECT_EQ(list->count(), originalCount + 3);
+    ASSERT_TRUE(trigger(QStringLiteral("点击光圈")));
+    EXPECT_EQ(list->count(), originalCount + 4);
+    EXPECT_TRUE(texts().contains(QStringLiteral("点击光圈 2")));
+
+    const auto saved = store.load();
+    EXPECT_GE(saved.fullSourceLayers.count(QStringLiteral("microphone")), 1);
+    EXPECT_GE(saved.fullSourceLayers.count(QStringLiteral("click")), 1);
+    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(reopened.ready());
+    auto* reopenedList = reopened.require<QListWidget>(QStringLiteral("sourcesList"));
+    ASSERT_NE(reopenedList, nullptr);
+    EXPECT_EQ(reopenedList->count(), originalCount + 4);
 }
 
 TEST(WpsRecGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup)
@@ -2546,6 +3311,7 @@ TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
         QStringLiteral("annotationToolbar"));
     ASSERT_NE(toolbar, nullptr);
     EXPECT_TRUE(toolbar->isVisible()) << "工具条要和覆盖层一起出现";
+    const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
 
     // 三个窗口各自独立，层次固定为“录制工具 > 绘制工具 > 画布”。先强制把画布激活，
     // 再确认事件过滤器把录制工具和绘制工具重新抬回画布之上。
@@ -2560,15 +3326,17 @@ TEST(WpsRecGuiWindow, FloatingAnnotationButtonShowsTheAnnotationWindows)
     QCoreApplication::sendEvent(overlay, &activate);
     pumpEvents();
 
-    EXPECT_EQ(rootWindowAt(bar, bar->frameGeometry().center()),
-              reinterpret_cast<HWND>(bar->winId()))
-        << "录制工具应位于绘制工具和画布之上";
-    EXPECT_EQ(rootWindowAt(toolbar, toolbar->frameGeometry().center()),
-              reinterpret_cast<HWND>(toolbar->winId()))
-        << "绘制工具应位于画布之上";
-    EXPECT_EQ(rootWindowAt(overlay, overlay->mapToGlobal(QPoint(40, overlay->height() - 40))),
-              reinterpret_cast<HWND>(overlay->winId()))
-        << "画布应位于最下层但仍能接收绘制";
+    if (nativeWindows) {
+        EXPECT_EQ(rootWindowAt(bar, bar->frameGeometry().center()),
+                  reinterpret_cast<HWND>(bar->winId()))
+            << "录制工具应位于绘制工具和画布之上";
+        EXPECT_EQ(rootWindowAt(toolbar, toolbar->frameGeometry().center()),
+                  reinterpret_cast<HWND>(toolbar->winId()))
+            << "绘制工具应位于画布之上";
+        EXPECT_EQ(rootWindowAt(overlay, overlay->mapToGlobal(QPoint(40, overlay->height() - 40))),
+                  reinterpret_cast<HWND>(overlay->winId()))
+            << "画布应位于最下层但仍能接收绘制";
+    }
 
     annotation->click();
     pumpEvents();
@@ -2718,6 +3486,7 @@ TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
 {
     WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
+    const bool nativeWindows = QApplication::platformName() == QStringLiteral("windows");
 
     auto* countdown = harness.require<QComboBox>(QStringLiteral("countdownCombo"));
     ASSERT_NE(countdown, nullptr);
@@ -2733,8 +3502,10 @@ TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
     ASSERT_NE(overlay, nullptr);
     EXPECT_EQ(overlay->parentWidget(), nullptr)
         << "有父窗口的 tool window 会跟着主窗口一起最小化";
-    EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(overlay->winId()), GW_OWNER), nullptr)
-        << "Win32 owner 也会跟着 owner 最小化；倒计时必须是独立窗口";
+    if (nativeWindows) {
+        EXPECT_EQ(GetWindow(reinterpret_cast<HWND>(overlay->winId()), GW_OWNER), nullptr)
+            << "Win32 owner 也会跟着 owner 最小化；倒计时必须是独立窗口";
+    }
     EXPECT_EQ(overlay->seconds(), 5);
     EXPECT_TRUE(overlay->isVisible()) << "倒计时一开始就应叠在目标区域上";
 
@@ -2742,8 +3513,12 @@ TEST(WpsRecGuiWindow, CountdownOverlayShowsTheTargetAndCancelHidesIt)
     harness.window->showMinimized();
     pumpEvents();
     EXPECT_TRUE(harness.window->isMinimized());
-    EXPECT_TRUE(IsWindowVisible(reinterpret_cast<HWND>(overlay->winId())))
-        << "主窗口最小化后倒计时被一起最小化了";
+    if (nativeWindows) {
+        EXPECT_TRUE(IsWindowVisible(reinterpret_cast<HWND>(overlay->winId())))
+            << "主窗口最小化后倒计时被一起最小化了";
+    } else {
+        EXPECT_TRUE(overlay->isVisible());
+    }
 
     // 倒计时阶段点"停止"是取消：浮层必须立刻收起，定时器也要停。
     harness.clickStart();
@@ -2821,6 +3596,9 @@ TEST(WpsRecGuiWindow, CountdownKeepsTheFirstSecondVisible)
 
 TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
 {
+    if (QApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "依赖 WinEvent 钩子和 Win32 窗口句柄，只在 Windows 上验证";
+    }
     TestDir dir;
     ASSERT_TRUE(dir.isValid());
 
@@ -2880,6 +3658,532 @@ TEST(WpsRecGuiWindow, CountdownOverlayFollowsWindowMoveEvents)
     pumpEvents();
     EXPECT_EQ(overlay->seconds(), 0);
     EXPECT_FALSE(overlay->isVisible());
+}
+
+TEST(WpsRecGuiWindow, RecordingRangeFrameAndFloatingBarFollowWindowMoveEvents)
+{
+    if (QApplication::platformName() != QStringLiteral("windows")) {
+        GTEST_SKIP() << "依赖 WinEvent 钩子和 Win32 窗口句柄，只在 Windows 上验证";
+    }
+    TestDir dir;
+    ASSERT_TRUE(dir.isValid());
+
+    QWidget target;
+    target.setWindowTitle(QStringLiteral("wpsrec-recording-target"));
+    target.setGeometry(120, 120, 480, 300);
+    target.show();
+    pumpEvents();
+    const HWND targetWindow = reinterpret_cast<HWND>(target.winId());
+    ASSERT_NE(targetWindow, nullptr);
+
+    const QString settingsPath = dir.filePath(QStringLiteral("settings.ini"));
+    {
+        QSettings settings(settingsPath, QSettings::IniFormat);
+        settings.beginGroup(QStringLiteral("recording"));
+        settings.setValue(
+            QStringLiteral("windowId"),
+            QString::number(static_cast<qulonglong>(reinterpret_cast<quintptr>(targetWindow))));
+        settings.setValue(QStringLiteral("countdownSeconds"), 0);
+        settings.setValue(QStringLiteral("directory"), dir.filePath(QStringLiteral("recordings")));
+        settings.sync();
+    }
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, settingsPath);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+
+    harness.clickStart();
+    ASSERT_TRUE(spinUntil(
+        [&] { return harness.stateText->text() == QStringLiteral("正在录制"); }, 3000));
+
+    auto* frame = findTopLevelWidget<wpsrec::gui::WpsRecRegionFrameOverlay>(
+        QStringLiteral("regionFrameOverlay"));
+    auto* bar = findTopLevelWidget<wpsrec::gui::WpsRecFloatingBar>(
+        QStringLiteral("floatingBar"));
+    ASSERT_NE(frame, nullptr);
+    ASSERT_NE(bar, nullptr);
+    ASSERT_TRUE(frame->isVisible());
+    ASSERT_TRUE(bar->isVisible());
+
+    const auto targetRect = [&] {
+        return QRect(target.mapToGlobal(QPoint(0, 0)), target.size());
+    };
+    const auto frameFollows = [&] {
+        const QRect expected = targetRect();
+        const QRect actual = frame->frameBounds();
+        return std::abs(actual.x() - expected.x()) <= 2
+            && std::abs(actual.y() - expected.y()) <= 2
+            && std::abs(actual.width() - expected.width()) <= 2
+            && std::abs(actual.height() - expected.height()) <= 2;
+    };
+    const auto barFollows = [&] {
+        const QRect expected = targetRect();
+        const QPoint center = bar->geometry().center();
+        return std::abs(center.x() - expected.center().x()) <= 2
+            && bar->y() >= expected.top() && bar->y() < expected.center().y();
+    };
+
+    ASSERT_TRUE(frameFollows()) << "录制开始时范围框应贴近窗口目标";
+    ASSERT_TRUE(barFollows()) << "录制开始时录制工具栏应在目标窗口上方居中";
+
+    // 录制期间移动目标窗口（倒计时已经结束、钩子仍应保持）。
+    target.setGeometry(520, 280, 480, 300);
+    ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+        << "录制期间移动窗口后范围框/工具栏没有跟随";
+
+    // 双击标题栏最大化（或恢复）走的是另一条窗口流程，也必须跟随。
+    target.showMaximized();
+    ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+        << "最大化目标窗口后范围框/工具栏没有跟随";
+    target.showNormal();
+    ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+        << "恢复目标窗口后范围框/工具栏没有跟随";
+    target.showFullScreen();
+    ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+        << "全屏目标窗口后范围框/工具栏没有跟随";
+    target.showNormal();
+    ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+        << "退出全屏后范围框/工具栏没有跟随";
+    {
+        RECT client{};
+        ASSERT_NE(GetClientRect(targetWindow, &client), FALSE);
+        POINT origin{client.right / 2, 10};
+        ASSERT_NE(ClientToScreen(targetWindow, &origin), FALSE);
+        const LPARAM titleBarPoint = MAKELPARAM(origin.x, origin.y);
+        (void)SendMessage(targetWindow, WM_NCLBUTTONDBLCLK, HTCAPTION, titleBarPoint);
+        ASSERT_TRUE(spinUntil([&] { return IsZoomed(targetWindow) != FALSE; }, 2000))
+            << "双击标题栏应当最大化目标窗口";
+        ASSERT_TRUE(spinUntil([&] { return frameFollows() && barFollows(); }, 2000))
+            << "双击标题栏最大化目标窗口后范围框/工具栏没有跟随";
+    }
+
+    // 用户手动拖动工具栏后，工具栏不再自动跟随，但范围框继续跟。
+    const QPoint manualPosition = bar->pos() + QPoint(30, 15);
+    bar->move(manualPosition);
+    pumpEvents();
+    ASSERT_TRUE(QMetaObject::invokeMethod(bar, "dragged", Qt::DirectConnection));
+    target.setGeometry(760, 340, 480, 300);
+    ASSERT_TRUE(spinUntil(frameFollows, 2000)) << "手动拖动工具栏后范围框仍应跟随窗口";
+    // 给跟随刷新留出时间：若工具栏还处于自动跟随状态，这几百毫秒内会被搬回目标上方。
+    QEventLoop settle;
+    QTimer::singleShot(350, &settle, &QEventLoop::quit);
+    settle.exec();
+    EXPECT_EQ(bar->pos(), manualPosition);
+
+    harness.clickStart();
+    pumpEvents();
+    ASSERT_TRUE(spinUntil(
+        [&] { return harness.stateText->text() != QStringLiteral("正在录制"); }, 3000));
+}
+
+// 真实 exe 的全局样式表里有 QPushButton { min-height: 28px; }。Qt 在 polish 时会用
+// 样式表的 min-height 覆盖 setFixedSize 设定的最小高度（最大高度仍是定尺寸）；
+// 布局带对齐方式时按 sizeHint() 取尺寸，而 QPushButton::sizeHint 的高度只有图标加
+// 内边距，于是录制按钮从 76x76 被压成 76x52 的长方形、其他图标按钮从 38x38 变成
+// 38x36。测试进程平时没有这层样式表，所以必须显式设置才能覆盖真实 exe 的情况。
+TEST(WpsRecGuiWindow, IconButtonsStaySquareWithApplicationStyleSheet)
+{
+    auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
+    ASSERT_NE(app, nullptr);
+    struct StyleSheetRestorer {
+        QApplication* app;
+        QString previous;
+        ~StyleSheetRestorer() { app->setStyleSheet(previous); }
+    };
+    const StyleSheetRestorer restore{app, app->styleSheet()};
+    app->setStyleSheet(QStringLiteral("QPushButton { min-height: 28px; }"));
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->resize(480, 360);
+    harness.window->show();
+    pumpEvents();
+
+    auto* screenshot = harness.require<QPushButton>(QStringLiteral("screenshotButton"));
+    ASSERT_NE(screenshot, nullptr);
+    ASSERT_NE(harness.start, nullptr);
+    EXPECT_LT(harness.start->minimumHeight(), 76) << "先确认全局样式表确实改写了最小高度";
+    EXPECT_EQ(harness.start->size(), QSize(76, 76)) << "录制按钮被样式表压成了长方形";
+    EXPECT_EQ(screenshot->size(), QSize(38, 38));
+    for (const auto& name : {QStringLiteral("recordingListButton"), QStringLiteral("editorButton"),
+                             QStringLiteral("openFolderButton")}) {
+        auto* button = harness.require<QPushButton>(name);
+        ASSERT_NE(button, nullptr);
+        EXPECT_EQ(button->size(), QSize(38, 38)) << name.toStdString();
+        EXPECT_TRUE(button->property("wpsrecFlat").toBool()) << name.toStdString();
+        EXPECT_TRUE(button->styleSheet().isEmpty()) << name.toStdString();
+    }
+    // 扁平外观只在应用级样式表里定义一次；按钮自身不应带内联样式表。
+    EXPECT_TRUE(harness.start->property("wpsrecFlat").toBool());
+    EXPECT_TRUE(harness.start->styleSheet().isEmpty());
+    EXPECT_TRUE(screenshot->property("wpsrecFlat").toBool());
+    EXPECT_TRUE(screenshot->styleSheet().isEmpty());
+    for (const auto& name : {QStringLiteral("addSourceButton"), QStringLiteral("editSourceButton"),
+                             QStringLiteral("removeSourceButton"), QStringLiteral("browseButton")}) {
+        auto* button = harness.require<QPushButton>(name);
+        ASSERT_NE(button, nullptr);
+        EXPECT_TRUE(button->property("wpsrecFlat").toBool()) << name.toStdString();
+        EXPECT_TRUE(button->styleSheet().isEmpty()) << name.toStdString();
+    }
+
+    harness.setAdvancedMode(true);
+    harness.window->resize(1080, 640);
+    pumpEvents();
+    EXPECT_EQ(harness.start->size(), QSize(76, 76)) << "高级模式下录制按钮也必须是正方形";
+}
+
+TEST(WpsRecGuiWindow, ScreenSourceCanBeRemovedAndRestored)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    pumpEvents();
+
+    auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* remove = harness.require<QPushButton>(QStringLiteral("removeSourceButton"));
+    auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_NE(remove, nullptr);
+    ASSERT_NE(add, nullptr);
+    ASSERT_NE(add->menu(), nullptr);
+    ASSERT_GT(list->count(), 0);
+    ASSERT_EQ(list->item(0)->text(), QStringLiteral("屏幕采集"));
+
+    list->setCurrentRow(0);
+    pumpEvents();
+    ASSERT_TRUE(remove->isEnabled());
+    remove->click();
+    pumpEvents();
+    EXPECT_TRUE(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).isEmpty());
+    {
+        wpsrec::gui::WpsRecSettingsStore store(harness.settingsFilePath);
+        EXPECT_FALSE(store.load().fullScreenEnabled);
+    }
+
+    for (auto* action : add->menu()->actions()) {
+        if (action->text() == QStringLiteral("屏幕采集")) {
+            action->trigger();
+            break;
+        }
+    }
+    pumpEvents();
+    ASSERT_GT(list->count(), 0);
+    EXPECT_EQ(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).size(), 1)
+        << "重新启用后屏幕采集应回到列表中（位置由来源顺序决定，不再被固定在最前）";
+    {
+        wpsrec::gui::WpsRecSettingsStore store(harness.settingsFilePath);
+        EXPECT_TRUE(store.load().fullScreenEnabled);
+    }
+}
+
+TEST(WpsRecGuiWindow, DragReorderingSourcesChangesLayerOrderAndPersists)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    const QString redPath = files.filePath(QStringLiteral("red.png"));
+    const QString bluePath = files.filePath(QStringLiteral("blue.png"));
+    QImage red(320, 180, QImage::Format_ARGB32);
+    red.fill(Qt::red);
+    QImage blue(320, 180, QImage::Format_ARGB32);
+    blue.fill(Qt::blue);
+    ASSERT_TRUE(red.save(redPath));
+    ASSERT_TRUE(blue.save(bluePath));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.previewSnapping = false;
+    settings.fullSourceLayers = QStringList{QStringLiteral("image"), redPath,
+                                            QStringLiteral("image"), bluePath};
+    settings.fullSourcePositions = QStringList{QStringLiteral("0,0"), QStringLiteral("0,0")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+
+    const auto rowForLayer = [](QListWidget* list, qsizetype layer) {
+        for (int row = 0; row < list->count(); ++row) {
+            auto* item = list->item(row);
+            // SourceKind::Image 在枚举中排第 8 个（从 0 起为 7）。
+            if (item->data(Qt::UserRole).toInt() == 7
+                && item->data(Qt::UserRole + 1).toLongLong() == layer) {
+                return row;
+            }
+        }
+        return -1;
+    };
+    const auto canvasOf = [](QLabel* preview) {
+        QRect canvas(QPoint(), preview->pixmap().size());
+        canvas.moveCenter(preview->contentsRect().center());
+        return canvas;
+    };
+
+    {
+        WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.setAdvancedMode(true);
+        harness.window->show();
+        pumpEvents();
+        auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+        auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+        ASSERT_NE(list, nullptr);
+        ASSERT_NE(preview, nullptr);
+        preview->setFixedSize(320, 180);
+        QPixmap frame(320, 180);
+        frame.fill(Qt::black);
+        preview->setPixmap(frame);
+        pumpEvents();
+
+        const int bottomRow = rowForLayer(list, 0);
+        const int topRow = rowForLayer(list, 1);
+        ASSERT_GE(bottomRow, 0);
+        ASSERT_GE(topRow, 0);
+        ASSERT_LT(bottomRow, topRow);
+        EXPECT_EQ(preview->grab().toImage().pixelColor(
+                      canvasOf(preview).topLeft() + QPoint(40, 20)).name(),
+                  QStringLiteral("#0000ff"))
+            << "列表靠后的来源应叠在靠前的来源上面";
+
+        QMimeData mime;
+        mime.setData(QStringLiteral("application/x-wpsrec-source-row"),
+                     QByteArray::number(bottomRow));
+        const QPoint dropPoint =
+            list->visualItemRect(list->item(list->count() - 1)).bottomLeft() + QPoint(20, 0);
+        QDragEnterEvent enter(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton,
+                              Qt::NoModifier);
+        QDragMoveEvent move(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton,
+                            Qt::NoModifier);
+        QDropEvent drop(QPointF(dropPoint), Qt::MoveAction, &mime, Qt::LeftButton,
+                        Qt::NoModifier);
+        QCoreApplication::sendEvent(list->viewport(), &enter);
+        ASSERT_TRUE(enter.isAccepted());
+        QCoreApplication::sendEvent(list->viewport(), &move);
+        ASSERT_TRUE(move.isAccepted());
+        QCoreApplication::sendEvent(list->viewport(), &drop);
+        pumpEvents();
+
+        EXPECT_GT(rowForLayer(list, 0), rowForLayer(list, 1)) << "拖到底部后应排到后面";
+        EXPECT_EQ(preview->grab().toImage().pixelColor(
+                      canvasOf(preview).topLeft() + QPoint(40, 20)).name(),
+                  QStringLiteral("#ff0000"))
+            << "重排后红色图层应叠在蓝色图层上面";
+
+        const QStringList tokens = store.load().fullSourceOrder;
+        const qsizetype first = tokens.indexOf(QStringLiteral("layer:image:0"));
+        const qsizetype second = tokens.indexOf(QStringLiteral("layer:image:1"));
+        ASSERT_GE(first, 0);
+        ASSERT_GE(second, 0);
+        EXPECT_LT(second, first) << "图层顺序应写入 fullSourceOrder: "
+                                 << tokens.join(QStringLiteral(",")).toStdString();
+    }
+
+    WindowHarness reopened(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(reopened.ready());
+    auto* restored = reopened.require<QListWidget>(QStringLiteral("sourcesList"));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_GT(rowForLayer(restored, 0), rowForLayer(restored, 1))
+        << "重开窗口后列表顺序应保持";
+}
+
+TEST(WpsRecGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    const QString redPath = files.filePath(QStringLiteral("red.png"));
+    QImage red(320, 180, QImage::Format_ARGB32);
+    red.fill(Qt::red);
+    ASSERT_TRUE(red.save(redPath));
+    wpsrec::gui::WpsRecRecordingSettings settings;
+    settings.directory = files.path();
+    settings.previewSnapping = false;
+    settings.fullSourceLayers = QStringList{QStringLiteral("image"), redPath};
+    settings.fullSourcePositions = QStringList{QStringLiteral("0,0")};
+    wpsrec::gui::WpsRecSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+
+    const auto screenRow = [](QListWidget* list) {
+        for (int row = 0; row < list->count(); ++row) {
+            auto* item = list->item(row);
+            const QVariant layer = item->data(Qt::UserRole + 1);
+            const qsizetype index = layer.isValid() ? layer.toLongLong() : -1;
+            // SourceKind::Screen 为枚举第 0 项。
+            if (item->data(Qt::UserRole).toInt() == 0 && index == -1) {
+                return row;
+            }
+        }
+        return -1;
+    };
+    const auto imageRow = [](QListWidget* list) {
+        for (int row = 0; row < list->count(); ++row) {
+            auto* item = list->item(row);
+            // SourceKind::Image 为枚举第 7 项（从 0 起）。
+            if (item->data(Qt::UserRole).toInt() == 7
+                && item->data(Qt::UserRole + 1).toLongLong() == 0) {
+                return row;
+            }
+        }
+        return -1;
+    };
+    const auto canvasOf = [](QLabel* preview) {
+        QRect canvas(QPoint(), preview->pixmap().size());
+        canvas.moveCenter(preview->contentsRect().center());
+        return canvas;
+    };
+    const auto dragRow = [](QListWidget* list, int from, const QPoint& dropPoint) {
+        QMimeData mime;
+        mime.setData(QStringLiteral("application/x-wpsrec-source-row"), QByteArray::number(from));
+        QDragEnterEvent enter(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton,
+                              Qt::NoModifier);
+        QDragMoveEvent move(dropPoint, Qt::MoveAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QDropEvent drop(QPointF(dropPoint), Qt::MoveAction, &mime, Qt::LeftButton,
+                        Qt::NoModifier);
+        QCoreApplication::sendEvent(list->viewport(), &enter);
+        ASSERT_TRUE(enter.isAccepted());
+        QCoreApplication::sendEvent(list->viewport(), &move);
+        ASSERT_TRUE(move.isAccepted());
+        QCoreApplication::sendEvent(list->viewport(), &drop);
+    };
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    pumpEvents();
+    auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_NE(preview, nullptr);
+    preview->setFixedSize(320, 180);
+    QPixmap screen(320, 180);
+    screen.fill(Qt::blue);
+    preview->setPixmap(screen);
+    pumpEvents();
+
+    int screenAt = screenRow(list);
+    const int imageAt = imageRow(list);
+    ASSERT_GE(screenAt, 0);
+    ASSERT_GE(imageAt, 0);
+    ASSERT_LT(screenAt, imageAt) << "未拖动前屏幕采集作为普通来源垫在底层";
+    EXPECT_EQ(preview->grab().toImage().pixelColor(
+                  canvasOf(preview).topLeft() + QPoint(40, 20)).name(),
+              QStringLiteral("#ff0000"));
+
+    // 把屏幕采集拖到列表末尾：它应叠到图片层上面（盖住图片）。
+    dragRow(list, screenAt,
+            list->visualItemRect(list->item(list->count() - 1)).bottomLeft() + QPoint(20, 0));
+    pumpEvents();
+    screenAt = screenRow(list);
+    ASSERT_EQ(screenAt, list->count() - 1) << "屏幕采集应可以被拖到任意位置";
+    EXPECT_EQ(preview->grab().toImage().pixelColor(
+                  canvasOf(preview).topLeft() + QPoint(40, 20)).name(),
+              QStringLiteral("#0000ff"))
+        << "拖到列表末尾后屏幕基项应盖住图片层";
+
+    // 再拖回最前：屏幕回到最底层，图片重新露出来。
+    dragRow(list, screenAt, list->visualItemRect(list->item(0)).topLeft() + QPoint(20, 0));
+    pumpEvents();
+    EXPECT_EQ(screenRow(list), 0) << "屏幕采集应可以被拖回最前";
+    EXPECT_EQ(preview->grab().toImage().pixelColor(
+                  canvasOf(preview).topLeft() + QPoint(40, 20)).name(),
+              QStringLiteral("#ff0000"));
+}
+
+// ── 隐藏的主窗口（录制时最小化到托盘）点退出必须真的结束事件循环 ────
+//
+// QWidget::close() 对隐藏窗口只发 QCloseEvent，不触发 lastWindowClosed；
+// 旧实现把菜单/托盘的"退出"直接连到 close()，进程就留在托盘里退不掉。
+// 这条用例必须放在文件末尾：quit() 会让本线程的后续事件循环立即返回，
+// 按 ctest 逐用例进程运行时不受影响，直接跑整个 exe 时也不影响前面的用例。
+TEST(WpsRecGuiWindow, ClosingMainWindowWithoutCloseToTrayQuitsTheApplication)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+
+    bool timedOut = false;
+    QTimer::singleShot(0, harness.window.get(), [&] { harness.window->close(); });
+    QTimer::singleShot(2000, qApp, [&] {
+        timedOut = true;
+        QCoreApplication::exit(2);
+    });
+    const int exitCode = QCoreApplication::exec();
+    EXPECT_FALSE(timedOut) << "关闭到托盘被禁用时，关掉主窗口应当结束事件循环";
+    EXPECT_EQ(exitCode, 0);
+}
+
+TEST(WpsRecGuiWindow, QuitActionEndsHiddenWindowSession)
+{
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+    harness.window->hide();
+    pumpEvents();
+    ASSERT_TRUE(harness.window->isHidden());
+
+    QAction* quitAction = nullptr;
+    for (QAction* action : harness.window->findChildren<QAction*>()) {
+        if (action->text() == QStringLiteral("退出")) {
+            quitAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(quitAction, nullptr) << "文件菜单/托盘里找不到退出动作";
+
+    bool timedOut = false;
+    QTimer::singleShot(0, quitAction, &QAction::trigger);
+    QTimer::singleShot(2000, qApp, [&] {
+        timedOut = true;
+        QCoreApplication::exit(2);
+    });
+    // 必须走 QCoreApplication::exec()：QCoreApplication::quit() 只有在它自己的
+    // 主事件循环里（in_exec）才生效；测试若用局部 QEventLoop，quit() 会直接返回，
+    // 无法验证真实应用里的退出路径。
+    const int exitCode = QCoreApplication::exec();
+    EXPECT_FALSE(timedOut) << "隐藏的主窗口点退出后事件循环没有结束，进程会留在托盘";
+    EXPECT_EQ(exitCode, 0);
+    EXPECT_TRUE(harness.window->isHidden());
+}
+
+// ── 托盘菜单的"退出"也要真正结束隐藏的主窗口会话 ──────────────────
+//
+// 与上一条同理，必须放在文件末尾。
+TEST(WpsRecGuiWindow, TrayQuitActionEndsHiddenWindowSession)
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        GTEST_SKIP() << "本机没有系统托盘，这条用例没有触发路径";
+    }
+
+    WindowHarness harness(WpsRecFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.window->show();
+    pumpEvents();
+    harness.window->hide();
+    pumpEvents();
+    ASSERT_TRUE(harness.window->isHidden());
+
+    auto* tray = harness.window->findChild<QSystemTrayIcon*>();
+    ASSERT_NE(tray, nullptr) << "托盘没建出来";
+    ASSERT_NE(tray->contextMenu(), nullptr);
+
+    QAction* quitAction = nullptr;
+    for (QAction* action : tray->contextMenu()->actions()) {
+        if (action->text() == QStringLiteral("退出")) {
+            quitAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(quitAction, nullptr) << "托盘菜单里没有'退出'";
+
+    bool timedOut = false;
+    QTimer::singleShot(0, quitAction, &QAction::trigger);
+    QTimer::singleShot(2000, qApp, [&] {
+        timedOut = true;
+        QCoreApplication::exit(2);
+    });
+    const int exitCode = QCoreApplication::exec();
+    EXPECT_FALSE(timedOut) << "从托盘点退出后事件循环没有结束，进程会留在托盘";
+    EXPECT_EQ(exitCode, 0);
+    EXPECT_TRUE(harness.window->isHidden());
 }
 
 } // namespace

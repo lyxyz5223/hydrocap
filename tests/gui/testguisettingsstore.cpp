@@ -70,6 +70,7 @@ WpsRecRecordingSettings customSettings()
     settings.videoDeviceId = QStringLiteral("monitor:1");
     settings.regionEnabled = true;
     settings.region = QRect(-1600, 120, 800, 600);
+    settings.regionFrameVisible = false;
     settings.frameRate = 60;
     settings.quality = 0; // 自定义码率
     settings.bitrateKbps = 9000;
@@ -123,6 +124,7 @@ void expectSame(const WpsRecRecordingSettings& actual, const WpsRecRecordingSett
     EXPECT_EQ(actual.videoDeviceId, expected.videoDeviceId) << "videoDeviceId";
     EXPECT_EQ(actual.regionEnabled, expected.regionEnabled) << "regionEnabled";
     EXPECT_EQ(actual.region, expected.region) << "region";
+    EXPECT_EQ(actual.regionFrameVisible, expected.regionFrameVisible) << "regionFrameVisible";
     EXPECT_EQ(actual.frameRate, expected.frameRate) << "frameRate";
     EXPECT_EQ(actual.quality, expected.quality) << "quality";
     EXPECT_EQ(actual.bitrateKbps, expected.bitrateKbps) << "bitrateKbps";
@@ -174,7 +176,9 @@ TEST(WpsRecSettingsStoreTest, RoundTripKeepsEveryPanelValue)
     TempSettingsFile file;
     WpsRecSettingsStore store(file.path());
 
-    const WpsRecRecordingSettings written = customSettings();
+    WpsRecRecordingSettings written = customSettings();
+    written.screenshotShortcut.clear();
+    written.recordingShortcut = QStringLiteral("Ctrl+Shift+F8");
     ASSERT_TRUE(store.save(written)) << store.lastError().toStdString();
     EXPECT_TRUE(store.lastError().isEmpty());
 
@@ -183,6 +187,8 @@ TEST(WpsRecSettingsStoreTest, RoundTripKeepsEveryPanelValue)
     const WpsRecRecordingSettings read = reloaded.load();
     EXPECT_TRUE(reloaded.lastError().isEmpty());
     expectSame(read, written);
+    EXPECT_EQ(read.screenshotShortcut, written.screenshotShortcut);
+    EXPECT_EQ(read.recordingShortcut, written.recordingShortcut);
 }
 
 TEST(WpsRecSettingsStoreTest, DefaultPathAddsNothingToAppConfigLocation)
@@ -349,7 +355,7 @@ TEST(WpsRecSettingsStoreTest, HandEditedValuesAreSanitizedOnLoad)
     EXPECT_EQ(settings.queueMemoryLimitMb, 4096); // 裁到上限
     EXPECT_DOUBLE_EQ(settings.volume, 2.0);
     EXPECT_EQ(settings.countdownSeconds, 0);
-    EXPECT_EQ(settings.countdownBackground, QColor(31, 36, 48))
+    EXPECT_EQ(settings.countdownBackground, QColor(255, 255, 255))
         << "无效颜色退回默认背景色";
     EXPECT_EQ(settings.clickHighlightColor, QColor(255, 255, 255))
         << "手改坏的白色主色退回默认白，不能留成无效 QColor";

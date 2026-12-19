@@ -33,13 +33,16 @@
 #include "wpsrec/port/iwpsrecsession.h"
 
 #include <QElapsedTimer>
+#include <QRectF>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -130,6 +133,10 @@ public:
      * @note 这里不关心失败原因——关窗时用户要的是"文件尽量完整"，不是错误码。
      */
     void shutdown();
+    [[nodiscard]] bool startInputActivity(const config::WpsRecVideoTrackConfig& video,
+                                          const QRectF& screenPlacement);
+    /** @brief 停止并释放输入钩子；准备失败等尚未进入录制的路径也要调用。 */
+    void stopInputActivity();
 
 signals:
     /** @brief 会话状态变化（已切到 UI 线程）。 */
@@ -146,6 +153,7 @@ signals:
 
     /** @brief 录制中失败；message 可直接展示。 */
     void failed(const QString& message);
+    void inputActivitySaveFailed();
 
 private:
     /**
@@ -155,6 +163,9 @@ private:
      * 不需要在跨线程调用时去读控制器上的可变状态。
      */
     class Observer;
+    class InputActivity;
+    std::unique_ptr<InputActivity> m_inputActivity;
+    std::atomic<bool> m_inputCapture{false}; /**< 录制已开始，输入事件才进入采集状态。 */
 
     void handleState(port::WpsRecSessionState state, std::uint64_t generation);
     void handleSessionError(const QString& message, std::uint64_t generation);
@@ -181,6 +192,12 @@ private:
     /** @brief 放掉会话与观察者；调用前必须保证保存线程已 join。 */
     void releaseSession();
 
+    /** @brief 墙钟已录毫秒数（扣掉暂停区间），线程安全，供输入钩子读取。 */
+    [[nodiscard]] qint64 recordingElapsedMs() const;
+
+    /** @brief 输入事件当前是否应当采集（已开始且未暂停），线程安全。 */
+    [[nodiscard]] bool recordingInputActive() const;
+
     runtime::WpsRecRuntime& m_runtime;                          /**< 后端来源，不拥有。 */
     std::unique_ptr<port::IWpsRecRecordingSession> m_session;   /**< 当前会话，空表示空闲。 */
     bool m_prepared{false};                                     /**< 已 prepare、还没 start。 */
@@ -197,6 +214,7 @@ private:
     QElapsedTimer m_wallClock;
     qint64 m_pausedMs{0};                                       /**< 之前暂停累计的毫秒数。 */
     qint64 m_pauseBeganMs{-1};                                  /**< 本次暂停开始的墙钟毫秒；-1 表示未暂停。 */
+    mutable std::mutex m_timeMutex;                            /**< 保护墙钟与暂停计时的跨线程读写。 */
     ipc::WpsRecSessionLock m_sessionLock;                       /**< 录制独占锁，只在录制期间持有。 */
     std::uint64_t m_generation{0};                              /**< 当前世代号，只在 UI 线程读写。 */
     std::filesystem::path m_outputPath;                         /**< 目标路径（start 后可用）。 */

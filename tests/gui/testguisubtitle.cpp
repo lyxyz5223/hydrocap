@@ -1,5 +1,6 @@
 #include "gui/wpsrecffmpeg.h"
 #include "gui/wpsrecsubtitle.h"
+#include "wpsrectestffmpeg.h"
 #include "gui/wpsrecsubtitledialog.h"
 
 #include <gtest/gtest.h>
@@ -121,7 +122,7 @@ TEST(FfmpegRunner, SynthesizesVoiceoverWhenEnabled)
     if (qEnvironmentVariableIsEmpty("WPSREC_TEST_TTS")) {
         GTEST_SKIP() << "设置 WPSREC_TEST_TTS=1 才跑系统语音集成测试";
     }
-    const QString ffmpeg = WpsRecFfmpegRunner::resolveFfmpegExecutable();
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上";
     }
@@ -171,7 +172,7 @@ TEST(FfmpegRunner, TranscribesSpeechWhenAModelIsProvided)
     if (model.isEmpty() || !QFileInfo::exists(model)) {
         GTEST_SKIP() << "设置 WPSREC_WHISPER_MODEL 指向 ggml 模型才跑识别集成测试";
     }
-    const QString ffmpeg = WpsRecFfmpegRunner::resolveFfmpegExecutable();
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上";
     }
@@ -222,7 +223,7 @@ TEST(FfmpegRunner, TranscribesSpeechWhenAModelIsProvided)
 
 TEST(FfmpegRunner, BurnsSubtitlesIntoANewFile)
 {
-    const QString ffmpeg = WpsRecFfmpegRunner::resolveFfmpegExecutable();
+    const QString ffmpeg = ::wpsrec::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
         GTEST_SKIP() << "ffmpeg 不在 PATH 上，跳过烧录集成测试";
     }

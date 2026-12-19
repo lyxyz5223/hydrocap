@@ -1,17 +1,92 @@
 #include "gui/wpsrecicons.h"
 
+#include <QApplication>
 #include <QByteArray>
 #include <QFile>
 #include <QHash>
+#include <QIconEngine>
 #include <QMutex>
 #include <QPainter>
 #include <QPixmap>
+#include <QPixmapCache>
+#include <QStyle>
+#include <QStyleOption>
 #include <QSvgRenderer>
 
 #include <mutex>
+#include <utility>
 
 namespace wpsrec::gui {
 namespace {
+
+class SvgIconEngine final : public QIconEngine
+{
+public:
+    SvgIconEngine(QString key, QByteArray svg) : m_key(std::move(key)), m_svg(std::move(svg)) {}
+
+    QIconEngine* clone() const override { return new SvgIconEngine(m_key, m_svg); }
+
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override
+    {
+        const qreal scale = painter->device()->devicePixelRatioF();
+        painter->drawPixmap(rect, scaledPixmapForSize(rect.size() * scale, mode, state, scale));
+    }
+
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmapForSize(size, mode, state, 1.0);
+    }
+
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        // Qt 6.2–6.7 passes physical pixels here. Qt 6.8+ passes logical pixels.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        return scaledPixmapForSize(size * scale, mode, state, scale);
+#else
+        return scaledPixmapForSize(size, mode, state, scale);
+#endif
+    }
+
+private:
+    QPixmap scaledPixmapForSize(const QSize& pixels, QIcon::Mode mode, QIcon::State, qreal scale)
+    {
+        if (pixels.isEmpty()) {
+            return {};
+        }
+        const QString cacheKey = QStringLiteral("wpsrec.svg/%1/%2x%3")
+                                     .arg(m_key).arg(pixels.width()).arg(pixels.height());
+        QPixmap result;
+        if (!QPixmapCache::find(cacheKey, &result)) {
+            result = QPixmap(pixels);
+            result.fill(Qt::transparent);
+            QPainter painter(&result);
+            painter.setRenderHint(QPainter::Antialiasing);
+            QSvgRenderer renderer(m_svg);
+            renderer.render(&painter, QRectF(QPointF(), QSizeF(pixels)));
+            painter.end();
+            QPixmapCache::insert(cacheKey, result);
+        }
+        if (mode == QIcon::Disabled) {
+            // 半透明淡化比各平台 generatedIconPixmap 的灰化更统一，浅色/深色底都看得清。
+            QPixmap faded(pixels);
+            faded.fill(Qt::transparent);
+            QPainter fadePainter(&faded);
+            fadePainter.setOpacity(0.35);
+            fadePainter.drawPixmap(QPointF(), result);
+            fadePainter.end();
+            result = faded;
+        } else if (mode != QIcon::Normal && qobject_cast<QApplication*>(QCoreApplication::instance())) {
+            QStyleOption option;
+            option.palette = QApplication::palette();
+            result = QApplication::style()->generatedIconPixmap(mode, result, &option);
+        }
+        result.setDevicePixelRatio(scale);
+        return result;
+    }
+
+    QString m_key;
+    QByteArray m_svg;
+};
 
 /**
  * @brief 资源初始化。
@@ -85,6 +160,8 @@ const char* iconName(WpsRecIcon which) noexcept
     case WpsRecIcon::Refresh: return "refresh";
     case WpsRecIcon::Expand: return "expand";
     case WpsRecIcon::Minimize: return "minimize";
+    case WpsRecIcon::ChevronDown: return "chevron-down";
+    case WpsRecIcon::ChevronUp: return "chevron-up";
     case WpsRecIcon::Eye: return "eye";
     case WpsRecIcon::EyeOpen: return "eye-open";
     case WpsRecIcon::EyeOff: return "eye-off";
@@ -94,6 +171,24 @@ const char* iconName(WpsRecIcon which) noexcept
     case WpsRecIcon::Trash: return "trash";
     case WpsRecIcon::Volume: return "volume";
     case WpsRecIcon::VolumeMute: return "volume_mute";
+    case WpsRecIcon::Scissors: return "scissors";
+    case WpsRecIcon::Download: return "download";
+    case WpsRecIcon::FolderOpen: return "folder-open";
+    case WpsRecIcon::Rewind: return "rewind";
+    case WpsRecIcon::FastForward: return "fast-forward";
+    case WpsRecIcon::Cursor: return "mouse-pointer-2";
+    case WpsRecIcon::ListVideo: return "list-video";
+    case WpsRecIcon::VideoTrackPlus: return "video-track-plus";
+    case WpsRecIcon::ListPlus: return "list-plus";
+    case WpsRecIcon::ScissorsDashed: return "scissors-line-dashed";
+    case WpsRecIcon::Merge: return "merge";
+    case WpsRecIcon::RangeStart: return "arrow-left-to-line";
+    case WpsRecIcon::RangeEnd: return "arrow-right-to-line";
+    case WpsRecIcon::Warning: return "triangle-alert";
+    case WpsRecIcon::Monitor: return "monitor";
+    case WpsRecIcon::AppWindow: return "app-window";
+    case WpsRecIcon::RecordStop: return "record-stop";
+    case WpsRecIcon::Copy: return "copy";
     }
     return "unknown";
 }
@@ -124,17 +219,7 @@ QIcon icon(WpsRecIcon which, const QColor& color)
         return {};
     }
 
-    QIcon result;
-    // 多给几个尺寸：16 用于工具按钮、24/32 用于主按钮、48 给高 DPI。
-    for (const int size : {16, 20, 24, 32, 48}) {
-        QPixmap pixmap(size, size);
-        pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        renderer.render(&painter);
-        painter.end();
-        result.addPixmap(pixmap);
-    }
+    const QIcon result(new SvgIconEngine(key, std::move(data)));
 
     const QMutexLocker locker(&iconCacheMutex());
     iconCache().insert(key, result);

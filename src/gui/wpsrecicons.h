@@ -4,7 +4,7 @@
  * @file wpsrecicons.h
  * @brief 界面上用到的矢量图标。
  *
- * 图标是随工程分发的一组 24×24 SVG（iconoir 风格的线条/实心图形），运行时按颜色渲染成
+ * 图标是随工程分发的一组 24×24 SVG，包括 Lucide 及项目原有图标，运行时按颜色渲染成
  * 多尺寸 QIcon，不依赖系统主题、也不依赖网络。颜色参数化的原因：主窗口是浅色、
  * 悬浮条是深色，同一份图标要用两种颜色；录制键还要单独用红色。
  *
@@ -41,6 +41,8 @@ enum class WpsRecIcon {
     Refresh,
     Expand,
     Minimize,
+    ChevronDown,
+    ChevronUp,
     Eye,
     EyeOpen,
     EyeOff,
@@ -50,6 +52,24 @@ enum class WpsRecIcon {
     Trash,
     Volume,
     VolumeMute,
+    Scissors,
+    Download,
+    FolderOpen,
+    Rewind,
+    FastForward,
+    Cursor,
+    ListVideo,
+    VideoTrackPlus,
+    ListPlus,
+    ScissorsDashed,
+    Merge,
+    RangeStart,
+    RangeEnd,
+    Warning,
+    Monitor,
+    AppWindow,
+    RecordStop,
+    Copy,
 };
 
 /**

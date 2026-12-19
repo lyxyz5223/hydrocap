@@ -2,7 +2,7 @@
 
 #include "gui/wpsrecsettings.h"
 
-#include <QComboBox>
+#include "wpsreccombobox.h"
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
@@ -24,7 +24,7 @@ WpsRecResolutionRow::WpsRecResolutionRow(QWidget* parent)
     row->setContentsMargins(0, 0, 0, 0);
     row->setSpacing(6);
 
-    m_presetCombo = new QComboBox(this);
+    m_presetCombo = new WpsRecComboBox(this);
     m_presetCombo->setObjectName(QStringLiteral("resolutionCombo"));
     for (const WpsRecResolutionPreset& preset : g_resolutionPresets) {
         m_presetCombo->addItem(tr(preset.label));

@@ -2,6 +2,7 @@
 
 #include "gui/wpsreccolorswatch.h"
 #include "gui/wpsrecclickoverlay.h"
+#include "gui/wpsreciconbutton.h"
 #include "gui/wpsrecresolutionrow.h"
 #include "gui/wpsrecwindowband.h"
 #include "runtime/wpsrecruntime.h"
@@ -10,9 +11,10 @@
 
 #include <QCheckBox>
 #include <QColorDialog>
-#include <QComboBox>
+#include "wpsreccombobox.h"
 #include <QCameraDevice>
 #include <QDialogButtonBox>
+#include <QKeySequenceEdit>
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -76,14 +78,14 @@ void WpsRecSettingsDialog::buildUi()
     m_resolution = new WpsRecResolutionRow(recordPage);
     m_resolution->setResolution(m_initial.resolutionWidth, m_initial.resolutionHeight);
 
-    m_fpsCombo = new QComboBox(recordPage);
+    m_fpsCombo = new WpsRecComboBox(recordPage);
     m_fpsCombo->setObjectName(QStringLiteral("settingsFpsCombo"));
     for (const int fps : g_frameRates) {
         m_fpsCombo->addItem(tr("%1 fps").arg(fps), fps);
     }
     selectByData(m_fpsCombo, m_initial.frameRate, 0);
 
-    m_qualityCombo = new QComboBox(recordPage);
+    m_qualityCombo = new WpsRecComboBox(recordPage);
     m_qualityCombo->setObjectName(QStringLiteral("settingsQualityCombo"));
     const QString qualityLabels[]{tr("高质量"), tr("标准"), tr("小体积"), tr("自定义码率")};
     for (std::size_t i = 0; i < g_qualityLevels.size(); ++i) {
@@ -118,7 +120,7 @@ void WpsRecSettingsDialog::buildUi()
     m_queueMemorySpin->setToolTip(
         tr("限制录制时用于缓冲画面的内存。降低上限可能增加丢帧。"));
 
-    m_countdownCombo = new QComboBox(recordPage);
+    m_countdownCombo = new WpsRecComboBox(recordPage);
     m_countdownCombo->setObjectName(QStringLiteral("settingsCountdownCombo"));
     for (const int seconds : {0, 3, 5, 10}) {
         m_countdownCombo->addItem(seconds == 0 ? tr("立即开始") : tr("%1 秒").arg(seconds),
@@ -127,7 +129,7 @@ void WpsRecSettingsDialog::buildUi()
     selectByData(m_countdownCombo, m_initial.countdownSeconds, 0);
 
     m_countdownBackground = m_initial.countdownBackground;
-    m_countdownColorButton = new QPushButton(recordPage);
+    m_countdownColorButton = new WpsRecFlatButton(recordPage);
     m_countdownColorButton->setObjectName(QStringLiteral("settingsCountdownColorButton"));
     m_countdownColorButton->setFixedSize(52, 24);
     m_countdownColorButton->setCursor(Qt::PointingHandCursor);
@@ -139,7 +141,7 @@ void WpsRecSettingsDialog::buildUi()
     countdownRow->addWidget(new QLabel(tr("背景"), recordPage));
     countdownRow->addWidget(m_countdownColorButton);
 
-    m_containerCombo = new QComboBox(recordPage);
+    m_containerCombo = new WpsRecComboBox(recordPage);
     m_containerCombo->setObjectName(QStringLiteral("settingsContainerCombo"));
     for (const config::WpsRecContainerProfile* const* item = config::allContainers();
          *item != nullptr; ++item) {
@@ -148,7 +150,7 @@ void WpsRecSettingsDialog::buildUi()
     }
     selectByData(m_containerCombo, m_initial.container, 0);
 
-    m_minimizeCombo = new QComboBox(recordPage);
+    m_minimizeCombo = new WpsRecComboBox(recordPage);
     m_minimizeCombo->setObjectName(QStringLiteral("settingsMinimizeCombo"));
     m_minimizeCombo->addItem(tr("不自动最小化"), static_cast<int>(WpsRecMinimizeMode::None));
     m_minimizeCombo->addItem(tr("最小化到任务栏"), static_cast<int>(WpsRecMinimizeMode::Taskbar));
@@ -174,14 +176,40 @@ void WpsRecSettingsDialog::buildUi()
     recordForm->addRow(tr("倒计时"), countdownRow);
     recordForm->addRow(tr("视频格式"), m_containerCombo);
     recordForm->addRow(tr("开始录制时"), m_minimizeCombo);
+    m_closeToTrayCheck = new QCheckBox(tr("关闭窗口时最小化到托盘"), recordPage);
+    m_closeToTrayCheck->setObjectName(QStringLiteral("settingsCloseToTrayCheck"));
+    m_closeToTrayCheck->setChecked(m_initial.closeToTray);
+    recordForm->addRow(m_closeToTrayCheck);
+    m_inputActivityCheck = new QCheckBox(tr("记录鼠标点击和键盘活动（Ctrl+Shift+F12 暂停或恢复）"), recordPage);
+    m_inputActivityCheck->setObjectName(QStringLiteral("settingsInputActivityCheck"));
+    m_inputActivityCheck->setChecked(m_initial.recordInputActivity);
+    m_inputActivityCheck->setToolTip(tr("键盘轨仅记录活动时间。隐私快捷键仅控制输入事件轨，屏幕和音频继续录制。"));
+    recordForm->addRow(m_inputActivityCheck);
     tabs->addTab(recordPage, tr("录制"));
+    auto* shortcutsPage = new QWidget(tabs);
+    auto* shortcutsForm = new QFormLayout(shortcutsPage);
+    const auto shortcutEdit = [shortcutsPage](const QString& value, const QString& name) {
+        auto* edit = new QKeySequenceEdit(QKeySequence::fromString(value, QKeySequence::PortableText),
+                                         shortcutsPage);
+        edit->setObjectName(name);
+        edit->setToolTip(tr("按下修饰键加字母、数字或功能键。清空可禁用；Ctrl+Shift+F12 为隐私快捷键，不能占用。"));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        edit->setClearButtonEnabled(true);
+        edit->setMaximumSequenceLength(1);
+#endif
+        return edit;
+    };
+    m_screenshotShortcut = shortcutEdit(m_initial.screenshotShortcut, QStringLiteral("screenshotShortcutEdit"));
+    m_recordingShortcut = shortcutEdit(m_initial.recordingShortcut, QStringLiteral("recordingShortcutEdit"));
+    shortcutsForm->addRow(tr("截图并编辑"), m_screenshotShortcut);
+    shortcutsForm->addRow(tr("录屏快捷栏"), m_recordingShortcut);
 
     // ── 音视频 ────────────────────────────────────────────────────────
     auto* avPage = new QWidget(tabs);
     auto* avForm = new QFormLayout(avPage);
     avForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
-    m_audioModeCombo = new QComboBox(avPage);
+    m_audioModeCombo = new WpsRecComboBox(avPage);
     m_audioModeCombo->setObjectName(QStringLiteral("settingsAudioModeCombo"));
     m_audioModeCombo->addItem(tr("不录制声音"), kAudioNone);
     m_audioModeCombo->addItem(tr("麦克风"), kAudioMic);
@@ -189,7 +217,7 @@ void WpsRecSettingsDialog::buildUi()
     m_audioModeCombo->addItem(tr("麦克风 + 系统声音"), kAudioMix);
     selectByData(m_audioModeCombo, static_cast<int>(m_initial.audioMode), 0);
 
-    m_audioDeviceCombo = new QComboBox(avPage);
+    m_audioDeviceCombo = new WpsRecComboBox(avPage);
     m_audioDeviceCombo->setObjectName(QStringLiteral("settingsAudioDeviceCombo"));
     m_audioDevices.clear();
     if (m_runtime.devices != nullptr) {
@@ -202,7 +230,7 @@ void WpsRecSettingsDialog::buildUi()
 
     // 混音第二路（系统回环）的设备：只有选了混音才显示。填充放到 addRow 之后
     // （见 avForm->addRow 那几行），因为 setRowVisible 要求控件已经在表单里。
-    m_audioDevice2Combo = new QComboBox(avPage);
+    m_audioDevice2Combo = new WpsRecComboBox(avPage);
     m_audioDevice2Combo->setObjectName(QStringLiteral("settingsAudioDevice2Combo"));
 
     m_volumeSlider = new QSlider(Qt::Horizontal, avPage);
@@ -244,7 +272,7 @@ void WpsRecSettingsDialog::buildUi()
     m_clickDurationSpin->setSuffix(tr(" ms"));
     m_clickDurationSpin->setMinimumWidth(110);
     m_clickColor = m_initial.clickHighlightColor;
-    m_clickColorButton = new QPushButton(avPage);
+    m_clickColorButton = new WpsRecFlatButton(avPage);
     m_clickColorButton->setObjectName(QStringLiteral("settingsClickColorButton"));
     m_clickColorButton->setFixedSize(52, 24);
     m_clickColorButton->setCursor(Qt::PointingHandCursor);
@@ -252,7 +280,7 @@ void WpsRecSettingsDialog::buildUi()
     connect(m_clickColorButton, &QPushButton::clicked, this,
             &WpsRecSettingsDialog::chooseClickColor);
     m_clickShadowColor = m_initial.clickHighlightShadowColor;
-    m_clickShadowColorButton = new QPushButton(avPage);
+    m_clickShadowColorButton = new WpsRecFlatButton(avPage);
     m_clickShadowColorButton->setObjectName(QStringLiteral("settingsClickShadowColorButton"));
     m_clickShadowColorButton->setFixedSize(52, 24);
     m_clickShadowColorButton->setCursor(Qt::PointingHandCursor);
@@ -279,7 +307,7 @@ void WpsRecSettingsDialog::buildUi()
     m_clickPreview->setObjectName(QStringLiteral("settingsClickPreview"));
     m_clickPreview->setAccessibleName(tr("点击光圈预览"));
     m_clickPreview->setAlignment(Qt::AlignCenter);
-    auto* tryClick = new QPushButton(tr("试播光圈"), m_clickOptions);
+    auto* tryClick = new WpsRecFlatButton(tr("试播光圈"), m_clickOptions);
     previewLayout->addWidget(m_clickPreview);
     previewLayout->addWidget(tryClick, 0, Qt::AlignCenter);
     clickLayout->addLayout(previewLayout);
@@ -310,7 +338,7 @@ void WpsRecSettingsDialog::buildUi()
     connect(m_clickHighlightCheck, &QCheckBox::toggled, this, syncClick);
     syncClick();
 
-    m_backendCombo = new QComboBox(avPage);
+    m_backendCombo = new WpsRecComboBox(avPage);
     m_backendCombo->setObjectName(QStringLiteral("settingsBackendCombo"));
     m_backendCombo->addItem(tr("自动（优先系统捕获）"),
                             static_cast<int>(config::WpsRecCaptureBackend::Auto));
@@ -322,7 +350,7 @@ void WpsRecSettingsDialog::buildUi()
                             static_cast<int>(config::WpsRecCaptureBackend::Gdi));
     selectByData(m_backendCombo, static_cast<int>(m_initial.captureBackend), 0);
 
-    m_encoderCombo = new QComboBox(avPage);
+    m_encoderCombo = new WpsRecComboBox(avPage);
     m_encoderCombo->setObjectName(QStringLiteral("settingsEncoderCombo"));
     m_encoderCombo->addItem(tr("自动（30fps 软件优先，60fps 硬件优先）"),
                             static_cast<int>(port::WpsRecEncoderPreference::Auto));
@@ -338,7 +366,7 @@ void WpsRecSettingsDialog::buildUi()
     m_cameraCheck->setObjectName(QStringLiteral("settingsCameraCheck"));
     m_cameraCheck->setChecked(m_initial.cameraEnabled);
 
-    m_cameraDeviceCombo = new QComboBox(avPage);
+    m_cameraDeviceCombo = new WpsRecComboBox(avPage);
     m_cameraDeviceCombo->setObjectName(QStringLiteral("settingsCameraDeviceCombo"));
     m_cameraDeviceCombo->addItem(tr("系统默认摄像头"), QString());
     for (const QCameraDevice& camera : QMediaDevices::videoInputs()) {
@@ -353,7 +381,7 @@ void WpsRecSettingsDialog::buildUi()
     }
     selectByData(m_cameraDeviceCombo, m_initial.cameraDeviceId, 0);
 
-    m_cameraCornerCombo = new QComboBox(avPage);
+    m_cameraCornerCombo = new WpsRecComboBox(avPage);
     m_cameraCornerCombo->setObjectName(QStringLiteral("settingsCameraCornerCombo"));
     m_cameraCornerCombo->addItem(tr("右下角"),
                                  static_cast<int>(WpsRecCameraCorner::BottomRight));
@@ -444,7 +472,7 @@ void WpsRecSettingsDialog::buildUi()
     m_directoryEdit = new QLineEdit(m_initial.directory, outputPage);
     m_directoryEdit->setObjectName(QStringLiteral("settingsDirectoryEdit"));
     m_directoryEdit->setMinimumWidth(460);
-    m_browseButton = new QPushButton(tr("浏览…"), outputPage);
+    m_browseButton = new WpsRecFlatButton(tr("浏览…"), outputPage);
     m_browseButton->setObjectName(QStringLiteral("settingsBrowseButton"));
     auto* directoryRow = new QHBoxLayout();
     directoryRow->addWidget(m_directoryEdit, 1);
@@ -472,6 +500,7 @@ void WpsRecSettingsDialog::buildUi()
     m_previewSnappingCheck->setToolTip(tr("移动和缩放时贴合录制边界或中心线，旋转时贴合 15° 的倍数。"));
     advancedForm->addRow(m_previewSnappingCheck);
     tabs->addTab(advancedPage, tr("高级"));
+    tabs->addTab(shortcutsPage, tr("快捷键"));
 
     root->addWidget(tabs, 1);
 
@@ -701,6 +730,7 @@ WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
     settings.countdownBackground = m_countdownBackground;
     settings.container = m_containerCombo->currentData().toString();
     settings.minimizeMode = static_cast<WpsRecMinimizeMode>(m_minimizeCombo->currentData().toInt());
+    settings.closeToTray = m_closeToTrayCheck->isChecked();
 
     settings.audioMode = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
     settings.audioDeviceId = m_audioDeviceCombo->currentData().toString();
@@ -708,6 +738,7 @@ WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
     settings.volume = m_volumeSlider->value() / 100.0;
     settings.drawCursor = m_cursorCheck->isChecked();
 
+    settings.recordInputActivity = m_inputActivityCheck->isChecked();
     settings.clickHighlight = m_clickHighlightCheck->isChecked();
     settings.showClickHighlightOnScreen = m_clickOnScreenCheck->isChecked();
     settings.clickHighlightRadius = m_clickRadiusSpin->value();
@@ -733,6 +764,8 @@ WpsRecRecordingSettings WpsRecSettingsDialog::collect() const
     settings.previewSnapping = m_previewSnappingCheck->isChecked();
 
     settings.directory = m_directoryEdit->text();
+    settings.screenshotShortcut = m_screenshotShortcut->keySequence().toString(QKeySequence::PortableText);
+    settings.recordingShortcut = m_recordingShortcut->keySequence().toString(QKeySequence::PortableText);
     settings.nameTemplate = m_templateEdit->text();
     return settings;
 }

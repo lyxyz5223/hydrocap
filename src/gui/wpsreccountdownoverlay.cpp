@@ -72,6 +72,9 @@ void WpsRecCountdownOverlay::start(const QRect& targetRect, int seconds)
 
 void WpsRecCountdownOverlay::setTargetRect(const QRect& targetRect)
 {
+    if (m_targetRect == targetRect) {
+        return;
+    }
     m_targetRect = targetRect;
     // 隐藏期间只记下来，等 start()/下一次显示再定位；否则会把一个不该出现的叠层挪来挪去。
     if (isVisible() && m_seconds > 0) {
@@ -153,18 +156,24 @@ void WpsRecCountdownOverlay::paintEvent(QPaintEvent*)
 
     const QRectF panel = rect().adjusted(14, 14, -14, -14);
 
+    // 根据背景明暗选择文字与描边颜色：默认白底黑字，用户改选深色底时自动换回浅色字。
+    const int luminance = (m_backgroundColor.red() * 299 + m_backgroundColor.green() * 587
+                           + m_backgroundColor.blue() * 114)
+                          / 1000;
+    const bool lightBackground = luminance >= 160;
+
     // 手动画一层由外向内加深的椭圆阴影。用 QGraphicsDropShadowEffect 也能做，但它会
     // 在每一帧把整窗离屏渲染一遍；倒计时只有 1 个数字，没必要付这个代价。
     painter.setPen(Qt::NoPen);
     for (int layer = 7; layer >= 1; --layer) {
-        painter.setBrush(QColor(0, 0, 0, 6 + layer * 3));
+        painter.setBrush(QColor(0, 0, 0, lightBackground ? 3 + layer * 2 : 6 + layer * 3));
         const qreal spread = layer * 2.0;
         painter.drawEllipse(panel.adjusted(-spread, -spread, spread, spread));
     }
 
     QColor background = m_backgroundColor;
-    background.setAlpha(232);
-    painter.setPen(QPen(QColor(255, 255, 255, 45), 1.5));
+    background.setAlpha(lightBackground ? 244 : 232);
+    painter.setPen(QPen(lightBackground ? QColor(0, 0, 0, 32) : QColor(255, 255, 255, 45), 1.5));
     painter.setBrush(background);
     painter.drawEllipse(panel);
 
@@ -179,17 +188,17 @@ void WpsRecCountdownOverlay::paintEvent(QPaintEvent*)
     numberFont.setPointSize(46);
     numberFont.setBold(true);
     painter.setFont(numberFont);
-    painter.setPen(QColor(0, 0, 0, 120));
+    painter.setPen(QColor(0, 0, 0, lightBackground ? 30 : 120));
     painter.drawText(numberRect.translated(1.0, 2.0), Qt::AlignCenter,
                      QString::number(m_seconds));
-    painter.setPen(QColor(250, 250, 250));
+    painter.setPen(lightBackground ? QColor(20, 22, 26) : QColor(250, 250, 250));
     painter.drawText(numberRect, Qt::AlignCenter, QString::number(m_seconds));
 
     const QRectF captionRect(panel.left(), panel.bottom() - 50.0, panel.width(), 20.0);
     QFont captionFont = font();
     captionFont.setPointSize(9);
     painter.setFont(captionFont);
-    painter.setPen(QColor(208, 212, 222));
+    painter.setPen(lightBackground ? QColor(90, 97, 110) : QColor(208, 212, 222));
     painter.drawText(captionRect, Qt::AlignCenter, tr("即将开始录制"));
 }
 

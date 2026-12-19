@@ -3,8 +3,8 @@
 /**
  * @file wpsrecsubtitle.h
  * @brief 字幕的纯数据模型：时间轴、SRT 读写与合法性检查。
- * @note 这一层不碰界面也不碰 FFmpeg：烧录/识别都由 `WpsRecFfmpegRunner` 起外部进程，
- *       这里只负责"用户在表格里改的那几行"怎么变成一份合法的 SRT。
+ * @note 这一层不碰界面也不碰 FFmpeg：烧录/识别由 `WpsRecFfmpegRunner` 在进程内调用
+ *       libavfilter，这里只负责"用户在表格里改的那几行"怎么变成一份合法的 SRT。
  */
 
 #include <QString>

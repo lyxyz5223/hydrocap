@@ -2,26 +2,26 @@
 
 /**
  * @file wpsrecffmpeg.h
- * @brief 进阶功能的进程封装：字幕烧录、语音识别、配音混音。
- * @note 这几件事都交给外部 `ffmpeg.exe` 做：
- *       - 主程序只链接了 avformat/avcodec/avutil/swresample/swscale，没有 avfilter；
- *       - libass/whisper 都在 ffmpeg 的滤镜里，走进程比把 avfilter 和模型拖进安装包轻得多。
- *       所有参数都按单个 argv 传给 QProcess，不经过 shell，中文/空格路径不会被拆开。
+ * @brief 进阶功能的进程内封装：字幕烧录、语音识别、配音混音。
+ * @note 全部通过 libavfilter 等动态库在进程内完成，不再启动 ffmpeg.exe / ffprobe.exe。
+ *       配音文本的语音合成仍使用 Windows 自带的 PowerShell 调用系统语音（不依赖 FFmpeg）。
  */
 
 #include <QObject>
+#include <QFutureWatcher>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <atomic>
+#include <functional>
 #include <memory>
 
-class QProcess;
+#include "gui/wpsrecsubtitle.h"
+
 class QTemporaryDir;
 
 namespace wpsrec::gui {
-
-struct WpsRecSubtitleCue;
 
 class WpsRecFfmpegRunner final : public QObject {
     Q_OBJECT
@@ -33,13 +33,10 @@ public:
     WpsRecFfmpegRunner(const WpsRecFfmpegRunner&) = delete;
     WpsRecFfmpegRunner& operator=(const WpsRecFfmpegRunner&) = delete;
 
-    /** @brief 按“环境变量 → 可执行文件同目录 → PATH”找 ffmpeg；找不到返回空。 */
-    [[nodiscard]] static QString resolveFfmpegExecutable();
-
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] QString lastError() const;
 
-    /** @brief 把字幕烧进画面，输出新文件（-c:v libx264，音轨复制）。 */
+    /** @brief 把字幕烧进画面，输出新文件。 */
     void burnSubtitles(const QString& inputPath, const QVector<WpsRecSubtitleCue>& cues,
                        const QString& outputPath);
 
@@ -51,7 +48,7 @@ public:
     void synthesizeVoiceover(const QString& inputPath, const QString& text,
                              const QString& outputPath, double originalVolume = 0.25);
 
-    /** @brief 杀掉当前进程；finished(false, ..., "已取消") 会随后到达。 */
+    /** @brief 取消当前任务；finished(false, ..., "已取消") 会随后到达。 */
     void cancel();
 
 signals:
@@ -60,27 +57,21 @@ signals:
     void finished(bool ok, const QString& outputPath, const QString& error);
 
 private:
-    enum class Task { None, Burn, Transcribe, Voiceover };
+    struct TaskResult {
+        bool ok{false};
+        QString output;
+        QString error;
+    };
 
-    void startFfmpeg(const QStringList& arguments, Task task, const QString& expectedOutput,
-                     const QString& workDir);
-    void startSpeech(const QString& inputPath, const QString& text, const QString& outputPath,
-                     double originalVolume);
-    void runMixStep(const QString& inputPath, const QString& wavPath, const QString& outputPath,
-                    double originalVolume);
-    void onProcessFinished(int exitCode, int status);
+    void startWorker(const QString& description,
+                     std::function<TaskResult(const std::shared_ptr<std::atomic_bool>&)> work);
     void finishWithError(const QString& message);
-    void finishWithSuccess(const QString& outputPath);
 
-    QProcess* m_process{nullptr};
+    QFutureWatcher<TaskResult>* m_watcher{nullptr};
     std::unique_ptr<QTemporaryDir> m_temp;
-    Task m_task{Task::None};
-    QString m_expectedOutput;
-    QString m_finalOutput;
-    QString m_burnInput;
-    double m_originalVolume{0.25};
+    std::shared_ptr<std::atomic_bool> m_cancel;
+    bool m_running{false};
     QString m_lastError;
-    bool m_cancelled{false};
 };
 
 } // namespace wpsrec::gui

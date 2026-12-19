@@ -33,21 +33,15 @@ class QVideoWidget;
 namespace wpsrec::gui {
 
 class WpsRecSubtitleDialog;
+class WpsRecEditTimeline;
+class WpsRecEditorWindow;
 
-/**
- * @brief 播放器页：左侧录制历史、右侧播放画面、底部控件条，外加一条可展开的剪辑面板。
- *
- * 剪辑面板分三页——裁剪、拆分、合并——共用"当前文件"与同一个工作线程；同一时刻只允许
- * 一个导出任务，导出期间该页的导出按钮变成"取消导出"。
- *
- * 为什么要这个页面：录制完不跳外部软件就能回看和掐头尾，是这个产品区别于"能录"的
- * 工具的地方。把历史列表放进同一窗口，是为了回看时不用每点一条就重新弹一次窗口。
- */
+/** @brief 录制列表播放器与独立剪辑窗口共用的媒体控制界面。 */
 class WpsRecPlayerPage : public QDialog {
     Q_OBJECT
 
 public:
-    explicit WpsRecPlayerPage(QWidget* parent = nullptr);
+    explicit WpsRecPlayerPage(QWidget* parent = nullptr, bool editor = false);
     ~WpsRecPlayerPage() override;
 
     // 返回录制文件所在目录：录制历史是按这个目录扫出来的；当前打开的文件不在这个目录
@@ -66,7 +60,7 @@ public:
     // 禁用（不能裁剪），而不是留着按钮点了才报错。传 nullptr 也会把已展开的面板收回。
     /** @brief 注入剪辑后端；nullptr 表示本机没有剪辑能力，入口随之禁用。 */
     void setPostProcessFactory(port::IWpsRecPostProcessFactory* factory);
-    /** @brief 展开剪辑面板并把刀口范围对齐到当前媒体时长。 */
+    /** @brief 在独立窗口中剪辑列表选中的录制。 */
     void showEditPanel();
 
 protected:
@@ -96,7 +90,14 @@ private:
         std::atomic<bool>& m_cancel;
     };
 
-    void onEditToggleClicked(bool checked);
+    void loadInputEvents();
+    void refreshFocusTrack();
+    const bool m_editorMode;
+    WpsRecEditorWindow* m_editorWindow{nullptr};
+    WpsRecEditTimeline* m_timeline{nullptr};
+    QListWidget* m_clickEvents{nullptr};
+    QListWidget* m_focusEvents{nullptr};
+    std::vector<port::WpsRecClickFocus> m_clickFocus;
     /** @brief 把两个刀口框（以及拆分切点框）的量程对齐到媒体时长；0 表示"未知"，不覆盖。 */
     void applyTrimRange(qint64 duration);
     void useCurrentPositionAsBegin();

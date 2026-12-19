@@ -16,6 +16,7 @@
 #include <QImage>
 #include <QObject>
 #include <QPointF>
+#include <QString>
 #include <QTransform>
 #include <QVector>
 #include <QWidget>
@@ -42,11 +43,22 @@ struct WpsRecSourceLayerVisual {
     qreal rotation{0.0};
     bool visible{true};
     bool sharedCapture{false};
+    // 文字图层：image 只作为 48px 基准布局用的度量图；真正绘制时按目标尺寸重新渲染文字，
+    // 避免放大位图导致发虚。
+    QString text;
+    QString fontFamily;
+    QColor textColor{Qt::white};
+    bool bold{false};
+    bool textBackground{true};
 };
 
+QImage renderSourceTextImage(const QString& text, const QString& family, const QColor& color,
+                             bool bold, bool background);
 std::vector<QRect> sourceLayerRects(const QSize& size,
                                     const QList<WpsRecSourceLayerVisual>& layers);
 QTransform sourceLayerTransform(const QRectF& bounds, qreal rotation);
+void paintSourceLayer(QPainter& painter, const QRectF& bounds,
+                      const WpsRecSourceLayerVisual& layer);
 void paintSourceLayers(QPainter& painter, const QRect& canvas,
                        const QList<WpsRecSourceLayerVisual>& layers, bool clipToCanvas = true);
 std::shared_ptr<port::IWpsRecVideoProcessor> makeSourceLayers(QList<WpsRecSourceLayerVisual> layers,
@@ -54,6 +66,33 @@ std::shared_ptr<port::IWpsRecVideoProcessor> makeSourceLayers(QList<WpsRecSource
 std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenPlacement(const QRectF& placement);
 std::shared_ptr<port::IWpsRecVideoProcessor> makeSharedScreenLayers(
     const QRectF& primary, QList<WpsRecSourceLayerVisual> layers);
+
+/**
+ * @brief 原始屏幕帧的共享快照。
+ * @note 处理器链开头把采集器送来的屏幕帧存下来，之后每个屏幕来源按自己在列表中
+ *       的位置把这一帧画回画布，屏幕不再是只能垫在最底下的特例。
+ */
+class WpsRecScreenSnapshot final {
+public:
+    /** @brief 记录当前帧（只保留引用，帧本身不可变）。 */
+    void store(const media::WpsRecVideoFrame& frame);
+    /** @brief 取最近记录的帧；没有记录过时返回空。 */
+    [[nodiscard]] std::optional<media::WpsRecVideoFrame> frame() const;
+
+private:
+    mutable std::mutex m_mutex;
+    std::optional<media::WpsRecVideoFrame> m_frame;
+};
+
+/** @brief 记录输入帧的屏幕快照处理器，原样放行输入帧。 */
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenSnapshot(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot);
+/** @brief 把快照里的屏幕帧按归一化矩形画到当前画布上（屏幕采集基项）。 */
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenBlit(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot, const QRectF& placement);
+/** @brief 把快照里的屏幕帧按图层矩形画到当前画布上（屏幕副本图层）。 */
+std::shared_ptr<port::IWpsRecVideoProcessor> makeScreenLayerBlit(
+    std::shared_ptr<WpsRecScreenSnapshot> snapshot, const WpsRecSourceLayerVisual& layer);
 
 /** @brief 标注工具。 */
 enum class WpsRecAnnotationTool : int {

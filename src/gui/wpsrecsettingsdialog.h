@@ -19,6 +19,7 @@
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QKeySequenceEdit;
 class QLineEdit;
 class QPushButton;
 class QSlider;
@@ -84,6 +85,8 @@ private:
 
     runtime::WpsRecRuntime& m_runtime; /**< 设备枚举来源，不拥有。 */
     WpsRecRecordingSettings m_initial; /**< 构造时的取值；保留不在这里编辑的字段。 */
+    QKeySequenceEdit* m_screenshotShortcut{nullptr};
+    QKeySequenceEdit* m_recordingShortcut{nullptr};
     QVector<port::WpsRecDeviceInfo> m_audioDevices; /**< 枚举到的音频设备。 */
 
     WpsRecResolutionRow* m_resolution{nullptr};
@@ -104,6 +107,8 @@ private:
     QLabel* m_volumeLabel{nullptr};
     QCheckBox* m_cursorCheck{nullptr};
 
+    QCheckBox* m_inputActivityCheck{nullptr};
+    QCheckBox* m_closeToTrayCheck{nullptr};
     QCheckBox* m_clickHighlightCheck{nullptr};
     QCheckBox* m_clickOnScreenCheck{nullptr};
     QWidget* m_clickOptions{nullptr};

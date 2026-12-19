@@ -1,15 +1,30 @@
 #include "gui/wpsrecsessioncontroller.h"
 
+#include <windows.h>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPointF>
+#include <QSaveFile>
+#include <QUuid>
+
 #include "ipc/wpsreclisessionfile.h"
 #include "runtime/wpsrecruntime.h"
 
 #include <QMetaObject>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace wpsrec::gui {
@@ -54,6 +69,48 @@ std::string nowIso8601()
     return std::string{text};
 }
 
+/**
+ * @brief 把虚拟键码转成可展示的按键名称。
+ * @param[in] vkCode 虚拟键码。
+ * @param[in] extended 是否为扩展键。
+ * @return 按键名，取不到名称时返回带键码的兜底文本。
+ */
+QString keyName(const DWORD vkCode, const bool extended)
+{
+    const UINT scanCode = MapVirtualKeyW(vkCode, MAPVK_VK_TO_VSC);
+    LONG keyData = LONG((scanCode & 0xFFu) << 16);
+    if (extended) {
+        keyData |= (1 << 24);
+    }
+    wchar_t buffer[64]{};
+    const int length = GetKeyNameTextW(keyData, buffer, 64);
+    QString name = length > 0 ? QString::fromWCharArray(buffer, length).trimmed() : QString();
+    if (name.isEmpty()) {
+        switch (vkCode) {
+        case VK_SPACE: name = QStringLiteral("Space"); break;
+        case VK_RETURN: name = QStringLiteral("Enter"); break;
+        case VK_ESCAPE: name = QStringLiteral("Esc"); break;
+        case VK_TAB: name = QStringLiteral("Tab"); break;
+        case VK_BACK: name = QStringLiteral("Backspace"); break;
+        case VK_DELETE: name = QStringLiteral("Delete"); break;
+        case VK_INSERT: name = QStringLiteral("Insert"); break;
+        case VK_HOME: name = QStringLiteral("Home"); break;
+        case VK_END: name = QStringLiteral("End"); break;
+        case VK_PRIOR: name = QStringLiteral("PageUp"); break;
+        case VK_NEXT: name = QStringLiteral("PageDown"); break;
+        case VK_LEFT: name = QStringLiteral("Left"); break;
+        case VK_RIGHT: name = QStringLiteral("Right"); break;
+        case VK_UP: name = QStringLiteral("Up"); break;
+        case VK_DOWN: name = QStringLiteral("Down"); break;
+        default: break;
+        }
+    }
+    if (name.isEmpty()) {
+        name = QStringLiteral("VK 0x%1").arg(vkCode, 2, 16, QLatin1Char('0')).toUpper();
+    }
+    return name;
+}
+
 } // namespace
 
 /**
@@ -66,6 +123,414 @@ std::string nowIso8601()
  * 它还负责把"这条回调属于哪一次录制"随事件一起带过去：世代号在构造时固定，
  * 之后不再变——这正是 `start()` 失败后能丢弃陈旧事件（Preparing/Failed）的依据。
  */
+class WpsRecSessionController::InputActivity final {
+public:
+    InputActivity(WpsRecSessionController& owner, const config::WpsRecVideoTrackConfig& video,
+                  const QRectF& placement)
+        : m_owner(owner), m_placement(placement)
+    {
+        if (video.regionEnabled) {
+            m_screen = QRect(video.regionX, video.regionY, video.regionWidth, video.regionHeight);
+        } else if (!video.windowId.empty()) {
+            m_window = reinterpret_cast<HWND>(QString::fromStdString(video.windowId).toULongLong());
+        } else if (video.deviceId.starts_with("monitor:")) {
+            struct Selection { int remaining; QRect& screen; };
+            Selection selection{QString::fromStdString(video.deviceId.substr(8)).toInt(), m_screen};
+            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rect, LPARAM data) -> BOOL {
+                auto& target = *reinterpret_cast<Selection*>(data);
+                if (target.remaining-- != 0) {
+                    return TRUE;
+                }
+                target.screen = QRect(rect->left, rect->top, rect->right - rect->left,
+                                      rect->bottom - rect->top);
+                return FALSE;
+            }, reinterpret_cast<LPARAM>(&selection));
+        } else {
+            m_screen = QRect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        }
+    }
+
+    ~InputActivity()
+    {
+        stop();
+        if (!m_partPath.isEmpty()) {
+            (void)QFile::remove(m_partPath);
+        }
+    }
+
+    bool start()
+    {
+        InputActivity* expected = nullptr;
+        if (!s_active.compare_exchange_strong(expected, this, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+            return false;
+        }
+        // 钩子回调里逐条事件写临时文件（NDJSON），只有生成最终 .input.json 时才在
+        // 保存线程里流式拼接成 JSON 对象。这样长录制不会把全部事件堆在内存里。
+        m_partPath = QDir::tempPath() + QStringLiteral("/wpsrec-input-%1.part")
+            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        m_parts.setFileName(m_partPath);
+        if (!m_parts.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            m_parts.setFileName(QString());
+            m_partPath.clear();
+            if (s_active.load(std::memory_order_acquire) == this) {
+                s_active.store(nullptr, std::memory_order_release);
+            }
+            return false;
+        }
+        {
+            std::lock_guard lock(m_startMutex);
+            m_ready = false;
+            m_started = false;
+        }
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        m_thread = std::thread([this] { hookThreadMain(); });
+        {
+            std::unique_lock lock(m_startMutex);
+            m_readyCv.wait(lock, [this] { return m_ready; });
+            if (!m_started) {
+                lock.unlock();
+                if (m_thread.joinable()) {
+                    m_thread.join();
+                }
+                m_parts.close();
+                (void)QFile::remove(m_partPath);
+                m_partPath.clear();
+                if (s_active.load(std::memory_order_acquire) == this) {
+                    s_active.store(nullptr, std::memory_order_release);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void stop()
+    {
+        if (s_active.load(std::memory_order_acquire) == this) {
+            s_active.store(nullptr, std::memory_order_release);
+        }
+        std::thread thread;
+        std::uint32_t threadId = 0;
+        {
+            std::lock_guard lock(m_startMutex);
+            if (m_thread.joinable()) {
+                thread = std::move(m_thread);
+                threadId = m_threadId;
+                m_threadId = 0;
+                m_ready = false;
+            }
+        }
+        if (thread.joinable()) {
+            if (threadId != 0) {
+                (void)::PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+            }
+            thread.join();
+        }
+        {
+            std::lock_guard lock(m_startMutex);
+            m_keyboard = nullptr;
+            m_mouse = nullptr;
+        }
+        // stop() 之后钩子线程已退出，这里独占缓冲区并收尾临时文件。
+        flush();
+        if (m_parts.isOpen()) {
+            m_parts.close();
+        }
+    }
+
+    bool save(const QString& path) const
+    {
+        if (m_writeFailed || m_partPath.isEmpty()) {
+            return false;
+        }
+        QFile parts(m_partPath);
+        if (!parts.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        QSaveFile file(path + QStringLiteral(".input.json"));
+        if (!file.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        const QByteArray head = "{\"version\":1,\"events\":[";
+        if (file.write(head) != head.size()) {
+            return false;
+        }
+        bool first = true;
+        QByteArray line;
+        while (!(line = parts.readLine()).isEmpty()) {
+            while (line.endsWith('\n') || line.endsWith('\r')) {
+                line.chop(1);
+            }
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (!first && file.write(",", 1) != 1) {
+                return false;
+            }
+            first = false;
+            if (file.write(line) != line.size()) {
+                return false;
+            }
+        }
+        const QByteArray tail = "]}";
+        if (file.write(tail) != tail.size() || !file.commit()) {
+            return false;
+        }
+        (void)QFile::remove(m_partPath);
+        return true;
+    }
+
+    /** @brief 开录时先记下光标当前位置，让从第一帧开始的跟随效果也有可用轨迹。 */
+    void seedCursor()
+    {
+        POINT point{};
+        if (GetCursorPos(&point)) {
+            move(point);
+        }
+    }
+
+private:
+    bool collecting() const
+    {
+        return !m_shielded && m_owner.recordingInputActive();
+    }
+
+    void flush()
+    {
+        if (m_buffer.isEmpty() || !m_parts.isOpen()) {
+            return;
+        }
+        if (m_parts.write(m_buffer) != m_buffer.size()) {
+            m_writeFailed = true;
+        }
+        m_buffer.clear();
+    }
+
+    void append(QJsonObject event, qint64 ms)
+    {
+        if (m_writeFailed) {
+            return;
+        }
+        event.insert(QStringLiteral("ms"), ms);
+        m_buffer += QJsonDocument(event).toJson(QJsonDocument::Compact);
+        m_buffer += '\n';
+        if (m_buffer.size() >= 64 * 1024) {
+            flush();
+        }
+    }
+
+    bool mapPoint(POINT point, QPointF& mapped) const
+    {
+        QRect rect = m_screen;
+        if (m_window) {
+            RECT client{};
+            POINT origin{};
+            if (!GetClientRect(m_window, &client) || !ClientToScreen(m_window, &origin)) {
+                return false;
+            }
+            rect = QRect(origin.x, origin.y, client.right, client.bottom);
+        }
+        if (m_placement.isEmpty() || rect.width() <= 0 || rect.height() <= 0
+            || !rect.contains(point.x, point.y)) {
+            return false;
+        }
+        mapped.setX(m_placement.x() + m_placement.width() * (point.x - rect.x()) / rect.width());
+        mapped.setY(m_placement.y() + m_placement.height() * (point.y - rect.y()) / rect.height());
+        return true;
+    }
+
+    void click(POINT point)
+    {
+        QPointF mapped;
+        if (!mapPoint(point, mapped)) {
+            return;
+        }
+        append({{QStringLiteral("kind"), QStringLiteral("click")},
+                {QStringLiteral("x"), mapped.x()}, {QStringLiteral("y"), mapped.y()}},
+               m_owner.recordingElapsedMs());
+    }
+
+    void move(POINT point)
+    {
+        const qint64 now = m_owner.recordingElapsedMs();
+        if (m_lastMoveTime >= 0 && now - m_lastMoveTime < 33) {
+            return;
+        }
+        QPointF mapped;
+        if (!mapPoint(point, mapped)) {
+            return;
+        }
+        if (m_lastMoveTime >= 0
+            && std::abs(mapped.x() - m_lastMovePoint.x()) + std::abs(mapped.y() - m_lastMovePoint.y())
+                < 0.0005) {
+            return;
+        }
+        append({{QStringLiteral("kind"), QStringLiteral("move")},
+                {QStringLiteral("x"), mapped.x()}, {QStringLiteral("y"), mapped.y()}},
+               now);
+        m_lastMoveTime = now;
+        m_lastMovePoint = mapped;
+    }
+
+    QString cachedKeyName(const DWORD vkCode, const bool extended)
+    {
+        const int index = int(vkCode & 0xFFu) + (extended ? 256 : 0);
+        QString& name = m_keyNames[index];
+        if (name.isEmpty()) {
+            name = keyName(vkCode, extended);
+        }
+        return name;
+    }
+
+    static LRESULT CALLBACK mouseEvent(int code, WPARAM message, LPARAM data)
+    {
+        auto* activity = s_active.load(std::memory_order_acquire);
+        if (code == HC_ACTION && activity) {
+            const auto& event = *reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+            if (!(event.flags & LLMHF_INJECTED) && activity->collecting()) {
+                if (message == WM_MOUSEMOVE) {
+                    activity->move(event.pt);
+                } else if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN
+                           || message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN) {
+                    activity->click(event.pt);
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, message, data);
+    }
+
+    static LRESULT CALLBACK keyboardEvent(int code, WPARAM message, LPARAM data)
+    {
+        auto* activity = s_active.load(std::memory_order_acquire);
+        if (code == HC_ACTION && activity) {
+            const auto& event = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+            if (!(event.flags & LLKHF_INJECTED)) {
+                const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+                if (event.vkCode == VK_F12) {
+                    const bool shortcut = (GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                        && (GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                        && !(GetAsyncKeyState(VK_MENU) & 0x8000);
+                    if (down && shortcut && !activity->m_shortcutHeld) {
+                        activity->m_shielded = !activity->m_shielded;
+                        activity->m_shortcutHeld = true;
+                        MessageBeep(activity->m_shielded ? MB_ICONWARNING : MB_OK);
+                    }
+                    if (activity->m_shortcutHeld) {
+                        activity->m_shortcutHeld = down;
+                        return 1;
+                    }
+                }
+                if (down && activity->collecting()
+                    && event.vkCode != VK_LCONTROL && event.vkCode != VK_RCONTROL
+                    && event.vkCode != VK_LSHIFT && event.vkCode != VK_RSHIFT) {
+                    const bool extended = (event.flags & LLKHF_EXTENDED) != 0;
+                    activity->append({{QStringLiteral("kind"), QStringLiteral("key")},
+                                      {QStringLiteral("key"),
+                                       activity->cachedKeyName(event.vkCode, extended)},
+                                      {QStringLiteral("vk"), int(event.vkCode)}},
+                                     activity->m_owner.recordingElapsedMs());
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, message, data);
+    }
+
+    void hookThreadMain()
+    {
+        MSG message{};
+        (void)::PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        const DWORD threadId = ::GetCurrentThreadId();
+        HHOOK keyboard =
+            ::SetWindowsHookExW(WH_KEYBOARD_LL, keyboardEvent, ::GetModuleHandleW(nullptr), 0);
+        HHOOK mouse = keyboard != nullptr
+            ? ::SetWindowsHookExW(WH_MOUSE_LL, mouseEvent, ::GetModuleHandleW(nullptr), 0)
+            : nullptr;
+        {
+            std::lock_guard lock(m_startMutex);
+            m_threadId = static_cast<std::uint32_t>(threadId);
+            m_keyboard = keyboard;
+            m_mouse = mouse;
+            m_started = keyboard != nullptr && mouse != nullptr;
+            if (!m_started) {
+                if (mouse != nullptr) {
+                    (void)::UnhookWindowsHookEx(mouse);
+                }
+                if (keyboard != nullptr) {
+                    (void)::UnhookWindowsHookEx(keyboard);
+                }
+                m_keyboard = nullptr;
+                m_mouse = nullptr;
+            }
+            m_ready = true;
+        }
+        m_readyCv.notify_all();
+        if (!m_started) {
+            return;
+        }
+        while (::GetMessageW(&message, nullptr, 0, 0) > 0) {
+            (void)::TranslateMessage(&message);
+            (void)::DispatchMessageW(&message);
+        }
+        if (mouse != nullptr) {
+            (void)::UnhookWindowsHookEx(mouse);
+        }
+        if (keyboard != nullptr) {
+            (void)::UnhookWindowsHookEx(keyboard);
+        }
+    }
+
+    inline static std::atomic<InputActivity*> s_active{nullptr};
+    WpsRecSessionController& m_owner;
+    QRectF m_placement;
+    QRect m_screen;
+    HWND m_window{nullptr};
+    HHOOK m_keyboard{nullptr};
+    HHOOK m_mouse{nullptr};
+    std::mutex m_startMutex;
+    std::condition_variable m_readyCv;
+    std::thread m_thread;
+    std::uint32_t m_threadId{0};
+    bool m_ready{false};
+    bool m_started{false};
+    QFile m_parts;
+    QString m_partPath;
+    QByteArray m_buffer;
+    bool m_writeFailed{false};
+    std::array<QString, 512> m_keyNames;
+    bool m_shielded{false};
+    bool m_shortcutHeld{false};
+    qint64 m_lastMoveTime{-1};
+    QPointF m_lastMovePoint;
+};
+
+bool WpsRecSessionController::startInputActivity(const config::WpsRecVideoTrackConfig& video,
+                                                const QRectF& screenPlacement)
+{
+    if (m_inputActivity) {
+        m_inputActivity->stop();
+        m_inputActivity.reset();
+    }
+    auto activity = std::make_unique<InputActivity>(*this, video, screenPlacement);
+    if (!activity->start()) {
+        m_inputCapture.store(false, std::memory_order_release);
+        return false;
+    }
+    m_inputActivity = std::move(activity);
+    return true;
+}
+
+void WpsRecSessionController::stopInputActivity()
+{
+    if (m_inputActivity) {
+        m_inputActivity->stop();
+        m_inputActivity.reset();
+    }
+    m_inputCapture.store(false, std::memory_order_release);
+}
+
 class WpsRecSessionController::Observer final : public port::IWpsRecSessionObserver {
 public:
     /**
@@ -230,9 +695,16 @@ QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& conf
         m_pendingError.clear();
         m_outputPath = m_session->outputPath();
         m_startedAt = nowIso8601();
-        m_wallClock.start();
-        m_pausedMs = 0;
-        m_pauseBeganMs = -1;
+        {
+            std::lock_guard lock(m_timeMutex);
+            m_wallClock.start();
+            m_pausedMs = 0;
+            m_pauseBeganMs = -1;
+        }
+        m_inputCapture.store(true, std::memory_order_release);
+        if (m_inputActivity) {
+            m_inputActivity->seedCursor();
+        }
         publishRecord(m_session->state());
         m_pollTimer.start();
         return {};
@@ -285,9 +757,16 @@ QString WpsRecSessionController::start(const config::WpsRecRecordingConfig& conf
     m_pendingError.clear();
     m_outputPath = m_session->outputPath();
     m_startedAt = nowIso8601();
-    m_wallClock.start();
-    m_pausedMs = 0;
-    m_pauseBeganMs = -1;
+    {
+        std::lock_guard lock(m_timeMutex);
+        m_wallClock.start();
+        m_pausedMs = 0;
+        m_pauseBeganMs = -1;
+    }
+    m_inputCapture.store(true, std::memory_order_release);
+    if (m_inputActivity) {
+        m_inputActivity->seedCursor();
+    }
 
     // 先落一次 session.json：`--status` 在开始后的第一秒内就能看到 recording。
     publishRecord(m_session->state());
@@ -305,7 +784,11 @@ void WpsRecSessionController::stop()
         return;
     }
 
+    m_inputCapture.store(false, std::memory_order_release);
     m_pollTimer.stop();
+    if (m_inputActivity) {
+        m_inputActivity->stop();
+    }
 
     // 不变量：保存线程存活期间绝不 reset m_session。
     //   * handleFinished 先 join 再 reset；
@@ -320,6 +803,11 @@ void WpsRecSessionController::stop()
         auto stopped = session->stop();
         if (stopped.ok()) {
             const QString path = fromPath(stopped.value().outputPath);
+            const bool inputSaved = !m_inputActivity || m_inputActivity->save(path);
+            if (!inputSaved) {
+                QMetaObject::invokeMethod(this, &WpsRecSessionController::inputActivitySaveFailed,
+                                          Qt::QueuedConnection);
+            }
             QMetaObject::invokeMethod(
                 this, [this, path] { handleFinished(path, QString()); }, Qt::QueuedConnection);
             return;
@@ -342,8 +830,11 @@ QString WpsRecSessionController::pause()
     if (!paused.ok()) {
         return statusText(paused);
     }
-    if (m_pauseBeganMs < 0) {
-        m_pauseBeganMs = m_wallClock.isValid() ? m_wallClock.elapsed() : 0;
+    {
+        std::lock_guard lock(m_timeMutex);
+        if (m_pauseBeganMs < 0) {
+            m_pauseBeganMs = m_wallClock.isValid() ? m_wallClock.elapsed() : 0;
+        }
     }
     return {};
 }
@@ -358,15 +849,19 @@ QString WpsRecSessionController::resume()
     if (!resumed.ok()) {
         return statusText(resumed);
     }
-    if (m_pauseBeganMs >= 0 && m_wallClock.isValid()) {
-        m_pausedMs += m_wallClock.elapsed() - m_pauseBeganMs;
-        m_pauseBeganMs = -1;
+    {
+        std::lock_guard lock(m_timeMutex);
+        if (m_pauseBeganMs >= 0 && m_wallClock.isValid()) {
+            m_pausedMs += m_wallClock.elapsed() - m_pauseBeganMs;
+            m_pauseBeganMs = -1;
+        }
     }
     return {};
 }
 
 void WpsRecSessionController::shutdown()
 {
+    m_inputCapture.store(false, std::memory_order_release);
     m_pollTimer.stop();
 
     if (m_stopThread.joinable()) {
@@ -385,15 +880,25 @@ void WpsRecSessionController::shutdown()
 
     if (m_session) {
         // 关窗时的最后一次保存。已处于 Completed 时它只会做清理并返回状态错误，不影响文件。
-        (void)m_session->stop();
+        if (m_inputActivity) {
+            m_inputActivity->stop();
+        }
+        const auto stopped = m_session->stop();
+        if (stopped.ok() && m_inputActivity) {
+            if (!m_inputActivity->save(fromPath(stopped.value().outputPath))) {
+                emit inputActivitySaveFailed();
+            }
+        }
         releaseSession();
         return;
     }
+    stopInputActivity();
     m_sessionLock.release();
 }
 
 void WpsRecSessionController::releaseSession()
 {
+    stopInputActivity();
     m_session.reset();
     m_observer.reset();
     m_prepared = false;
@@ -438,6 +943,7 @@ void WpsRecSessionController::handleState(port::WpsRecSessionState state,
         return;
     }
 
+    m_inputCapture.store(false, std::memory_order_release);
     m_pollTimer.stop();
 
     // 停止线程正在保存时，由它投回来的 handleFinished 报错；这里重复报就成了两个弹窗。
@@ -528,13 +1034,7 @@ void WpsRecSessionController::poll()
     // `stats.elapsed` 是"已经编码到哪儿"：4K 标注合成把编码线程拖慢时它会停住，
     // 用户就会看到录制计时卡死。墙钟按真实时间走（扣掉暂停），两者取大保证单调；
     // 计数器只负责显示，成片时长仍由内核按实际写入的包算。
-    qint64 wallMs = 0;
-    if (m_wallClock.isValid()) {
-        const qint64 nowMs = m_wallClock.elapsed();
-        const qint64 pausedMs =
-            m_pausedMs + (m_pauseBeganMs >= 0 ? nowMs - m_pauseBeganMs : 0);
-        wallMs = nowMs - pausedMs;
-    }
+    const qint64 wallMs = recordingElapsedMs();
     const qint64 encodedMs = static_cast<qint64>(stats.elapsed.count() / 1'000'000);
     emit elapsedChanged(encodedMs > wallMs ? encodedMs : wallMs);
     emit metricsChanged(stats.frameCount, stats.droppedFrames, stats.fps, stats.bytesWritten);
@@ -543,6 +1043,25 @@ void WpsRecSessionController::poll()
     // 就是这里写的内容。GUI 没有控制管道，所以必须显式标 foreground。
     // 这里读一次当前状态是恰当的：定时轮询没有任何"回调带的状态"可言。
     publishRecord(m_session->state());
+}
+
+qint64 WpsRecSessionController::recordingElapsedMs() const
+{
+    std::lock_guard lock(m_timeMutex);
+    if (!m_wallClock.isValid()) {
+        return 0;
+    }
+    const qint64 nowMs = m_wallClock.elapsed();
+    return nowMs - (m_pausedMs + (m_pauseBeganMs >= 0 ? nowMs - m_pauseBeganMs : 0));
+}
+
+bool WpsRecSessionController::recordingInputActive() const
+{
+    if (!m_inputCapture.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard lock(m_timeMutex);
+    return m_wallClock.isValid() && m_pauseBeganMs < 0;
 }
 
 void WpsRecSessionController::publishRecord(port::WpsRecSessionState state)

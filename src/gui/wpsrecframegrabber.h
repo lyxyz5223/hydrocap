@@ -17,6 +17,7 @@
 #include "wpsrec/media/wpsrecvideoframe.h"
 
 #include <QImage>
+#include <QRect>
 #include <QString>
 
 namespace wpsrec::runtime {
@@ -33,6 +34,9 @@ namespace wpsrec::gui {
 struct WpsRecGrabbedFrame {
     QImage image;   /**< 抓到的一帧；空表示失败。 */
     QString error;  /**< 失败原因；成功时为空。 */
+    /**< 可选的来源位置（全局逻辑坐标）。窗口截图时填入被选窗口的屏幕区域，
+     *   截图界面据此把窗口画面和选区放回原来的位置，而不是居中缩放显示。 */
+    QRect screenRect;
 };
 
 /**

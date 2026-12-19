@@ -1,4 +1,5 @@
 #include "gui/wpsrecfloatingbar.h"
+#include "wpsreciconbutton.h"
 
 #include "gui/wpsrecicons.h"
 #include "gui/wpsrectaskbar.h"
@@ -17,9 +18,6 @@
 
 namespace wpsrec::gui {
 namespace {
-
-/** @brief 悬浮条上的图标颜色：深色底上用浅色线条。 */
-constexpr QColor kFloatingIconColor(0xee, 0xee, 0xee);
 
 /** @brief 把窗口排除出屏幕捕获。
  * @param[in] widget 目标窗口，必须已经 `show()`（此前还没有有效的 HWND）。
@@ -40,18 +38,53 @@ bool excludeWindowFromCapture(QWidget* widget)
 
 } // namespace
 
+QColor WpsRecFloatingSurface::iconColor()
+{
+    // 与应用主体一致：浅色底上使用深色线条。
+    return QColor(0x26, 0x2a, 0x30);
+}
+
+WpsRecFloatingSurface::WpsRecFloatingSurface(QWidget* parent, Qt::WindowFlags flags)
+    : QWidget(parent, flags)
+{
+    if (parent == nullptr) {
+        setAttribute(Qt::WA_TranslucentBackground);
+    }
+    setFixedHeight(kHeight);
+}
+
+void WpsRecFloatingSurface::configureRow(QHBoxLayout* row)
+{
+    row->setContentsMargins(18, 8, 12, 8);
+    row->setSpacing(10);
+}
+
+void WpsRecFloatingSurface::paintEvent(QPaintEvent*)
+{
+    // 半透明顶层窗口每次重绘都要重新合成；把圆角底缓存成一张小 pixmap，
+    // 悬停/点击按钮时只做一次位图拷贝，不再跑抗锯齿路径。
+    if (m_background.isNull() || m_background.size() != size()) {
+        m_background = QPixmap(size());
+        m_background.fill(Qt::transparent);
+        QPainter painter(&m_background);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setPen(QPen(QColor(0, 0, 0, 28), 1));
+        painter.setBrush(QColor(255, 255, 255, 242));
+        painter.drawRoundedRect(m_background.rect().adjusted(1, 1, -1, -1), kRadius, kRadius);
+    }
+    QPainter painter(this);
+    painter.drawPixmap(0, 0, m_background);
+}
+
 WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
-    : QWidget(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
+    : WpsRecFloatingSurface(parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
 {
     setWindowTitle(tr("wpsrecorder 录制中"));
     setObjectName(QStringLiteral("floatingBar"));
-    setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
-    setFixedHeight(52);
 
     auto* row = new QHBoxLayout(this);
-    row->setContentsMargins(18, 8, 12, 8);
-    row->setSpacing(10);
+    configureRow(row);
 
     m_dot = new QLabel(this);
     m_dot->setObjectName(QStringLiteral("floatingDot"));
@@ -73,32 +106,32 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     m_elapsedLabel->setFont(elapsedFont);
 
     // 截图放在暂停左边：录制中主窗口可能已经藏起来了，用户只能从这里截屏。
-    m_annotationButton = new QPushButton(this);
+    auto* annotationButton =
+        new WpsRecIconButton(this, WpsRecFloatingSurface::kButtonSize, WpsRecFloatingSurface::kGlyphSize);
+    m_annotationButton = annotationButton;
     m_annotationButton->setObjectName(QStringLiteral("floatingAnnotationButton"));
-    m_annotationButton->setIcon(icon(WpsRecIcon::Pen, kFloatingIconColor));
-    m_annotationButton->setIconSize(QSize(18, 18));
+    m_annotationButton->setIcon(icon(WpsRecIcon::Pen, iconColor()));
     m_annotationButton->setCheckable(true);
-    m_annotationButton->setFixedSize(34, 34);
     m_annotationButton->setToolTip(tr("画笔标注"));
 
-    m_screenshotButton = new QPushButton(this);
+    auto* screenshotButton =
+        new WpsRecIconButton(this, WpsRecFloatingSurface::kButtonSize, WpsRecFloatingSurface::kGlyphSize);
+    m_screenshotButton = screenshotButton;
     m_screenshotButton->setObjectName(QStringLiteral("floatingScreenshotButton"));
-    m_screenshotButton->setIcon(icon(WpsRecIcon::Camera, kFloatingIconColor));
-    m_screenshotButton->setIconSize(QSize(18, 18));
-    m_screenshotButton->setFixedSize(34, 34);
+    m_screenshotButton->setIcon(icon(WpsRecIcon::Camera, iconColor()));
     m_screenshotButton->setToolTip(tr("截图"));
 
-    m_pauseButton = new QPushButton(this);
+    auto* pauseButton =
+        new WpsRecIconButton(this, WpsRecFloatingSurface::kButtonSize, WpsRecFloatingSurface::kGlyphSize);
+    m_pauseButton = pauseButton;
     m_pauseButton->setObjectName(QStringLiteral("floatingPauseButton"));
-    m_pauseButton->setIcon(icon(WpsRecIcon::Pause, kFloatingIconColor));
-    m_pauseButton->setIconSize(QSize(18, 18));
-    m_pauseButton->setFixedSize(34, 34);
+    m_pauseButton->setIcon(icon(WpsRecIcon::Pause, iconColor()));
     m_pauseButton->setToolTip(tr("暂停"));
-    m_stopButton = new QPushButton(this);
+    auto* stopButton =
+        new WpsRecIconButton(this, WpsRecFloatingSurface::kButtonSize, WpsRecFloatingSurface::kGlyphSize);
+    m_stopButton = stopButton;
     m_stopButton->setObjectName(QStringLiteral("floatingStopButton"));
     m_stopButton->setIcon(icon(WpsRecIcon::Stop, QColor(0xe5, 0x39, 0x35)));
-    m_stopButton->setIconSize(QSize(18, 18));
-    m_stopButton->setFixedSize(34, 34);
     m_stopButton->setToolTip(tr("停止"));
 
     row->addWidget(m_dot);
@@ -112,12 +145,8 @@ WpsRecFloatingBar::WpsRecFloatingBar(QWidget* parent)
     row->addWidget(m_stopButton);
 
     // 背景不写进样式表：paintEvent 已经画了圆角底，两边都画会叠出两层半透明。
-    setStyleSheet(QStringLiteral(
-        "QLabel{color:#eeeeee;}"
-        "QPushButton{background:rgba(255,255,255,28);border:none;border-radius:8px;"
-        "padding:0px;}"
-        "QPushButton:hover{background:rgba(255,255,255,50);}"
-        "QPushButton:checked{background:#3d7eff;}"));
+    // 与主界面一致采用浅色卡片；按钮的扁平样式统一来自应用级样式表。
+    setStyleSheet(QStringLiteral("QLabel{color:#262a30;}"));
 
     connect(m_annotationButton, &QPushButton::toggled, this,
             &WpsRecFloatingBar::annotationToggled);
@@ -138,9 +167,9 @@ void WpsRecFloatingBar::setPaused(bool paused)
 {
     m_paused = paused;
     // 悬浮条只放图标：暂停时显示"播放"（继续），录制时显示"暂停"；文案放 tooltip，
-    // 不占横向空间，也避免深色底上小字看不清。
+    // 不占横向空间，也避免小字在狭长条上挤在一起。
     m_pauseButton->setIcon(icon(paused ? WpsRecIcon::Play : WpsRecIcon::Pause,
-                                kFloatingIconColor));
+                                iconColor()));
     m_pauseButton->setToolTip(paused ? tr("继续") : tr("暂停"));
     setState(paused ? QStringLiteral("#fb8c00") : QStringLiteral("#e53935"),
              paused ? tr("已暂停") : tr("正在录制"));
@@ -162,28 +191,6 @@ void WpsRecFloatingBar::setAnnotationActive(bool active)
 {
     const QSignalBlocker blocker(m_annotationButton);
     m_annotationButton->setChecked(active);
-}
-
-void WpsRecFloatingBar::rebuildBackground()
-{
-    // 半透明顶层窗口每次重绘都要重新合成；把圆角底缓存成一张小 pixmap，
-    // 悬停/点击按钮时只做一次位图拷贝，不再跑抗锯齿路径。
-    m_background = QPixmap(size());
-    m_background.fill(Qt::transparent);
-    QPainter painter(&m_background);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(QColor(255, 255, 255, 40), 1));
-    painter.setBrush(QColor(28, 28, 30, 235));
-    painter.drawRoundedRect(m_background.rect().adjusted(1, 1, -1, -1), 12, 12);
-}
-
-void WpsRecFloatingBar::paintEvent(QPaintEvent*)
-{
-    if (m_background.isNull() || m_background.size() != size()) {
-        rebuildBackground();
-    }
-    QPainter painter(this);
-    painter.drawPixmap(0, 0, m_background);
 }
 
 void WpsRecFloatingBar::mousePressEvent(QMouseEvent* event)
@@ -229,6 +236,7 @@ void WpsRecFloatingBar::mouseMoveEvent(QMouseEvent* event)
             const QPoint target = clampDragPosition(global - m_dragOffset, global);
             if (target != pos()) {
                 move(target);
+                emit dragged();
             }
         }
         event->accept();
@@ -246,6 +254,7 @@ void WpsRecFloatingBar::mouseReleaseEvent(QMouseEvent* event)
         const QPoint target = clampDragPosition(global - m_dragOffset, global);
         if (target != pos()) {
             move(target);
+            emit dragged();
         }
     }
     m_dragging = false;

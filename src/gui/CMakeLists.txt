@@ -36,6 +36,8 @@ add_library(wpsrec_gui STATIC
     wpsrecclickoverlay.h
     wpsreccamera.cpp
     wpsreccamera.h
+    wpsreceditorwindow.cpp
+    wpsreceditorwindow.h
     wpsrecffmpeg.cpp
     wpsrecffmpeg.h
     wpsrecprocessorchain.cpp
@@ -47,9 +49,13 @@ add_library(wpsrec_gui STATIC
     wpsrecfloatingbar.cpp
     wpsrecfloatingbar.h
     wpsrecframegrabber.cpp
+    wpsrecscreenshoteditor.cpp
     wpsrecframegrabber.h
     wpsrecicons.cpp
+    wpsrecerrornotice.cpp
     wpsrecicons.h
+    wpsreclogging.cpp
+    wpsreclogging.h
     wpsrecmainwindow.cpp
     wpsrecmainwindow.h
     wpsrecplayerpage.cpp
@@ -58,6 +64,10 @@ add_library(wpsrec_gui STATIC
     wpsrecplayerpage.h
     wpsrecregionselector.cpp
     wpsrecregionselector.h
+    wpsrecregionframeoverlay.cpp
+    wpsrecregionframeoverlay.h
+    wpsrectargetframe.cpp
+    wpsrectargetframe.h
     wpsrecresolutionrow.cpp
     wpsrecresolutionrow.h
     wpsrecscreengeometry.cpp
@@ -86,17 +96,23 @@ add_library(wpsrec_gui STATIC
     wpsrecwindowpickeroverlay.h
 )
 
-# 图标是 iconoir 风格的自绘 SVG，运行时按颜色渲染。资源编进静态库后必须显式
+# SVG 图标在运行时按颜色渲染。资源编进静态库后必须显式
 # Q_INIT_RESOURCE（见 wpsrecicons.cpp），否则某些链接组合会把 qrc 对象丢掉。
 qt_add_resources(wpsrec_gui "wpsrecicons"
     PREFIX "/"
     FILES
+        icons/LICENSE.lucide
         icons/arrow.svg
         icons/camera.svg
+        icons/monitor.svg
+        icons/app-window.svg
+        icons/copy.svg
         icons/close.svg
         icons/crop.svg
         icons/eraser.svg
         icons/expand.svg
+        icons/chevron-down.svg
+        icons/chevron-up.svg
         icons/eye.svg
         icons/eye-open.svg
         icons/eye-off.svg
@@ -108,6 +124,20 @@ qt_add_resources(wpsrec_gui "wpsrecicons"
         icons/lock-slash.svg
         icons/minimize.svg
         icons/pen.svg
+        icons/scissors.svg
+        icons/download.svg
+        icons/folder-open.svg
+        icons/rewind.svg
+        icons/fast-forward.svg
+        icons/mouse-pointer-2.svg
+        icons/list-video.svg
+        icons/video-track-plus.svg
+        icons/list-plus.svg
+        icons/scissors-line-dashed.svg
+        icons/merge.svg
+        icons/arrow-left-to-line.svg
+        icons/arrow-right-to-line.svg
+        icons/triangle-alert.svg
         icons/rectangle.svg
         icons/undo.svg
         icons/pause.svg
@@ -117,6 +147,7 @@ qt_add_resources(wpsrec_gui "wpsrecicons"
         icons/resolution.svg
         icons/settings.svg
         icons/stop.svg
+        icons/record-stop.svg
         icons/timer.svg
         icons/trash.svg
         icons/video.svg
@@ -140,11 +171,11 @@ set_target_properties(wpsrec_gui PROPERTIES AUTOMOC ON)
 
 target_link_libraries(wpsrec_gui
     PUBLIC wpsrec::runtime wpsrec::ipc wpsrec::codec Qt6::Widgets Qt6::Multimedia
-           Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent)
+           Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent wpsrec::media)
 
 if (WIN32)
-    # SHAppBarMessage 在 shell32 里。
-    target_link_libraries(wpsrec_gui PRIVATE shell32)
+    # SHAppBarMessage 在 shell32 里；崩溃日志解析调用栈符号需要 dbghelp。
+    target_link_libraries(wpsrec_gui PRIVATE shell32 dbghelp)
     # window band 是 Windows 8 才有的未公开接口；目标系统版本不够时整段代码不编译。
     if (CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 6.2)
         target_compile_definitions(wpsrec_gui PRIVATE WPSREC_HAS_WINDOW_BAND=1)
@@ -156,6 +187,13 @@ endif()
 # 别人工程时，CMAKE_SOURCE_DIR 指的是别人的根。
 target_include_directories(wpsrec_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 wpsrec_set_warnings(wpsrec_gui)
+
+# 发布构建也要带调试信息（单独的 PDB）：崩溃日志里的调用栈只有地址没有符号时，
+# 无法定位到是哪个函数、哪一行。PDB 不放进 exe，只用于同目录下的崩溃解析。
+if (MSVC)
+    target_compile_options(wpsrec_gui PRIVATE
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:/Zi>)
+endif()
 
 # if (DEBUG)
 #     qt_add_executable(wpsrecorder wpsrecguimain.cpp)
@@ -173,6 +211,13 @@ set_target_properties(wpsrecorder PROPERTIES
 
 target_link_libraries(wpsrecorder PRIVATE wpsrec::gui)
 wpsrec_set_warnings(wpsrecorder)
+
+if (MSVC)
+    target_compile_options(wpsrecorder PRIVATE
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:/Zi>)
+    target_link_options(wpsrecorder PRIVATE
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:/DEBUG>)
+endif()
 
 if (WIN32)
     # exe 自己的图标（标题栏、任务栏、Alt-Tab、资源管理器里的文件图标）。

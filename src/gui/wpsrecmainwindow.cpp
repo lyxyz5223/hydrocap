@@ -1,4 +1,5 @@
 #include "gui/wpsrecmainwindow.h"
+#include "wpsreciconbutton.h"
 
 #include "gui/wpsreccolorswatch.h"
 #include "gui/wpsrecclickoverlay.h"
@@ -16,8 +17,11 @@
 #include "gui/wpsrecwindowcandidates.h"
 #include "gui/wpsrecwindowpickerdialog.h"
 #include "gui/wpsrecwindowpickeroverlay.h"
+#include "gui/wpsrecregionframeoverlay.h"
 #include "gui/wpsrecregionselector.h"
 #include "gui/wpsrecscreengeometry.h"
+#include "gui/wpsrecscreenshoteditor.h"
+#include "gui/wpsrecsegmentedbuttons.h"
 #include "runtime/wpsrecruntime.h"
 
 #include "capture/wpsrecmousehook.h"
@@ -26,14 +30,17 @@
 #include <windows.h>
 
 #include <QAction>
+#include <QApplication>
+#include <QKeySequence>
 #include <QCheckBox>
 #include <QColor>
 #include <QCloseEvent>
-#include <QComboBox>
+#include "wpsreccombobox.h"
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCursor>
 #include <QDateTime>
+#include <QDebug>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
@@ -43,12 +50,22 @@
 #include <QFont>
 #include <QFontComboBox>
 #include <QFormLayout>
+#include <QCameraDevice>
+#include <QDoubleSpinBox>
+#include <QMediaDevices>
 #include <QFutureWatcher>
 #include <QFrame>
 #include <QDialogButtonBox>
+#include <QDialog>
+#include <QDrag>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QGuiApplication>
 #include <QHash>
 #include <QHideEvent>
+#include <QMimeData>
 #include <QIcon>
 #include <QHBoxLayout>
 #include <QImage>
@@ -60,6 +77,8 @@
 #include <QLineF>
 #include <QMenu>
 #include <QMenuBar>
+#include "wpsrecerrornotice.h"
+#include <QGridLayout>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QMetaObject>
@@ -73,6 +92,7 @@
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSignalBlocker>
+#include <QSharedPointer>
 #include <QSlider>
 #include <QSpinBox>
 #include <QDockWidget>
@@ -83,12 +103,14 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <optional>
 #include <utility>
 #include <numbers>
 #include <vector>
+#include <functional>
 #include <QThread>
 #include <QToolButton>
 #include <QProcess>
@@ -110,10 +132,50 @@ namespace {
 constexpr int kPreviewFrameRate = 60;
 constexpr int kPreviewIntervalMs = 1000 / kPreviewFrameRate;
 constexpr int kPreviewVisibilityIntervalMs = 120;
+constexpr int kScreenshotHotkey = 101;
+constexpr int kRecordingHotkey = 102;
+
+bool registerCaptureHotkey(HWND window, int id, const QString& text)
+{
+    if (text.isEmpty()) {
+        return true;
+    }
+    const auto sequence = QKeySequence::fromString(text, QKeySequence::PortableText);
+    if (sequence.count() != 1) {
+        return false;
+    }
+    const auto combination = sequence[0];
+    const auto modifiers = combination.keyboardModifiers();
+    const int key = combination.key();
+    UINT virtualKey = 0;
+    if ((key >= Qt::Key_A && key <= Qt::Key_Z) || (key >= Qt::Key_0 && key <= Qt::Key_9)) {
+        virtualKey = key;
+    } else if (key >= Qt::Key_F1 && key <= Qt::Key_F24) {
+        virtualKey = VK_F1 + key - Qt::Key_F1;
+    }
+    const auto supported = Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier;
+    if (!virtualKey || !modifiers || (modifiers & ~supported)) {
+        return false;
+    }
+    UINT flags = MOD_NOREPEAT;
+    if (modifiers.testFlag(Qt::ControlModifier)) flags |= MOD_CONTROL;
+    if (modifiers.testFlag(Qt::AltModifier)) flags |= MOD_ALT;
+    if (modifiers.testFlag(Qt::ShiftModifier)) flags |= MOD_SHIFT;
+    if (modifiers.testFlag(Qt::MetaModifier)) flags |= MOD_WIN;
+    return !window || RegisterHotKey(window, id, flags, virtualKey);
+}
+
+class RecordingButton final : public WpsRecIconButton
+{
+public:
+    using WpsRecIconButton::WpsRecIconButton;
+    static constexpr int recordIconSize = 44;
+};
 
 WpsRecRecordingSettings withSharedRecordingSettings(WpsRecRecordingSettings sources,
                                                      const WpsRecRecordingSettings& shared)
 {
+    sources.recordInputActivity = shared.recordInputActivity;
     sources.frameRate = shared.frameRate;
     sources.resolutionWidth = shared.resolutionWidth;
     sources.resolutionHeight = shared.resolutionHeight;
@@ -122,6 +184,8 @@ WpsRecRecordingSettings withSharedRecordingSettings(WpsRecRecordingSettings sour
     sources.queueMemoryLimitMb = shared.queueMemoryLimitMb;
     sources.encoderPreference = shared.encoderPreference;
     sources.directory = shared.directory;
+    sources.screenshotShortcut = shared.screenshotShortcut;
+    sources.recordingShortcut = shared.recordingShortcut;
     sources.nameTemplate = shared.nameTemplate;
     sources.container = shared.container;
     sources.countdownSeconds = shared.countdownSeconds;
@@ -139,6 +203,8 @@ WpsRecRecordingSettings withSharedRecordingSettings(WpsRecRecordingSettings sour
     sources.previewSnapping = shared.previewSnapping;
     sources.fullDrawingEnabled = shared.fullDrawingEnabled;
     sources.fullDrawingStrokes = shared.fullDrawingStrokes;
+    sources.fullScreenEnabled = shared.fullScreenEnabled;
+    sources.fullSourceOrder = shared.fullSourceOrder;
     return sources;
 }
 
@@ -203,25 +269,7 @@ QRectF relativeRect(const QRectF& bounds, const QRectF& canvas)
 QImage renderSourceText(const QString& text, const QString& family, const QColor& color,
                          bool bold, bool background)
 {
-    QFont font;
-    if (!family.isEmpty()) {
-        font.setFamily(family);
-    }
-    font.setPixelSize(48);
-    font.setBold(bold);
-    const QFontMetrics metrics(font);
-    const QRect textBounds = metrics.boundingRect(QRect(0, 0, 1368, 1376),
-                                                    Qt::TextWordWrap, text);
-    const QSize size(std::clamp(textBounds.width() + 32, 32, 1400),
-                     std::clamp(textBounds.height() + 24, 24, 1400));
-    QImage image(size, QImage::Format_ARGB32);
-    image.fill(background ? QColor(20, 20, 20, 180) : QColor(Qt::transparent));
-    QPainter painter(&image);
-    painter.setFont(font);
-    painter.setPen(color);
-    painter.drawText(image.rect().adjusted(16, 12, -16, -12), Qt::TextWordWrap, text);
-    painter.end();
-    return image;
+    return renderSourceTextImage(text, family, color, bold, background);
 }
 
 QImage loadSourceImage(const QString& path)
@@ -420,35 +468,56 @@ QIcon makeRecordingIcon(const QColor& color)
  * @note `SetWinEventHook` 只给一个函数指针，没有 user-data 参数；每个窗口对象挂一个
  *       钩子，所以用钩子句柄反查。回调可能来自系统的其他线程，读写这张表要加锁。
  */
+struct CountdownWindowHookState {
+    WpsRecMainWindow* owner{nullptr};
+    quintptr window{0};
+    std::atomic_bool queued{false}; /**< 是否已经有一个排队中的通知，避免拖动时灌爆事件队列。 */
+};
+
 QMutex g_countdownHookMutex;
-QHash<HWINEVENTHOOK, WpsRecMainWindow*> g_countdownHookOwners;
+QHash<HWINEVENTHOOK, QSharedPointer<CountdownWindowHookState>> g_countdownHookOwners;
 
 /**
  * @brief 进程外 WinEvent 回调：目标窗口移动/缩放时让倒计时叠层跟上。
- * @note 只接 `EVENT_OBJECT_LOCATIONCHANGE` 的窗口本身（`OBJID_WINDOW` /
- *       `CHILDID_SELF`），子控件的位置变化不关心。回调里不做 Qt 操作，排队回
+ * @note 只接 `EVENT_OBJECT_LOCATIONCHANGE` 的窗口本身（`OBJID_WINDOW` 或
+ *       `OBJID_CLIENT` / `CHILDID_SELF`），子控件的位置变化不关心。回调里不做 Qt 操作，排队回
  *       GUI 线程再改控件；`WINEVENT_OUTOFCONTEXT` 本来就要求调用线程有消息循环。
  */
 void CALLBACK onCountdownWindowEvent(HWINEVENTHOOK hook, DWORD event, HWND window,
                                      LONG idObject, LONG idChild, DWORD, DWORD)
 {
-    if (event != EVENT_OBJECT_LOCATIONCHANGE || idObject != OBJID_WINDOW
+    if (event != EVENT_OBJECT_LOCATIONCHANGE
+        || (idObject != OBJID_WINDOW && idObject != OBJID_CLIENT)
         || idChild != CHILDID_SELF || window == nullptr) {
         return;
     }
 
-    WpsRecMainWindow* owner = nullptr;
+    QSharedPointer<CountdownWindowHookState> state;
     {
         QMutexLocker locker(&g_countdownHookMutex);
-        owner = g_countdownHookOwners.value(hook, nullptr);
+        state = g_countdownHookOwners.value(hook);
     }
-    if (owner == nullptr) {
+    WpsRecMainWindow* const owner = state != nullptr ? state->owner : nullptr;
+    if (state == nullptr || owner == nullptr
+        || state->window != reinterpret_cast<quintptr>(window)) {
+        return;
+    }
+    // 快速拖动时同一个窗口一秒能发几十上百条位置事件。这里只保留一条排队中的通知，
+    // 后面的直接丢弃；真正的刷新由 GUI 线程上的 16ms 定时器再合并一次。
+    if (state->queued.exchange(true)) {
         return;
     }
 
+    const qulonglong windowValue = static_cast<qulonglong>(reinterpret_cast<quintptr>(window));
     QMetaObject::invokeMethod(
-        owner, "onCountdownWindowMoved", Qt::QueuedConnection,
-        Q_ARG(qulonglong, static_cast<qulonglong>(reinterpret_cast<quintptr>(window))));
+        owner,
+        [owner, state, windowValue] {
+            state->queued.store(false);
+            QMetaObject::invokeMethod(
+                owner, "onCountdownWindowMoved", Qt::DirectConnection,
+                Q_ARG(qulonglong, windowValue));
+        },
+        Qt::QueuedConnection);
 }
 
 } // namespace
@@ -494,11 +563,16 @@ public:
     explicit SourceList(QWidget* parent) : QListWidget(parent)
     {
         setSelectionMode(ExtendedSelection);
+        setAcceptDrops(true);
+        viewport()->setAcceptDrops(true);
     }
+
+    std::function<void(int, int)> rowMoveRequested;
 
 protected:
     void mousePressEvent(QMouseEvent* event) override
     {
+        m_pressPosition = event->position().toPoint();
         auto* row = itemAt(event->position().toPoint());
         if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::ShiftModifier) && row) {
             const auto clicked = indexFromItem(row);
@@ -551,6 +625,92 @@ protected:
         event->accept();
     }
 
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!m_plainClick || event->buttons() != Qt::LeftButton || !m_pressedRow.isValid()) {
+            QListWidget::mouseMoveEvent(event);
+            return;
+        }
+        if ((event->position().toPoint() - m_pressPosition).manhattanLength()
+            < QApplication::startDragDistance()) {
+            return;
+        }
+        const QModelIndex index(m_pressedRow);
+        if (!index.isValid()) {
+            return;
+        }
+        m_dragging = true;
+        m_plainClick = false;
+        QDrag drag(this);
+        auto* mime = new QMimeData;
+        mime->setData(QStringLiteral("application/x-wpsrec-source-row"),
+                      QByteArray::number(index.row()));
+        drag.setMimeData(mime);
+        drag.exec(Qt::MoveAction);
+        m_dragging = false;
+        m_pressedRow = QPersistentModelIndex();
+    }
+
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(QStringLiteral("application/x-wpsrec-source-row"))) {
+            m_dropRow = insertionRow(event->position().toPoint());
+            viewport()->update();
+            event->acceptProposedAction();
+            return;
+        }
+        event->ignore();
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(QStringLiteral("application/x-wpsrec-source-row"))) {
+            m_dropRow = insertionRow(event->position().toPoint());
+            viewport()->update();
+            event->acceptProposedAction();
+            return;
+        }
+        event->ignore();
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent* event) override
+    {
+        m_dropRow = -1;
+        viewport()->update();
+        QListWidget::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (!event->mimeData()->hasFormat(QStringLiteral("application/x-wpsrec-source-row"))) {
+            event->ignore();
+            return;
+        }
+        bool ok = false;
+        const int from = event->mimeData()->data(QStringLiteral("application/x-wpsrec-source-row")).toInt(&ok);
+        const int target = insertionRow(event->position().toPoint());
+        m_dropRow = -1;
+        viewport()->update();
+        event->acceptProposedAction();
+        if (ok && from != target && from + 1 != target && rowMoveRequested) {
+            rowMoveRequested(from, target);
+        }
+    }
+
+    void paintEvent(QPaintEvent* event) override
+    {
+        QListWidget::paintEvent(event);
+        if (m_dropRow < 0) {
+            return;
+        }
+        QPainter painter(viewport());
+        painter.setPen(QPen(palette().highlight().color(), 2));
+        const int y = m_dropRow >= count()
+            ? viewport()->height() - 1
+            : visualItemRect(item(m_dropRow)).top();
+        painter.drawLine(4, y, viewport()->width() - 4, y);
+    }
+
     void mouseDoubleClickEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton
@@ -568,7 +728,20 @@ protected:
     }
 
 private:
+    int insertionRow(const QPoint& position) const
+    {
+        for (int row = 0; row < count(); ++row) {
+            if (position.y() < visualItemRect(item(row)).center().y()) {
+                return row;
+            }
+        }
+        return count();
+    }
+
     bool m_plainClick{false};
+    bool m_dragging{false};
+    QPoint m_pressPosition;
+    int m_dropRow{-1};
     QPersistentModelIndex m_pressedRow;
     QPersistentModelIndex m_anchor;
 };
@@ -608,10 +781,13 @@ public:
         }
     }
 
-    void setLayers(QList<WpsRecSourceLayerVisual> layers, qsizetype selected, SourceKind source,
+    void setLayers(QList<WpsRecSourceLayerVisual> layers, QList<qsizetype> layerIds,
+                   QList<qsizetype> zOrder, qsizetype selected, SourceKind source,
                    bool locked, QList<std::pair<SourceKind, qsizetype>> group)
     {
         m_layers = std::move(layers);
+        m_layerIds = std::move(layerIds);
+        m_zOrder = std::move(zOrder);
         m_selected = selected;
         m_selectedSource = source;
         m_selectedLocked = locked;
@@ -641,6 +817,100 @@ public:
         m_drawingImage = {};
         m_drawingBounds = {};
         update();
+    }
+
+    // 把当前配置里的全部图层（屏幕基项、图片/文字、摄像头、绘图）合成到一张原始画面上，
+    // 供“使用当前配置截图”使用。坐标全部按画面比例换算，因此与预览看到的构图一致，
+    // 但输出保持抓帧的原始分辨率。预览的交互框/状态文字不会画进去。
+    [[nodiscard]] QImage composedImage(const QImage& base) const
+    {
+        if (base.isNull()) {
+            return {};
+        }
+        const QSize size = base.size();
+        QImage canvas(size, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::black);
+        QPainter painter(&canvas);
+        const QRect frame(QPoint(), size);
+        const QPixmap current = QPixmap::fromImage(base);
+        const auto rects = sourceLayerRects(size, m_layers);
+        const auto drawLayer = [&](qsizetype visual) {
+            if (visual < 0 || visual >= m_layers.size() || !m_layers[visual].visible) {
+                return;
+            }
+            const QRect rect = rects[static_cast<std::size_t>(visual)];
+            if (rect.isEmpty()) {
+                return;
+            }
+            if (m_layers[visual].sharedCapture) {
+                painter.drawPixmap(rect, current);
+                return;
+            }
+            painter.save();
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.setWorldTransform(
+                sourceLayerTransform(QRectF(rect), m_layers[visual].rotation), true);
+            paintSourceLayer(painter, QRectF(rect), m_layers[visual]);
+            painter.restore();
+        };
+        const auto paintCamera = [&] {
+            if (m_cameraImage.isNull()) {
+                return;
+            }
+            const auto box = computeCameraRect(size.width(), size.height(),
+                                               m_cameraImage.width(), m_cameraImage.height(),
+                                               m_cameraOptions);
+            const QRect camera(box.x, box.y, box.width, box.height);
+            if (!camera.isEmpty()) {
+                painter.drawImage(camera, m_cameraImage);
+            }
+        };
+        const auto paintDrawing = [&] {
+            // composedImage 是离屏合成：无论预览上的绘图控件是否可见，都要把笔画画进来。
+            if (!m_drawing) {
+                return;
+            }
+            const auto strokes = m_drawing->snapshot();
+            if (!strokes.empty()) {
+                paintAnnotationStrokes(painter, size, strokes);
+            }
+        };
+        const auto paintScreen = [&] {
+            if (!m_screenVisible) {
+                return;
+            }
+            const QRectF screen(frame.left() + m_screenPlacement.x() * frame.width(),
+                                frame.top() + m_screenPlacement.y() * frame.height(),
+                                m_screenPlacement.width() * frame.width(),
+                                m_screenPlacement.height() * frame.height());
+            if (!screen.isEmpty()) {
+                painter.drawPixmap(screen, current, QRectF(current.rect()));
+            }
+        };
+        if (!m_zOrder.isEmpty()) {
+            for (const qsizetype token : m_zOrder) {
+                if (token >= 0) {
+                    drawLayer(visualIndex(token));
+                } else if (token == -1) {
+                    paintCamera();
+                } else if (token == -2) {
+                    paintDrawing();
+                } else if (token == -3) {
+                    paintScreen();
+                }
+            }
+        } else {
+            paintScreen();
+            for (qsizetype i = 0; i < m_layers.size(); ++i) {
+                if (m_layers[i].sharedCapture) {
+                    drawLayer(i);
+                }
+            }
+            paintCamera();
+            paintSourceLayers(painter, frame, m_layers, false);
+            paintDrawing();
+        }
+        return canvas;
     }
 
     QRect frameRect() const
@@ -716,17 +986,20 @@ public:
     QRect layerRect(qsizetype index) const
     {
         const QRect frame = frameRect();
-        if (frame.isEmpty() || m_alreadyComposited || index < 0 || index >= m_layers.size()
-            || !m_layers[index].visible) {
+        const qsizetype visual = visualIndex(index);
+        if (frame.isEmpty() || m_alreadyComposited || visual < 0
+            || !m_layers[visual].visible) {
             return {};
         }
         const auto rects = sourceLayerRects(frame.size(), m_layers);
-        return rects[static_cast<std::size_t>(index)].translated(frame.topLeft());
+        return rects[static_cast<std::size_t>(visual)].translated(frame.topLeft());
     }
 
     QTransform layerTransform(qsizetype index) const
     {
-        return sourceLayerTransform(QRectF(layerRect(index)), m_layers[index].rotation);
+        const qsizetype visual = visualIndex(index);
+        return sourceLayerTransform(QRectF(layerRect(index)),
+                                    visual >= 0 ? m_layers[visual].rotation : 0.0);
     }
 
     qsizetype selectedLayer() const { return m_selected; }
@@ -746,7 +1019,8 @@ public:
 
     bool canRotate(qsizetype index) const
     {
-        return index >= 0 && index < m_layers.size() && !m_layers[index].sharedCapture;
+        const qsizetype visual = visualIndex(index);
+        return visual >= 0 && !m_layers[visual].sharedCapture;
     }
 
     QRectF sourceBounds(SourceKind kind, qsizetype index) const
@@ -818,6 +1092,30 @@ public:
         }
         const auto rects = sourceLayerRects(frame.size(), m_layers);
         qsizetype screen = -1;
+        if (!m_zOrder.isEmpty()) {
+            for (qsizetype token = m_zOrder.size(); token > 0; --token) {
+                const qsizetype id = m_zOrder[token - 1];
+                if (id < 0) {
+                    continue;
+                }
+                const qsizetype visual = visualIndex(id);
+                if (visual < 0 || !m_layers[visual].visible
+                    || (!includeSharedCaptures && m_layers[visual].sharedCapture)) {
+                    continue;
+                }
+                const QRectF rect(rects[static_cast<std::size_t>(visual)].translated(frame.topLeft()));
+                if (rect.contains(sourceLayerTransform(rect, m_layers[visual].rotation)
+                                      .inverted().map(QPointF(point)))) {
+                    if (!m_layers[visual].sharedCapture) {
+                        return id;
+                    }
+                    if (screen < 0) {
+                        screen = id;
+                    }
+                }
+            }
+            return screen;
+        }
         for (qsizetype index = m_layers.size(); index > 0; --index) {
             if (!m_layers[index - 1].visible
                 || (!includeSharedCaptures && m_layers[index - 1].sharedCapture)) {
@@ -827,10 +1125,10 @@ public:
             if (rect.contains(sourceLayerTransform(rect, m_layers[index - 1].rotation)
                                   .inverted().map(QPointF(point)))) {
                 if (!m_layers[index - 1].sharedCapture) {
-                    return index - 1;
+                    return index - 1 < m_layerIds.size() ? m_layerIds[index - 1] : index - 1;
                 }
                 if (screen < 0) {
-                    screen = index - 1;
+                    screen = index - 1 < m_layerIds.size() ? m_layerIds[index - 1] : index - 1;
                 }
             }
         }
@@ -855,29 +1153,36 @@ protected:
         if (m_alreadyComposited) {
             painter.drawPixmap(frame, current);
         } else {
-            const QRectF screen = screenRect();
-            if (screen != QRectF(frame)) {
-                painter.fillRect(frame, Qt::black);
-                painter.setRenderHint(QPainter::SmoothPixmapTransform);
-            }
-            if (!screen.isEmpty()) {
-                painter.drawPixmap(screen, current, QRectF(current.rect()));
-            }
             const auto rects = sourceLayerRects(frame.size(), m_layers);
-            for (qsizetype i = 0; i < m_layers.size(); ++i) {
-                if (m_layers[i].sharedCapture && m_layers[i].visible) {
-                    painter.drawPixmap(rects[static_cast<std::size_t>(i)].translated(frame.topLeft()),
-                                       current);
+            const auto drawLayer = [&](qsizetype visual) {
+                if (visual < 0 || visual >= m_layers.size() || !m_layers[visual].visible) {
+                    return;
                 }
-            }
-        }
-        if (!m_alreadyComposited) {
-            const QRect camera = cameraRect();
-            if (!camera.isEmpty()) {
-                painter.drawImage(camera, m_cameraImage);
-            }
-            paintSourceLayers(painter, frame, m_layers, false);
-            if (m_drawing && !m_drawing->isVisible()) {
+                const QRect rect = rects[static_cast<std::size_t>(visual)].translated(frame.topLeft());
+                if (rect.isEmpty()) {
+                    return;
+                }
+                if (m_layers[visual].sharedCapture) {
+                    painter.drawPixmap(rect, current);
+                    return;
+                }
+                painter.save();
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.setWorldTransform(
+                    sourceLayerTransform(QRectF(rect), m_layers[visual].rotation), true);
+                paintSourceLayer(painter, QRectF(rect), m_layers[visual]);
+                painter.restore();
+            };
+            const auto paintCamera = [&] {
+                const QRect camera = cameraRect();
+                if (!camera.isEmpty()) {
+                    painter.drawImage(camera, m_cameraImage);
+                }
+            };
+            const auto paintDrawing = [&] {
+                if (!m_drawing || m_drawing->isVisible()) {
+                    return;
+                }
                 const qreal pixelRatio = devicePixelRatioF();
                 if (!annotationImageMatches(m_drawingImage, frame.size(), pixelRatio)) {
                     m_drawingImage = makeAnnotationImage(frame.size(), pixelRatio);
@@ -894,7 +1199,50 @@ protected:
                     paintAnnotationStrokes(painter, frame.size(), m_drawingStrokes);
                     painter.restore();
                 }
+            };
+            const auto paintScreen = [&] {
+                if (!m_screenVisible) {
+                    return;
+                }
+                const QRectF screen = screenRect();
+                if (!screen.isEmpty()) {
+                    painter.drawPixmap(screen, current, QRectF(current.rect()));
+                }
+            };
+            if (!m_zOrder.isEmpty()) {
+                painter.fillRect(frame, Qt::black);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                for (const qsizetype token : m_zOrder) {
+                    if (token >= 0) {
+                        drawLayer(visualIndex(token));
+                    } else if (token == -1) {
+                        paintCamera();
+                    } else if (token == -2) {
+                        paintDrawing();
+                    } else if (token == -3) {
+                        paintScreen();
+                    }
+                }
+            } else {
+                const QRectF screen = screenRect();
+                if (screen != QRectF(frame)) {
+                    painter.fillRect(frame, Qt::black);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                }
+                if (!screen.isEmpty()) {
+                    painter.drawPixmap(screen, current, QRectF(current.rect()));
+                }
+                for (qsizetype i = 0; i < m_layers.size(); ++i) {
+                    if (m_layers[i].sharedCapture) {
+                        drawLayer(i);
+                    }
+                }
+                paintCamera();
+                paintSourceLayers(painter, frame, m_layers, false);
+                paintDrawing();
             }
+        }
+        if (!m_alreadyComposited) {
             const QRect selected = layerRect(m_selected);
             if (!selected.isEmpty()) {
                 painter.save();
@@ -988,7 +1336,14 @@ protected:
     }
 
 private:
+    [[nodiscard]] qsizetype visualIndex(qsizetype layer) const
+    {
+        return layer >= 0 ? m_layerIds.indexOf(layer) : -1;
+    }
+
     QList<WpsRecSourceLayerVisual> m_layers;
+    QList<qsizetype> m_layerIds;
+    QList<qsizetype> m_zOrder;
     qsizetype m_selected{-1};
     SourceKind m_selectedSource{SourceKind::Screen};
     bool m_selectedLocked{false};
@@ -1021,7 +1376,14 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
     , m_settingsStore(std::move(settingsStore))
     , m_clickHotspot(clickHotspot)
 {
+    // 程序常驻托盘：主窗口隐藏后，关闭播放器/剪辑窗口不能再让 Qt 因"最后一个窗口关闭"
+    // 自动退出进程。退出只走菜单/托盘的 quitApplication()。
+    QApplication::setQuitOnLastWindowClosed(false);
     m_controller = new WpsRecSessionController(runtime, this);
+    m_targetFollowTimer.setSingleShot(true);
+    m_targetFollowTimer.setInterval(16);
+    connect(&m_targetFollowTimer, &QTimer::timeout, this,
+            &WpsRecMainWindow::followTargetGeometry);
     buildUi();
     buildMenu();
     buildTray();
@@ -1032,6 +1394,7 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
     const auto& layers = loaded.settings.fullSourceLayers;
     m_hiddenSources = loaded.settings.fullHiddenSources;
     m_lockedSources = loaded.settings.fullLockedSources;
+    m_screenSourceEnabled = loaded.settings.fullScreenEnabled;
     m_previewLabel->setScreenVisible(!sourceHidden(SourceKind::Screen));
     m_screenPlacement = loaded.settings.fullScreenPlacement;
     m_previewLabel->setScreenPlacement(m_screenPlacement);
@@ -1051,14 +1414,37 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
             }
         }
         SourceLayer layer{};
+        bool knownKind = false;
+        const auto kind = sourceKindFromKey(layers[index], &knownKind);
+        if (!knownKind) {
+            continue;
+        }
+        if (!sourceIsLayerKind(kind)) {
+            // 非画面图层保存的是该来源的独立参数；旧版本写下的伪图层没有配置，
+            // 仍然丢弃，但它们现在是真正可录制的额外来源。
+            const QJsonDocument config = QJsonDocument::fromJson(value.toUtf8());
+            if (!config.isObject()) {
+                continue;
+            }
+            layer.kind = kind;
+            layer.value = value;
+            layer.hidden = properties.value(QStringLiteral("hidden")).toBool();
+            layer.locked = properties.value(QStringLiteral("locked")).toBool();
+            layer.name = properties.value(QStringLiteral("name")).toString();
+            if (layer.name.isEmpty()) {
+                layer.name = sourceDefaultName(kind);
+            }
+            m_sourceLayers.append(std::move(layer));
+            continue;
+        }
+        layer.kind = kind;
         layer.value = value;
         layer.position = position;
         layer.scale = std::clamp(properties.value(QStringLiteral("scale")).toDouble(1.0), 0.15, 6.0);
         layer.rotation = std::remainder(properties.value(QStringLiteral("rotation")).toDouble(), 360.0);
         layer.hidden = properties.value(QStringLiteral("hidden")).toBool();
         layer.locked = properties.value(QStringLiteral("locked")).toBool();
-        if (layers[index] == QStringLiteral("text") && !value.isEmpty()) {
-            layer.kind = SourceKind::Text;
+        if (kind == SourceKind::Text && !value.isEmpty()) {
             layer.name = tr("文字 · %1").arg(value.section('\n', 0, 0).left(32));
             layer.fontFamily = properties.value(QStringLiteral("font")).toString();
             const QColor color(properties.value(QStringLiteral("color")).toString());
@@ -1067,20 +1453,22 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
             layer.textBackground = properties.value(QStringLiteral("background")).toBool(true);
             layer.image = renderSourceText(value, layer.fontFamily, layer.textColor,
                                            layer.bold, layer.textBackground);
-        } else if (layers[index] == QStringLiteral("image")) {
-            layer.kind = SourceKind::Image;
+        } else if (kind == SourceKind::Image) {
             layer.name = QFileInfo(value).fileName();
             layer.image = loadSourceImage(value);
-        } else if (layers[index] == QStringLiteral("screen")) {
-            layer.kind = SourceKind::Screen;
+        } else if (kind == SourceKind::Screen) {
             layer.name = tr("屏幕采集副本");
             layer.rotation = 0;
         } else {
-            continue;
+            layer.name = properties.value(QStringLiteral("name")).toString();
+            if (layer.name.isEmpty()) {
+                layer.name = sourceDefaultName(kind);
+            }
         }
         m_sourceLayers.append(std::move(layer));
     }
     m_previewDrawingEnabled = loaded.settings.fullDrawingEnabled;
+    loadSourceOrder(loaded.settings.fullSourceOrder);
     if (m_previewDrawingEnabled) {
         ensurePreviewDrawing();
         m_previewDrawing->replaceStrokes(decodeDrawing(loaded.settings.fullDrawingStrokes));
@@ -1113,11 +1501,20 @@ WpsRecMainWindow::WpsRecMainWindow(runtime::WpsRecRuntime& runtime, WpsRecSettin
 
     // 配置文件读失败（不是"还没存过"）时要让人看见，否则用户改完参数重启发现没生效，
     // 只会怀疑是不是没点到保存。
-    setHint(loaded.error);
+    if (!registerCaptureShortcuts(loaded.settings.screenshotShortcut, loaded.settings.recordingShortcut, true)) {
+        setHint(tr("部分全局快捷键无法注册，请在设置中检查或修改。"));
+    } else {
+        setHint(loaded.error);
+    }
 }
 
 WpsRecMainWindow::~WpsRecMainWindow()
 {
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        const auto window = reinterpret_cast<HWND>(winId());
+        UnregisterHotKey(window, kScreenshotHotkey);
+        UnregisterHotKey(window, kRecordingHotkey);
+    }
     m_previewRefreshTimer->stop();
     stopPreviewCamera();
     stopPreviewCapture();
@@ -1138,6 +1535,7 @@ WpsRecMainWindow::~WpsRecMainWindow()
 
     // 先摘 WinEvent 钩子：系统可能在回调里还拿着这个对象的指针，销毁控件之后
     // 再摘就更危险；摘钩子本身会等回调返回。
+    m_targetFollowTimer.stop();
     stopCountdownWindowWatch();
 
     // 标注覆盖层与绘制工具条都是无父顶层窗口。先停跟随定时器，再显式收掉
@@ -1155,10 +1553,16 @@ WpsRecMainWindow::~WpsRecMainWindow()
 
     // 悬浮条与倒计时是**没有父窗口**的顶层工具窗（见 buildUi()/ensureFloatingBar()），
     // 不会随 QObject 父子关系自动删；这里显式收掉，避免退出后还留着两个空壳窗口。
+    delete m_regionFrameOverlay;
+    m_regionFrameOverlay = nullptr;
     delete m_countdownOverlay;
     m_countdownOverlay = nullptr;
     delete m_floatingBar;
     m_floatingBar = nullptr;
+    // 播放器和独立剪辑窗口都是没有 owner 的独立顶层窗口（见 openRecording()），
+    // 不会随主窗口的父子关系销毁，这里显式释放。
+    delete m_playerPage;
+    m_playerPage = nullptr;
 }
 
 void WpsRecMainWindow::buildUi()
@@ -1185,13 +1589,13 @@ void WpsRecMainWindow::buildUi()
     titleFont.setPointSize(titleFont.pointSize() + 2);
     titleFont.setBold(true);
     titleLabel->setFont(titleFont);
-    m_modeButton = new QToolButton(central);
+    m_modeButton = new WpsRecIconToolButton(central);
     m_modeButton->setObjectName(QStringLiteral("modeButton"));
     m_modeButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_modeButton->setFixedSize(30, 30);
     m_modeButton->setIcon(icon(WpsRecIcon::Expand));
     m_modeButton->setToolTip(tr("切换到高级模式"));
-    m_settingsButton = new QPushButton(central);
+    m_settingsButton = new WpsRecIconButton(central);
     m_settingsButton->setObjectName(QStringLiteral("settingsButton"));
     m_settingsButton->setIcon(icon(WpsRecIcon::Settings));
     m_settingsButton->setFixedSize(30, 30);
@@ -1230,14 +1634,14 @@ void WpsRecMainWindow::buildUi()
     m_paramsForm = form;
 
     // 录制模式一行：下拉只切模式，"选择…"按模式决定框区域还是选窗口。
-    m_targetCombo = new QComboBox(paramsBox);
+    m_targetCombo = new WpsRecComboBox(paramsBox);
     m_targetCombo->setObjectName(QStringLiteral("targetCombo"));
     m_targetCombo->setMinimumWidth(150);
-    m_selectButton = new QPushButton(tr("选择…"), paramsBox);
+    m_selectButton = new WpsRecFlatButton(tr("选择…"), paramsBox);
     m_selectButton->setObjectName(QStringLiteral("selectTargetButton"));
     m_selectButton->setIcon(icon(WpsRecIcon::Crop));
     m_selectButton->setMinimumWidth(72);
-    m_refreshTargetsButton = new QPushButton(tr("刷新"), paramsBox);
+    m_refreshTargetsButton = new WpsRecFlatButton(tr("刷新"), paramsBox);
     m_refreshTargetsButton->setObjectName(QStringLiteral("refreshTargetsButton"));
     m_refreshTargetsButton->setIcon(icon(WpsRecIcon::Refresh));
     auto* modeRow = new QHBoxLayout();
@@ -1248,6 +1652,13 @@ void WpsRecMainWindow::buildUi()
     modeRow->addWidget(m_selectButton);
     modeRow->addWidget(m_refreshTargetsButton);
     form->addRow(tr("录制范围"), modeRow);
+
+    m_regionFrameCheck = new QCheckBox(tr("显示录制范围提示框（不会被录制）"), paramsBox);
+    m_regionFrameCheck->setObjectName(QStringLiteral("regionFrameCheck"));
+    m_regionFrameCheck->setChecked(true);
+    m_regionFrameCheck->setToolTip(
+        tr("在整屏、区域、窗口录制时沿实际录制范围显示；提示框已排除出画面捕获，不会进入录制的视频。"));
+    form->addRow(QString(), m_regionFrameCheck);
 
     m_resolutionRow = new WpsRecResolutionRow(paramsBox);
     form->addRow(tr("分辨率"), m_resolutionRow);
@@ -1261,7 +1672,7 @@ void WpsRecMainWindow::buildUi()
         tr("采集端按原始像素抓取画面，输出按\"分辨率\"缩放；区域框选仅改变采集范围。"));
     form->addRow(QString(), m_resolutionLabel);
 
-    m_fpsCombo = new QComboBox(paramsBox);
+    m_fpsCombo = new WpsRecComboBox(paramsBox);
     m_fpsCombo->setObjectName(QStringLiteral("fpsCombo"));
     // 候选值与默认项都从 `g_frameRates` / `g_defaultFrameRate` 取，不写死序号：
     // 插一个帧率进表，序号会整体挪位，而写死的 3 不报错，只会把默认换成别的帧率。
@@ -1270,7 +1681,7 @@ void WpsRecMainWindow::buildUi()
     }
     m_fpsCombo->setCurrentIndex(m_fpsCombo->findData(g_defaultFrameRate));
 
-    m_qualityCombo = new QComboBox(paramsBox);
+    m_qualityCombo = new WpsRecComboBox(paramsBox);
     m_qualityCombo->setObjectName(QStringLiteral("qualityCombo"));
     // 档位顺序与每档的 CRF 都来自 `g_qualityLevels`：项数据就是 CRF，取值时不必再查表。
     // 文案留在窗口里，因为 `tr()` 要落在窗口这个翻译上下文上。
@@ -1294,7 +1705,7 @@ void WpsRecMainWindow::buildUi()
     m_bitrateSpin->setSuffix(tr(" kbps"));
     m_bitrateSpin->setEnabled(false); // 只有"自定义码率"才启用
 
-    m_audioModeCombo = new QComboBox(paramsBox);
+    m_audioModeCombo = new WpsRecComboBox(paramsBox);
     m_audioModeCombo->setObjectName(QStringLiteral("audioModeCombo"));
     m_audioModeCombo->addItem(tr("不录制声音"), static_cast<int>(WpsRecAudioMode::None));
     m_audioModeCombo->addItem(tr("麦克风"), static_cast<int>(WpsRecAudioMode::Microphone));
@@ -1303,11 +1714,11 @@ void WpsRecMainWindow::buildUi()
     // 已存的 0/1/2 取值。
     m_audioModeCombo->addItem(tr("麦克风 + 系统声音"), static_cast<int>(WpsRecAudioMode::Mix));
 
-    m_audioDeviceCombo = new QComboBox(paramsBox);
+    m_audioDeviceCombo = new WpsRecComboBox(paramsBox);
     m_audioDeviceCombo->setObjectName(QStringLiteral("audioDeviceCombo"));
     m_audioDeviceCombo->setEnabled(false);
 
-    m_audioDevice2Combo = new QComboBox(paramsBox);
+    m_audioDevice2Combo = new WpsRecComboBox(paramsBox);
     m_audioDevice2Combo->setObjectName(QStringLiteral("audioDevice2Combo"));
     m_audioDevice2Combo->setEnabled(false);
 
@@ -1330,7 +1741,7 @@ void WpsRecMainWindow::buildUi()
     // 抓取方式：两种后端并存，用户可自行指定。
     // 默认"自动"：DXGI 能用就用，用不了静默回落 GDI。显式选 DXGI 而环境不支持时
     // 开始录制会明确报错而不是偷偷换回 GDI，否则"为什么还是这么卡"会查不出原因。
-    m_backendCombo = new QComboBox(paramsBox);
+    m_backendCombo = new WpsRecComboBox(paramsBox);
     m_backendCombo->setObjectName(QStringLiteral("backendCombo"));
     m_backendCombo->addItem(tr("自动（优先系统捕获）"),
                             static_cast<int>(config::WpsRecCaptureBackend::Auto));
@@ -1350,7 +1761,7 @@ void WpsRecMainWindow::buildUi()
     // 编码方式：自动是"按目标负载选"，不是"永远选硬件"。软件编码器打开只要几十毫秒，
     // 硬件编码器每帧更快但初始化要 1~3 秒；30fps 档两者实际帧率相同（29.3 vs 29.5），
     // 所以默认软件优先。显式选了软件/硬件却一个都打不开时报告失败，不偷偷换另一类。
-    m_encoderCombo = new QComboBox(paramsBox);
+    m_encoderCombo = new WpsRecComboBox(paramsBox);
     m_encoderCombo->setObjectName(QStringLiteral("encoderCombo"));
     m_encoderCombo->addItem(tr("自动（30fps 软件优先，60fps 硬件优先）"),
                             static_cast<int>(port::WpsRecEncoderPreference::Auto));
@@ -1385,7 +1796,7 @@ void WpsRecMainWindow::buildUi()
     m_clickDurationSpin->setToolTip(tr("光圈从出现到完全消失的时间"));
     m_clickDurationSpin->setEnabled(false);
     m_clickColor = WpsRecRecordingSettings{}.clickHighlightColor;
-    m_clickColorButton = new QPushButton(paramsBox);
+    m_clickColorButton = new WpsRecFlatButton(paramsBox);
     m_clickColorButton->setObjectName(QStringLiteral("clickColorButton"));
     m_clickColorButton->setFixedSize(44, 22);
     m_clickColorButton->setCursor(Qt::PointingHandCursor);
@@ -1403,7 +1814,7 @@ void WpsRecMainWindow::buildUi()
         (void)persistSettings();
     });
     m_clickShadowColor = WpsRecRecordingSettings{}.clickHighlightShadowColor;
-    m_clickShadowColorButton = new QPushButton(paramsBox);
+    m_clickShadowColorButton = new WpsRecFlatButton(paramsBox);
     m_clickShadowColorButton->setObjectName(QStringLiteral("clickShadowColorButton"));
     m_clickShadowColorButton->setFixedSize(44, 22);
     m_clickShadowColorButton->setCursor(Qt::PointingHandCursor);
@@ -1433,14 +1844,14 @@ void WpsRecMainWindow::buildUi()
     clickRow->addStretch(1);
     m_clickRow = clickRow;
 
-    m_countdownCombo = new QComboBox(paramsBox);
+    m_countdownCombo = new WpsRecComboBox(paramsBox);
     m_countdownCombo->setObjectName(QStringLiteral("countdownCombo"));
     m_countdownCombo->setMinimumWidth(220);
     for (const int seconds : {0, 3, 5, 10}) {
         m_countdownCombo->addItem(seconds == 0 ? tr("立即开始") : tr("%1 秒").arg(seconds), seconds);
     }
 
-    m_containerCombo = new QComboBox(paramsBox);
+    m_containerCombo = new WpsRecComboBox(paramsBox);
     m_containerCombo->setObjectName(QStringLiteral("containerCombo"));
     m_containerCombo->setMinimumWidth(220);
     // 条目从容器能力表生成，不在界面代码里另写一份清单：加一种格式只改表一处。
@@ -1461,7 +1872,7 @@ void WpsRecMainWindow::buildUi()
     m_directoryEdit->setObjectName(QStringLiteral("directoryEdit"));
     m_directoryEdit->setMinimumWidth(260);
     m_directoryEdit->setPlaceholderText(tr("录制文件的存放目录"));
-    m_browseButton = new QPushButton(tr("浏览…"), paramsBox);
+    m_browseButton = new WpsRecFlatButton(tr("浏览…"), paramsBox);
     m_browseButton->setObjectName(QStringLiteral("browseButton"));
     auto* directoryRow = new QHBoxLayout();
     directoryRow->addWidget(m_directoryEdit, 1);
@@ -1491,7 +1902,7 @@ void WpsRecMainWindow::buildUi()
     m_paramsScroll->setWidget(paramsBox);
     root->insertWidget(1, m_paramsScroll, 1);
 
-    m_sourcesDock = new QDockWidget(tr("来源"), this);
+    m_sourcesDock = new QDockWidget(tr("录制源"), this);
     m_sourcesDock->setObjectName(QStringLiteral("sourcesDock"));
     auto* sourcesHost = new QWidget(m_sourcesDock);
     auto* sourcesLayout = new QVBoxLayout(sourcesHost);
@@ -1502,7 +1913,9 @@ void WpsRecMainWindow::buildUi()
     m_sourcesDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea
                                   | Qt::BottomDockWidgetArea);
     m_sourcesDock->hide();
-    m_sourcesList = new SourceList(sourcesHost);
+    auto* sourceList = new SourceList(sourcesHost);
+    sourceList->rowMoveRequested = [this](int from, int to) { moveSourceRow(from, to); };
+    m_sourcesList = sourceList;
     class SourceRowDelegate final : public QStyledItemDelegate {
     public:
         using QStyledItemDelegate::QStyledItemDelegate;
@@ -1526,7 +1939,7 @@ void WpsRecMainWindow::buildUi()
         if (item->isSelected() && m_sourcesList->selectedItems().size() > 1) {
             QMenu menu(this);
             menu.addAction(tr("批量编辑"), this, &WpsRecMainWindow::editSelectedSource);
-            auto* remove = menu.addAction(tr("移除所选来源"), this, &WpsRecMainWindow::removeSelectedSource);
+            auto* remove = menu.addAction(tr("移除所选录制源"), this, &WpsRecMainWindow::removeSelectedSource);
             remove->setEnabled(m_removeSourceButton->isEnabled());
             menu.exec(global);
             return;
@@ -1541,7 +1954,7 @@ void WpsRecMainWindow::buildUi()
     sourcesLayout->addWidget(m_sourcesList, 1);
 
     auto* sourceActions = new QHBoxLayout();
-    auto* add = new QPushButton(tr("添加来源"), sourcesHost);
+    auto* add = new WpsRecFlatButton(tr("添加录制源"), sourcesHost);
     add->setObjectName(QStringLiteral("addSourceButton"));
     auto* menu = new QMenu(add);
     for (const auto& entry : {
@@ -1558,10 +1971,10 @@ void WpsRecMainWindow::buildUi()
     }
     add->setMenu(menu);
     sourceActions->addWidget(add);
-    auto* edit = new QPushButton(tr("编辑"), sourcesHost);
+    auto* edit = new WpsRecFlatButton(tr("编辑"), sourcesHost);
     edit->setObjectName(QStringLiteral("editSourceButton"));
     sourceActions->addWidget(edit);
-    m_removeSourceButton = new QPushButton(tr("移除"), sourcesHost);
+    m_removeSourceButton = new WpsRecFlatButton(tr("移除"), sourcesHost);
     m_removeSourceButton->setObjectName(QStringLiteral("removeSourceButton"));
     sourceActions->addWidget(m_removeSourceButton);
     sourcesLayout->addLayout(sourceActions);
@@ -1615,72 +2028,83 @@ void WpsRecMainWindow::buildUi()
 
     m_metricsLabel = new QLabel(central);
     m_metricsLabel->setObjectName(QStringLiteral("metricsLabel"));
+    m_metricsLabel->setAlignment(Qt::AlignRight | Qt::AlignTop);
     setMetricsText(QString());
-    root->addWidget(m_metricsLabel);
 
     m_hintLabel = new QLabel(central);
     m_hintLabel->setObjectName(QStringLiteral("hintLabel"));
     m_hintLabel->setWordWrap(true);
     m_hintLabel->setTextFormat(Qt::PlainText);
     m_hintLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    root->addWidget(m_hintLabel);
+    m_hintLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+
+    auto* recordingInfoRow = new QHBoxLayout();
+    recordingInfoRow->addWidget(m_hintLabel, 1);
+    recordingInfoRow->addWidget(m_metricsLabel);
+    root->addLayout(recordingInfoRow);
 
     // ── 按钮行 ────────────────────────────────────────────────
-    auto* buttonRow = new QHBoxLayout();
-    m_startButton = new QPushButton(tr("开始录制"), central);
+    constexpr int actionButtonSize = 38;
+    constexpr int actionButtonSpacing = 8;
+    auto* buttonBar = new QWidget(central);
+    buttonBar->setFixedHeight(actionButtonSize * 2);
+    auto* buttonRow = new QGridLayout(buttonBar);
+    buttonRow->setContentsMargins(0, 0, 0, 0);
+    buttonRow->setHorizontalSpacing(actionButtonSpacing);
+    m_startButton = new RecordingButton(central);
     m_startButton->setObjectName(QStringLiteral("startButton"));
-    m_startButton->setMinimumHeight(38);
-    m_startButton->setMinimumWidth(110);
     m_startButton->setDefault(true);
-    m_startButton->setIcon(icon(WpsRecIcon::Record, QColor(0xe5, 0x39, 0x35)));
-    m_pauseButton = new QPushButton(tr("暂停"), central);
+    m_startButton->setFixedSize(actionButtonSize * 2, actionButtonSize * 2);
+    setPrimaryStopMode(false);
+    m_pauseButton = new WpsRecIconButton(central);
     m_pauseButton->setObjectName(QStringLiteral("pauseButton"));
-    m_pauseButton->setMinimumHeight(38);
-    m_pauseButton->setMinimumWidth(72);
     m_pauseButton->setIcon(icon(WpsRecIcon::Pause));
-    m_pauseButton->hide(); // 只有录制/暂停时出现；空闲时不占位置
-    m_screenshotButton = new QPushButton(tr("截图"), central);
+    auto pauseSizePolicy = m_pauseButton->sizePolicy();
+    pauseSizePolicy.setRetainSizeWhenHidden(true);
+    m_pauseButton->setSizePolicy(pauseSizePolicy);
+    m_pauseButton->hide();
+    m_screenshotButton = new WpsRecIconButton(central);
     m_screenshotButton->setObjectName(QStringLiteral("screenshotButton"));
-    m_screenshotButton->setMinimumHeight(38);
     m_screenshotButton->setIcon(icon(WpsRecIcon::Camera));
-    m_openFolderButton = new QPushButton(tr("打开文件夹"), central);
+    m_screenshotButton->setToolTip(tr("快速截图（直接保存）"));
+    m_openFolderButton = new WpsRecIconButton(central);
     m_openFolderButton->setObjectName(QStringLiteral("openFolderButton"));
-    m_openFolderButton->setMinimumHeight(38);
     m_openFolderButton->setIcon(icon(WpsRecIcon::Folder));
     m_openFolderButton->setToolTip(tr("打开文件保存目录"));
-    m_recordingListButton = new QPushButton(tr("录制历史"), central);
+    m_recordingListButton = new WpsRecIconButton(central);
     m_recordingListButton->setObjectName(QStringLiteral("recordingListButton"));
-    m_recordingListButton->setMinimumHeight(38);
-    m_recordingListButton->setMinimumWidth(100);
-    m_recordingListButton->setIcon(icon(WpsRecIcon::List));
+    m_recordingListButton->setIcon(icon(WpsRecIcon::ListVideo));
     m_recordingListButton->setToolTip(tr("查看并回放已录制的文件"));
 
-    // 简洁模式按钮靠左排；高级模式把截图/打开文件夹推到右边。
-    buttonRow->addWidget(m_startButton);
-    buttonRow->addWidget(m_pauseButton);
-    buttonRow->addWidget(m_recordingListButton);
-    buttonRow->addStretch(1);
-    buttonRow->addWidget(m_screenshotButton);
-    buttonRow->addWidget(m_openFolderButton);
-    root->addLayout(buttonRow);
+    m_editorButton = new WpsRecIconButton(central);
+    m_editorButton->setObjectName(QStringLiteral("editorButton"));
+    m_editorButton->setIcon(icon(WpsRecIcon::Scissors));
+    m_editorButton->setToolTip(tr("打开独立剪辑窗口"));
+    connect(m_editorButton, &QPushButton::clicked, this, &WpsRecMainWindow::openEditor);
 
-    // ── 结果 ──────────────────────────────────────────────────
-    m_resultLabel = new QLabel(central);
-    m_resultLabel->setObjectName(QStringLiteral("resultLabel"));
-    m_resultLabel->setWordWrap(true);
-    m_resultLabel->setTextFormat(Qt::PlainText);
-    m_resultLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    auto* resultRow = new QHBoxLayout();
-    resultRow->addWidget(m_resultLabel, 1);
-    m_playResultButton = new QPushButton(tr("播放录制"), central);
-    resultRow->addWidget(m_playResultButton);
-    m_playResultButton->hide();
-    connect(m_playResultButton, &QPushButton::clicked, this, [this] {
-        openRecording(m_lastOutput);
-    });
-    root->addLayout(resultRow);
+    for (auto* button : {m_pauseButton, m_screenshotButton,
+                         m_recordingListButton, m_editorButton, m_openFolderButton}) {
+        button->setFixedSize(actionButtonSize, actionButtonSize);
+        button->setIconSize(QSize(20, 20));
+        button->setAccessibleName(button->toolTip());
+    }
 
-    m_resultLabel->hide();
+    auto* libraryButtons = new QHBoxLayout();
+    libraryButtons->setSpacing(actionButtonSpacing);
+    libraryButtons->addWidget(m_recordingListButton);
+    libraryButtons->addWidget(m_editorButton);
+    libraryButtons->addStretch();
+    const int sideWidth = actionButtonSize * 2 + actionButtonSpacing;
+    buttonRow->setColumnMinimumWidth(0, sideWidth);
+    buttonRow->setColumnMinimumWidth(4, sideWidth);
+    buttonRow->setColumnStretch(0, 1);
+    buttonRow->setColumnStretch(4, 1);
+    buttonRow->addLayout(libraryButtons, 0, 0);
+    buttonRow->addWidget(m_pauseButton, 0, 1, Qt::AlignVCenter);
+    buttonRow->addWidget(m_startButton, 0, 2, Qt::AlignCenter);
+    buttonRow->addWidget(m_screenshotButton, 0, 3, Qt::AlignVCenter);
+    buttonRow->addWidget(m_openFolderButton, 0, 4, Qt::AlignRight | Qt::AlignVCenter);
+    root->addWidget(buttonBar);
 
     setCentralWidget(central);
 
@@ -1714,14 +2138,26 @@ void WpsRecMainWindow::buildUi()
     // owner 的 tool window 跟着 owner 一起最小化，用户点最小化时倒计时也跟着消失。
     // 生命周期由析构函数手动管理（见 ~WpsRecMainWindow）。
     m_countdownOverlay = new WpsRecCountdownOverlay(nullptr);
+
+    // 录制区域提示框同样是独立的置顶工具窗口，不挂主窗口为父，避免被最小化时一起带走。
+    m_regionFrameOverlay = new WpsRecRegionFrameOverlay(nullptr);
 }
 
 QList<WpsRecSourceLayerVisual> WpsRecMainWindow::sourceLayerVisuals() const
 {
     QList<WpsRecSourceLayerVisual> layers;
-    for (const auto& layer : m_sourceLayers) {
+    for (const auto& spec : sourceSpecs()) {
+        if (spec.layer < 0 || spec.layer >= m_sourceLayers.size()) {
+            continue;
+        }
+        const auto& layer = m_sourceLayers[spec.layer];
+        if (!sourceIsLayerKind(layer.kind)) {
+            continue;
+        }
         layers.append({layer.image, layer.position, layer.scale, layer.rotation, !layer.hidden,
-                       layer.kind == SourceKind::Screen});
+                       layer.kind == SourceKind::Screen,
+                       layer.kind == SourceKind::Text ? layer.value : QString(),
+                       layer.fontFamily, layer.textColor, layer.bold, layer.textBackground});
     }
     return layers;
 }
@@ -1739,11 +2175,35 @@ void WpsRecMainWindow::syncPreviewLayers()
             || (source.second < 0 && source.first != SourceKind::Screen
                 && source.first != SourceKind::Camera && source.first != SourceKind::Drawing);
     });
-    m_previewLabel->setLayers(sourceLayerVisuals(), locked ? -1 : index, source, locked, group);
+    QList<qsizetype> ids;
+    QList<qsizetype> zOrder;
+    for (const auto& spec : sourceSpecs()) {
+        if (spec.layer >= 0) {
+            if (spec.layer >= m_sourceLayers.size()) {
+                continue;
+            }
+            const auto& layer = m_sourceLayers[spec.layer];
+            if (sourceIsLayerKind(layer.kind)) {
+                ids.append(spec.layer);
+                zOrder.append(spec.layer);
+            }
+        } else if (spec.kind == SourceKind::Camera) {
+            zOrder.append(-1);
+        } else if (spec.kind == SourceKind::Drawing) {
+            zOrder.append(-2);
+        } else if (spec.kind == SourceKind::Screen) {
+            zOrder.append(-3);
+        }
+    }
+    m_previewLabel->setLayers(sourceLayerVisuals(), ids, zOrder, locked ? -1 : index, source, locked,
+                              group);
 }
 
 bool WpsRecMainWindow::sourceHidden(SourceKind kind, qsizetype layer) const
 {
+    if (layer < 0 && kind == SourceKind::Screen && !m_screenSourceEnabled) {
+        return true;
+    }
     return layer >= 0 && layer < m_sourceLayers.size() ? m_sourceLayers[layer].hidden
         : (m_hiddenSources & (quint32{1} << static_cast<int>(kind))) != 0;
 }
@@ -1752,6 +2212,540 @@ bool WpsRecMainWindow::sourceLocked(SourceKind kind, qsizetype layer) const
 {
     return layer >= 0 && layer < m_sourceLayers.size() ? m_sourceLayers[layer].locked
         : (m_lockedSources & (quint32{1} << static_cast<int>(kind))) != 0;
+}
+
+bool WpsRecMainWindow::sourceKindHidden(SourceKind kind) const
+{
+    if (!sourceHidden(kind)) {
+        return false;
+    }
+    for (const auto& layer : m_sourceLayers) {
+        if (layer.kind == kind && !layer.hidden) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString WpsRecMainWindow::sourceKindKey(SourceKind kind) const
+{
+    switch (kind) {
+    case SourceKind::Screen: return QStringLiteral("screen");
+    case SourceKind::Microphone: return QStringLiteral("microphone");
+    case SourceKind::SystemAudio: return QStringLiteral("system_audio");
+    case SourceKind::Camera: return QStringLiteral("camera");
+    case SourceKind::Cursor: return QStringLiteral("cursor");
+    case SourceKind::Click: return QStringLiteral("click");
+    case SourceKind::Text: return QStringLiteral("text");
+    case SourceKind::Image: return QStringLiteral("image");
+    case SourceKind::Drawing: return QStringLiteral("drawing");
+    }
+    return {};
+}
+
+WpsRecMainWindow::SourceKind WpsRecMainWindow::sourceKindFromKey(const QString& key, bool* ok) const
+{
+    if (ok) {
+        *ok = true;
+    }
+    if (key == QStringLiteral("screen")) return SourceKind::Screen;
+    if (key == QStringLiteral("microphone")) return SourceKind::Microphone;
+    if (key == QStringLiteral("system_audio")) return SourceKind::SystemAudio;
+    if (key == QStringLiteral("camera")) return SourceKind::Camera;
+    if (key == QStringLiteral("cursor")) return SourceKind::Cursor;
+    if (key == QStringLiteral("click")) return SourceKind::Click;
+    if (key == QStringLiteral("text")) return SourceKind::Text;
+    if (key == QStringLiteral("image")) return SourceKind::Image;
+    if (key == QStringLiteral("drawing")) return SourceKind::Drawing;
+    if (ok) {
+        *ok = false;
+    }
+    return SourceKind::Screen;
+}
+
+QString WpsRecMainWindow::sourceDefaultName(SourceKind kind) const
+{
+    switch (kind) {
+    case SourceKind::Screen: return tr("屏幕采集");
+    case SourceKind::Microphone: return tr("麦克风");
+    case SourceKind::SystemAudio: return tr("系统声音");
+    case SourceKind::Camera: return tr("摄像头");
+    case SourceKind::Cursor: return tr("鼠标指针");
+    case SourceKind::Click: return tr("点击光圈");
+    case SourceKind::Text: return tr("文字");
+    case SourceKind::Image: return tr("图片贴纸");
+    case SourceKind::Drawing: return tr("自由绘图");
+    }
+    return {};
+}
+
+bool WpsRecMainWindow::sourceIsLayerKind(SourceKind kind) const
+{
+    return kind == SourceKind::Screen || kind == SourceKind::Text || kind == SourceKind::Image;
+}
+
+bool WpsRecMainWindow::sourceBaseEnabled(SourceKind kind) const
+{
+    switch (kind) {
+    case SourceKind::Screen:
+        return m_screenSourceEnabled;
+    case SourceKind::Microphone:
+    case SourceKind::SystemAudio: {
+        const auto audio = m_audioModeCombo
+            ? static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt())
+            : WpsRecAudioMode::None;
+        if (kind == SourceKind::Microphone) {
+            return audio == WpsRecAudioMode::Microphone || audio == WpsRecAudioMode::Mix;
+        }
+        return audio == WpsRecAudioMode::System || audio == WpsRecAudioMode::Mix;
+    }
+    case SourceKind::Camera:
+        return m_cameraEnabled;
+    case SourceKind::Cursor:
+        return m_cursorCheck && m_cursorCheck->isChecked();
+    case SourceKind::Click:
+        return m_clickHighlightCheck && m_clickHighlightCheck->isChecked();
+    case SourceKind::Drawing:
+        return m_previewDrawingEnabled;
+    case SourceKind::Text:
+    case SourceKind::Image:
+        return false;
+    }
+    return false;
+}
+
+QList<WpsRecMainWindow::SourceSpec> WpsRecMainWindow::sourceSpecs() const
+{
+    QList<SourceSpec> specs;
+    for (const auto& spec : m_sourceOrder) {
+        if (spec.layer >= 0) {
+            if (spec.layer < m_sourceLayers.size() && m_sourceLayers[spec.layer].kind == spec.kind) {
+                specs.append(spec);
+            }
+        } else if (spec.kind != SourceKind::Text && spec.kind != SourceKind::Image
+                   && sourceBaseEnabled(spec.kind)) {
+            specs.append(spec);
+        }
+    }
+    return specs;
+}
+
+QStringList WpsRecMainWindow::sourceOrderTokens() const
+{
+    QStringList tokens;
+    tokens.reserve(m_sourceOrder.size());
+    for (const auto& spec : m_sourceOrder) {
+        if (spec.layer < 0) {
+            if (spec.kind == SourceKind::Text || spec.kind == SourceKind::Image
+                || !sourceBaseEnabled(spec.kind)) {
+                continue;
+            }
+            tokens << QStringLiteral("base:%1").arg(sourceKindKey(spec.kind));
+            continue;
+        }
+        if (spec.layer >= m_sourceLayers.size() || m_sourceLayers[spec.layer].kind != spec.kind) {
+            continue;
+        }
+        qsizetype occurrence = 0;
+        for (qsizetype index = 0; index < spec.layer; ++index) {
+            if (m_sourceLayers[index].kind == spec.kind) {
+                ++occurrence;
+            }
+        }
+        tokens << QStringLiteral("layer:%1:%2").arg(sourceKindKey(spec.kind)).arg(occurrence);
+    }
+    return tokens;
+}
+
+void WpsRecMainWindow::loadSourceOrder(const QStringList& tokens)
+{
+    m_sourceOrder.clear();
+    for (const QString& token : tokens) {
+        const QStringList parts = token.split(':');
+        if (parts.size() == 2 && parts[0] == QStringLiteral("base")) {
+            bool ok = false;
+            const auto kind = sourceKindFromKey(parts[1], &ok);
+            if (ok && kind != SourceKind::Text && kind != SourceKind::Image) {
+                m_sourceOrder.append({kind, -1});
+            }
+        } else if (parts.size() == 3 && parts[0] == QStringLiteral("layer")) {
+            bool ok = false;
+            bool occurrenceOk = false;
+            const auto kind = sourceKindFromKey(parts[1], &ok);
+            const int occurrence = parts[2].toInt(&occurrenceOk);
+            if (!ok || !occurrenceOk || occurrence < 0) {
+                continue;
+            }
+            int seen = 0;
+            for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+                if (m_sourceLayers[index].kind != kind) {
+                    continue;
+                }
+                if (seen == occurrence) {
+                    m_sourceOrder.append({kind, index});
+                    break;
+                }
+                ++seen;
+            }
+        }
+    }
+}
+
+void WpsRecMainWindow::reconcileSourceOrder()
+{
+    const auto contains = [](const QList<SourceSpec>& specs, SourceSpec spec) {
+        return std::any_of(specs.begin(), specs.end(), [spec](const SourceSpec& entry) {
+            return entry.kind == spec.kind && entry.layer == spec.layer;
+        });
+    };
+    QList<SourceSpec> order;
+    for (const auto& spec : m_sourceOrder) {
+        const bool valid = spec.layer >= 0
+            ? (spec.layer < m_sourceLayers.size() && m_sourceLayers[spec.layer].kind == spec.kind)
+            : (spec.kind != SourceKind::Text && spec.kind != SourceKind::Image
+               && sourceBaseEnabled(spec.kind));
+        if (valid && !contains(order, spec)) {
+            order.append(spec);
+        }
+    }
+    if (m_sourceOrder.isEmpty()) {
+        const QList<SourceKind> baseOrder{SourceKind::Screen, SourceKind::Microphone,
+                                          SourceKind::SystemAudio, SourceKind::Camera,
+                                          SourceKind::Cursor, SourceKind::Click};
+        for (const auto kind : baseOrder) {
+            if (sourceBaseEnabled(kind)) {
+                order.append({kind, -1});
+            }
+        }
+        for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+            order.append({m_sourceLayers[index].kind, index});
+        }
+        if (sourceBaseEnabled(SourceKind::Drawing)) {
+            order.append({SourceKind::Drawing, -1});
+        }
+        m_sourceOrder = order;
+        return;
+    }
+    const auto beforeDrawing = [&order]() -> qsizetype {
+        for (qsizetype index = 0; index < order.size(); ++index) {
+            if (order[index].layer < 0 && order[index].kind == SourceKind::Drawing) {
+                return index;
+            }
+        }
+        return order.size();
+    };
+    for (const auto kind : {SourceKind::Screen, SourceKind::Microphone, SourceKind::SystemAudio,
+                            SourceKind::Camera, SourceKind::Cursor, SourceKind::Click}) {
+        if (sourceBaseEnabled(kind) && !contains(order, {kind, -1})) {
+            order.insert(beforeDrawing(), {kind, -1});
+        }
+    }
+    for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+        const SourceSpec spec{m_sourceLayers[index].kind, index};
+        if (contains(order, spec)) {
+            continue;
+        }
+        int position = -1;
+        for (int token = 0; token < order.size(); ++token) {
+            if (order[token].layer >= 0) {
+                position = token + 1;
+            }
+        }
+        order.insert(position < 0 ? beforeDrawing() : position, spec);
+    }
+    if (sourceBaseEnabled(SourceKind::Drawing)
+        && !contains(order, {SourceKind::Drawing, -1})) {
+        order.append({SourceKind::Drawing, -1});
+    }
+    m_sourceOrder = order;
+}
+
+void WpsRecMainWindow::selectSourceSpec(const SourceSpec& spec)
+{
+    for (int row = 0; row < m_sourcesList->count(); ++row) {
+        auto* item = m_sourcesList->item(row);
+        const QVariant layer = item->data(Qt::UserRole + 1);
+        const qsizetype index = layer.isValid() ? layer.toLongLong() : -1;
+        if (static_cast<SourceKind>(item->data(Qt::UserRole).toInt()) == spec.kind
+            && index == spec.layer) {
+            m_sourcesList->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+            return;
+        }
+    }
+}
+
+void WpsRecMainWindow::moveSourceRow(int from, int to)
+{
+    QList<SourceSpec> refs;
+    for (int row = 0; row < m_sourcesList->count(); ++row) {
+        const auto* item = m_sourcesList->item(row);
+        const QVariant layer = item->data(Qt::UserRole + 1);
+        refs.append({static_cast<SourceKind>(item->data(Qt::UserRole).toInt()),
+                     layer.isValid() ? layer.toLongLong() : -1});
+    }
+    if (from < 0 || from >= refs.size()) {
+        return;
+    }
+    const SourceSpec moved = refs.at(from);
+    refs.removeAt(from);
+    if (to > from) {
+        --to;
+    }
+    to = std::clamp(to, 0, static_cast<int>(refs.size()));
+    refs.insert(to, moved);
+    m_sourceOrder = refs;
+    reconcileSourceOrder();
+    refreshSourceList();
+    selectSourceSpec(moved);
+    savePreviewLayers();
+}
+
+QJsonObject WpsRecMainWindow::sourceLayerConfig(const SourceLayer& layer) const
+{
+    const QJsonDocument document = QJsonDocument::fromJson(layer.value.toUtf8());
+    return document.isObject() ? document.object() : QJsonObject{};
+}
+
+WpsRecMainWindow::SourceLayer WpsRecMainWindow::makeExtraSource(SourceKind kind) const
+{
+    SourceLayer layer{};
+    layer.kind = kind;
+    qsizetype count = 1;
+    for (const auto& entry : m_sourceLayers) {
+        if (entry.kind == kind) {
+            ++count;
+        }
+    }
+    layer.name = tr("%1 %2").arg(sourceDefaultName(kind)).arg(count + 1);
+    QJsonObject config;
+    switch (kind) {
+    case SourceKind::Microphone:
+    case SourceKind::SystemAudio: {
+        const auto audio = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
+        QString deviceId = m_audioDeviceCombo->currentData().toString();
+        if (kind == SourceKind::SystemAudio
+            || (kind == SourceKind::Microphone && audio == WpsRecAudioMode::Mix)) {
+            deviceId = kind == SourceKind::SystemAudio
+                ? m_audioDevice2Combo->currentData().toString()
+                : m_audioDeviceCombo->currentData().toString();
+        }
+        if (kind == SourceKind::SystemAudio) {
+            deviceId = m_audioDevice2Combo->currentData().toString();
+        }
+        config.insert(QStringLiteral("deviceId"), deviceId);
+        config.insert(QStringLiteral("volume"), 1.0);
+        break;
+    }
+    case SourceKind::Camera:
+        config.insert(QStringLiteral("deviceId"), m_cameraDeviceId);
+        config.insert(QStringLiteral("corner"), static_cast<int>(m_cameraOptions.corner));
+        config.insert(QStringLiteral("scale"), m_cameraOptions.scale);
+        config.insert(QStringLiteral("margin"), m_cameraOptions.margin);
+        config.insert(QStringLiteral("mirror"), m_cameraOptions.mirror);
+        break;
+    case SourceKind::Click:
+        config.insert(QStringLiteral("radius"), m_clickRadiusSpin->value());
+        config.insert(QStringLiteral("width"), 0);
+        config.insert(QStringLiteral("durationMs"), m_clickDurationSpin->value());
+        config.insert(QStringLiteral("color"), m_clickColor.name(QColor::HexRgb));
+        config.insert(QStringLiteral("shadow"), m_clickShadowColor.name(QColor::HexRgb));
+        break;
+    case SourceKind::Drawing:
+        config.insert(QStringLiteral("strokes"), QJsonArray());
+        break;
+    case SourceKind::Cursor:
+    case SourceKind::Screen:
+    case SourceKind::Text:
+    case SourceKind::Image:
+        break;
+    }
+    layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+    return layer;
+}
+
+void WpsRecMainWindow::editExtraSource(qsizetype layerIndex)
+{
+    if (layerIndex < 0 || layerIndex >= m_sourceLayers.size()) {
+        return;
+    }
+    auto& layer = m_sourceLayers[layerIndex];
+    if (layer.locked) {
+        return;
+    }
+    const SourceKind kind = layer.kind;
+    if (kind == SourceKind::Cursor) {
+        setHint(tr("%1没有可单独调整的参数；录制画面里的鼠标指针只有一路。").arg(layer.name));
+        return;
+    }
+    if (kind == SourceKind::Drawing) {
+        ensurePreviewDrawing();
+        if (m_previewDrawingEditing) {
+            setPreviewDrawingEditing(false);
+        }
+        m_savedPrimaryDrawing = encodeDrawing(m_previewDrawing->snapshot());
+        QStringList strokes;
+        for (const auto& value : sourceLayerConfig(layer).value(QStringLiteral("strokes")).toArray()) {
+            strokes.append(value.toString());
+        }
+        m_previewDrawing->replaceStrokes(decodeDrawing(strokes));
+        m_drawingEditLayer = layerIndex;
+        m_previewDrawingEditing = false;
+        setPreviewDrawingEditing(true);
+        return;
+    }
+
+    QJsonObject config = sourceLayerConfig(layer);
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("extraSourceEditor"));
+    dialog.setWindowTitle(tr("编辑%1").arg(layer.name));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+    auto* nameEdit = new QLineEdit(layer.name, &dialog);
+    nameEdit->setObjectName(QStringLiteral("sourceNameEdit"));
+    form->addRow(tr("名称"), nameEdit);
+    QComboBox* deviceCombo = nullptr;
+    QDoubleSpinBox* volumeSpin = nullptr;
+    QSpinBox* radiusSpin = nullptr;
+    QSpinBox* widthSpin = nullptr;
+    QSpinBox* durationSpin = nullptr;
+    QCheckBox* mirrorCheck = nullptr;
+    QDoubleSpinBox* scaleSpin = nullptr;
+    QColor color = m_clickColor;
+    QColor shadow = m_clickShadowColor;
+    WpsRecFlatButton* colorButton = nullptr;
+    WpsRecFlatButton* shadowButton = nullptr;
+    const auto addDeviceCombo = [&](const QColor&) {
+        deviceCombo = new WpsRecComboBox(&dialog);
+        deviceCombo->setObjectName(QStringLiteral("extraSourceDeviceCombo"));
+        const bool camera = kind == SourceKind::Camera;
+        if (camera) {
+            deviceCombo->addItem(tr("系统默认摄像头"), QString());
+            for (const QCameraDevice& device : QMediaDevices::videoInputs()) {
+                deviceCombo->addItem(device.description(), QString::fromUtf8(device.id()));
+            }
+        } else {
+            QComboBox* source = kind == SourceKind::SystemAudio ? m_audioDevice2Combo : m_audioDeviceCombo;
+            for (int i = 0; i < source->count(); ++i) {
+                deviceCombo->addItem(source->itemText(i), source->itemData(i));
+            }
+        }
+        const QString current = kind == SourceKind::Camera
+            ? config.value(QStringLiteral("deviceId")).toString()
+            : config.value(QStringLiteral("deviceId")).toString();
+        int index = deviceCombo->findData(current);
+        if (index < 0 && !current.isEmpty()) {
+            deviceCombo->addItem(current, current);
+            index = deviceCombo->count() - 1;
+        }
+        if (index >= 0) {
+            deviceCombo->setCurrentIndex(index);
+        }
+        form->addRow(camera ? tr("摄像头") : tr("设备"), deviceCombo);
+    };
+    switch (kind) {
+    case SourceKind::Microphone:
+    case SourceKind::SystemAudio: {
+        addDeviceCombo({});
+        volumeSpin = new QDoubleSpinBox(&dialog);
+        volumeSpin->setRange(0.0, 2.0);
+        volumeSpin->setSingleStep(0.1);
+        volumeSpin->setDecimals(2);
+        volumeSpin->setValue(config.value(QStringLiteral("volume")).toDouble(1.0));
+        form->addRow(tr("音量"), volumeSpin);
+        break;
+    }
+    case SourceKind::Camera: {
+        addDeviceCombo({});
+        auto* corner = new WpsRecComboBox(&dialog);
+        corner->setObjectName(QStringLiteral("extraCameraCornerCombo"));
+        corner->addItem(tr("右下"), static_cast<int>(WpsRecCameraCorner::BottomRight));
+        corner->addItem(tr("左下"), static_cast<int>(WpsRecCameraCorner::BottomLeft));
+        corner->addItem(tr("右上"), static_cast<int>(WpsRecCameraCorner::TopRight));
+        corner->addItem(tr("左上"), static_cast<int>(WpsRecCameraCorner::TopLeft));
+        const int cornerIndex = corner->findData(config.value(QStringLiteral("corner")).toInt(0));
+        corner->setCurrentIndex(cornerIndex >= 0 ? cornerIndex : 0);
+        form->addRow(tr("位置"), corner);
+        scaleSpin = new QDoubleSpinBox(&dialog);
+        scaleSpin->setRange(0.05, 0.8);
+        scaleSpin->setSingleStep(0.02);
+        scaleSpin->setDecimals(2);
+        scaleSpin->setValue(config.value(QStringLiteral("scale")).toDouble(0.22));
+        form->addRow(tr("大小"), scaleSpin);
+        mirrorCheck = new QCheckBox(tr("左右镜像"), &dialog);
+        mirrorCheck->setChecked(config.value(QStringLiteral("mirror")).toBool(true));
+        form->addRow(mirrorCheck);
+        break;
+    }
+    case SourceKind::Click: {
+        radiusSpin = new QSpinBox(&dialog);
+        radiusSpin->setRange(1, 200);
+        radiusSpin->setValue(config.value(QStringLiteral("radius")).toInt(36));
+        form->addRow(tr("半径"), radiusSpin);
+        widthSpin = new QSpinBox(&dialog);
+        widthSpin->setRange(0, 60);
+        widthSpin->setValue(config.value(QStringLiteral("width")).toInt(0));
+        form->addRow(tr("环宽"), widthSpin);
+        durationSpin = new QSpinBox(&dialog);
+        durationSpin->setRange(50, 5000);
+        durationSpin->setValue(config.value(QStringLiteral("durationMs")).toInt(500));
+        form->addRow(tr("时长（毫秒）"), durationSpin);
+        color = QColor(config.value(QStringLiteral("color")).toString());
+        if (!color.isValid()) color = QColor(Qt::white);
+        colorButton = new WpsRecFlatButton(&dialog);
+        colorButton->setFixedSize(52, 24);
+        applyColorSwatch(colorButton, tr("光圈颜色"), color);
+        connect(colorButton, &QPushButton::clicked, &dialog, [&] {
+            const QColor picked = pickColor(color, &dialog, tr("光圈颜色"));
+            if (picked.isValid()) {
+                color = picked;
+                applyColorSwatch(colorButton, tr("光圈颜色"), color);
+            }
+        });
+        form->addRow(tr("颜色"), colorButton);
+        shadow = QColor(config.value(QStringLiteral("shadow")).toString());
+        if (!shadow.isValid()) shadow = QColor(Qt::black);
+        shadowButton = new WpsRecFlatButton(&dialog);
+        shadowButton->setFixedSize(52, 24);
+        applyColorSwatch(shadowButton, tr("阴影颜色"), shadow);
+        connect(shadowButton, &QPushButton::clicked, &dialog, [&] {
+            const QColor picked = pickColor(shadow, &dialog, tr("阴影颜色"));
+            if (picked.isValid()) {
+                shadow = picked;
+                applyColorSwatch(shadowButton, tr("阴影颜色"), shadow);
+            }
+        });
+        form->addRow(tr("阴影"), shadowButton);
+        break;
+    }
+    default:
+        break;
+    }
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const QString name = nameEdit->text().trimmed();
+    layer.name = name.isEmpty() ? sourceDefaultName(kind) : name;
+    if (deviceCombo != nullptr) {
+        config.insert(QStringLiteral("deviceId"), deviceCombo->currentData().toString());
+    }
+    if (volumeSpin != nullptr) {
+        config.insert(QStringLiteral("volume"), volumeSpin->value());
+    }
+    if (radiusSpin != nullptr) {
+        config.insert(QStringLiteral("radius"), radiusSpin->value());
+        config.insert(QStringLiteral("width"), widthSpin->value());
+        config.insert(QStringLiteral("durationMs"), durationSpin->value());
+        config.insert(QStringLiteral("color"), color.name(QColor::HexRgb));
+        config.insert(QStringLiteral("shadow"), shadow.name(QColor::HexRgb));
+    }
+    layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+    refreshSourceList();
+    savePreviewLayers();
 }
 
 QListWidgetItem* WpsRecMainWindow::selectedSourceItem() const
@@ -1779,7 +2773,7 @@ void WpsRecMainWindow::updateSourceActions()
     for (const auto& [kind, layer] : selected) {
         if (!sourceLocked(kind, layer)) {
             editable = true;
-            removable |= kind != SourceKind::Screen || layer >= 0;
+            removable = true;
         }
     }
     m_editSourceButton->setEnabled(editable || selected.size() > 1);
@@ -1832,6 +2826,7 @@ void WpsRecMainWindow::refreshSourceList()
 {
     const auto selected = selectedSources();
     const QSignalBlocker blocker(m_sourcesList);
+    reconcileSourceOrder();
     m_sourcesList->clear();
     const auto append = [this](SourceKind kind, const QString& name, qsizetype index = -1) {
         auto* item = new QListWidgetItem(name, m_sourcesList);
@@ -1850,18 +2845,19 @@ void WpsRecMainWindow::refreshSourceList()
         label->setAttribute(Qt::WA_TransparentForMouseEvents);
         layout->addWidget(label, 1);
         const auto toggle = [this, row, layout, kind, index](bool lock) {
-            auto* button = new QToolButton(row);
+            auto* button = new WpsRecIconToolButton(row);
             button->setObjectName(lock ? QStringLiteral("sourceLockButton")
                                        : QStringLiteral("sourceVisibilityButton"));
             button->setAutoRaise(true);
             button->setCheckable(true);
+            button->setRowToggle(true);
             button->setIconSize(QSize(18, 18));
             button->setFixedSize(28, 28);
             const auto updateIcon = [this, button, lock](bool checked) {
                 const auto glyph = lock ? (checked ? WpsRecIcon::Lock : WpsRecIcon::Unlock)
                                         : (checked ? WpsRecIcon::EyeOff : WpsRecIcon::EyeOpen);
-                const auto action = lock ? (checked ? tr("解锁来源") : tr("锁定来源"))
-                                         : (checked ? tr("显示来源") : tr("隐藏来源"));
+                const auto action = lock ? (checked ? tr("解锁录制源") : tr("锁定录制源"))
+                                         : (checked ? tr("显示录制源") : tr("隐藏录制源"));
                 button->setIcon(icon(glyph, button->palette().color(QPalette::ButtonText)));
                 button->setToolTip(action);
                 button->setAccessibleName(action);
@@ -1879,31 +2875,19 @@ void WpsRecMainWindow::refreshSourceList()
         item->setSizeHint(QSize(0, 32));
         m_sourcesList->setItemWidget(item, row);
     };
-    append(SourceKind::Screen, tr("屏幕采集"));
-    const auto audio = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
-    if (audio == WpsRecAudioMode::Microphone || audio == WpsRecAudioMode::Mix) {
-        append(SourceKind::Microphone, tr("麦克风"));
-    }
-    if (audio == WpsRecAudioMode::System || audio == WpsRecAudioMode::Mix) {
-        append(SourceKind::SystemAudio, tr("系统声音"));
-    }
-    if (m_cameraEnabled) {
-        append(SourceKind::Camera, tr("摄像头"));
-    }
-    if (m_cursorCheck->isChecked()) {
-        append(SourceKind::Cursor, tr("鼠标指针"));
-    }
-    if (m_clickHighlightCheck->isChecked()) {
-        append(SourceKind::Click, tr("点击光圈"));
-    }
-    if (m_previewDrawingEnabled) {
-        append(SourceKind::Drawing, tr("自由绘图"));
-    }
-    for (qsizetype count = m_sourceLayers.size(); count > 0; --count) {
-        const qsizetype index = count - 1;
-        append(m_sourceLayers[index].kind, m_sourceLayers[index].name, index);
+    for (const auto& spec : sourceSpecs()) {
+        if (spec.layer < 0) {
+            append(spec.kind, sourceDefaultName(spec.kind));
+            continue;
+        }
+        if (spec.layer >= m_sourceLayers.size()) {
+            continue;
+        }
+        const auto& layer = m_sourceLayers[spec.layer];
+        append(layer.kind, layer.name, spec.layer);
         auto* item = m_sourcesList->item(m_sourcesList->count() - 1);
-        if (m_sourceLayers[index].kind != SourceKind::Screen && m_sourceLayers[index].image.isNull()) {
+        if ((layer.kind == SourceKind::Text || layer.kind == SourceKind::Image)
+            && layer.image.isNull()) {
             item->setToolTip(tr("无法读取图片。请编辑此来源并重新选择图片。"));
         }
     }
@@ -1925,6 +2909,7 @@ void WpsRecMainWindow::refreshSourceList()
 void WpsRecMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
 {
     const bool editing = layerIndex >= 0;
+    const qsizetype layersBefore = m_sourceLayers.size();
     const auto storeLayer = [this, layerIndex, editing](SourceLayer layer) {
         if (editing) {
             layer.position = m_sourceLayers[layerIndex].position;
@@ -1941,26 +2926,65 @@ void WpsRecMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
     const auto setAudio = [this](WpsRecAudioMode mode) {
         m_audioModeCombo->setCurrentIndex(m_audioModeCombo->findData(static_cast<int>(mode)));
     };
+    qsizetype extraLayer = -1;
+    const auto addExtra = [&] {
+        m_sourceLayers.append(makeExtraSource(kind));
+        extraLayer = m_sourceLayers.size() - 1;
+    };
     switch (kind) {
     case SourceKind::Microphone:
-        setAudio(audio == WpsRecAudioMode::System || audio == WpsRecAudioMode::Mix
-                     ? WpsRecAudioMode::Mix : WpsRecAudioMode::Microphone);
+        if (audio == WpsRecAudioMode::Microphone || audio == WpsRecAudioMode::Mix) {
+            addExtra();
+        } else {
+            setAudio(audio == WpsRecAudioMode::System ? WpsRecAudioMode::Mix
+                                                      : WpsRecAudioMode::Microphone);
+        }
         break;
     case SourceKind::SystemAudio:
-        setAudio(audio == WpsRecAudioMode::Microphone || audio == WpsRecAudioMode::Mix
-                     ? WpsRecAudioMode::Mix : WpsRecAudioMode::System);
+        if (audio == WpsRecAudioMode::System || audio == WpsRecAudioMode::Mix) {
+            addExtra();
+        } else {
+            setAudio(audio == WpsRecAudioMode::Microphone ? WpsRecAudioMode::Mix
+                                                          : WpsRecAudioMode::System);
+        }
         break;
     case SourceKind::Camera:
-        m_cameraEnabled = true;
-        m_previewCameraAttempted = false;
+        if (m_cameraEnabled) {
+            addExtra();
+        } else {
+            m_cameraEnabled = true;
+            m_previewCameraAttempted = false;
+        }
         break;
     case SourceKind::Drawing:
-        m_previewDrawingEnabled = true;
-        setPreviewDrawingEditing(true);
+        if (m_previewDrawingEnabled) {
+            addExtra();
+        } else {
+            m_previewDrawingEnabled = true;
+            setPreviewDrawingEditing(true);
+        }
         break;
-    case SourceKind::Cursor: m_cursorCheck->setChecked(true); break;
-    case SourceKind::Click: m_clickHighlightCheck->setChecked(true); break;
+    case SourceKind::Cursor:
+        if (m_cursorCheck->isChecked()) {
+            // 鼠标指针只有一路（录制画面里只能绘制一个指针），多实例没有意义。
+            setHint(tr("鼠标指针只有一路，录制画面里只能绘制一个指针。"));
+        } else {
+            m_cursorCheck->setChecked(true);
+        }
+        break;
+    case SourceKind::Click:
+        if (m_clickHighlightCheck->isChecked()) {
+            addExtra();
+        } else {
+            m_clickHighlightCheck->setChecked(true);
+        }
+        break;
     case SourceKind::Screen: {
+        if (!editing && !m_screenSourceEnabled) {
+            m_screenSourceEnabled = true;
+            m_previewLabel->setScreenVisible(!sourceHidden(SourceKind::Screen));
+            break;
+        }
         SourceLayer layer{};
         layer.kind = SourceKind::Screen;
         layer.name = tr("屏幕采集副本");
@@ -1982,7 +3006,7 @@ void WpsRecMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
             font->setCurrentFont(QFont(layer.fontFamily));
         }
         form->addRow(tr("字体"), font);
-        auto* color = new QPushButton(&dialog);
+        auto* color = new WpsRecFlatButton(&dialog);
         color->setFixedSize(52, 24);
         applyColorSwatch(color, tr("文字颜色"), layer.textColor);
         connect(color, &QPushButton::clicked, &dialog, [&] {
@@ -2034,7 +3058,7 @@ void WpsRecMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
         }
         QImage image = loadSourceImage(path);
         if (image.isNull()) {
-            QMessageBox::warning(this, tr("无法添加贴纸"), tr("无法读取所选图片。"));
+            showErrorNotice(this, tr("无法添加贴纸"), tr("无法读取所选图片。"));
             return;
         }
         storeLayer({QFileInfo(path).fileName(), std::move(image), kind, path});
@@ -2042,10 +3066,27 @@ void WpsRecMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
     }
     }
     refreshSourceList();
-    if (kind == SourceKind::Text || kind == SourceKind::Image || kind == SourceKind::Screen) {
+    if (extraLayer >= 0) {
+        for (int row = 0; row < m_sourcesList->count(); ++row) {
+            const auto* item = m_sourcesList->item(row);
+            if (item->data(Qt::UserRole + 1).isValid()
+                && item->data(Qt::UserRole + 1).toLongLong() == extraLayer) {
+                m_sourcesList->setCurrentRow(row, QItemSelectionModel::ClearAndSelect);
+                break;
+            }
+        }
+        if (kind == SourceKind::Drawing) {
+            editExtraSource(extraLayer);
+        }
+        savePreviewLayers();
+        return;
+    }
+    if (kind == SourceKind::Text || kind == SourceKind::Image
+        || (kind == SourceKind::Screen
+            && (editing || m_sourceLayers.size() > layersBefore))) {
         selectPreviewLayer(editing ? layerIndex : m_sourceLayers.size() - 1);
     } else {
-        for (int row = 1; row < m_sourcesList->count(); ++row) {
+        for (int row = 0; row < m_sourcesList->count(); ++row) {
             const auto itemKind = static_cast<SourceKind>(
                 m_sourcesList->item(row)->data(Qt::UserRole).toInt());
             if (itemKind == kind) {
@@ -2077,6 +3118,18 @@ void WpsRecMainWindow::removeSelectedSource()
 
 void WpsRecMainWindow::removeSource(SourceKind kind, qsizetype layer)
 {
+    if (layer >= 0) {
+        if (layer < m_sourceLayers.size()) {
+            if (m_drawingEditLayer == layer) {
+                setPreviewDrawingEditing(false);
+            }
+            m_sourceLayers.removeAt(layer);
+            if (m_drawingEditLayer > layer) {
+                --m_drawingEditLayer;
+            }
+        }
+        return;
+    }
     const auto audio = static_cast<WpsRecAudioMode>(m_audioModeCombo->currentData().toInt());
     const auto setAudio = [this](WpsRecAudioMode mode) {
         m_audioModeCombo->setCurrentIndex(m_audioModeCombo->findData(static_cast<int>(mode)));
@@ -2100,13 +3153,12 @@ void WpsRecMainWindow::removeSource(SourceKind kind, qsizetype layer)
         break;
     case SourceKind::Cursor: m_cursorCheck->setChecked(false); break;
     case SourceKind::Click: m_clickHighlightCheck->setChecked(false); break;
-    case SourceKind::Text:
-    case SourceKind::Image: m_sourceLayers.removeAt(layer); break;
     case SourceKind::Screen:
-        if (layer < 0) {
-            return;
-        }
-        m_sourceLayers.removeAt(layer);
+        m_screenSourceEnabled = false;
+        m_previewLabel->setScreenVisible(false);
+        break;
+    case SourceKind::Text:
+    case SourceKind::Image:
         break;
     }
 }
@@ -2162,7 +3214,12 @@ void WpsRecMainWindow::editSelectedSource()
     }
     const auto kind = static_cast<SourceKind>(item->data(Qt::UserRole).toInt());
     const QVariant layer = item->data(Qt::UserRole + 1);
-    if (sourceLocked(kind, layer.isValid() ? layer.toLongLong() : -1)) {
+    const qsizetype layerIndex = layer.isValid() ? layer.toLongLong() : -1;
+    if (sourceLocked(kind, layerIndex)) {
+        return;
+    }
+    if (layerIndex >= 0 && !sourceIsLayerKind(kind)) {
+        editExtraSource(layerIndex);
         return;
     }
     switch (kind) {
@@ -2217,7 +3274,8 @@ void WpsRecMainWindow::editScreenSource()
         const auto edited = collectSettings();
         if (edited.videoDeviceId != original.videoDeviceId || edited.windowId != original.windowId
             || edited.regionEnabled != original.regionEnabled || edited.region != original.region
-            || edited.captureBackend != original.captureBackend) {
+            || edited.captureBackend != original.captureBackend
+            || edited.regionFrameVisible != original.regionFrameVisible) {
             applySourceProfile(original);
         }
         return;
@@ -2236,9 +3294,11 @@ void WpsRecMainWindow::buildMenu()
     auto* historyAction = fileMenu->addAction(tr("录制历史"), this,
                                               &WpsRecMainWindow::showRecordingList);
     historyAction->setObjectName(QStringLiteral("recordingHistoryAction"));
+    auto* editorAction = fileMenu->addAction(tr("剪辑…"), this, &WpsRecMainWindow::openEditor);
+    editorAction->setObjectName(QStringLiteral("videoEditorAction"));
     fileMenu->addAction(tr("打开保存目录"), this, &WpsRecMainWindow::openOutputFolder);
     fileMenu->addSeparator();
-    fileMenu->addAction(tr("退出"), this, &QWidget::close);
+    fileMenu->addAction(tr("退出"), this, &WpsRecMainWindow::quitApplication);
 
     auto* viewMenu = menuBar()->addMenu(tr("面板"));
     viewMenu->addAction(m_sourcesDock->toggleViewAction());
@@ -2262,11 +3322,13 @@ void WpsRecMainWindow::buildTray()
 
     auto* menu = new QMenu(this);
     menu->addAction(tr("显示窗口"), this, &WpsRecMainWindow::restoreWindow);
+    auto* trayEditor = menu->addAction(tr("剪辑…"), this, &WpsRecMainWindow::openEditor);
+    trayEditor->setObjectName(QStringLiteral("trayVideoEditorAction"));
     menu->addSeparator();
     menu->addAction(tr("开始录制"), this, &WpsRecMainWindow::startRecording);
     menu->addAction(tr("停止录制"), this, &WpsRecMainWindow::stopRecording);
     menu->addSeparator();
-    menu->addAction(tr("退出"), this, &QWidget::close);
+    menu->addAction(tr("退出"), this, &WpsRecMainWindow::quitApplication);
     m_tray->setContextMenu(menu);
 
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
@@ -2286,6 +3348,10 @@ void WpsRecMainWindow::connectSignals()
     connect(m_browseButton, &QPushButton::clicked, this, &WpsRecMainWindow::browseForDirectory);
     connect(m_openFolderButton, &QPushButton::clicked, this, &WpsRecMainWindow::openOutputFolder);
     connect(m_selectButton, &QPushButton::clicked, this, &WpsRecMainWindow::chooseTarget);
+    connect(m_regionFrameCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_regionFrameVisible = on;
+        syncRegionFrame();
+    });
     connect(m_clickHighlightCheck, &QCheckBox::toggled, this, [this](bool on) {
         // 关着的时候半径、时长与两个颜色都不可调：它们只对光圈有意义，能改却不起作用最容易
         // 让人误会（会以为自己已经设好了，录出来却没有）。
@@ -2343,6 +3409,9 @@ void WpsRecMainWindow::connectSignals()
             &WpsRecMainWindow::onMetrics);
     connect(m_controller, &WpsRecSessionController::finished, this, &WpsRecMainWindow::onFinished);
     connect(m_controller, &WpsRecSessionController::failed, this, &WpsRecMainWindow::onFailed);
+    connect(m_controller, &WpsRecSessionController::inputActivitySaveFailed, this, [this] {
+        showErrorNotice(this, tr("输入轨保存失败"), tr("视频已保存，输入事件文件写入失败。"));
+    });
 }
 
 void WpsRecMainWindow::refreshDevices()
@@ -2523,8 +3592,14 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_volumeSlider->setValue(qRound(settings.volume * 100.0));
     m_volumeLabel->setText(QStringLiteral("%1%").arg(m_volumeSlider->value()));
     m_cursorCheck->setChecked(settings.drawCursor);
+    m_regionFrameVisible = settings.regionFrameVisible;
+    if (m_regionFrameCheck != nullptr) {
+        QSignalBlocker blocker(m_regionFrameCheck);
+        m_regionFrameCheck->setChecked(m_regionFrameVisible);
+    }
     selectByData(m_backendCombo, static_cast<int>(settings.captureBackend), 0);
     selectByData(m_encoderCombo, static_cast<int>(settings.encoderPreference), 0);
+    m_recordInputActivity = settings.recordInputActivity;
     m_clickHighlightCheck->setChecked(settings.clickHighlight);
     m_showClickHighlightOnScreen = settings.showClickHighlightOnScreen;
     m_clickHighlightWidth = settings.clickHighlightWidth;
@@ -2548,6 +3623,7 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     m_templateEdit->setText(settings.nameTemplate);
     m_directoryEdit->setText(QDir::toNativeSeparators(settings.directory));
     m_minimizeMode = settings.minimizeMode;
+    m_closeToTray = settings.closeToTray;
     m_floatingBarHighBand = settings.floatingBarHighBand && isWindowBandSupported();
     if (m_floatingBar != nullptr) {
         applyWindowBand(m_floatingBar, m_floatingBarHighBand);
@@ -2576,6 +3652,7 @@ void WpsRecMainWindow::applySettings(const WpsRecRecordingSettings& settings)
     if (m_camera != nullptr) {
         m_camera->setOptions(m_cameraOptions);
     }
+    syncRegionFrame();
 }
 
 void WpsRecMainWindow::restoreDeviceSelection(const WpsRecRecordingSettings& settings)
@@ -2657,9 +3734,9 @@ void WpsRecMainWindow::switchProfile(bool advanced)
 void WpsRecMainWindow::showSaveFailure(const QString& title)
 {
     const QString detail = m_settingsStore.lastError();
-    // 提示行留给"关掉弹框之后还能看到"；弹框负责确保用户当时就知道。
+    // 浮动提示消失后，状态行仍保留保存失败信息。
     setHint(tr("%1：%2").arg(title, detail));
-    QMessageBox::warning(this, title,
+    showErrorNotice(this, title,
                          tr("参数已生效，但未能写入配置文件：%1\n"
                             "下次启动将恢复为上一次保存的配置，请检查配置目录是否可写。")
                              .arg(detail));
@@ -2747,10 +3824,225 @@ void WpsRecMainWindow::updateTargetModeUi()
         m_selectButton->setToolTip(tr("打开窗口列表，选择要录制的窗口"));
         break;
     }
+    syncRegionFrame();
 }
 
-void WpsRecMainWindow::chooseWindow()
+void WpsRecMainWindow::syncRegionFrame()
 {
+    refreshTargetWindowWatch();
+    if (m_regionFrameOverlay == nullptr) {
+        return;
+    }
+    if (!m_regionFrameVisible) {
+        m_regionFrameOverlay->hideFrame();
+        return;
+    }
+    if (m_independentScreenshot && m_independentScreenshot->isVisible()) {
+        // 截图编辑器自己显示选区，不叠加录制范围提示框。
+        m_regionFrameOverlay->hideFrame();
+        return;
+    }
+    const bool activeRecording = m_hotkeyOverrideActive || m_prepareInFlight
+        || m_countdownTimer.isActive() || m_controller->isBusy() || m_teardownPending
+        || m_recordingWindowStateEntered;
+    const bool hotkeyBarVisible = m_quickCaptureBar && m_quickCaptureBar->isVisible();
+    const auto showTarget = [this](const QRect& target) {
+        if (target.isEmpty()) {
+            m_regionFrameOverlay->hideFrame();
+            return;
+        }
+        m_regionFrameOverlay->showFor(target);
+    };
+    if (activeRecording) {
+        showTarget(countdownTargetRect());
+        return;
+    }
+    if (hotkeyBarVisible) {
+        showTarget(hotkeyTargetRect(m_hotkeyRecordMode));
+        return;
+    }
+    if (!isVisible() || isMinimized()) {
+        m_regionFrameOverlay->hideFrame();
+        return;
+    }
+    showTarget(hotkeyTargetRect(HotkeyRecordMode::CurrentConfig));
+}
+
+quintptr WpsRecMainWindow::activeTargetWindowHandle() const
+{
+    // 快捷键工具栏显示或覆盖目标生效时，窗口目标以快捷键那套选择为准；CurrentConfig
+    // 用的是主界面配置，继续往下走。
+    const bool hotkeyMode = m_hotkeyOverrideActive
+        || (m_quickCaptureBar && m_quickCaptureBar->isVisible());
+    if (hotkeyMode && m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig) {
+        if (m_hotkeyRecordMode != HotkeyRecordMode::Window || m_hotkeyWindowId.isEmpty()) {
+            return 0;
+        }
+        return static_cast<quintptr>(m_hotkeyWindowId.toULongLong());
+    }
+    if (m_captureMode != CaptureMode::Window || m_windowId.isEmpty()) {
+        return 0;
+    }
+    return static_cast<quintptr>(m_windowId.toULongLong());
+}
+
+void WpsRecMainWindow::refreshTargetWindowWatch()
+{
+    const quintptr desired = activeTargetWindowHandle();
+    const bool active = m_hotkeyOverrideActive || m_prepareInFlight || m_countdownTimer.isActive()
+        || m_controller->isBusy() || m_teardownPending || m_recordingWindowStateEntered;
+    const bool hotkeyBarVisible = m_quickCaptureBar && m_quickCaptureBar->isVisible();
+    const bool idleFrameVisible = isVisible() && !isMinimized() && m_regionFrameVisible
+        && !(m_independentScreenshot && m_independentScreenshot->isVisible());
+    const bool wanted = desired != 0 && (active || hotkeyBarVisible || idleFrameVisible);
+    if (!wanted) {
+        stopCountdownWindowWatch();
+        return;
+    }
+    if (m_countdownWindowHook != 0 && m_countdownWatchedWindow == desired) {
+        return;
+    }
+    startCountdownWindowWatch();
+}
+
+void WpsRecMainWindow::scheduleTargetFollow()
+{
+    // 拖动/缩放时 WinEvent 可能一秒来几十上百条；只保留一个待执行的刷新，
+    // 下一次事件不会把已经排好的刷新再往后推，避免快速拖动时"越拖越落后"。
+    if (!m_targetFollowTimer.isActive()) {
+        m_targetFollowTimer.start();
+    }
+}
+
+void WpsRecMainWindow::followTargetGeometry()
+{
+    const QRect target = countdownTargetRect();
+    if (m_countdownOverlay != nullptr && m_countdownTimer.isActive()) {
+        m_countdownOverlay->setTargetRect(target);
+    }
+    syncRegionFrame();
+    if (m_floatingBar != nullptr && m_floatingBar->isVisible()
+        && !m_floatingBarUserPositioned && !target.isEmpty()) {
+        placeFloatingBarInTarget();
+    }
+    if (m_annotationActive) {
+        placeAnnotationWindows();
+    }
+}
+
+void WpsRecMainWindow::clearHotkeyOverride()
+{
+    if (!m_hotkeyOverrideActive) {
+        return;
+    }
+    m_hotkeyOverrideActive = false;
+    syncRegionFrame();
+}
+
+QRect WpsRecMainWindow::hotkeyTargetRect(HotkeyRecordMode mode) const
+{
+    const QVector<WpsRecScreenMap> maps = screenMaps();
+    if (mode == HotkeyRecordMode::Region && !m_hotkeyRegion.isEmpty()) {
+        return physicalToLogical(m_hotkeyRegion, maps);
+    }
+    if (mode == HotkeyRecordMode::Window && !m_hotkeyWindowId.isEmpty()) {
+        const HWND window = reinterpret_cast<HWND>(
+            static_cast<std::uintptr_t>(m_hotkeyWindowId.toULongLong()));
+        RECT client{};
+        POINT origin{};
+        if (window != nullptr && IsWindow(window) != FALSE
+            && GetClientRect(window, &client) != FALSE
+            && ClientToScreen(window, &origin) != FALSE) {
+            const QRect physical(origin.x, origin.y, client.right - client.left,
+                                 client.bottom - client.top);
+            const QRect logical = physicalToLogical(physical, maps);
+            if (!logical.isEmpty()) {
+                return logical;
+            }
+        }
+        RECT rect{};
+        if (window != nullptr && GetWindowRect(window, &rect) != FALSE) {
+            return physicalToLogical(
+                QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), maps);
+        }
+        return {};
+    }
+    if (mode == HotkeyRecordMode::CurrentConfig) {
+        return mainTargetRect();
+    }
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    if (m_hotkeyScreenIndex >= 0 && m_hotkeyScreenIndex < screens.size()) {
+        return screens[m_hotkeyScreenIndex]->geometry();
+    }
+    if (QScreen* screen = QGuiApplication::screenAt(QCursor::pos())) {
+        return screen->geometry();
+    }
+    if (QScreen* screen = QGuiApplication::primaryScreen()) {
+        return screen->geometry();
+    }
+    return {};
+}
+
+bool WpsRecMainWindow::hotkeyTargetReady(HotkeyRecordMode mode) const
+{
+    switch (mode) {
+    case HotkeyRecordMode::Full: {
+        const QList<QScreen*> screens = QGuiApplication::screens();
+        return m_hotkeyScreenIndex >= 0 && m_hotkeyScreenIndex < screens.size();
+    }
+    case HotkeyRecordMode::Region:
+        return !m_hotkeyRegion.isEmpty();
+    case HotkeyRecordMode::Window:
+        if (m_hotkeyWindowId.isEmpty()) {
+            return false;
+        }
+        return IsWindow(reinterpret_cast<HWND>(
+            static_cast<std::uintptr_t>(m_hotkeyWindowId.toULongLong()))) != FALSE;
+    case HotkeyRecordMode::CurrentConfig:
+        return true;
+    }
+    return false;
+}
+
+void WpsRecMainWindow::chooseHotkeyRegion()
+{
+    if (m_regionFrameOverlay != nullptr) {
+        m_regionFrameOverlay->hideFrame();
+    }
+    const bool wasVisible = isVisible();
+    if (wasVisible) {
+        hide();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    const QRect selected = selectCaptureRegion(this);
+    if (wasVisible) {
+        show();
+        raise();
+        activateWindow();
+    }
+    if (!selected.isEmpty()) {
+        m_hotkeyRegion = selected;
+        m_hotkeyRecordMode = HotkeyRecordMode::Region;
+    }
+    syncRegionFrame();
+}
+
+void WpsRecMainWindow::chooseHotkeyWindow()
+{
+    const HWND window = reinterpret_cast<HWND>(pickCaptureWindow());
+    if (window != nullptr && IsWindow(window) != FALSE) {
+        m_hotkeyWindowId = QString::fromStdString(windowHandleToString(window));
+        m_hotkeyRecordMode = HotkeyRecordMode::Window;
+    }
+    syncRegionFrame();
+}
+
+quintptr WpsRecMainWindow::pickCaptureWindow()
+{
+    // 窗口列表/全屏点选浮层打开期间先收起录制范围框，避免它压在列表或点选浮层上。
+    if (m_regionFrameOverlay != nullptr) {
+        m_regionFrameOverlay->hideFrame();
+    }
     // "隐藏本程序窗口"现在在窗口列表里。勾选/取消时立即隐藏/恢复主窗口；
     // 列表和"点击选择…"共用这个状态；选完或取消后恢复。
     bool hideCurrent = false;
@@ -2818,7 +4110,13 @@ void WpsRecMainWindow::chooseWindow()
         activateWindow();
     }
 
-    const HWND window = reinterpret_cast<HWND>(selected);
+    syncRegionFrame();
+    return selected;
+}
+
+void WpsRecMainWindow::chooseWindow()
+{
+    const HWND window = reinterpret_cast<HWND>(pickCaptureWindow());
     if (window == nullptr || IsWindow(window) == FALSE) {
         return;
     }
@@ -2852,6 +4150,10 @@ void WpsRecMainWindow::chooseRegion()
         hide();
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
+    // 框选期间先收起提示框，否则它压在区域选择遮罩上，反而挡视线。
+    if (m_regionFrameOverlay != nullptr) {
+        m_regionFrameOverlay->hideFrame();
+    }
 
     const QRect selected = selectCaptureRegion(this);
 
@@ -2862,6 +4164,7 @@ void WpsRecMainWindow::chooseRegion()
 
     if (selected.isEmpty()) {
         setHint(tr("未选择区域"));
+        syncRegionFrame();
         return;
     }
 
@@ -2880,6 +4183,7 @@ void WpsRecMainWindow::chooseRegion()
     updateResolutionHint();
     schedulePreviewRefresh();
     setHint(tr("已选择区域 %1 × %2").arg(m_region.width()).arg(m_region.height()));
+    syncRegionFrame();
 }
 
 bool WpsRecMainWindow::previewIsVisible() const
@@ -3108,7 +4412,8 @@ void WpsRecMainWindow::ensurePreviewDrawing()
         const bool canUndo = m_previewDrawing->hasStrokes();
         m_previewDrawingToolbar->setCanUndo(canUndo);
         m_previewDrawingToolbar->setCanClear(canUndo);
-        m_previewLabel->setDrawing(m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)
+        m_previewLabel->setDrawing((m_drawingEditLayer >= 0
+                                    || (m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)))
                                       ? m_previewDrawing : nullptr);
     });
     m_previewDrawingToolbar->setTool(m_previewDrawing->tool());
@@ -3118,7 +4423,8 @@ void WpsRecMainWindow::ensurePreviewDrawing()
 
 void WpsRecMainWindow::setPreviewDrawingEditing(bool editing)
 {
-    if (editing && (sourceHidden(SourceKind::Drawing) || sourceLocked(SourceKind::Drawing))) {
+    if (editing && m_drawingEditLayer < 0
+        && (sourceHidden(SourceKind::Drawing) || sourceLocked(SourceKind::Drawing))) {
         return;
     }
     if (editing == m_previewDrawingEditing) {
@@ -3131,6 +4437,22 @@ void WpsRecMainWindow::setPreviewDrawingEditing(bool editing)
         m_previewDrawing->begin();
     } else {
         m_previewDrawing->end();
+        if (m_drawingEditLayer >= 0 && m_drawingEditLayer < m_sourceLayers.size()) {
+            auto& layer = m_sourceLayers[m_drawingEditLayer];
+            QJsonObject config = sourceLayerConfig(layer);
+            QJsonArray strokes;
+            for (const QString& stroke : encodeDrawing(m_previewDrawing->snapshot())) {
+                strokes.append(stroke);
+            }
+            config.insert(QStringLiteral("strokes"), strokes);
+            layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+            m_previewDrawing->replaceStrokes(decodeDrawing(m_savedPrimaryDrawing));
+            m_savedPrimaryDrawing.clear();
+            m_drawingEditLayer = -1;
+            m_previewLabel->setDrawing(m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)
+                                           ? m_previewDrawing : nullptr);
+            m_previewLabel->update();
+        }
     }
     syncPreviewDrawingGeometry();
     syncPreviewDrawingToolbar();
@@ -3266,7 +4588,7 @@ void WpsRecMainWindow::showPreviewSourceMenu(SourceKind kind, const QPoint& glob
     auto* reset = !sourceLocked(kind)
         ? menu.addAction(kind == SourceKind::Drawing ? tr("将绘图移到画布中央")
                                                      : tr("重置位置和大小")) : nullptr;
-    auto* remove = kind != SourceKind::Screen ? menu.addAction(tr("移除来源")) : nullptr;
+    auto* remove = kind != SourceKind::Screen ? menu.addAction(tr("移除录制源")) : nullptr;
     if (remove) {
         remove->setEnabled(!sourceLocked(kind));
     }
@@ -3808,6 +5130,7 @@ bool WpsRecMainWindow::eventFilter(QObject* watched, QEvent* event)
 void WpsRecMainWindow::showEvent(QShowEvent* event)
 {
     QMainWindow::showEvent(event);
+    syncRegionFrame();
     if (!m_advancedMode) {
         return;
     }
@@ -3828,7 +5151,30 @@ void WpsRecMainWindow::hideEvent(QHideEvent* event)
     }
     stopPreviewCamera();
     stopPreviewCapture();
+    if (m_quickCaptureBar != nullptr) {
+        m_quickCaptureBar->hide();
+    }
+    if (m_independentScreenshot && m_independentScreenshot->isVisible()) {
+        m_independentScreenshot->reject();
+    }
     QMainWindow::hideEvent(event);
+    syncRegionFrame();
+}
+
+void WpsRecMainWindow::changeEvent(QEvent* event)
+{
+    QMainWindow::changeEvent(event);
+    if (event != nullptr && event->type() == QEvent::WindowStateChange) {
+        if (isMinimized()) {
+            if (m_quickCaptureBar != nullptr) {
+                m_quickCaptureBar->hide();
+            }
+            if (m_independentScreenshot && m_independentScreenshot->isVisible()) {
+                m_independentScreenshot->reject();
+            }
+        }
+        syncRegionFrame();
+    }
 }
 
 void WpsRecMainWindow::refreshPreviewCamera()
@@ -3891,49 +5237,103 @@ void WpsRecMainWindow::ensureCameraOverlay()
 
 bool WpsRecMainWindow::startCameraOverlay()
 {
-    if (!m_cameraEnabled || ((m_advancedMode || m_inheritFullSources)
-                             && sourceHidden(SourceKind::Camera))) {
+    const bool fullSources = m_advancedMode || m_inheritFullSources;
+    const bool primary = m_cameraEnabled && (!fullSources || !sourceHidden(SourceKind::Camera));
+    if (!primary && !fullSources) {
         stopCameraOverlay();
         return true;
     }
-    ensureCameraOverlay();
+    if (primary) {
+        ensureCameraOverlay();
+    }
+    // 额外的摄像头覆盖层由 makeConfig() 按图层创建并挂进处理器链；
+    // 这里先调用一次，保证录制开始前它们已经存在。
+    (void)makeConfig();
+    if (!primary && m_extraCameras.empty()) {
+        stopCameraOverlay();
+        return true;
+    }
     m_previewCameraActive = false;
     m_previewCameraAttempted = false;
-    m_previewLabel->setCameraFrame({}, m_cameraOptions);
-    // 摄像头已经在跑（设置页的预览开过）时下面会直接返回，所以预览窗口必须在这之前同步：
-    // 它该出现和收起的时机是"录制开始/结束"，跟摄像头设备的生命周期不是一回事。
-    syncPipWindow();
-    if (!m_camera->running()) {
-        const WpsRecStatus status =
-            m_camera->start(m_cameraDeviceId.toStdString(), m_cameraOptions);
-        if (failed(status)) {
-            return false;
+    if (primary) {
+        m_previewLabel->setCameraFrame({}, m_cameraOptions);
+        // 摄像头已经在跑（设置页的预览开过）时下面会直接返回，所以预览窗口必须在这之前同步：
+        // 它该出现和收起的时机是"录制开始/结束"，跟摄像头设备的生命周期不是一回事。
+        syncPipWindow();
+        if (!m_camera->running()) {
+            const WpsRecStatus status =
+                m_camera->start(m_cameraDeviceId.toStdString(), m_cameraOptions);
+            if (failed(status)) {
+                return false;
+            }
         }
-    }
 
-    // 准备阶段必须等第一帧：设备打开了但一帧都没出，录制开始后画中画就是黑的。
-    // 等待期间只处理必要的 Qt 事件，不接受用户输入；取帧与 RGB 转换在采集线程，
-    // 主线程只收成品 QImage，所以这里不会像旧实现那样把倒计时拖慢。
-    QElapsedTimer clock;
-    clock.start();
-    constexpr int kFirstFrameTimeoutMs = 3000;
-    while (clock.elapsed() < kFirstFrameTimeoutMs) {
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
-        if (!m_camera->lastError().isEmpty()) {
+        // 准备阶段必须等第一帧：设备打开了但一帧都没出，录制开始后画中画就是黑的。
+        // 等待期间只处理必要的 Qt 事件，不接受用户输入；取帧与 RGB 转换在采集线程，
+        // 主线程只收成品 QImage，所以这里不会像旧实现那样把倒计时拖慢。
+        QElapsedTimer clock;
+        clock.start();
+        constexpr int kFirstFrameTimeoutMs = 3000;
+        bool ready = false;
+        while (clock.elapsed() < kFirstFrameTimeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+            if (!m_camera->lastError().isEmpty()) {
+                m_camera->stop();
+                syncPipWindow();
+                return false;
+            }
+            if (!m_camera->latestImage().isNull()) {
+                syncPipWindow();
+                ready = true;
+                break;
+            }
+            QThread::msleep(10);
+        }
+        if (!ready) {
             m_camera->stop();
             syncPipWindow();
             return false;
         }
-        if (!m_camera->latestImage().isNull()) {
-            syncPipWindow();
-            return true;
-        }
-        QThread::msleep(10);
     }
 
-    m_camera->stop();
-    syncPipWindow();
-    return false;
+    // 额外摄像头同样必须等到第一帧，否则录制里就是一块黑画面。
+    for (const ExtraCamera& extra : m_extraCameras) {
+        if (extra.overlay == nullptr || extra.overlay->running()) {
+            continue;
+        }
+        if (failed(extra.overlay->start(extra.deviceId.toStdString(), extra.options))) {
+            stopCameraOverlay();
+            return false;
+        }
+    }
+    for (const ExtraCamera& extra : m_extraCameras) {
+        if (extra.overlay == nullptr) {
+            continue;
+        }
+        QElapsedTimer clock;
+        clock.start();
+        constexpr int kFirstFrameTimeoutMs = 3000;
+        bool ready = false;
+        while (clock.elapsed() < kFirstFrameTimeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+            if (!extra.overlay->lastError().isEmpty()) {
+                extra.overlay->stop();
+                stopCameraOverlay();
+                return false;
+            }
+            if (!extra.overlay->latestImage().isNull()) {
+                ready = true;
+                break;
+            }
+            QThread::msleep(10);
+        }
+        if (!ready) {
+            extra.overlay->stop();
+            stopCameraOverlay();
+            return false;
+        }
+    }
+    return true;
 }
 
 void WpsRecMainWindow::stopCameraOverlay()
@@ -3943,6 +5343,11 @@ void WpsRecMainWindow::stopCameraOverlay()
     m_previewLabel->setCameraFrame({}, m_cameraOptions);
     if (m_camera != nullptr) {
         m_camera->stop();
+    }
+    for (const ExtraCamera& extra : m_extraCameras) {
+        if (extra.overlay != nullptr) {
+            extra.overlay->stop();
+        }
     }
     // 预览只是"录制时看一眼"，录制结束就收起来，免得留在屏幕上挡东西。
     if (m_pipWindow != nullptr) {
@@ -4026,7 +5431,10 @@ void WpsRecMainWindow::takeScreenshot()
 
     const QString directory = outputDirectory();
     if (directory.isEmpty() || !QDir().mkpath(directory)) {
-        setHint(tr("无法创建保存目录：%1").arg(QDir::toNativeSeparators(directory)));
+        showErrorNotice(m_floatingBar && m_floatingBar->isVisible()
+                            ? static_cast<QWidget*>(m_floatingBar) : this,
+                        tr("截图失败"),
+                        tr("无法创建保存目录：%1").arg(QDir::toNativeSeparators(directory)));
         return;
     }
 
@@ -4093,7 +5501,10 @@ void WpsRecMainWindow::onScreenshotFinished()
     }
     const ScreenshotOutcome outcome = m_screenshotWatcher->result();
     if (!outcome.error.isEmpty()) {
-        setHint(tr("截图失败：%1").arg(outcome.error));
+        setHint(QString());
+        showErrorNotice(m_floatingBar && m_floatingBar->isVisible()
+                            ? static_cast<QWidget*>(m_floatingBar) : this,
+                        tr("截图失败"), outcome.error);
         return;
     }
     setHint(tr("截图已保存：%1").arg(QDir::toNativeSeparators(outcome.path)));
@@ -4250,7 +5661,9 @@ void WpsRecMainWindow::placeAnnotationWindows()
     if (target.width() < 32 || target.height() < 32) {
         return;
     }
-    m_annotation->setGeometry(target);
+    if (m_annotation->geometry() != target) {
+        m_annotation->setGeometry(target);
+    }
 
     // 绘制工具是独立顶层窗口，位置用屏幕坐标。只在首次显示时摆到顶部居中，
     // 之后窗口跟随/用户拖动都保留用户自己的位置。
@@ -4293,13 +5706,291 @@ void WpsRecMainWindow::onPrimaryButtonClicked()
     startRecording();
 }
 
+bool WpsRecMainWindow::registerCaptureShortcuts(const QString& screenshot, const QString& recording,
+                                               bool initial)
+{
+    if (!initial && screenshot == m_screenshotShortcut && recording == m_recordingShortcut) {
+        return true;
+    }
+    // Ctrl+Shift+F12 是输入事件轨的隐私开关，不能与任一工具栏快捷键冲突。
+    const QKeySequence privacy(Qt::CTRL | Qt::SHIFT | Qt::Key_F12);
+    const auto occupiedByPrivacy = [&privacy](const QString& text) {
+        return !text.isEmpty()
+            && QKeySequence::fromString(text, QKeySequence::PortableText) == privacy;
+    };
+    if (occupiedByPrivacy(screenshot) || occupiedByPrivacy(recording)) {
+        return false;
+    }
+    const auto window = QGuiApplication::platformName() == QStringLiteral("windows")
+        ? reinterpret_cast<HWND>(winId()) : nullptr;
+    if (window) {
+        UnregisterHotKey(window, kScreenshotHotkey);
+        UnregisterHotKey(window, kRecordingHotkey);
+    }
+    const bool screenshotOk = registerCaptureHotkey(window, kScreenshotHotkey, screenshot);
+    const bool recordingOk = (recording.isEmpty() || recording != screenshot)
+        && registerCaptureHotkey(window, kRecordingHotkey, recording);
+    if (!initial && (!screenshotOk || !recordingOk)) {
+        if (window) {
+            UnregisterHotKey(window, kScreenshotHotkey);
+            UnregisterHotKey(window, kRecordingHotkey);
+            registerCaptureHotkey(window, kScreenshotHotkey, m_screenshotShortcut);
+            registerCaptureHotkey(window, kRecordingHotkey, m_recordingShortcut);
+        }
+        return false;
+    }
+    m_screenshotShortcut = screenshot;
+    m_recordingShortcut = recording;
+    return screenshotOk && recordingOk;
+}
+
+bool WpsRecMainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
+{
+    if (eventType == "windows_generic_MSG") {
+        const auto* msg = static_cast<MSG*>(message);
+        if (msg->message == WM_HOTKEY
+            && (msg->wParam == kScreenshotHotkey || msg->wParam == kRecordingHotkey)) {
+            const bool recording = msg->wParam == kRecordingHotkey;
+            QTimer::singleShot(0, this, [this, recording] {
+                if (!QApplication::activeModalWidget()) {
+                    showQuickCaptureBar(recording);
+                }
+            });
+            *result = 0;
+            return true;
+        }
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+void WpsRecMainWindow::showQuickCaptureBar(bool recording)
+{
+    if (!recording) {
+        showIndependentScreenshot();
+        return;
+    }
+    if (m_independentScreenshot) {
+        m_independentScreenshot->close();
+    }
+    if (!m_quickCaptureBar) {
+        m_quickCaptureBar = std::make_unique<WpsRecFloatingSurface>(
+            nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        auto* bar = m_quickCaptureBar.get();
+        bar->setAttribute(Qt::WA_ShowWithoutActivating);
+        bar->setObjectName(QStringLiteral("quickRecordingBar"));
+        bar->setAccessibleName(tr("录屏工具栏"));
+        auto* row = new QHBoxLayout(bar);
+        WpsRecFloatingSurface::configureRow(row);
+        const auto makeButton = [bar](const char* name, WpsRecIcon glyph, const QString& label) {
+            auto* button = new WpsRecIconButton(
+                bar, WpsRecFloatingSurface::kButtonSize, WpsRecFloatingSurface::kGlyphSize);
+            button->setObjectName(QString::fromLatin1(name));
+            button->setIcon(icon(glyph, WpsRecFloatingSurface::iconColor()));
+            button->setToolTip(label);
+            button->setAccessibleName(label);
+            return button;
+        };
+        auto* full = makeButton("quickFullScreen", WpsRecIcon::Monitor, tr("全屏录制"));
+        auto* region = makeButton("quickRegion", WpsRecIcon::Crop, tr("区域录制"));
+        auto* window = makeButton("quickWindow", WpsRecIcon::AppWindow, tr("窗口录制"));
+        auto* current = makeButton("quickCurrentConfig", WpsRecIcon::Settings,
+                                   tr("使用当前配置录制"));
+        row->addWidget(new WpsRecSegmentedButtons(
+            bar, {full, region, window, current}, WpsRecSegmentedButtons::Mode::Exclusive));
+        auto* capture = makeButton("quickCapture", WpsRecIcon::Record, tr("开始录制"));
+        auto* close = makeButton("quickClose", WpsRecIcon::Close, tr("关闭工具栏"));
+        row->addWidget(capture);
+        row->addWidget(close);
+        connect(full, &QPushButton::clicked, bar, [this] {
+            const auto screens = QGuiApplication::screens();
+            auto* screen = QGuiApplication::screenAt(QCursor::pos());
+            if (!screen) {
+                screen = QGuiApplication::primaryScreen();
+            }
+            const int index = screens.indexOf(screen);
+            m_hotkeyScreenIndex = index >= 0 ? index : 0;
+            m_hotkeyRecordMode = HotkeyRecordMode::Full;
+            syncRegionFrame();
+        });
+        connect(region, &QPushButton::clicked, bar, [this, bar] {
+            bar->hide();
+            chooseHotkeyRegion();
+            showQuickCaptureBar(true);
+        });
+        connect(window, &QPushButton::clicked, bar, [this, bar] {
+            bar->hide();
+            chooseHotkeyWindow();
+            showQuickCaptureBar(true);
+        });
+        connect(current, &QPushButton::clicked, bar, [this] {
+            m_hotkeyRecordMode = HotkeyRecordMode::CurrentConfig;
+            syncRegionFrame();
+        });
+        connect(capture, &QPushButton::clicked, bar, [this, bar] {
+            if (!m_startButton->isEnabled()) {
+                showErrorNotice(bar, tr("无法开始录制"), tr("当前正忙，请稍候再试。"));
+                return;
+            }
+            if (m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig
+                && !hotkeyTargetReady(m_hotkeyRecordMode)) {
+                showErrorNotice(bar, tr("无法开始录制"), tr("请先框选录制区域或选择录制窗口。"));
+                return;
+            }
+            bar->hide();
+            m_hotkeyOverrideActive = m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig;
+            m_quickBarStartPending = true;
+            onPrimaryButtonClicked();
+            m_quickBarStartPending = false;
+        });
+        connect(close, &QPushButton::clicked, bar, [this, bar] {
+            bar->hide();
+            m_hotkeyRecordMode = HotkeyRecordMode::Full;
+            m_hotkeyRegion = QRect();
+            m_hotkeyWindowId.clear();
+            syncRegionFrame();
+        });
+    }
+    auto* bar = m_quickCaptureBar.get();
+    auto* full = bar->findChild<QPushButton*>(QStringLiteral("quickFullScreen"));
+    auto* region = bar->findChild<QPushButton*>(QStringLiteral("quickRegion"));
+    auto* window = bar->findChild<QPushButton*>(QStringLiteral("quickWindow"));
+    auto* current = bar->findChild<QPushButton*>(QStringLiteral("quickCurrentConfig"));
+    const bool modesEnabled = m_startButton->isEnabled();
+    full->setEnabled(modesEnabled && !QGuiApplication::screens().isEmpty());
+    region->setEnabled(modesEnabled);
+    window->setEnabled(modesEnabled);
+    current->setEnabled(modesEnabled);
+    (m_hotkeyRecordMode == HotkeyRecordMode::Full ? full
+        : m_hotkeyRecordMode == HotkeyRecordMode::Region ? region
+        : m_hotkeyRecordMode == HotkeyRecordMode::Window ? window : current)->setChecked(true);
+    auto* action = bar->findChild<QPushButton*>(QStringLiteral("quickCapture"));
+    action->setEnabled(m_startButton->isEnabled());
+    action->setIcon(m_startButton->icon());
+    action->setToolTip(m_startButton->toolTip());
+    action->setAccessibleName(action->toolTip());
+    bar->adjustSize();
+    auto* screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (screen) {
+        const int screenIndex = QGuiApplication::screens().indexOf(screen);
+        if (screenIndex >= 0) {
+            m_hotkeyScreenIndex = screenIndex;
+        }
+        const QRect area = screen->availableGeometry();
+        bar->move(area.center().x() - bar->width() / 2, area.top() + 24);
+    }
+    bar->show();
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        SetWindowDisplayAffinity(reinterpret_cast<HWND>(bar->winId()), WDA_EXCLUDEFROMCAPTURE);
+    }
+    bar->raise();
+    syncRegionFrame();
+}
+
+void WpsRecMainWindow::showIndependentScreenshot()
+{
+    if (m_independentScreenshot && m_independentScreenshot->isVisible()) {
+        m_independentScreenshot->raise();
+        m_independentScreenshot->activateWindow();
+        syncRegionFrame();
+        return;
+    }
+    if (m_quickCaptureBar) {
+        m_quickCaptureBar->hide();
+    }
+    auto* screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (!screen) {
+        return;
+    }
+    const QImage desktop = screen->grabWindow(0).toImage();
+    if (desktop.isNull()) {
+        showBlockingErrorNotice(this, tr("截图失败"), tr("无法读取当前屏幕画面。"));
+        return;
+    }
+    m_independentScreenshot = std::make_unique<WpsRecScreenshotEditor>(
+        *screen, desktop, outputDirectory(), [this] {
+            const HWND window = reinterpret_cast<HWND>(pickCaptureWindow());
+            if (!window || !IsWindow(window)) {
+                return WpsRecGrabbedFrame{};
+            }
+            config::WpsRecVideoTrackConfig video;
+            video.windowId = windowHandleToString(window);
+            video.drawCursor = false;
+            // 窗口截图抓的是客户区；在抓帧前记下客户区在屏幕上的逻辑位置，让截图编辑器
+            // 的选区落在窗口原来的位置（与录制时窗口模式的目标区域同一口径）。
+            QRect screenRect;
+            RECT client{};
+            POINT origin{};
+            if (GetClientRect(window, &client) != FALSE
+                && ClientToScreen(window, &origin) != FALSE) {
+                const int width = (client.right - client.left) & ~1;
+                const int height = (client.bottom - client.top) & ~1;
+                if (width > 0 && height > 0) {
+                    screenRect = physicalToLogical(
+                        QRect(origin.x, origin.y, width, height), screenMaps());
+                }
+            }
+            WpsRecGrabbedFrame grabbed = grabScreenshotFrame(m_runtime, video);
+            if (!grabbed.image.isNull()) {
+                grabbed.screenRect = screenRect;
+            }
+            return grabbed;
+        }, [this] { return mainTargetRect(); }, [this] {
+            // “使用当前配置截图”：沿录制时相同的来源/图层顺序合成一帧，让配置界面里
+            // 添加的图片、文字、摄像头、绘图等图层都出现在截图里。录制中优先用链路上的
+            // 已完成帧；没在录制时做一次抓帧再按当前配置合成。
+            const bool useTap = m_frameTap != nullptr
+                                && m_controller->isBusy() && !m_countdownTimer.isActive();
+            WpsRecGrabbedFrame grabbed;
+            if (useTap) {
+                std::optional<media::WpsRecVideoFrame> frame;
+                for (int attempt = 0; attempt < 100 && !frame.has_value(); ++attempt) {
+                    frame = m_frameTap->latest();
+                    if (!frame.has_value()) {
+                        QThread::msleep(20);
+                    }
+                }
+                if (!frame.has_value()) {
+                    grabbed.error = tr("录制画面尚未就绪");
+                } else {
+                    grabbed = frameToImage(*frame);
+                }
+                // 录制链路取样点已是最终合成帧，不能再按图层叠一遍。
+                return grabbed;
+            } else {
+                const config::WpsRecVideoTrackConfig video = currentVideoTrack();
+                if (video.captureBackend == config::WpsRecCaptureBackend::Dxgi) {
+                    stopPreviewCapture();
+                }
+                grabbed = grabScreenshotFrame(m_runtime, video);
+            }
+            if (grabbed.image.isNull()) {
+                return grabbed;
+            }
+            syncPreviewLayers();
+            grabbed.image = m_previewLabel->composedImage(grabbed.image);
+            return grabbed;
+        });
+    connect(m_independentScreenshot.get(), &QDialog::finished, this,
+            [this] { syncRegionFrame(); });
+    m_independentScreenshot->show();
+    m_independentScreenshot->activateWindow();
+    syncRegionFrame();
+}
+
 void WpsRecMainWindow::setPrimaryStopMode(bool stop)
 {
     m_startButton->setProperty("stopMode", stop);
-    m_startButton->setText(stop ? tr("停止") : tr("开始录制"));
-    m_startButton->setIcon(stop ? icon(WpsRecIcon::Stop)
-                                : icon(WpsRecIcon::Record, QColor(0xe5, 0x39, 0x35)));
+    const int size = RecordingButton::recordIconSize;
+    m_startButton->setIconSize(QSize(size, size));
+    m_startButton->setIcon(icon(stop ? WpsRecIcon::RecordStop : WpsRecIcon::Record, QColor(0xdc, 0x26, 0x32)));
     m_startButton->setToolTip(stop ? tr("停止录制") : tr("开始录制"));
+    m_startButton->setAccessibleName(m_startButton->toolTip());
 }
 
 void WpsRecMainWindow::startPreparing()
@@ -4324,7 +6015,8 @@ void WpsRecMainWindow::startPreparing()
         }
         applyState(port::WpsRecSessionState::Idle);
         setHint(tr("摄像头画中画启动失败，本次录制未开始。"));
-        QMessageBox::warning(
+        m_hotkeyBarRecording = false;
+        showErrorNotice(
             this, tr("无法开始录制"),
             tr("摄像头画中画无法启动：%1。\n本次录制未开始，请检查摄像头后重试。")
                 .arg(detail.isEmpty() ? tr("摄像头没有输出画面") : detail));
@@ -4338,6 +6030,20 @@ void WpsRecMainWindow::startPreparing()
     connect(m_prepareWatcher, &QFutureWatcher<QString>::finished, this,
             &WpsRecMainWindow::onPrepareFinished);
     const config::WpsRecRecordingConfig config = makeConfig();
+    // 输入钩子在这一步挂上：倒计时和正式开录都在准备完成之后，若等到开始录时才挂，
+    // 准备/倒计时期间的快捷键和输入事件都会漏掉。钩子只挂一次，Ctrl+Shift+F12
+    // 只切换采集状态，不反复安装/卸载钩子。
+    if (m_recordInputActivity) {
+        const bool hotkeySimple = m_hotkeyOverrideActive
+            && m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig;
+        const bool fullSources = !hotkeySimple && (m_advancedMode || m_inheritFullSources);
+        const QRectF placement = !fullSources ? QRectF(0, 0, 1, 1)
+            : sourceHidden(SourceKind::Screen) ? QRectF() : m_screenPlacement;
+        if (!m_controller->startInputActivity(config.video, placement)) {
+            showErrorNotice(this, tr("输入轨未启动"),
+                                 tr("无法启动输入记录。屏幕和音频录制会继续。"));
+        }
+    }
     m_prepareWatcher->setFuture(
         QtConcurrent::run([this, config] { return m_controller->prepare(config); }));
 }
@@ -4353,16 +6059,42 @@ void WpsRecMainWindow::onPrepareFinished()
     const QString error = watcher->result();
     watcher->deleteLater();
 
+    if (m_quitRequested || m_quitAfterPrepare) {
+        // 准备期间用户已经点了退出：这里补上真正关闭，closeEvent 会丢弃刚准备好的会话。
+        m_quitAfterPrepare = false;
+        QTimer::singleShot(0, this, &WpsRecMainWindow::quitApplication);
+        return;
+    }
+
     if (!error.isEmpty()) {
+        m_controller->stopInputActivity();
         stopCameraOverlay();
         if (m_clickHook != nullptr) {
             m_clickHook->detach();
         }
+        clearHotkeyOverride();
+        m_hotkeyBarRecording = false;
         applyState(port::WpsRecSessionState::Idle);
-        QMessageBox::warning(this, tr("无法开始录制"), error);
+        showErrorNotice(this, tr("无法开始录制"), error);
         return;
     }
     continueAfterPrepare();
+}
+
+void WpsRecMainWindow::quitApplication()
+{
+    m_quitRequested = true;
+    if (m_prepareInFlight) {
+        // 此时关闭会被 closeEvent 拒绝（后台线程还在用控制器），记下请求等 prepare 结束。
+        m_quitAfterPrepare = true;
+        setHint(tr("正在准备编码器，结束后退出。"));
+        return;
+    }
+    if (close()) {
+        // 主窗口可能处于隐藏（录制时最小化到托盘）状态：此时 close() 不会触发
+        // lastWindowClosed，必须显式结束事件循环，否则进程留在托盘里退不掉。
+        QCoreApplication::quit();
+    }
 }
 
 void WpsRecMainWindow::continueAfterPrepare()
@@ -4411,6 +6143,8 @@ void WpsRecMainWindow::continueAfterPrepare()
 
 void WpsRecMainWindow::startRecording()
 {
+    const bool hotkeyOverride = m_hotkeyOverrideActive;
+    const HotkeyRecordMode overrideMode = m_hotkeyRecordMode;
     if (m_screenshotInFlight) {
         setHint(tr("正在保存截图，请稍候再开始录制。"));
         return;
@@ -4436,28 +6170,38 @@ void WpsRecMainWindow::startRecording()
         return;
     }
 
-    // 模式选了区域/窗口但还没选：不弹选择器（那是"选择"按钮的事），也不偷偷按整屏录。
-    if (m_captureMode == CaptureMode::Region && m_region.isEmpty()) {
-        setHint(tr("请先点击「选择」框选录制区域"));
-        return;
-    }
-    if (m_captureMode == CaptureMode::Window) {
-        const HWND window = m_windowId.isEmpty()
-            ? nullptr
-            : reinterpret_cast<HWND>(static_cast<std::uintptr_t>(m_windowId.toULongLong()));
-        if (window == nullptr || IsWindow(window) == FALSE) {
-            setHint(tr("请先点击「选择」选取仍处于打开状态的窗口"));
+    if (hotkeyOverride) {
+        if (!hotkeyTargetReady(overrideMode)) {
+            clearHotkeyOverride();
+            setHint(tr("请先框选录制区域或选择仍处于打开状态的窗口"));
             return;
+        }
+    } else {
+        // 模式选了区域/窗口但还没选：不弹选择器（那是"选择"按钮的事），也不偷偷按整屏录。
+        if (m_captureMode == CaptureMode::Region && m_region.isEmpty()) {
+            setHint(tr("请先点击「选择」框选录制区域"));
+            return;
+        }
+        if (m_captureMode == CaptureMode::Window) {
+            const HWND window = m_windowId.isEmpty()
+                ? nullptr
+                : reinterpret_cast<HWND>(static_cast<std::uintptr_t>(m_windowId.toULongLong()));
+            if (window == nullptr || IsWindow(window) == FALSE) {
+                setHint(tr("请先点击「选择」选取仍处于打开状态的窗口"));
+                return;
+            }
         }
     }
 
     QString directory = outputDirectory();
     if (directory.isEmpty()) {
-        QMessageBox::warning(this, tr("无法开始录制"), tr("请先选择保存目录"));
+        if (hotkeyOverride) clearHotkeyOverride();
+        showErrorNotice(this, tr("无法开始录制"), tr("请先选择保存目录"));
         return;
     }
     if (!QDir().mkpath(directory)) {
-        QMessageBox::warning(this, tr("无法开始录制"),
+        if (hotkeyOverride) clearHotkeyOverride();
+        showErrorNotice(this, tr("无法开始录制"),
                              tr("目录不存在且创建失败：%1").arg(QDir::toNativeSeparators(directory)));
         return;
     }
@@ -4491,8 +6235,6 @@ void WpsRecMainWindow::startRecording()
     m_elapsedLabel->setText(QStringLiteral("00:00:00"));
     m_lastMetricsText = tr("帧 0 · 丢帧 0 · 0.0 MB · 0.0 fps");
     setMetricsText(m_lastMetricsText);
-    m_resultLabel->hide();
-    m_playResultButton->hide();
     setHint(QString());
 
     // 点击开始这一刻的取值就是"用户认下的参数"，先落盘：即使随后录制崩了、进程被强杀，
@@ -4522,7 +6264,8 @@ void WpsRecMainWindow::startRecording()
             m_clickHook->detach();
             const auto message = tr("无法启动点击光圈。请关闭「将点击光圈录入视频」后重试。");
             setHint(message);
-            QMessageBox::warning(this, tr("无法开始录制"), message);
+            if (hotkeyOverride) clearHotkeyOverride();
+            showErrorNotice(this, tr("无法开始录制"), message);
             return;
         }
     } else if (m_clickHook != nullptr) {
@@ -4535,21 +6278,26 @@ void WpsRecMainWindow::startRecording()
     // 立即开始模式以前直接进 beginRecording()，窗口在 start() 内部 prepare 之前就被收掉了，
     // 用户会看到窗口先消失、然后干等编码器；这里先把准备做完再收窗口。
     // prepare 在后台线程，返回后由 onPrepareFinished() 接上倒计时或立即开始。
+    m_hotkeyBarRecording = m_quickBarStartPending;
     startPreparing();
 }
 
 void WpsRecMainWindow::startCountdownWindowWatch()
 {
-    stopCountdownWindowWatch();
-    if (m_captureMode != CaptureMode::Window || m_windowId.isEmpty()) {
+    const quintptr desired = activeTargetWindowHandle();
+    if (desired == 0) {
+        stopCountdownWindowWatch();
         return;
     }
-
-    const HWND window =
-        reinterpret_cast<HWND>(static_cast<std::uintptr_t>(m_windowId.toULongLong()));
+    const HWND window = reinterpret_cast<HWND>(desired);
     if (window == nullptr || IsWindow(window) == FALSE) {
+        stopCountdownWindowWatch();
         return;
     }
+    if (m_countdownWindowHook != 0 && m_countdownWatchedWindow == desired) {
+        return;
+    }
+    stopCountdownWindowWatch();
 
     DWORD processId = 0;
     (void)GetWindowThreadProcessId(window, &processId);
@@ -4563,18 +6311,22 @@ void WpsRecMainWindow::startCountdownWindowWatch()
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
         onCountdownWindowEvent, processId, 0, WINEVENT_OUTOFCONTEXT);
     if (hook == nullptr) {
-        // 挂不上就保持倒计时当前的位置，不退回轮询：用户明确要求事件驱动。
+        // 挂不上就保持当前位置，不退回轮询：用户明确要求事件驱动。
         return;
     }
 
     m_countdownWindowHook = reinterpret_cast<quintptr>(hook);
     m_countdownWatchedWindow = reinterpret_cast<quintptr>(window);
+    auto state = QSharedPointer<CountdownWindowHookState>::create();
+    state->owner = this;
+    state->window = reinterpret_cast<quintptr>(window);
     QMutexLocker locker(&g_countdownHookMutex);
-    g_countdownHookOwners.insert(hook, this);
+    g_countdownHookOwners.insert(hook, state);
 }
 
 void WpsRecMainWindow::stopCountdownWindowWatch()
 {
+    m_targetFollowTimer.stop();
     m_countdownWatchedWindow = 0;
     if (m_countdownWindowHook == 0) {
         return;
@@ -4592,12 +6344,12 @@ void WpsRecMainWindow::stopCountdownWindowWatch()
 
 void WpsRecMainWindow::onCountdownWindowMoved(qulonglong window)
 {
-    if (m_countdownOverlay == nullptr || !m_countdownTimer.isActive()
-        || m_captureMode != CaptureMode::Window || m_countdownWatchedWindow == 0
-        || static_cast<quintptr>(window) != m_countdownWatchedWindow) {
+    if (m_countdownWatchedWindow == 0
+        || static_cast<quintptr>(window) != m_countdownWatchedWindow
+        || m_countdownWatchedWindow != activeTargetWindowHandle()) {
         return;
     }
-    m_countdownOverlay->setTargetRect(countdownTargetRect());
+    scheduleTargetFollow();
 }
 
 void WpsRecMainWindow::tickCountdown()
@@ -4622,7 +6374,6 @@ void WpsRecMainWindow::tickCountdown()
     m_countdownLeft = 0;
     m_countdownClock.invalidate();
     m_countdownTimer.stop();
-    stopCountdownWindowWatch();
     if (m_countdownOverlay != nullptr) {
         m_countdownOverlay->finish();
     }
@@ -4631,7 +6382,6 @@ void WpsRecMainWindow::tickCountdown()
 
 void WpsRecMainWindow::beginRecording()
 {
-    stopCountdownWindowWatch();
     if (m_countdownOverlay != nullptr) {
         m_countdownOverlay->finish();
     }
@@ -4675,8 +6425,10 @@ void WpsRecMainWindow::beginRecording()
         m_floatingBar->setElapsedText(QStringLiteral("00:00:00"));
     }
 
-    const QString error = m_controller->start(makeConfig());
+    const auto config = makeConfig();
+    const QString error = m_controller->start(config);
     if (!error.isEmpty()) {
+        m_controller->stopInputActivity();
         // 控制器已经把这次 start 的排队回调作废，状态只能由这里复位。
         stopCameraOverlay();
         if (wantHighlight && m_clickHook != nullptr) {
@@ -4686,8 +6438,10 @@ void WpsRecMainWindow::beginRecording()
             m_floatingBar->hide();
         }
         restoreWindowAfterRecording();
+        m_hotkeyBarRecording = false;
         applyState(port::WpsRecSessionState::Idle);
-        QMessageBox::warning(this, tr("无法开始录制"), error);
+        showErrorNotice(this, tr("无法开始录制"), error);
+        clearHotkeyOverride();
         return;
     }
     // 只收掉自己加的那条（以及高亮模式下可能残留的钩子提示）；"参数未能保存"这类
@@ -4729,11 +6483,13 @@ void WpsRecMainWindow::stopRecording()
             m_floatingBar->hide();
         }
         restoreWindowAfterRecording();
+        m_hotkeyBarRecording = false;
         if (m_clickHook != nullptr) {
             m_clickHook->detach();
         }
         applyState(port::WpsRecSessionState::Idle);
         setHint(tr("已取消"));
+        clearHotkeyOverride();
         return;
     }
 
@@ -4771,7 +6527,7 @@ void WpsRecMainWindow::togglePause()
 {
     const QString error = m_paused ? m_controller->resume() : m_controller->pause();
     if (!error.isEmpty()) {
-        QMessageBox::warning(this, tr("无法切换暂停"), error);
+        showErrorNotice(this, tr("无法切换暂停"), error);
     }
 }
 
@@ -4805,12 +6561,13 @@ void WpsRecMainWindow::openOutputFolder()
 
     const QString directory = outputDirectory();
     if (directory.isEmpty()) {
-        setHint(tr("尚未设置保存目录"));
+        showErrorNotice(this, tr("无法打开保存目录"), tr("尚未设置保存目录"));
         return;
     }
     // 还没录过时目录可能不存在：先建出来，否则资源管理器会打开失败，用户以为按钮坏了。
     if (!QDir().mkpath(directory)) {
-        setHint(tr("无法创建保存目录：%1").arg(QDir::toNativeSeparators(directory)));
+        showErrorNotice(this, tr("无法打开保存目录"),
+                        tr("无法创建保存目录：%1").arg(QDir::toNativeSeparators(directory)));
         return;
     }
     QDesktopServices::openUrl(QUrl::fromLocalFile(directory));
@@ -4818,6 +6575,7 @@ void WpsRecMainWindow::openOutputFolder()
 
 void WpsRecMainWindow::openRecordingFromDisk()
 {
+    qInfo().noquote() << "[main] 打开录制文件对话框";
     const QString file = QFileDialog::getOpenFileName(
         this, tr("打开录制"), outputDirectory(), tr("视频 (*.mp4 *.mkv);;所有文件 (*)"));
     if (file.isEmpty()) {
@@ -4828,8 +6586,10 @@ void WpsRecMainWindow::openRecordingFromDisk()
 
 void WpsRecMainWindow::openRecording(const QString& file)
 {
+    qInfo().noquote() << "[main] 打开录制 file=" << file;
     if (m_playerPage == nullptr) {
-        m_playerPage = new WpsRecPlayerPage(this);
+        // 不给主窗口当父窗口：被拥有（owned）的顶层窗口会折叠到左下角，无法正常最小化。
+        m_playerPage = new WpsRecPlayerPage(nullptr);
     }
     m_playerPage->setRecordingsDirectory(outputDirectory());
     m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
@@ -4852,6 +6612,9 @@ void WpsRecMainWindow::ensureFloatingBar()
             &WpsRecMainWindow::toggleAnnotation);
     connect(m_floatingBar, &WpsRecFloatingBar::pauseToggled, this,
             &WpsRecMainWindow::togglePause);
+    connect(m_floatingBar, &WpsRecFloatingBar::dragged, this, [this] {
+        m_floatingBarUserPositioned = true;
+    });
 
     connect(m_floatingBar, &WpsRecFloatingBar::stopRequested, this,
             &WpsRecMainWindow::stopRecording);
@@ -4880,7 +6643,10 @@ void WpsRecMainWindow::placeFloatingBarInTarget()
         return;
     }
 
-    m_floatingBar->adjustSize();
+    if (!m_floatingBar->isVisible()) {
+        // 显示之后再跟随拖动时尺寸不会变，不必每帧重排布局。
+        m_floatingBar->adjustSize();
+    }
     const QSize size = m_floatingBar->size();
 
     // 先按目标区域摆，再约束到屏幕工作区：任务栏、自动隐藏任务栏滑出的位置都要让开，
@@ -4893,13 +6659,18 @@ void WpsRecMainWindow::placeFloatingBarInTarget()
     const WpsRecTaskbarInfo taskbar = queryTaskbar(screen);
     const QRect placed = placeFloatingBar(target, size, available, taskbar);
     if (placed.isValid()) {
-        m_floatingBar->move(placed.topLeft());
+        if (m_floatingBar->pos() != placed.topLeft()) {
+            m_floatingBar->move(placed.topLeft());
+        }
         return;
     }
 
     int x = target.left() + (target.width() - size.width()) / 2;
     int y = target.top() + 12;
-    m_floatingBar->move(x, y);
+    const QPoint fallback(x, y);
+    if (m_floatingBar->pos() != fallback) {
+        m_floatingBar->move(fallback);
+    }
 }
 
 void WpsRecMainWindow::restoreWindow()
@@ -4997,6 +6768,7 @@ void WpsRecMainWindow::setAdvancedMode(bool advanced)
     m_paramsForm->setRowVisible(m_backendCombo, advanced);
     m_refreshTargetsButton->setVisible(advanced);
     m_previewBox->setVisible(advanced);
+    // 简洁模式保持紧凑，编辑/历史入口仍在工具栏和托盘里。
     menuBar()->setVisible(advanced);
 
     if (modeChanged && advanced) {
@@ -5031,6 +6803,7 @@ void WpsRecMainWindow::enterRecordingWindowState()
     // 悬浮条先出来：它起不来时不能把窗口藏掉，否则用户既看不到画面也点不到"停止"。
     // 显示之前先按录制区域摆好，避免它落在上次拖动的位置。
     if (m_floatingBar != nullptr) {
+        m_floatingBarUserPositioned = false;
         placeFloatingBarInTarget();
         m_floatingBar->show();
         // 实验开关：把悬浮条放到更高的 window band，压过任务栏。接口失败时保持普通置顶，
@@ -5076,6 +6849,11 @@ void WpsRecMainWindow::restoreWindowAfterRecording()
     const bool wasHidden = m_hiddenByRecording;
     m_hiddenByRecording = false;
     m_recordingWindowStateEntered = false;
+    if (m_hotkeyBarRecording) {
+        // 快捷键工具栏发起的录制结束后不主动把主窗口弹出来（隐藏状态下弹回来会显示成
+        // 空白卡死的窗口）；成功时由 onFinished() 打开录制列表。
+        return;
+    }
     if (wasHidden || isMinimized()) {
         restoreWindow();
     }
@@ -5083,6 +6861,11 @@ void WpsRecMainWindow::restoreWindowAfterRecording()
 
 void WpsRecMainWindow::bringWindowBackForSaving()
 {
+    if (m_hotkeyBarRecording) {
+        // 快捷键工具栏发起的录制：保存期间也不要叫回主窗口，结束后统一打开录制列表。
+        m_hiddenByRecording = false;
+        return;
+    }
     // 窗口在录制开始时可能被藏起来或最小化了（见 enterRecordingWindowState）。
     // 先补一次"排除出捕获"：采集线程此刻还在退出的路上，刚显示出来的窗口会被抓进最后几帧。
     // Tray/Taskbar 模式录制时窗口本来是藏着的，靠"看不见"躲开采集；一旦提前显示就得靠 WDA。
@@ -5105,10 +6888,13 @@ void WpsRecMainWindow::bringWindowBackForSaving()
     }
 }
 
-QRect WpsRecMainWindow::countdownTargetRect() const
+QRect WpsRecMainWindow::mainTargetRect() const
 {
     const QVector<WpsRecScreenMap> maps = screenMaps();
-    if (m_captureMode == CaptureMode::Window && !m_windowId.isEmpty()) {
+    if (m_captureMode == CaptureMode::Window) {
+        if (m_windowId.isEmpty()) {
+            return {};
+        }
         const HWND window = reinterpret_cast<HWND>(
             static_cast<std::uintptr_t>(m_windowId.toULongLong()));
         RECT client{};
@@ -5133,7 +6919,10 @@ QRect WpsRecMainWindow::countdownTargetRect() const
                 return logical;
             }
         }
-    } else if (m_captureMode == CaptureMode::Region && !m_region.isEmpty()) {
+    } else if (m_captureMode == CaptureMode::Region) {
+        if (m_region.isEmpty()) {
+            return {};
+        }
         const QRect logical = physicalToLogical(m_region, maps);
         if (!logical.isEmpty()) {
             return logical;
@@ -5154,6 +6943,14 @@ QRect WpsRecMainWindow::countdownTargetRect() const
         }
     }
     return {};
+}
+
+QRect WpsRecMainWindow::countdownTargetRect() const
+{
+    if (m_hotkeyOverrideActive) {
+        return hotkeyTargetRect(m_hotkeyRecordMode);
+    }
+    return mainTargetRect();
 }
 
 void WpsRecMainWindow::openSettings()
@@ -5181,10 +6978,20 @@ void WpsRecMainWindow::openSettingsPage(std::optional<SourceKind> source)
     } else {
         dialog.showGlobalSettings();
     }
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
+    WpsRecRecordingSettings edited;
+    for (;;) {
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+        edited = dialog.settings();
+        if (registerCaptureShortcuts(edited.screenshotShortcut, edited.recordingShortcut)) {
+            break;
+        }
+        showBlockingErrorNotice(
+            this, tr("快捷键不可用"),
+            tr("请重新选择快捷键，其他设置不会丢失。\n每组需包含修饰键和一个字母、数字或功能键，"
+               "不能与另一组或隐私快捷键 Ctrl+Shift+F12 相同，也不能被系统或其他程序占用。"));
     }
-    auto edited = dialog.settings();
     if (!source && !m_advancedMode && inherited != edited.inheritFullSources) {
         if (edited.inheritFullSources) {
             auto full = withSharedRecordingSettings(m_inactiveSources, edited);
@@ -5211,13 +7018,24 @@ void WpsRecMainWindow::openSettingsPage(std::optional<SourceKind> source)
 void WpsRecMainWindow::showRecordingList()
 {
     if (m_playerPage == nullptr) {
-        m_playerPage = new WpsRecPlayerPage(this);
+        m_playerPage = new WpsRecPlayerPage(nullptr);
     }
     // 列表就在播放器左侧：打开它不会开始播放，点列表项也不会把列表关掉。
     m_playerPage->setRecordingsDirectory(outputDirectory());
     // 这一页同时是剪辑页：从「录制历史」进去也得能剪，否则同一条链路会有两种能力。
     m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
     m_playerPage->showRecordingList();
+}
+
+void WpsRecMainWindow::openEditor()
+{
+    qInfo().noquote() << "[main] 进入剪辑页面 directory=" << outputDirectory();
+    if (m_playerPage == nullptr) {
+        m_playerPage = new WpsRecPlayerPage(nullptr);
+    }
+    m_playerPage->setRecordingsDirectory(outputDirectory());
+    m_playerPage->setPostProcessFactory(m_runtime.postProcess.get());
+    m_playerPage->showEditPanel();
 }
 
 void WpsRecMainWindow::onElapsed(qint64 milliseconds)
@@ -5261,13 +7079,11 @@ void WpsRecMainWindow::onFinished(const QString& outputPath)
     if (m_floatingBar != nullptr) {
         m_floatingBar->hide();
     }
+    const bool hotkeyRecording = m_hotkeyBarRecording;
     restoreWindowAfterRecording();
+    m_hotkeyBarRecording = false;
 
     m_lastOutput = outputPath;
-    m_resultLabel->setText(tr("已保存：%1").arg(QFileInfo(outputPath).fileName()));
-    m_resultLabel->setToolTip(QDir::toNativeSeparators(outputPath).toHtmlEscaped());
-    m_resultLabel->setVisible(!outputPath.isEmpty());
-    m_playResultButton->setVisible(!outputPath.isEmpty() && QFileInfo::exists(outputPath));
 
     // 保存期间那一行写的是"正在保存录制，请稍候…"，现在结束了得把它换回最后一组统计，
     // 否则用户会看到一句永远停在"请稍候"的提示。
@@ -5275,6 +7091,11 @@ void WpsRecMainWindow::onFinished(const QString& outputPath)
         setMetricsText(m_lastMetricsText);
     }
     applyState(port::WpsRecSessionState::Completed);
+    clearHotkeyOverride();
+    if (hotkeyRecording) {
+        // 快捷键工具栏发起的录制结束后打开录制列表，而不是把可能隐藏着的主窗口弹出来。
+        showRecordingList();
+    }
 
 }
 
@@ -5299,13 +7120,18 @@ void WpsRecMainWindow::onFailed(const QString& message)
         m_floatingBar->hide();
     }
     restoreWindowAfterRecording();
+    m_hotkeyBarRecording = false;
     setMetricsText(tr("已停止（失败）"));
     applyState(port::WpsRecSessionState::Failed);
-    QMessageBox::warning(this, tr("录制失败"), message);
+    showErrorNotice(this, tr("录制失败"), message);
+    clearHotkeyOverride();
 }
 
 void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
 {
+    if (m_quickCaptureBar) {
+        m_quickCaptureBar->hide();
+    }
     if (state == port::WpsRecSessionState::Recording && m_clickHighlightCheck->isChecked()
         && (!(m_advancedMode || m_inheritFullSources) || !sourceHidden(SourceKind::Click))
         && m_showClickHighlightOnScreen) {
@@ -5369,7 +7195,8 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
     m_pauseButton->setVisible(canPause);
     m_pauseButton->setEnabled(canPause);
     const bool paused = state == port::WpsRecSessionState::Paused;
-    m_pauseButton->setText(paused ? tr("继续") : tr("暂停"));
+    m_pauseButton->setToolTip(paused ? tr("继续录制") : tr("暂停录制"));
+    m_pauseButton->setAccessibleName(m_pauseButton->toolTip());
     m_pauseButton->setIcon(icon(paused ? WpsRecIcon::Play : WpsRecIcon::Pause));
 
     // 录制期间参数与目标都锁住：它们只在 create() 时被读一次，改了也不会生效，
@@ -5400,6 +7227,7 @@ void WpsRecMainWindow::applyState(port::WpsRecSessionState state)
                         == WpsRecAudioMode::Mix);
     // 录制中不让人打开录制历史/播放器：播放器窗口本身会出现在录制画面里。
     m_recordingListButton->setEnabled(editable);
+    m_editorButton->setEnabled(editable);
     m_sourcesDock->widget()->setEnabled(editable);
 
     // 截图随时可点：它走的是独立的抓帧路径，不占录制锁。只有保存那一小段关掉，
@@ -5490,6 +7318,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.windowId = windowMode ? m_windowId : QString();
     settings.regionEnabled = regionMode && !m_region.isEmpty();
     settings.region = settings.regionEnabled ? m_region : QRect();
+    settings.regionFrameVisible = m_regionFrameVisible;
     settings.videoDeviceId = (windowMode || regionMode)
                                  ? QString()
                                  : m_targetCombo->currentData().toString();
@@ -5505,6 +7334,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
         m_backendCombo->currentData().toInt());
     settings.encoderPreference = static_cast<port::WpsRecEncoderPreference>(
         m_encoderCombo->currentData().toInt());
+    settings.recordInputActivity = m_recordInputActivity;
     settings.clickHighlight = m_clickHighlightCheck->isChecked();
     settings.showClickHighlightOnScreen = m_showClickHighlightOnScreen;
     settings.clickHighlightRadius = m_clickRadiusSpin->value();
@@ -5519,11 +7349,14 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.volume = m_volumeSlider->value() / 100.0;
 
     settings.directory = outputDirectory();
+    settings.screenshotShortcut = m_screenshotShortcut;
+    settings.recordingShortcut = m_recordingShortcut;
     settings.nameTemplate = m_templateEdit->text();
     settings.container = m_containerCombo->currentData().toString();
     settings.countdownSeconds = m_countdownCombo->currentData().toInt();
     settings.countdownBackground = m_countdownBackground;
     settings.minimizeMode = m_minimizeMode;
+    settings.closeToTray = m_closeToTray;
     settings.advancedMode = m_advancedMode;
     settings.inheritFullSources = m_inheritFullSources;
     settings.fullHiddenSources = m_hiddenSources;
@@ -5531,8 +7364,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
     settings.fullScreenPlacement = m_screenPlacement;
     settings.previewSnapping = m_previewSnapping;
     for (const auto& layer : m_sourceLayers) {
-        const QString type = layer.kind == SourceKind::Text ? QStringLiteral("text")
-            : layer.kind == SourceKind::Screen ? QStringLiteral("screen") : QStringLiteral("image");
+        const QString type = sourceKindKey(layer.kind);
         settings.fullSourceLayers << type
                                   << layer.value;
         settings.fullSourcePositions << (layer.position
@@ -5540,6 +7372,7 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
                                       .arg(layer.position->y(), 0, 'g', 16)
             : QString());
         QJsonObject properties{
+            {QStringLiteral("name"), layer.name},
             {QStringLiteral("scale"), layer.scale},
             {QStringLiteral("rotation"), layer.rotation},
             {QStringLiteral("hidden"), layer.hidden},
@@ -5554,9 +7387,12 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
         settings.fullSourceProperties
             << QString::fromUtf8(QJsonDocument(properties).toJson(QJsonDocument::Compact));
     }
+    settings.fullScreenEnabled = m_screenSourceEnabled;
+    settings.fullSourceOrder = sourceOrderTokens();
     settings.fullDrawingEnabled = m_previewDrawingEnabled;
     if (m_previewDrawingEnabled && m_previewDrawing) {
-        settings.fullDrawingStrokes = encodeDrawing(m_previewDrawing->snapshot());
+        settings.fullDrawingStrokes = m_drawingEditLayer >= 0
+            ? m_savedPrimaryDrawing : encodeDrawing(m_previewDrawing->snapshot());
     }
     settings.floatingBarHighBand = m_floatingBarHighBand;
     settings.cameraEnabled = m_cameraEnabled;
@@ -5578,13 +7414,35 @@ WpsRecRecordingSettings WpsRecMainWindow::collectSettings() const
 WpsRecRecordingSettings WpsRecMainWindow::effectiveRecordingSettings() const
 {
     auto settings = collectSettings();
+    if (m_hotkeyOverrideActive && m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig) {
+        // 快捷键工具栏直接选全屏/区域/窗口：只对本次录制生效，不继承主界面的完整来源配置，
+        // 也不修改主界面配置；只有"使用当前配置"才走主界面那一套。
+        if (m_hotkeyRecordMode == HotkeyRecordMode::Region && !m_hotkeyRegion.isEmpty()) {
+            settings.windowId.clear();
+            settings.regionEnabled = true;
+            settings.region = m_hotkeyRegion;
+            settings.videoDeviceId.clear();
+        } else if (m_hotkeyRecordMode == HotkeyRecordMode::Window
+                   && !m_hotkeyWindowId.isEmpty()) {
+            settings.windowId = m_hotkeyWindowId;
+            settings.regionEnabled = false;
+            settings.region = QRect();
+            settings.videoDeviceId.clear();
+        } else {
+            settings.windowId.clear();
+            settings.regionEnabled = false;
+            settings.region = QRect();
+            settings.videoDeviceId = QStringLiteral("monitor:%1").arg(m_hotkeyScreenIndex);
+        }
+        return settings;
+    }
     if (!m_advancedMode && !m_inheritFullSources) {
         return settings;
     }
-    settings.drawCursor &= !sourceHidden(SourceKind::Cursor);
-    settings.clickHighlight &= !sourceHidden(SourceKind::Click);
-    const bool microphone = !sourceHidden(SourceKind::Microphone);
-    const bool systemAudio = !sourceHidden(SourceKind::SystemAudio);
+    settings.drawCursor &= !sourceKindHidden(SourceKind::Cursor);
+    settings.clickHighlight &= !sourceKindHidden(SourceKind::Click);
+    const bool microphone = !sourceKindHidden(SourceKind::Microphone);
+    const bool systemAudio = !sourceKindHidden(SourceKind::SystemAudio);
     if (settings.audioMode == WpsRecAudioMode::Mix) {
         if (!microphone && systemAudio) {
             settings.audioMode = WpsRecAudioMode::System;
@@ -5603,37 +7461,200 @@ WpsRecRecordingSettings WpsRecMainWindow::effectiveRecordingSettings() const
 
 config::WpsRecRecordingConfig WpsRecMainWindow::makeConfig() const
 {
-    const bool fullSources = m_advancedMode || m_inheritFullSources;
+    const bool hotkeySimple = m_hotkeyOverrideActive
+        && m_hotkeyRecordMode != HotkeyRecordMode::CurrentConfig;
+    const bool fullSources = !hotkeySimple && (m_advancedMode || m_inheritFullSources);
     config::WpsRecRecordingConfig config = effectiveRecordingSettings().toConfig();
+    if (fullSources) {
+        for (const auto& layer : m_sourceLayers) {
+            if ((layer.kind == SourceKind::Microphone || layer.kind == SourceKind::SystemAudio)
+                && !layer.hidden) {
+                const QJsonObject extra = sourceLayerConfig(layer);
+                config::WpsRecAudioTrackConfig track;
+                track.enabled = true;
+                track.deviceId = extra.value(QStringLiteral("deviceId")).toString().toStdString();
+                track.loopback = layer.kind == SourceKind::SystemAudio;
+                track.volume = std::clamp(extra.value(QStringLiteral("volume")).toDouble(1.0), 0.0, 2.0);
+                track.format = config.audio.format;
+                if (!config.audio.enabled) {
+                    config.audio = track;
+                } else {
+                    config.extraAudioTracks.push_back(std::move(track));
+                }
+            } else if (layer.kind == SourceKind::Click && !layer.hidden) {
+                const QJsonObject extra = sourceLayerConfig(layer);
+                config::WpsRecClickHighlightConfig highlight;
+                highlight.enabled = true;
+                highlight.radius = static_cast<std::uint32_t>(
+                    std::clamp(extra.value(QStringLiteral("radius")).toInt(36), 1, 200));
+                highlight.width = static_cast<std::uint32_t>(
+                    std::clamp(extra.value(QStringLiteral("width")).toInt(0), 0, 60));
+                highlight.durationMs = static_cast<std::uint32_t>(
+                    std::clamp(extra.value(QStringLiteral("durationMs")).toInt(500), 50, 5000));
+                QColor color(extra.value(QStringLiteral("color")).toString());
+                if (!color.isValid()) color = QColor(Qt::white);
+                QColor shadow(extra.value(QStringLiteral("shadow")).toString());
+                if (!shadow.isValid()) shadow = QColor(Qt::black);
+                highlight.red = static_cast<std::uint8_t>(color.red());
+                highlight.green = static_cast<std::uint8_t>(color.green());
+                highlight.blue = static_cast<std::uint8_t>(color.blue());
+                highlight.shadowRed = static_cast<std::uint8_t>(shadow.red());
+                highlight.shadowGreen = static_cast<std::uint8_t>(shadow.green());
+                highlight.shadowBlue = static_cast<std::uint8_t>(shadow.blue());
+                config.video.extraClickHighlights.push_back(highlight);
+            }
+        }
+    }
     if (m_processorChain == nullptr) {
         // 处理器链在 prepare 之前建一次：倒计时期间用户就能打开标注，等 start 再建
         // 就晚了——会话在 prepare 时已经把 overlay 收下了。
         std::vector<std::shared_ptr<port::IWpsRecVideoProcessor>> processors;
-        const auto visuals = sourceLayerVisuals();
-        const bool sharedScreens = std::any_of(visuals.begin(), visuals.end(),
-            [](const WpsRecSourceLayerVisual& layer) { return layer.sharedCapture && layer.visible; });
-        if (fullSources && sharedScreens) {
-            processors.push_back(makeSharedScreenLayers(
-                sourceHidden(SourceKind::Screen) ? QRectF() : m_screenPlacement, visuals));
-        } else if (fullSources && sourceHidden(SourceKind::Screen)) {
+        const bool screenVisible = !sourceHidden(SourceKind::Screen);
+        // 全来源模式下屏幕不再是垫在最底下的特例：先把采集器送来的原始帧记下来、
+        // 把画布清空，再按来源列表顺序把屏幕基项/屏幕副本与其他图层一起画回去。
+        std::shared_ptr<WpsRecScreenSnapshot> screenSnapshot;
+        if (fullSources) {
+            screenSnapshot = std::make_shared<WpsRecScreenSnapshot>();
+            processors.push_back(makeScreenSnapshot(screenSnapshot));
             processors.push_back(makeSourceLayers({}, true));
-        } else if (fullSources && m_screenPlacement != QRectF(0, 0, 1, 1)) {
-            processors.push_back(makeScreenPlacement(m_screenPlacement));
         }
-        if (m_cameraEnabled && m_camera != nullptr
-            && (!fullSources || !sourceHidden(SourceKind::Camera))) {
-            processors.push_back(m_camera);
+        std::vector<ExtraCamera> previousExtras = std::move(m_extraCameras);
+        m_extraCameras.clear();
+        if (fullSources) {
+            for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+                const auto& layer = m_sourceLayers[index];
+                if (layer.kind != SourceKind::Camera || layer.hidden) {
+                    continue;
+                }
+                const QJsonObject extra = sourceLayerConfig(layer);
+                ExtraCamera camera;
+                camera.layer = index;
+                camera.deviceId = extra.value(QStringLiteral("deviceId")).toString();
+                camera.options.corner = static_cast<WpsRecCameraCorner>(
+                    std::clamp(extra.value(QStringLiteral("corner")).toInt(0), 0, 3));
+                camera.options.scale = std::clamp(
+                    extra.value(QStringLiteral("scale")).toDouble(0.22), 0.05, 0.8);
+                camera.options.margin = std::clamp(
+                    extra.value(QStringLiteral("margin")).toDouble(0.02), 0.0, 0.4);
+                camera.options.mirror = extra.value(QStringLiteral("mirror")).toBool(true);
+                for (ExtraCamera& old : previousExtras) {
+                    if (old.layer == index && old.deviceId == camera.deviceId
+                        && old.overlay != nullptr) {
+                        // 处理器链可能因为开始录制/参数变化重建，已经跑起来的摄像头要沿用，
+                        // 否则重建后新对象没人 start，画面就黑了。
+                        camera.overlay = std::move(old.overlay);
+                        camera.overlay->setOptions(camera.options);
+                        break;
+                    }
+                }
+                if (camera.overlay == nullptr) {
+                    camera.overlay = std::make_shared<WpsRecCameraOverlay>();
+                    camera.overlay->setOptions(camera.options);
+                }
+                m_extraCameras.push_back(std::move(camera));
+            }
         }
-        if (fullSources && !m_sourceLayers.isEmpty()) {
-            processors.push_back(makeSourceLayers(visuals));
+        for (ExtraCamera& old : previousExtras) {
+            if (old.overlay != nullptr) {
+                old.overlay->stop();
+            }
         }
-        if (fullSources && m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)
-            && m_previewDrawing && m_previewDrawing->hasStrokes()) {
+        // 按来源列表顺序叠放：越靠前的来源越先绘制（在底部），预览与录制保持一致。
+        QList<WpsRecSourceLayerVisual> pendingVisuals;
+        const auto flushVisuals = [&processors, &pendingVisuals] {
+            if (!pendingVisuals.isEmpty()) {
+                processors.push_back(makeSourceLayers(pendingVisuals));
+                pendingVisuals.clear();
+            }
+        };
+        const auto pushDrawing = [&processors, &flushVisuals](QStringList strokes) {
+            if (strokes.isEmpty()) {
+                return;
+            }
+            flushVisuals();
             auto drawing = std::make_shared<WpsRecAnnotationOverlay>();
-            drawing->replaceStrokes(m_previewDrawing->snapshot());
+            drawing->replaceStrokes(decodeDrawing(strokes));
             drawing->setCompositing(true);
             processors.push_back(std::move(drawing));
+        };
+        if (fullSources) {
+            QList<SourceSpec> specs = sourceSpecs();
+            if (specs.isEmpty()) {
+                for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+                    const auto& layer = m_sourceLayers[index];
+                    if (!layer.hidden && sourceIsLayerKind(layer.kind)
+                        && layer.kind != SourceKind::Screen) {
+                        pendingVisuals.append({layer.image, layer.position, layer.scale,
+                                               layer.rotation, true, false,
+                                               layer.kind == SourceKind::Text ? layer.value : QString(),
+                                               layer.fontFamily, layer.textColor, layer.bold,
+                                               layer.textBackground});
+                    }
+                }
+            }
+            for (const auto& spec : specs) {
+                if (spec.layer >= 0) {
+                    if (spec.layer >= m_sourceLayers.size()) {
+                        continue;
+                    }
+                    const auto& layer = m_sourceLayers[spec.layer];
+                    if (layer.hidden) {
+                        continue;
+                    }
+                    if (layer.kind == SourceKind::Screen) {
+                        if (screenSnapshot != nullptr) {
+                            flushVisuals();
+                            WpsRecSourceLayerVisual visual{QImage(), layer.position, layer.scale,
+                                                           layer.rotation, true, true};
+                            processors.push_back(makeScreenLayerBlit(screenSnapshot, visual));
+                        }
+                        continue;
+                    }
+                    if (sourceIsLayerKind(layer.kind)) {
+                        pendingVisuals.append({layer.image, layer.position, layer.scale,
+                                               layer.rotation, true, false,
+                                               layer.kind == SourceKind::Text ? layer.value : QString(),
+                                               layer.fontFamily, layer.textColor, layer.bold,
+                                               layer.textBackground});
+                        continue;
+                    }
+                    if (layer.kind == SourceKind::Camera) {
+                        const auto camera = std::find_if(m_extraCameras.begin(), m_extraCameras.end(),
+                            [&](const ExtraCamera& entry) { return entry.layer == spec.layer; });
+                        if (camera != m_extraCameras.end() && camera->overlay != nullptr) {
+                            flushVisuals();
+                            processors.push_back(camera->overlay);
+                        }
+                    } else if (layer.kind == SourceKind::Drawing) {
+                        QStringList strokes;
+                        for (const auto& value :
+                             sourceLayerConfig(layer).value(QStringLiteral("strokes")).toArray()) {
+                            strokes.append(value.toString());
+                        }
+                        pushDrawing(std::move(strokes));
+                    }
+                } else if (spec.kind == SourceKind::Screen) {
+                    if (screenVisible && screenSnapshot != nullptr
+                        && !m_screenPlacement.isEmpty()) {
+                        flushVisuals();
+                        processors.push_back(makeScreenBlit(screenSnapshot, m_screenPlacement));
+                    }
+                } else if (spec.kind == SourceKind::Camera) {
+                    if (m_cameraEnabled && m_camera != nullptr
+                        && !sourceHidden(SourceKind::Camera)) {
+                        flushVisuals();
+                        processors.push_back(m_camera);
+                    }
+                } else if (spec.kind == SourceKind::Drawing) {
+                    if (m_previewDrawingEnabled && m_previewDrawing != nullptr
+                        && !sourceHidden(SourceKind::Drawing)
+                        && m_previewDrawing->hasStrokes()) {
+                        pushDrawing(encodeDrawing(m_previewDrawing->snapshot()));
+                    }
+                }
+            }
         }
+        flushVisuals();
         if (m_annotation != nullptr) {
             // 即使此刻没开标注也挂上：录制中随时可以点“标”，链里没有它就画不进画面。
             processors.push_back(m_annotation);
@@ -5660,6 +7681,14 @@ config::WpsRecVideoTrackConfig WpsRecMainWindow::currentVideoTrack() const
 
 void WpsRecMainWindow::closeEvent(QCloseEvent* event)
 {
+    // 默认行为：关闭主窗口只是收进托盘，录制/定时器/后台准备都继续。
+    // 真正退出（托盘菜单走 quitApplication，或用户在设置里关了关闭到托盘）才完整拆除。
+    if (m_closeToTray && !m_quitRequested) {
+        (void)persistSettings();
+        event->ignore();
+        hide();
+        return;
+    }
     // 准备在后台线程进行，此时拆窗口会让工作线程访问已销毁的控制器；先拒绝关闭。
     if (m_prepareInFlight) {
         setHint(tr("正在准备编码器，请稍候再关闭。"));
@@ -5697,12 +7726,18 @@ void WpsRecMainWindow::closeEvent(QCloseEvent* event)
     // 关窗是最后一次能写配置的时机：用户可能只改了参数、一次也没录。
     // 提示行随窗口一起消失，所以这里只能弹框：存不下就意味着这次的参数下次不会在。
     if (!persistSettings()) {
-        QMessageBox::warning(this, tr("参数未能保存"),
+        showBlockingErrorNotice(this, tr("参数未能保存"),
                              tr("本次参数未能写入配置文件：%1\n"
                                 "下次启动将恢复为上一次保存的配置。")
                                  .arg(m_settingsStore.lastError()));
     }
 
+    if (m_quickCaptureBar) {
+        m_quickCaptureBar->close();
+    }
+    if (m_independentScreenshot) {
+        m_independentScreenshot->close();
+    }
     // 同步保存：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。
     m_controller->shutdown();
 
@@ -5712,7 +7747,13 @@ void WpsRecMainWindow::closeEvent(QCloseEvent* event)
     if (m_tray != nullptr) {
         m_tray->hide();
     }
+    if (m_regionFrameOverlay != nullptr) {
+        m_regionFrameOverlay->hideFrame();
+    }
     event->accept();
+    // 关闭到托盘被禁用（或来自 quitApplication）时，主窗口关闭就代表整个程序退出；
+    // 因为入口把 quitOnLastWindowClosed 关了，这里要显式结束事件循环。
+    QCoreApplication::quit();
 }
 
 } // namespace wpsrec::gui
