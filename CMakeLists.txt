@@ -6,26 +6,32 @@ project(wpsrec VERSION 0.1.0 LANGUAGES CXX)
 # <stdio.h> 的小文件，从真实输出里取前缀。否则中文版 MSVC 的前缀对不上，
 # 改了头文件、.obj 却因为“没变化”不重编，最后链接出布局不一致的可执行文件
 # （典型症状是 Run-Time Check Failure #2 - Stack around the variable ... corrupted）。
+# 注意：CMake 自带的探测会按 ANSI 代码页解码 cl 输出，中文前缀会变成乱码并写进
+# 缓存（本机实测缓存里就是“娉ㄦ剰: 鍖呭惈鏂囦欢:”）；因此不能相信缓存里已有的
+# 值，每次配置都必须用原始字节重新探测并覆盖缓存和普通变量。
 # 探测失败时用 VSLANG=1033 再试一次（强制英文），并把实际编译也切到英文，
 # 否则英文前缀和本地化输出仍然对不上；只有确认得到英文前缀才算兜底成功，
 # 两次都失败才警告。
-if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja" AND NOT CMAKE_CL_SHOWINCLUDES_PREFIX)
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
     set(_wpsrec_showincludes_probe "${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.cpp")
     file(WRITE "${_wpsrec_showincludes_probe}" "#include <stdio.h>\nint main() { return 0; }\n")
 
     # 返回前缀到指定变量；空字符串表示这次没有识别出来。
     function(_wpsrec_try_showincludes_prefix out_var)
+        set(_wpsrec_probe_out "${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.out")
+        file(REMOVE "${_wpsrec_probe_out}")
         execute_process(
             COMMAND ${ARGN}
                     "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /c
                     "${_wpsrec_showincludes_probe}"
                     "/Fo${CMAKE_BINARY_DIR}/CMakeFiles/wpsrec_showincludes_probe.obj"
             RESULT_VARIABLE _wpsrec_result
-            OUTPUT_VARIABLE _wpsrec_output
-            ERROR_VARIABLE _wpsrec_error)
+            OUTPUT_FILE "${_wpsrec_probe_out}")
         set(_wpsrec_prefix "")
-        if(_wpsrec_result EQUAL 0)
-            string(REPLACE "\r" "" _wpsrec_text "${_wpsrec_output}\n${_wpsrec_error}")
+        if(_wpsrec_result EQUAL 0 AND EXISTS "${_wpsrec_probe_out}")
+            # 从文件读原始字节，不让 execute_process 按 ANSI 代码页转码。
+            file(READ "${_wpsrec_probe_out}" _wpsrec_text)
+            string(REPLACE "\r" "" _wpsrec_text "${_wpsrec_text}")
             # 连同冒号后的空白一起取。cl 实际输出是 `注意: 包含文件:  E:\...`（两个
             # 空格），只补一个空格会让 Ninja 的 msvc_deps_prefix 对不上，依赖表整片
             # 变空——改头文件不重编，最终就是栈对象 ABI 不一致。
@@ -54,8 +60,13 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja" AND NOT CMAKE_CL_SHOWINCLUDES_PREFI
     endif()
 
     if(_wpsrec_prefix)
-        set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_wpsrec_prefix}" CACHE STRING
-            "Prefix of cl.exe /showIncludes output (detected from the compiler)" FORCE)
+        if(NOT "${CMAKE_CL_SHOWINCLUDES_PREFIX}" STREQUAL "${_wpsrec_prefix}")
+            set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_wpsrec_prefix}" CACHE STRING
+                "Prefix of cl.exe /showIncludes output (detected from the compiler)" FORCE)
+        endif()
+        # CMP0126 OLD 下 FORCE 只改缓存、不改已有的普通变量（CMake 自动探测留下
+        # 的那个乱码值），这里把普通变量也覆盖掉，保证生成器用的是新前缀。
+        set(CMAKE_CL_SHOWINCLUDES_PREFIX "${_wpsrec_prefix}")
         if(_wpsrec_used_english_fallback)
             # 前缀是从英文探测输出里取的，实际编译也必须输出英文，否则 Ninja
             # 仍然对不上；用 launcher 给每个 cl.exe 进程带上 VSLANG=1033。
