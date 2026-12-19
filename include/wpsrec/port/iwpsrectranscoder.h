@@ -21,6 +21,12 @@ namespace wpsrec::port {
 /**
  * @brief 一次转码/裁剪请求。
  */
+struct WpsRecClickFocus {
+    media::WpsRecMediaTime time{0};
+    double x{0};
+    double y{0};
+};
+
 struct WpsRecTranscodeRequest {
     std::filesystem::path input;  /**< 输入文件。 */
     std::filesystem::path output; /**< 输出文件。 */
@@ -31,6 +37,7 @@ struct WpsRecTranscodeRequest {
     WpsRecEncoderConfig video;    /**< 视频重编码参数。 */
     WpsRecEncoderConfig audio;    /**< 音频重编码参数。 */
     std::string container{"mp4"}; /**< 输出容器。 */
+    std::vector<WpsRecClickFocus> clickFocus;
     bool copyStreams{false};      /**< true 表示只重封装不重编码；参数不匹配时实现应回退重编码。 */
 };
 

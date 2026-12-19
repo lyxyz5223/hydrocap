@@ -13,6 +13,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -21,6 +22,7 @@ extern "C" {
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cmath>
 #include <set>
 #include <chrono>
 #include <string>
@@ -291,6 +293,43 @@ void reportProgress(port::IWpsRecProgressObserver& observer, std::int64_t done,
     observer.onProgress(std::clamp(fraction, 0.0, 1.0));
 }
 
+bool applyClickFocus(AVFrame* frame, media::WpsRecMediaTime time,
+                     const std::vector<port::WpsRecClickFocus>& effects)
+{
+    constexpr auto duration = std::chrono::milliseconds(800);
+    const auto match = std::upper_bound(effects.begin(), effects.end(), time,
+        [](auto position, const auto& effect) { return position < effect.time; });
+    if (match == effects.begin() || time - std::prev(match)->time >= duration) {
+        return true;
+    }
+
+    const auto& focus = *std::prev(match);
+    const auto* format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+    if (!format || (format->flags & AV_PIX_FMT_FLAG_RGB) || format->comp[0].depth != 8
+        || format->comp[0].plane != 0 || format->comp[0].step != 1
+        || av_frame_make_writable(frame) < 0) {
+        return false;
+    }
+
+    const int cx = static_cast<int>(focus.x * (frame->width - 1));
+    const int cy = static_cast<int>(focus.y * (frame->height - 1));
+    const int radius = std::max(8, std::min(frame->width, frame->height) / 12);
+    for (int y = 0; y < frame->height; ++y) {
+        auto* row = frame->data[0] + y * frame->linesize[0];
+        const auto dy = static_cast<std::int64_t>(y) - cy;
+        for (int x = 0; x < frame->width; ++x) {
+            const auto dx = static_cast<std::int64_t>(x) - cx;
+            const auto distance = dx * dx + dy * dy;
+            if (distance > radius * radius) {
+                row[x] = static_cast<std::uint8_t>(16 + (std::max(16, int(row[x])) - 16) / 2);
+            } else if (distance >= (radius - 2) * (radius - 2)) {
+                row[x] = 235;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 WpsRecStatus WpsRecLibavTranscoder::run(const port::WpsRecTranscodeRequest& request,
@@ -368,7 +407,15 @@ WpsRecStatus WpsRecLibavTranscoder::run(const port::WpsRecTranscodeRequest& requ
     //
     // 判定必须放在**建输出上下文之前**：早先放在后面，降级时会白建一遍
     // 输出上下文与所有流再全部丢掉，纯属浪费；这段代码还留下一个空的 if 分支。
-    bool copyStreams = request.copyStreams;
+    if (!std::is_sorted(request.clickFocus.begin(), request.clickFocus.end(),
+                        [](const auto& a, const auto& b) { return a.time < b.time; })
+        || std::any_of(request.clickFocus.begin(), request.clickFocus.end(), [](const auto& effect) {
+            return effect.time.count() < 0 || !std::isfinite(effect.x) || !std::isfinite(effect.y)
+                || effect.x < 0 || effect.x > 1 || effect.y < 0 || effect.y > 1;
+        })) {
+        return WpsRecStatus{WpsRecErrorCode::InvalidArgument, "invalid click focus track"};
+    }
+    bool copyStreams = request.copyStreams && request.clickFocus.empty();
     // 命中关键帧的**实际**时刻。裁剪点落在容差内时，它可能与 trimBegin 差最多一帧
     // （命中关键帧略早于 trimBegin）。流拷贝的时间轴基准必须用这个实际时刻，
     // 而不是 trimBegin：否则那个略早的关键帧会被起点过滤丢掉，成品从下一个 IDR 开始。
@@ -869,6 +916,10 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
             }
 
             // 平移回 0：裁剪后的成品从 0 秒开始。
+            if (state.video && !request.clickFocus.empty()
+                && !applyClickFocus(frame, media::WpsRecMediaTime{frameNs}, request.clickFocus)) {
+                return fail(WpsRecErrorCode::NotSupported, "unsupported click focus pixel format");
+            }
             const std::int64_t relative = frameNs - beginNs;
             frame->pts = av_rescale_q(relative, AVRational{1, 1'000'000'000},
                                       state.encoder->time_base);
@@ -905,6 +956,10 @@ WpsRecStatus WpsRecLibavTranscoder::runReencode(const port::WpsRecTranscodeReque
                 ? av_rescale_q(frameTs, state.decoder->time_base, AVRational{1, 1'000'000'000})
                 : 0;
             if (frameNs >= beginNs && (endNs <= 0 || frameNs < endNs)) {
+                if (state.video && !request.clickFocus.empty()
+                    && !applyClickFocus(frame, media::WpsRecMediaTime{frameNs}, request.clickFocus)) {
+                    return fail(WpsRecErrorCode::NotSupported, "unsupported click focus pixel format");
+                }
                 frame->pts = av_rescale_q(frameNs - beginNs, AVRational{1, 1'000'000'000},
                                           state.encoder->time_base);
                 frame->pict_type = AV_PICTURE_TYPE_NONE;
