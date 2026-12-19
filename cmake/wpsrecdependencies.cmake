@@ -80,7 +80,7 @@ function(wpsrec_require_ffmpeg)
 
     find_path(WPSREC_FFMPEG_INCLUDE_DIR libavformat/avformat.h
               HINTS ${_hints} PATH_SUFFIXES include)
-    foreach(_name IN ITEMS avformat avcodec avutil swresample swscale)
+    foreach(_name IN ITEMS avformat avcodec avfilter avutil swresample swscale)
         string(TOUPPER "${_name}" _upper)
         find_library(WPSREC_${_upper}_LIBRARY NAMES ${_name}
                      HINTS ${_hints} PATH_SUFFIXES lib)
@@ -90,6 +90,7 @@ function(wpsrec_require_ffmpeg)
         OR NOT WPSREC_AVFORMAT_LIBRARY
         OR NOT WPSREC_AVCODEC_LIBRARY
         OR NOT WPSREC_AVUTIL_LIBRARY
+        OR NOT WPSREC_AVFILTER_LIBRARY
         OR NOT WPSREC_SWSCALE_LIBRARY)
         message(WARNING
             "WPSREC_WITH_FFMPEG=ON，但没有找到 libavformat / libavcodec 的开发文件。\n"
@@ -121,6 +122,7 @@ function(wpsrec_require_ffmpeg)
             ${WPSREC_AVFORMAT_LIBRARY}
             ${WPSREC_AVCODEC_LIBRARY}
             ${WPSREC_AVUTIL_LIBRARY}
+            ${WPSREC_AVFILTER_LIBRARY}
             ${WPSREC_SWRESAMPLE_LIBRARY}
             ${WPSREC_SWSCALE_LIBRARY})
     endif()
@@ -133,7 +135,7 @@ function(wpsrec_require_ffmpeg)
 endfunction()
 
 # 把 FFmpeg 的 DLL 拷到目标输出目录（仅 Windows 共享版需要）。
-# 只拷我们真正链接的五个模块：avfilter/avdevice 体积大且用不上（avfilter 单文件 70MB+）。
+# 字幕烧录与语音识别用的滤镜在 avfilter 里，这里一并部署。
 # copy_if_different 保证第二次构建不再复制。
 function(wpsrec_copy_ffmpeg_runtime target)
     if (NOT WIN32 OR NOT WPSREC_FFMPEG_RUNTIME_DIR)
@@ -141,7 +143,7 @@ function(wpsrec_copy_ffmpeg_runtime target)
     endif()
 
     set(_dlls)
-    foreach(_module IN ITEMS avformat avcodec avutil swresample swscale)
+    foreach(_module IN ITEMS avformat avcodec avfilter avutil swresample swscale)
         file(GLOB _matched "${WPSREC_FFMPEG_RUNTIME_DIR}/${_module}*.dll")
         list(APPEND _dlls ${_matched})
     endforeach()

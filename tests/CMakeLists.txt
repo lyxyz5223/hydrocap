@@ -56,6 +56,7 @@ add_subdirectory(capture)
 add_subdirectory(mux)
 add_subdirectory(codec)
 add_subdirectory(cli)
+add_subdirectory(media)
 
 # GUI 的控制器状态机测试。它自带 QCoreApplication 入口，不属于上面那个 gtest_main。
 if (TARGET wpsrec_gui)

@@ -18,6 +18,10 @@ if (WPSREC_BUILD_CODEC AND WPSREC_FFMPEG_FOUND)
     add_subdirectory(codec)
 endif()
 
+if (WPSREC_FFMPEG_FOUND)
+    add_subdirectory(media)
+endif()
+
 # 跨进程契约（session.json / 管道 / 恢复策略 / 进程采样）。GUI 与 CLI 共用。
 if (WIN32 AND WPSREC_BUILD_IPC)
     add_subdirectory(ipc)
