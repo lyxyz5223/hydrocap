@@ -7510,12 +7510,21 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
         // 就晚了——会话在 prepare 时已经把 overlay 收下了。
         std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> processors;
         const bool screenVisible = !sourceHidden(SourceKind::Screen);
-        // 全来源模式下屏幕不再是垫在最底下的特例：先把采集器送来的原始帧记下来、
-        // 把画布清空，再按来源列表顺序把屏幕基项/屏幕副本与其他图层一起画回去。
+        const QList<SourceSpec> specs = fullSources ? sourceSpecs() : QList<SourceSpec>{};
+        const bool screenFillsBase = screenVisible && !specs.isEmpty()
+            && specs.first().kind == SourceKind::Screen && specs.first().layer < 0
+            && m_screenPlacement == QRectF(0, 0, 1, 1);
+        const bool hasScreenCopies = std::any_of(specs.cbegin(), specs.cend(), [this](const SourceSpec& spec) {
+            return spec.kind == SourceKind::Screen && spec.layer >= 0 && !m_sourceLayers[spec.layer].hidden;
+        });
         std::shared_ptr<HydrocapScreenSnapshot> screenSnapshot;
-        if (fullSources) {
+        if (fullSources && (!screenFillsBase || hasScreenCopies)) {
             screenSnapshot = std::make_shared<HydrocapScreenSnapshot>();
             processors.push_back(makeScreenSnapshot(screenSnapshot));
+        }
+        // 默认屏幕铺满底层时，直接用采集帧作画布，不逐像素混合一张随即被覆盖的黑底。
+        // 缩小、隐藏或移到上层的屏幕仍按原有的来源顺序合成。
+        if (fullSources && !screenFillsBase) {
             processors.push_back(makeSourceLayers({}, true));
         }
         std::vector<ExtraCamera> previousExtras = std::move(m_extraCameras);
@@ -7578,7 +7587,6 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
             processors.push_back(std::move(drawing));
         };
         if (fullSources) {
-            QList<SourceSpec> specs = sourceSpecs();
             if (specs.isEmpty()) {
                 for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
                     const auto& layer = m_sourceLayers[index];
@@ -7634,7 +7642,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                         pushDrawing(std::move(strokes));
                     }
                 } else if (spec.kind == SourceKind::Screen) {
-                    if (screenVisible && screenSnapshot != nullptr
+                    if (!screenFillsBase && screenVisible && screenSnapshot != nullptr
                         && !m_screenPlacement.isEmpty()) {
                         flushVisuals();
                         processors.push_back(makeScreenBlit(screenSnapshot, m_screenPlacement));

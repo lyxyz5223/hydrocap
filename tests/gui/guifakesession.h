@@ -307,8 +307,9 @@ public:
     }
 
     HydrocapResult<std::unique_ptr<port::IHydrocapRecordingSession>> create(
-        const config::HydrocapRecordingConfig& /*config*/) override
+        const config::HydrocapRecordingConfig& config) override
     {
+        m_frameRate = config.video.format.frameRate;
         ++m_created;
         auto session = std::make_unique<HydrocapFakeGuiSession>(m_mode);
         m_last = session.get();
@@ -317,6 +318,8 @@ public:
 
     /** @brief 被创建过几次会话。 */
     [[nodiscard]] int created() const noexcept { return m_created; }
+    // 与 last() 一样，在窗口收到后台 prepare 的完成通知后读取。
+    [[nodiscard]] media::HydrocapRational frameRate() const noexcept { return m_frameRate; }
 
     /** @brief 之后的会话改用另一种剧本；用来在同一个 harness 里制造 prepare 失败。 */
     void setMode(HydrocapFakeGuiSession::Mode mode) noexcept { m_mode = mode; }
@@ -329,6 +332,7 @@ public:
 
 private:
     HydrocapFakeGuiSession::Mode m_mode;
+    media::HydrocapRational m_frameRate{};
     int m_created{0};
     HydrocapFakeGuiSession* m_last{nullptr};
 };

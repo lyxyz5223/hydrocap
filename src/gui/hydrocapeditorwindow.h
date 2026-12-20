@@ -17,6 +17,7 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void done(int result) override;
 
 private:
     struct Workspace;

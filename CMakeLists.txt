@@ -6,15 +6,24 @@ project(hydrocap VERSION 0.1.0 LANGUAGES CXX)
 # <stdio.h> 的小文件，从真实输出里取前缀。否则中文版 MSVC 的前缀对不上，
 # 改了头文件、.obj 却因为“没变化”不重编，最后链接出布局不一致的可执行文件
 # （典型症状是 Run-Time Check Failure #2 - Stack around the variable ... corrupted）。
-# 注意：CMake 自带的探测会按 ANSI 代码页解码 cl 输出，中文前缀会变成乱码并写进
-# 缓存（本机实测缓存里就是“娉ㄦ剰: 鍖呭惈鏂囦欢:”）；因此不能相信缓存里已有的
-# 值，每次配置都必须用原始字节重新探测并覆盖缓存和普通变量。
+# 注意：CMake 自带的探测在某些控制台代码页下会把 cl 输出解成乱码（本机实测缓存里
+# 出现过“娉ㄦ剰: 鍖呭惈鏂囦欢:”），不能相信内置或缓存里的值。每次配置都用当前
+# 编译器重新探测：输出可能是 UTF-8 也可能是 ANSI 字节，先正确转成 UTF-8 再写回
+# 缓存和普通变量。
 # 探测失败时用 VSLANG=1033 再试一次（强制英文），并把实际编译也切到英文，
 # 否则英文前缀和本地化输出仍然对不上；只有确认得到英文前缀才算兜底成功，
 # 两次都失败才警告。
 if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
     set(_hydrocap_showincludes_probe "${CMAKE_BINARY_DIR}/CMakeFiles/hydrocap_showincludes_probe.cpp")
     file(WRITE "${_hydrocap_showincludes_probe}" "#include <stdio.h>\nint main() { return 0; }\n")
+
+    # cl 的 /showIncludes 文本跟着控制台代码页走：UTF-8 控制台下是 UTF-8 字节，
+    # 936 等 ANSI 控制台下是本地代码页字节。file(READ) 不转码，所以先判断原始
+    # 字节是否为合法 UTF-8；不是就按系统 ANSI 代码页解码成 UTF-8。不能把 GBK
+    # 字节直接存进 CMAKE_CL_SHOWINCLUDES_PREFIX：生成器写 rules.ninja 时编码
+    # 转换会失败，文件根本不会生成。
+    set(_hydrocap_utf8_byte "( [0-7][0-9a-f] | (c[2-9a-f]|d[0-9a-f])[89ab][0-9a-f] | e0[a-b][0-9a-f][89ab][0-9a-f] | e[1-9a-c][89ab][0-9a-f][89ab][0-9a-f] | ed[89][0-9a-f][89ab][0-9a-f] | e[ef][89ab][0-9a-f][89ab][0-9a-f] | f0[9ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f] | f[1-3][89ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f] | f4[89][0-9a-f][89ab][0-9a-f][89ab][0-9a-f][89ab][0-9a-f])")
+    string(REPLACE " " "" _hydrocap_utf8_byte "${_hydrocap_utf8_byte}")
 
     # 返回前缀到指定变量；空字符串表示这次没有识别出来。
     function(_hydrocap_try_showincludes_prefix out_var)
@@ -29,8 +38,15 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
             OUTPUT_FILE "${_hydrocap_probe_out}")
         set(_hydrocap_prefix "")
         if(_hydrocap_result EQUAL 0 AND EXISTS "${_hydrocap_probe_out}")
-            # 从文件读原始字节，不让 execute_process 按 ANSI 代码页转码。
             file(READ "${_hydrocap_probe_out}" _hydrocap_text)
+            string(HEX "${_hydrocap_text}" _hydrocap_probe_hex)
+            if(NOT _hydrocap_probe_hex MATCHES "^${_hydrocap_utf8_byte}*$")
+                execute_process(
+                    COMMAND "${CMAKE_COMMAND}" -E cat "${_hydrocap_probe_out}"
+                    OUTPUT_VARIABLE _hydrocap_text
+                    ENCODING ANSI
+                    ERROR_QUIET)
+            endif()
             string(REPLACE "\r" "" _hydrocap_text "${_hydrocap_text}")
             # 连同冒号后的空白一起取。cl 实际输出是 `注意: 包含文件:  E:\...`（两个
             # 空格），只补一个空格会让 Ninja 的 msvc_deps_prefix 对不上，依赖表整片

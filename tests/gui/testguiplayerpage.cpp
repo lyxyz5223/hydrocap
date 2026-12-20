@@ -26,16 +26,21 @@
 #include "hydrocaptestffmpeg.h"
 #include "gui/hydrocapplayerpage.h"
 #include "gui/hydrocapeditorwindow.h"
+#include "gui/hydrocapeditoranimation.h"
+#include "gui/hydrocapeditorcamera.h"
+#include "media/hydrocapmediaengine.h"
 #include "mux/hydrocaplibavmuxerfactory.h"
 
 #include "guieventpump.h"
 #include "hydrocap/port/ihydrocapfactories.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QAudioOutput>
 #include <QColor>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDockWidget>
 #include <cstring>
 #include <QCoreApplication>
 #include <QDir>
@@ -46,9 +51,11 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMainWindow>
 #include <QMediaPlayer>
 #include <QPair>
 #include <QPalette>
+#include <QPointer>
 #include <QFileDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -73,6 +80,7 @@
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <QWidget>
 
@@ -858,7 +866,7 @@ TEST(HydrocapGuiPlayer, EditEntryOpensASeparateWindow)
     ASSERT_NE(effects, nullptr);
     ASSERT_EQ(assets->count(), 1);
     EXPECT_EQ(assets->item(0)->data(Qt::UserRole).toString(), input);
-    EXPECT_EQ(effects->count(), 6);
+    EXPECT_EQ(effects->count(), 7);
     EXPECT_NE(editor->findChild<QWidget*>(QStringLiteral("editorTimeline")), nullptr);
     auto* exportButton = editor->findChild<QPushButton*>(QStringLiteral("editorExport"));
     auto* status = editor->findChild<QLabel*>(QStringLiteral("editorStatus"));
@@ -2432,9 +2440,17 @@ TEST(HydrocapGuiPlayer, EditorWorkspacePreviewsAndExportsAnEffect)
     remove->click();
     seekOnRuler(QPoint(118, 140));
     remove->click();
-    seekOnRuler(QPoint(108, 12));
+    const QPoint insideFocus(108 + qRound(0.3 * zoom->value()), 12);
+    seekOnRuler(insideFocus);
+    ASSERT_TRUE(hydrocap::test::spinUntil([media] { return media->position() >= 250; }, 4000));
+    hydrocap::test::pumpEvents();
     const QImage before = preview->pixmap().toImage();
+    seekOnRuler(QPoint(108, 12));
     effects->itemDoubleClicked(effects->item(1));
+    seekOnRuler(insideFocus);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] {
+        return !preview->pixmap().isNull() && preview->pixmap().toImage() != before;
+    }, 4000));
     const QImage after = preview->pixmap().toImage();
     ASSERT_EQ(after.size(), before.size());
     EXPECT_NE(after, before);
@@ -2789,6 +2805,153 @@ TEST(HydrocapGuiPlayer, EditorTimelineInteractionRegressions)
     hydrocap::test::pumpEvents();
     EXPECT_TRUE(timeLabel->text().startsWith(QStringLiteral("00:04")))
         << timeLabel->text().toStdString();
+}
+
+TEST(HydrocapGuiPlayer, EditorEffectTrimClampsAtNeighborsAndKeepsResizingOutside)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString imagePath = dir.filePath(QStringLiteral("trim-edge.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    still.fill(QColor("#2c7da0"));
+    ASSERT_TRUE(still.save(imagePath));
+
+    hydrocap::gui::HydrocapPlayerPage recordings;
+    recordings.setRecordingsDirectory(dir.path());
+    auto* entry = recordings.findChild<QPushButton*>(QStringLiteral("playerEditToggleButton"));
+    ASSERT_NE(entry, nullptr);
+    entry->click();
+    auto* editorWindow = hydrocap::gui::HydrocapPlayerPageTestAccess::editorWindow(recordings);
+    ASSERT_NE(editorWindow, nullptr);
+    auto* assets = editorWindow->findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    auto* effects = editorWindow->findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* track = editorWindow->findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editorWindow->findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editorWindow->findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* timeLabel = editorWindow->findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_NE(assets, nullptr);
+    ASSERT_NE(effects, nullptr);
+    ASSERT_NE(track, nullptr);
+    ASSERT_NE(zoom, nullptr);
+    ASSERT_NE(scroll, nullptr);
+    ASSERT_NE(timeLabel, nullptr);
+    ASSERT_TRUE(hydrocap::test::spinUntil([assets] {
+        return assets->count() == 1
+            && !assets->item(0)->data(Qt::UserRole + 2).value<QImage>().isNull();
+    }, 12000)) << "图片素材缩略图没有生成";
+    assets->itemDoubleClicked(assets->item(0));
+    ASSERT_TRUE(hydrocap::test::spinUntil([timeLabel] {
+        return timeLabel->text().contains(QStringLiteral("/ 00:04.000"));
+    }, 4000)) << "图片素材加入时间线后应得到 4 秒时长";
+
+    QListWidgetItem* camera = nullptr;
+    for (int i = 0; i < effects->count(); ++i) {
+        if (effects->item(i)->data(Qt::UserRole).toInt() == 6) {
+            camera = effects->item(i);
+            break;
+        }
+    }
+    ASSERT_NE(camera, nullptr);
+    zoom->setValue(200);
+    hydrocap::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    hydrocap::test::pumpEvents();
+    const QImage baseline = track->grab().toImage();
+    const qreal dpr = baseline.devicePixelRatio();
+
+    const auto send = [track](QEvent::Type type, const QPoint& point,
+                              Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, track->mapToGlobal(point), Qt::LeftButton, buttons,
+                          Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+    };
+    const auto seekTo = [&](qint64 ms) {
+        const int x = 108 + int(qRound64(ms * 200.0 / 1000.0));
+        send(QEvent::MouseButtonPress, QPoint(x, 12), Qt::LeftButton);
+        send(QEvent::MouseButtonRelease, QPoint(x, 12), Qt::NoButton);
+        hydrocap::test::pumpEvents();
+    };
+    const auto changedAt = [&](int logicalX) {
+        const QImage shot = track->grab().toImage();
+        const int x = qRound(logicalX * shot.devicePixelRatio());
+        const int y = qRound(95 * shot.devicePixelRatio());
+        const QColor current = shot.pixelColor(x, y);
+        const QColor before = baseline.pixelColor(x, y);
+        return qAbs(current.red() - before.red()) + qAbs(current.green() - before.green())
+            + qAbs(current.blue() - before.blue()) > 24;
+    };
+    const auto expectSingleEffect = [&](int x) {
+        EXPECT_TRUE(changedAt(x)) << "x=" << x << " 应有完整的背景效果块";
+    };
+    const auto expectGap = [&](int x) {
+        EXPECT_FALSE(changedAt(x)) << "x=" << x << " 应仍是两段效果之间的空白";
+    };
+    EXPECT_GT(dpr, 0.0);
+
+    seekTo(0);
+    effects->itemDoubleClicked(camera);
+    hydrocap::test::pumpEvents();
+    seekTo(1500);
+    effects->itemDoubleClicked(camera);
+    hydrocap::test::pumpEvents();
+
+    // 200 px/s 下：第一段 [0,1000] 的右边界在 x=308，第二段左边界 [1500] 在 x=408。
+    expectSingleEffect(250);
+    expectGap(350);
+    expectSingleEffect(500);
+
+    // 抓住第一段右边界，一下拖进第二段内部：边界应停在 1500 ms，而不是拒绝并留下空隙。
+    send(QEvent::MouseButtonPress, QPoint(306, 95), Qt::LeftButton);
+    send(QEvent::MouseMove, QPoint(420, 95), Qt::LeftButton);
+    hydrocap::test::pumpEvents();
+    EXPECT_EQ(track->cursor().shape(), Qt::SizeHorCursor)
+        << "拖到相邻效果上仍应处于长度调整状态，不能变成禁止图标";
+    expectSingleEffect(350);
+    send(QEvent::MouseButtonRelease, QPoint(420, 95), Qt::NoButton);
+    hydrocap::test::pumpEvents();
+    for (int x = 320; x < 400; x += 10) {
+        expectSingleEffect(x);
+    }
+
+    // 把第一段右边缩短到 1210 ms，留下 290 ms 空隙；再用第二段左边界跨过空隙贴上去。
+    send(QEvent::MouseButtonPress, QPoint(407, 95), Qt::LeftButton);
+    send(QEvent::MouseMove, QPoint(349, 95), Qt::LeftButton);
+    hydrocap::test::pumpEvents();
+    EXPECT_EQ(track->cursor().shape(), Qt::SizeHorCursor);
+    send(QEvent::MouseButtonRelease, QPoint(349, 95), Qt::NoButton);
+    hydrocap::test::pumpEvents();
+    expectGap(380);
+
+    send(QEvent::MouseButtonPress, QPoint(408, 95), Qt::LeftButton);
+    send(QEvent::MouseMove, QPoint(300, 95), Qt::LeftButton);
+    hydrocap::test::pumpEvents();
+    EXPECT_EQ(track->cursor().shape(), Qt::SizeHorCursor)
+        << "向左拖入相邻块应夹在邻居边界上，而不是拒绝调整";
+    expectSingleEffect(380);
+    expectSingleEffect(360);
+    send(QEvent::MouseButtonRelease, QPoint(300, 95), Qt::NoButton);
+    hydrocap::test::pumpEvents();
+
+    // 再缩短第一段产生空隙，把右边界快速拖到时间线控件外，仍应延长并贴紧第二段。
+    send(QEvent::MouseButtonPress, QPoint(349, 95), Qt::LeftButton);
+    send(QEvent::MouseMove, QPoint(300, 95), Qt::LeftButton);
+    hydrocap::test::pumpEvents();
+    send(QEvent::MouseButtonRelease, QPoint(300, 95), Qt::NoButton);
+    hydrocap::test::pumpEvents();
+    expectGap(330);
+
+    const QPoint outside(track->width() + 200, 95);
+    ASSERT_FALSE(track->rect().contains(outside));
+    send(QEvent::MouseButtonPress, QPoint(300, 95), Qt::LeftButton);
+    send(QEvent::MouseMove, outside, Qt::LeftButton);
+    hydrocap::test::pumpEvents();
+    EXPECT_EQ(track->cursor().shape(), Qt::SizeHorCursor)
+        << "鼠标离开时间线范围后应继续边界调整，不能变成禁止图标";
+    expectSingleEffect(330);
+    EXPECT_FALSE(track->rect().contains(outside));
+    send(QEvent::MouseButtonRelease, outside, Qt::NoButton);
+    hydrocap::test::pumpEvents();
+    expectSingleEffect(330);
 }
 
 TEST(HydrocapGuiPlayer, EditorGapAndExportRegressions)
@@ -3220,6 +3383,153 @@ TEST(HydrocapGuiPlayer, EditorFirstAssetCanBeDroppedAtAnyTime)
     EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:09.000"));
 }
 
+TEST(HydrocapGuiPlayer, EditorRightDropConfiguresMediaAndEffectsBeforeCommitting)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("configured-drop.png"));
+    QImage image(96, 64, QImage::Format_RGB32);
+    image.fill(QColor("#507090"));
+    ASSERT_TRUE(image.save(path));
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording({}, dir.path());
+    auto* timeline = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* inspector = editor.findChild<QWidget*>(QStringLiteral("editorEffectInspector"));
+    ASSERT_TRUE(timeline && zoom && scroll && time && inspector);
+    zoom->setValue(200);
+    scroll->horizontalScrollBar()->setValue(0);
+    hydrocap::test::pumpEvents();
+    const auto empty = QStringLiteral("00:00.000 / 00:00.000");
+    ASSERT_EQ(time->text(), empty);
+
+    const auto sendDrop = [&](QString format, QByteArray data, const QPoint& point,
+                              Qt::MouseButton button, bool canPlace) {
+        QMimeData mime;
+        mime.setData(format, data);
+        if (button == Qt::RightButton) {
+            mime.setData(QStringLiteral("application/x-hydrocap-configure-drop"), QByteArrayLiteral("1"));
+        }
+        QDragEnterEvent enter(point, Qt::CopyAction, &mime, button, Qt::NoModifier);
+        QApplication::sendEvent(timeline, &enter);
+        EXPECT_TRUE(enter.isAccepted());
+        QDragMoveEvent move(point, Qt::CopyAction, &mime, button, Qt::NoModifier);
+        QApplication::sendEvent(timeline, &move);
+        EXPECT_EQ(move.isAccepted(), canPlace);
+        QDropEvent drop(point, Qt::CopyAction, &mime, button, Qt::NoModifier);
+        QApplication::sendEvent(timeline, &drop);
+        return drop.isAccepted();
+    };
+    const auto configure = [&](auto edit, QDialogButtonBox::StandardButton choice) {
+        bool handled = false;
+        QTimer inspectModal;
+        QObject::connect(&inspectModal, &QTimer::timeout, &editor, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog->parentWidget() != &editor) {
+                return;
+            }
+            if (dialog->objectName() != QStringLiteral("editorConfigureDrop")) {
+                ADD_FAILURE() << "An unexpected modal dialog opened for the configured drop";
+                dialog->reject();
+                return;
+            }
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            auto* action = buttons ? buttons->button(choice) : nullptr;
+            edit(*dialog);
+            EXPECT_TRUE(action && action->isEnabled());
+            // Even if a check fails, finish the nested event loop.
+            if (action && action->isEnabled()) {
+                action->click();
+            } else {
+                dialog->reject();
+            }
+            handled = true;
+        });
+        inspectModal.start(10);
+        EXPECT_TRUE(hydrocap::test::spinUntil([&] { return handled; }, 2000));
+    };
+
+    const auto assetMime = QStringLiteral("application/x-hydrocap-asset");
+    const QPoint placement(108 + 200, 50); // 1.000 s, first video track.
+    auto* library = editor.findChild<QListWidget*>(QStringLiteral("editorMediaLibrary"));
+    ASSERT_TRUE(library && library->isVisible() && library->count() == 1);
+    auto* viewport = library->viewport();
+    const QPoint origin = viewport->mapToGlobal(library->visualItemRect(library->item(0)).center());
+    const QPoint destination = timeline->mapToGlobal(placement);
+    ASSERT_EQ(QApplication::widgetAt(destination), timeline);
+    const auto sendRightMouse = [&](QEvent::Type type, QPoint global, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, viewport->mapFromGlobal(global), global, button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &event);
+    };
+    const auto trim = [&](QDialog& dialog) {
+        auto* start = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorDropSourceStart"));
+        auto* end = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorDropSourceEnd"));
+        auto* track = dialog.findChild<QComboBox*>(QStringLiteral("editorDropTrack"));
+        auto* summary = dialog.findChild<QLabel*>(QStringLiteral("editorDropPreview"));
+        auto* buttons = dialog.findChild<QDialogButtonBox*>();
+        ASSERT_TRUE(start && end && track && summary && buttons);
+        EXPECT_DOUBLE_EQ(start->value(), 0.0);
+        EXPECT_DOUBLE_EQ(end->value(), 4.0); // Default still-image duration.
+        EXPECT_EQ(track->currentData().toInt(), 0);
+        const auto initial = summary->text();
+        EXPECT_FALSE(initial.isEmpty());
+        start->setValue(2.0);
+        end->setValue(2.0);
+        EXPECT_FALSE(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+        start->setValue(0.5);
+        EXPECT_TRUE(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+        EXPECT_NE(summary->text(), initial);
+        EXPECT_TRUE(summary->text().contains(QStringLiteral("2.500")));
+        EXPECT_EQ(time->text(), empty) << "Preview must not change the committed project";
+    };
+    sendRightMouse(QEvent::MouseButtonPress, origin, Qt::RightButton, Qt::RightButton);
+    sendRightMouse(QEvent::MouseMove, destination, Qt::NoButton, Qt::RightButton);
+    sendRightMouse(QEvent::MouseButtonRelease, destination, Qt::RightButton, Qt::NoButton);
+    configure(trim, QDialogButtonBox::Cancel);
+    EXPECT_EQ(time->text(), empty);
+
+    ASSERT_TRUE(sendDrop(assetMime, path.toUtf8(), placement, Qt::RightButton, true));
+    configure(trim, QDialogButtonBox::Ok);
+    const auto trimmed = QStringLiteral("00:00.000 / 00:02.500");
+    ASSERT_EQ(time->text(), trimmed);
+
+    const QPoint occupied(108 + 350, 50); // 1.750 s, well inside the committed clip.
+    ASSERT_FALSE(sendDrop(assetMime, path.toUtf8(), occupied, Qt::LeftButton, false));
+    ASSERT_FALSE(sendDrop(assetMime, path.toUtf8(), occupied, Qt::RightButton, false));
+    EXPECT_EQ(time->text(), trimmed);
+
+    const auto effectMime = QStringLiteral("application/x-hydrocap-effect");
+    ASSERT_TRUE(sendDrop(effectMime, QByteArrayLiteral("0"), occupied, Qt::RightButton, true));
+    configure([&](QDialog& dialog) {
+        auto* generation = dialog.findChild<QComboBox*>(QStringLiteral("editorDropGeneration"));
+        auto* duration = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorDropEffectDuration"));
+        auto* scale = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorDropZoomScale"));
+        auto* lead = dialog.findChild<QSpinBox*>(QStringLiteral("editorDropZoomLead"));
+        auto* hold = dialog.findChild<QSpinBox*>(QStringLiteral("editorDropZoomHold"));
+        auto* interval = dialog.findChild<QSpinBox*>(QStringLiteral("editorDropZoomMergeInterval"));
+        auto* distance = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorDropZoomMergeDistance"));
+        auto* summary = dialog.findChild<QLabel*>(QStringLiteral("editorDropPreview"));
+        ASSERT_TRUE(generation && duration && scale && lead && hold && interval && distance && summary);
+        EXPECT_EQ(generation->currentIndex(), 0);
+        EXPECT_TRUE(hold->isEnabled() && interval->isEnabled() && distance->isEnabled());
+        generation->setCurrentIndex(1);
+        EXPECT_TRUE(duration->isEnabled());
+        EXPECT_FALSE(hold->isEnabled() || interval->isEnabled() || distance->isEnabled());
+        duration->setValue(0.4);
+        scale->setValue(2.75);
+        lead->setValue(100);
+        EXPECT_TRUE(summary->text().contains(QStringLiteral("2.150")));
+        EXPECT_EQ(inspector->findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom")), nullptr);
+    }, QDialogButtonBox::Ok);
+    auto* appliedZoom = inspector->findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom"));
+    ASSERT_NE(appliedZoom, nullptr);
+    EXPECT_DOUBLE_EQ(appliedZoom->value(), 2.75);
+    EXPECT_EQ(time->text(), trimmed);
+}
+
 TEST(HydrocapGuiPlayer, EditorInteractionsPreservePlayhead)
 {
     const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
@@ -3548,7 +3858,7 @@ TEST(HydrocapGuiPlayer, EditorMaterialEdgeSnapScalesWithZoom)
     leaveDrag();
 }
 
-TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
+TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSevenEffectsAndPreviewsThem)
 {
     const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
     if (ffmpeg.isEmpty()) {
@@ -3561,7 +3871,8 @@ TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     ASSERT_TRUE(makeRealClip(ffmpeg, source, &error)) << error.toStdString();
     QFile sidecar(source + QStringLiteral(".input.json"));
     ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
-    sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1200,"x":0.5,"y":0.5}]})");
+    sidecar.write(R"({"version":1,"events":[{"kind":"click","ms":1200,"x":0.5,"y":0.5},)"
+                  R"({"kind":"key","ms":1360,"key":"A"}]})");
     sidecar.close();
 
     hydrocap::gui::HydrocapPlayerPage recordings;
@@ -3590,18 +3901,18 @@ TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
     ASSERT_NE(remove, nullptr);
     ASSERT_TRUE(hydrocap::test::spinUntil([preview] { return !preview->pixmap().isNull(); }, 8000));
 
-    ASSERT_EQ(effects->count(), 6);
     const QStringList names{
         QStringLiteral("放大"), QStringLiteral("圆圈聚焦"), QStringLiteral("按键显示"),
-        QStringLiteral("区域马赛克"), QStringLiteral("点击闪光"), QStringLiteral("文字标注")};
-    for (int i = 0; i < effects->count(); ++i) {
+        QStringLiteral("区域马赛克"), QStringLiteral("点击闪光"), QStringLiteral("文字标注"),
+        QStringLiteral("摄像机")};
+    ASSERT_EQ(effects->count(), names.size());
+    for (int i = 0; i < names.size(); ++i) {
         EXPECT_EQ(effects->item(i)->text(), names.at(i));
         EXPECT_FALSE(effects->item(i)->data(Qt::UserRole + 1).toString().isEmpty())
             << "效果描述不能为空: " << names.at(i).toStdString();
     }
 
-    // 统一缩放到 86 px/s。点击点位于 1200 ms，播放头放在约 1256 ms：
-    // 插入时会吸附到 1200 ms，重新定位到 1256 ms 后效果正处于入场动画内。
+    // 在 1200 ms 附近添加，等淡入、按键和闪光都出现后，再统一比较同一帧。
     zoom->setValue(86);
     hydrocap::test::pumpEvents();
     const auto sendMouse = [track](QEvent::Type type, const QPoint& point, Qt::MouseButtons buttons) {
@@ -3609,24 +3920,26 @@ TEST(HydrocapGuiPlayer, EditorEffectLibraryOffersSixEffectsAndPreviewsThem)
                           Qt::NoModifier);
         QCoreApplication::sendEvent(track, &event);
     };
-    const auto seekPreviewPoint = [&] {
-        sendMouse(QEvent::MouseButtonPress, QPoint(108 + 108, 12), Qt::LeftButton);
-        sendMouse(QEvent::MouseButtonRelease, QPoint(108 + 108, 12), Qt::NoButton);
+    const auto seekPreviewPoint = [&](int ms) {
+        const QPoint point(108 + qRound(ms * 86.0 / 1000), 12);
+        sendMouse(QEvent::MouseButtonPress, point, Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, point, Qt::NoButton);
         hydrocap::test::pumpEvents();
     };
     const QImage beforeSeek = preview->pixmap().toImage();
     ASSERT_FALSE(beforeSeek.isNull());
-    seekPreviewPoint();
+    seekPreviewPoint(1450);
     ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return !preview->pixmap().isNull() && preview->pixmap().toImage() != beforeSeek;
-    }, 4000)) << "跳到 1256ms 之后预览没有换成对应的画面";
+    }, 4000)) << "跳到效果内部后预览没有切换画面";
     const QImage baseline = preview->pixmap().toImage();
     ASSERT_FALSE(baseline.isNull());
 
-    for (int i = 0; i < effects->count(); ++i) {
+    for (int i = 0; i < names.size(); ++i) {
+        seekPreviewPoint(1190);
         effects->itemDoubleClicked(effects->item(i));
         hydrocap::test::pumpEvents();
-        seekPreviewPoint();
+        seekPreviewPoint(1450);
         ASSERT_TRUE(hydrocap::test::spinUntil([&] {
             return !preview->pixmap().isNull() && preview->pixmap().toImage() != baseline;
         }, 4000)) << "效果没有改变预览: " << names.at(i).toStdString();
@@ -3724,6 +4037,38 @@ TEST(HydrocapGuiPlayer, EditorAssetLibraryShowsThumbnailsAndFilters)
     }, 4000)) << "图片素材应能按 4 秒默认时长加入时间线";
 }
 
+TEST(HydrocapGuiPlayer, EditorWorkspaceDocksCanSeparateAndReunite)
+{
+    hydrocap::gui::HydrocapEditorWindow editor;
+    auto* workspace = editor.findChild<QMainWindow*>(QStringLiteral("editorDockWorkspace"));
+    auto* media = editor.findChild<QDockWidget*>(QStringLiteral("editorMediaDock"));
+    auto* effects = editor.findChild<QDockWidget*>(QStringLiteral("editorEffectsDock"));
+    auto* properties = editor.findChild<QDockWidget*>(QStringLiteral("editorPropertiesDock"));
+    ASSERT_TRUE(workspace && media && effects && properties);
+    EXPECT_FALSE(workspace->isWindow());
+    const auto expectDefaultLayout = [&] {
+        EXPECT_EQ(workspace->dockWidgetArea(media), Qt::LeftDockWidgetArea);
+        EXPECT_EQ(workspace->dockWidgetArea(effects), Qt::LeftDockWidgetArea);
+        EXPECT_EQ(workspace->dockWidgetArea(properties), Qt::RightDockWidgetArea);
+        EXPECT_EQ(workspace->tabifiedDockWidgets(media), QList<QDockWidget*>{effects});
+        EXPECT_EQ(workspace->tabifiedDockWidgets(effects), QList<QDockWidget*>{media});
+        EXPECT_TRUE(workspace->tabifiedDockWidgets(properties).isEmpty());
+    };
+    expectDefaultLayout();
+
+    workspace->removeDockWidget(effects);
+    workspace->addDockWidget(Qt::BottomDockWidgetArea, effects);
+    effects->show();
+    EXPECT_EQ(workspace->dockWidgetArea(effects), Qt::BottomDockWidgetArea);
+    EXPECT_TRUE(workspace->tabifiedDockWidgets(media).isEmpty());
+    EXPECT_TRUE(workspace->tabifiedDockWidgets(effects).isEmpty());
+    EXPECT_EQ(workspace->dockWidgetArea(properties), Qt::RightDockWidgetArea);
+
+    workspace->tabifyDockWidget(media, effects);
+    media->raise();
+    expectDefaultLayout();
+}
+
 TEST(HydrocapGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
 {
     const QString ffmpeg = ::hydrocap::test::resolveFfmpegExecutable();
@@ -3780,9 +4125,9 @@ TEST(HydrocapGuiPlayer, EditorThemeFollowsPaletteAndPreviewEditsEffects)
     const QColor timelineBackground =
         darkTimeline.pixelColor(qRound(500 * timelineDpr), qRound(81 * timelineDpr));
     EXPECT_LT(timelineBackground.lightness(), 110) << "时间线背景没有跟随深色主题";
-    auto* tabs = editorWindow->findChild<QTabWidget*>();
-    ASSERT_NE(tabs, nullptr);
-    tabs->setCurrentIndex(1);
+    auto* effectsDock = editorWindow->findChild<QDockWidget*>(QStringLiteral("editorEffectsDock"));
+    ASSERT_NE(effectsDock, nullptr);
+    effectsDock->raise();
     hydrocap::test::pumpEvents();
     const QImage darkEffects = effects->grab().toImage();
     const QColor effectsBackground = darkEffects.pixelColor(2, 2);
@@ -4076,7 +4421,7 @@ TEST(HydrocapGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     EXPECT_EQ(track->height(), 118);
     const auto firstGhost = scanRow(95);
     ASSERT_GE(firstGhost.first, 0);
-    EXPECT_NEAR(firstGhost.first, 194, 8);
+    EXPECT_NEAR(firstGhost.first, 179, 8); // 180 ms of lead-in before the first click.
 
     QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
@@ -4084,8 +4429,8 @@ TEST(HydrocapGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     hydrocap::test::pumpEvents();
     EXPECT_EQ(track->height(), 118);
     const auto droppedRow = scanRow(95);
-    EXPECT_NEAR(droppedRow.first, 194, 8);
-    EXPECT_NEAR(droppedRow.second, 349, 8);
+    EXPECT_NEAR(droppedRow.first, 179, 8);
+    EXPECT_NEAR(droppedRow.second, 344, 8);
     EXPECT_EQ(timeLabel->text(), timeBefore);
 }
 
@@ -4155,7 +4500,7 @@ TEST(HydrocapGuiPlayer, EditorEventEffectsAutoPlaceForCircleAndKey)
     const auto coloredAt = [&](int time, int effectTrack) {
         const QImage image = track->grab().toImage();
         const qreal dpr = image.devicePixelRatio();
-        const int x = qRound((108 + time * 86.0 / 1000.0 + 20) * dpr);
+        const int x = qRound((108 + time * 86.0 / 1000.0) * dpr);
         const int y = qRound((28 + (1 + effectTrack) * 45 + 10) * dpr);
         if (x < 0 || x >= image.width() || y < 0 || y >= image.height()) {
             return false;
@@ -4388,15 +4733,83 @@ TEST(HydrocapGuiPlayer, EditorEventEffectsRenderAtAnchorsAndShowKeyNames)
     // 文字标注在画面中央，和底部按键帽是两种完全不同的效果。
     seekTo(1100);
     effects->itemDoubleClicked(effects->item(5));
+    ASSERT_TRUE(waitRestored(base)) << "淡入的第一帧不应出现硬切";
+    seekTo(1350);
     ASSERT_TRUE(waitChanged(base)) << "文字标注没有改变预览";
-    seekTo(1100);
-    ASSERT_TRUE(waitChanged(base));
     const QImage label = frame();
     const QRect labelBounds = diffBounds(base, label);
     ASSERT_FALSE(labelBounds.isEmpty());
     EXPECT_NEAR(labelBounds.center().x(), base.width() / 2, 24);
     EXPECT_NEAR(labelBounds.center().y(), base.height() / 2, 30);
     EXPECT_NE(label, keyA);
+}
+
+QList<QDialog*> visibleEditorSettings(QWidget& editor)
+{
+    auto dialogs = editor.findChildren<QDialog*>(QStringLiteral("editorSettingsWindow"));
+    dialogs.removeIf([](const QDialog* dialog) { return !dialog->isVisible(); });
+    return dialogs;
+}
+
+void openEditorSettings(QWidget& editor, QWidget* track, const QPoint& point,
+                        QMessageBox::StandardButton answer = QMessageBox::NoButton)
+{
+    const auto ownedModal = [&editor]() -> QDialog* {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        for (const QObject* parent = dialog; parent; parent = parent->parent()) {
+            if (parent == &editor) {
+                return dialog;
+            }
+        }
+        return nullptr;
+    };
+    bool answered = false;
+    QTimer response;
+    QObject::connect(&response, &QTimer::timeout, &editor, [&] {
+        auto* prompt = qobject_cast<QMessageBox*>(ownedModal());
+        if (prompt && prompt->objectName() == QStringLiteral("editorUnsavedSettingsPrompt")) {
+            if (auto* button = prompt->button(answer); button && button->isEnabled()) {
+                response.stop();
+                answered = true;
+                button->click();
+            }
+        }
+    });
+    if (answer != QMessageBox::NoButton) {
+        response.start(20);
+    }
+
+    // A regression to a modal settings form or an unexpected prompt must not hang the test.
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &editor, [&] {
+        if (auto* dialog = ownedModal()) {
+            ADD_FAILURE() << "Unexpected or unanswered modal dialog while opening editor settings";
+            dialog->reject();
+        }
+    });
+    deadline.start(3000);
+    QMouseEvent event(QEvent::MouseButtonDblClick, point, track->mapToGlobal(point),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &event);
+    if (answer != QMessageBox::NoButton) {
+        EXPECT_TRUE(answered) << "Changing targets must prompt about the unsaved settings";
+    }
+}
+
+template <typename Inspect>
+void inspectEditorSettings(QWidget& editor, QWidget* track, const QPoint& point, Inspect inspect)
+{
+    openEditorSettings(editor, track, point);
+    const auto dialogs = visibleEditorSettings(editor);
+    ASSERT_EQ(dialogs.size(), 1) << "The timeline block must open one settings window";
+    QPointer<QDialog> dialog(dialogs.front());
+    EXPECT_EQ(dialog->windowModality(), Qt::NonModal);
+    inspect(*dialog);
+    // Close a window left open by a read-only inspection or a fatal assertion in the callback.
+    if (dialog && dialog->isVisible()) {
+        dialog->reject();
+    }
 }
 
 TEST(HydrocapGuiPlayer, EditorEffectFollowCanBeDisabled)
@@ -4480,6 +4893,7 @@ TEST(HydrocapGuiPlayer, EditorEffectFollowCanBeDisabled)
     ASSERT_FALSE(base.isNull());
 
     effects->itemDoubleClicked(effects->item(1));
+    seekTo(1150);
     ASSERT_TRUE(hydrocap::test::spinUntil([&] { return frame() != base; }, 4000));
 
     const double sourceAspect = 320.0 / 180.0;
@@ -4495,43 +4909,89 @@ TEST(HydrocapGuiPlayer, EditorEffectFollowCanBeDisabled)
     const QPoint focusB(int(qRound(frameRect.left() + 0.75 * frameRect.width())),
                         int(qRound(frameRect.top() + 0.75 * frameRect.height())));
 
-    seekTo(1300);
+    seekTo(1400);
     ASSERT_TRUE(hydrocap::test::spinUntil([&] {
         return frame() != base
             && similarColor(base.pixelColor(focusB), frame().pixelColor(focusB));
     }, 4000)) << "圆圈聚焦应继续跟随鼠标轨迹";
     const QImage following = frame();
 
-    QTimer modal;
-    bool dialogFound = false;
-    QObject::connect(&modal, &QTimer::timeout, &modal, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog) {
-            return;
-        }
-        auto* follow = dialog->findChild<QCheckBox*>(QStringLiteral("editorEffectFollow"));
-        auto* buttons = dialog->findChild<QDialogButtonBox*>();
-        if (!follow || !buttons) {
-            return;
-        }
+    inspectEditorSettings(*editorWindow, track, QPoint(210, 95), [](QDialog& dialog) {
+        auto* follow = dialog.findChild<QCheckBox*>(QStringLiteral("editorEffectFollow"));
+        auto* buttons = dialog.findChild<QDialogButtonBox*>();
+        ASSERT_TRUE(follow && buttons && buttons->button(QDialogButtonBox::Ok));
         follow->setChecked(false);
-        dialogFound = true;
         buttons->button(QDialogButtonBox::Ok)->click();
     });
-    modal.start(20);
-    const QPoint effectPoint(210, 95);
-    QMouseEvent doubleClick(QEvent::MouseButtonDblClick, QPointF(effectPoint),
-                            QPointF(track->mapToGlobal(effectPoint)), Qt::LeftButton,
-                            Qt::LeftButton, Qt::NoModifier);
-    QCoreApplication::sendEvent(track, &doubleClick);
-    modal.stop();
-    ASSERT_TRUE(dialogFound);
-    seekTo(1300);
+    seekTo(1400);
     ASSERT_TRUE(hydrocap::test::spinUntil([&] { return frame() != following; }, 4000))
         << "取消跟随后预览应固定在点击位置";
     const QImage fixed = frame();
     EXPECT_FALSE(similarColor(base.pixelColor(focusB), fixed.pixelColor(focusB)))
         << "取消跟随后圆圈应固定在点击位置，不再高亮鼠标当前点";
+}
+
+TEST(HydrocapGuiPlayer, EditorAutoZoomMergesNearbyClicksButKeepsDistantTargets)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("zoom-clusters.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    still.fill(QColor("#507090"));
+    ASSERT_TRUE(still.save(path));
+    QFile sidecar(path + QStringLiteral(".input.json"));
+    ASSERT_TRUE(sidecar.open(QIODevice::WriteOnly));
+    sidecar.write(R"({"version":1,"events":[)"
+                  R"({"kind":"click","ms":1000,"x":0.25,"y":0.25},)"
+                  R"({"kind":"click","ms":1150,"x":0.27,"y":0.26},)"
+                  R"({"kind":"click","ms":1800,"x":0.75,"y":0.75}]})");
+    sidecar.close();
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* remove = editor.findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    auto* selected = editor.findChild<QPushButton*>(QStringLiteral("editorToggleAnimation"));
+    ASSERT_TRUE(preview && track && zoom && scroll && remove && selected);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull(); }, 4000));
+    zoom->setValue(86);
+    hydrocap::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    hydrocap::test::pumpEvents();
+
+    const QPoint videoPoint(200, 50);
+    QMimeData effect;
+    effect.setData(QStringLiteral("application/x-hydrocap-effect"), QByteArray::number(0));
+    QDragEnterEvent enter(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &enter);
+    ASSERT_TRUE(enter.isAccepted());
+    QDragMoveEvent move(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &move);
+    ASSERT_TRUE(move.isAccepted());
+    QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(track, &drop);
+    ASSERT_TRUE(drop.isAccepted());
+    const auto selectAt = [track](int ms) {
+        const QPoint point(108 + qRound(ms * 86.0 / 1000.0), 95);
+        QMouseEvent press(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, point, track->mapToGlobal(point),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &release);
+        hydrocap::test::pumpEvents();
+    };
+    selectAt(1850);
+    ASSERT_TRUE(selected->isEnabled()) << "the distant click must get its own block";
+    remove->click();
+    selectAt(900);
+    ASSERT_TRUE(selected->isEnabled()) << "the early click cluster must have a separate block";
+    remove->click();
+    selectAt(1300);
+    EXPECT_FALSE(selected->isEnabled()) << "the nearby click must not create a third block";
 }
 
 TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
@@ -4543,7 +5003,7 @@ TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     for (int y = 0; y < still.height(); ++y) {
         auto* line = reinterpret_cast<QRgb*>(still.scanLine(y));
         for (int x = 0; x < still.width(); ++x) {
-            line[x] = (((x / 8) + (y / 8)) % 2 == 0) ? qRgb(30, 90, 180) : qRgb(230, 140, 40);
+            line[x] = qRgb(x * 230 / still.width(), y * 230 / still.height(), 100);
         }
     }
     ASSERT_TRUE(still.save(imagePath));
@@ -4625,95 +5085,915 @@ TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     ASSERT_TRUE(drop.isAccepted());
     hydrocap::test::pumpEvents();
 
-    // 自动生成的连续片段：只有第一段保留开始动画，和下一段紧挨着的片段
-    // 默认关闭退出动画；中间有空档或最后一段保留退出动画。
-    seekTo(1100);
-    const QImage firstStarting = frame();
-    seekTo(1300);
-    const QImage firstFull = frame();
-    EXPECT_FALSE(sameImage(firstStarting, firstFull)) << "开始动画默认应保持开启";
-    seekTo(1700);
-    const QImage firstEnd = frame();
-    EXPECT_TRUE(sameImage(firstEnd, firstFull)) << "连续的中间动画默认不应在片段尾部淡出";
-    seekTo(1900);
-    const QImage secondStarting = frame();
+    const auto difference = [](const QImage& a, const QImage& b) {
+        if (a.isNull() || a.size() != b.size()) {
+            return 1e6;
+        }
+        double total = 0;
+        int count = 0;
+        for (int y = 0; y < a.height(); y += 3) {
+            for (int x = 0; x < a.width(); x += 3) {
+                total += std::abs(qRed(a.pixel(x, y)) - qRed(b.pixel(x, y)));
+                ++count;
+            }
+        }
+        return total / std::max(1, count);
+    };
+
+    // 画面在点击前起势，并连续越过两个效果块的边界。边界处不应比整个平移更跳。
+    seekTo(800);
+    const QImage fullScreen = frame();
+    seekTo(950);
+    EXPECT_FALSE(sameImage(fullScreen, frame()));
+    seekTo(1605);
+    const QImage beforeBoundary = frame();
+    seekTo(1635);
+    const QImage afterBoundary = frame();
     seekTo(2300);
     const QImage secondFull = frame();
-    EXPECT_TRUE(sameImage(secondStarting, secondFull)) << "与上一段连续的自动片段默认不应有开始动画";
-    // 这一段与下一段之间有空档，应保留退出动画。
-    seekTo(2700);
-    const QImage secondEnd = frame();
-    EXPECT_FALSE(sameImage(secondEnd, secondFull)) << "与下一段有空档时应保留退出动画";
-    // 最后一段保留开始动画和退出动画。
-    seekTo(3300);
-    const QImage thirdStarting = frame();
-    seekTo(3500);
-    const QImage thirdFull = frame();
-    EXPECT_FALSE(sameImage(thirdStarting, thirdFull)) << "最后一段的开始动画应保持开启";
-    seekTo(3900);
-    const QImage thirdEnd = frame();
-    EXPECT_FALSE(sameImage(thirdEnd, thirdFull)) << "最后一段应保留退出动画";
+    EXPECT_LT(difference(beforeBoundary, afterBoundary), difference(beforeBoundary, secondFull) * 0.5);
+    EXPECT_FALSE(sameImage(afterBoundary, fullScreen));
+    seekTo(2850);
+    EXPECT_TRUE(sameImage(frame(), fullScreen)) << "有空档时镜头应恢复全景";
+    seekTo(1635);
+    EXPECT_TRUE(sameImage(frame(), afterBoundary)) << "同一时间点的画面不依赖播放头移动方向";
 
-    // 属性对话框可以重新打开退出动画。
-    QTimer modal;
-    bool dialogFound = false;
-    QObject::connect(&modal, &QTimer::timeout, &modal, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog) {
-            return;
-        }
-        auto* exitAnimation = dialog->findChild<QCheckBox*>(
-            QStringLiteral("editorEffectExitAnimation"));
-        auto* buttons = dialog->findChild<QDialogButtonBox*>();
-        if (!exitAnimation || !buttons) {
-            return;
-        }
-        exitAnimation->setChecked(true);
-        dialogFound = true;
+    // 自动衔接可单独关闭，恢复该段的正常入退场。
+    inspectEditorSettings(*editorWindow, track, QPoint(210, 95), [](QDialog& dialog) {
+        auto* connects = dialog.findChild<QCheckBox*>(QStringLiteral("editorEffectConnectAuto"));
+        auto* buttons = dialog.findChild<QDialogButtonBox*>();
+        ASSERT_TRUE(connects && buttons && buttons->button(QDialogButtonBox::Ok));
+        EXPECT_TRUE(connects->isChecked());
+        connects->setChecked(false);
         buttons->button(QDialogButtonBox::Ok)->click();
     });
-    modal.start(20);
-    const QPoint effectPoint(210, 95);
-    QMouseEvent doubleClick(QEvent::MouseButtonDblClick, QPointF(effectPoint),
-                            QPointF(track->mapToGlobal(effectPoint)), Qt::LeftButton,
-                            Qt::LeftButton, Qt::NoModifier);
-    QCoreApplication::sendEvent(track, &doubleClick);
-    modal.stop();
-    ASSERT_TRUE(dialogFound);
-    seekTo(1700);
-    EXPECT_FALSE(sameImage(frame(), firstFull)) << "启用退出动画后片段尾部应当淡出";
+    seekTo(1635);
+    EXPECT_LT(difference(frame(), fullScreen), difference(afterBoundary, fullScreen));
+}
 
-    // 属性对话框可以重新打开连续片段的开始动画。
-    QTimer enterModal;
-    bool enterDialogFound = false;
-    bool enterInitiallyChecked = false;
-    QObject::connect(&enterModal, &QTimer::timeout, &enterModal, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog) {
-            return;
-        }
-        auto* enterAnimation = dialog->findChild<QCheckBox*>(
-            QStringLiteral("editorEffectEnterAnimation"));
-        auto* buttons = dialog->findChild<QDialogButtonBox*>();
-        if (!enterAnimation || !buttons) {
-            return;
-        }
-        enterInitiallyChecked = enterAnimation->isChecked();
-        enterAnimation->setChecked(true);
-        enterDialogFound = true;
-        buttons->button(QDialogButtonBox::Ok)->click();
+TEST(HydrocapGuiPlayer, EditorAnimationInterpolationAndTrimming)
+{
+    using namespace hydrocap::gui::editor;
+    Channels channels;
+    auto& scale = channels[int(Property::Scale)];
+    putKey(scale, Keyframe{800, 4.0, Curve::EaseOut});
+    putKey(scale, Keyframe{200, 2.0, Curve::Hold});
+    EXPECT_DOUBLE_EQ(valueAt(scale, 0, 1), 2);
+    EXPECT_DOUBLE_EQ(valueAt(scale, 799, 1), 2);
+    EXPECT_DOUBLE_EQ(valueAt(scale, 800, 1), 4);
+    EXPECT_DOUBLE_EQ(valueAt(scale, 1500, 1), 4);
+    setValue(scale, 200, 2.5);
+    ASSERT_EQ(scale.size(), 2);
+    EXPECT_EQ(scale.front().curve, Curve::Hold);
+
+    scale.front().curve = Curve::Bezier;
+    scale.front().first = QPointF(0.55, 0.0);
+    scale.front().second = QPointF(0.9, 0.4);
+    const auto halfway = valueAt(scale, 500, 1);
+    EXPECT_GT(halfway, 2.5);
+    EXPECT_LT(halfway, 3.25);
+    rebase(channels, 350);
+    EXPECT_EQ(scale.front().time, -150);
+    EXPECT_DOUBLE_EQ(valueAt(scale, 150, 1), halfway);
+}
+
+TEST(HydrocapGuiPlayer, EditorCameraHoldsThroughJitterAndSettlesOnSustainedDiagonalMotion)
+{
+    using namespace hydrocap::gui::editor;
+    CameraSettings settings;
+    settings.mode = CameraMode::Follow;
+    const QPointF start(.38, .40);
+    const QPointF goal(.62, .65);
+    CameraPath samples{{0, start, 1.4}};
+    for (int ms = 10; ms <= 280; ms += 10) {
+        const double direction = ms % 20 == 0 ? 1 : -1;
+        samples.append(CameraSample{ms, start + direction * QPointF(.024, .018), 1.4});
+    }
+    samples.append(CameraSample{290, start, 1.4});
+    samples.append(CameraSample{300, {.49, .51}, 1.4});
+    samples.append(CameraSample{340, {.55, .57}, 1.4});
+    samples.append(CameraSample{380, {.60, .62}, 1.4});
+    for (int ms : {420, 440, 460, 510, 590, 780, 1100}) {
+        samples.append(CameraSample{ms, goal, 1.4});
+    }
+
+    const auto path = buildCameraPath(samples, settings);
+    const auto at = [&path](qint64 ms) { return cameraSubjectAt(path, ms, {}); };
+    for (int ms = 0; ms <= 280; ms += 5) {
+        EXPECT_EQ(at(ms), start) << "jitter moved the camera at " << ms << " ms";
+    }
+    EXPECT_EQ(at(-20), start);
+    EXPECT_EQ(at(380), start) << "motion needs time to be confirmed";
+    QPointF previous = at(420);
+    EXPECT_EQ(previous, start) << "retargeting should not jump";
+    for (int ms : {440, 460, 510, 590, 780, 1100}) {
+        const QPointF current = at(ms);
+        EXPECT_GT(current.x(), previous.x());
+        EXPECT_GT(current.y(), previous.y());
+        EXPECT_LE(current.x(), goal.x());
+        EXPECT_LE(current.y(), goal.y());
+        previous = current;
+    }
+    EXPECT_LT(at(440).x() - start.x(), at(460).x() - at(440).x());
+    EXPECT_LT(at(440).y() - start.y(), at(460).y() - at(440).y());
+    EXPECT_EQ(at(450), (at(440) + at(460)) / 2);
+    EXPECT_NEAR(at(780).x(), goal.x(), .006);
+    EXPECT_NEAR(at(780).y(), goal.y(), .006);
+    EXPECT_EQ(at(1200), at(1100));
+    EXPECT_EQ(cameraSubjectAt({}, 100, goal), goal);
+
+    const QPointF subtle = start + QPointF(.020, .015);
+    const CameraPath subtleMotion{{0, start, 1.4}, {100, subtle, 1.4}, {120, subtle, 1.4},
+        {160, subtle, 1.4}, {200, subtle, 1.4}, {240, subtle, 1.4}};
+    EXPECT_EQ(cameraSubjectAt(buildCameraPath(subtleMotion, settings), 240, {}), start);
+    settings.sensitivity = .02;
+    settings.confirmMs = 20;
+    const auto sensitive = buildCameraPath(subtleMotion, settings);
+    settings.settleMs = 80;
+    const auto fast = buildCameraPath(subtleMotion, settings);
+    EXPECT_GT(cameraSubjectAt(sensitive, 200, {}).x(), start.x());
+    EXPECT_GT(cameraSubjectAt(fast, 200, {}).x(), cameraSubjectAt(sensitive, 200, {}).x());
+    EXPECT_NEAR(cameraSubjectAt(fast, 200, {}).x(), subtle.x(), .001);
+    EXPECT_NEAR(cameraSubjectAt(fast, 200, {}).y(), subtle.y(), .001);
+}
+
+TEST(HydrocapGuiPlayer, EditorCameraPrioritizesClicksAndCanPanWhenTheSubjectReachesAnEdge)
+{
+    using namespace hydrocap::gui::editor;
+    CameraSettings settings;
+    settings.mode = CameraMode::Follow;
+    const QPointF start(.4, .5);
+    const QPointF target(.7, .5);
+    const CameraPath samples{{0, start, 2}, {100, target, 2}, {140, target, 2},
+        {180, target, 2}, {220, target, 2}, {260, target, 2}};
+    const auto edged = buildCameraPath(samples, settings);
+    settings.edgeMargin = 0;
+    const auto ordinary = buildCameraPath(samples, settings);
+    EXPECT_EQ(cameraSubjectAt(ordinary, 180, {}), start);
+    EXPECT_GT(cameraSubjectAt(edged, 180, {}).x(), start.x());
+
+    CameraPath clicks = samples;
+    clicks.insert(2, CameraSample{100, target, 2, true});
+    clicks.insert(3, CameraSample{100, {.1, .5}, 2});
+    const auto prioritized = buildCameraPath(clicks, settings);
+    ASSERT_EQ(prioritized.size(), samples.size());
+    EXPECT_TRUE(prioritized.at(1).priority);
+    EXPECT_EQ(cameraSubjectAt(prioritized, 100, {}), start) << "clicks retarget, not jump";
+    const QPointF afterClick = cameraSubjectAt(prioritized, 180, {});
+    EXPECT_GT(afterClick.x(), cameraSubjectAt(edged, 180, {}).x());
+    EXPECT_LT(afterClick.x(), target.x());
+    EXPECT_DOUBLE_EQ(afterClick.y(), start.y());
+
+    const QPointF atSourceEdge(.25, .5);
+    const QPointF cursorNearEdge(.03, .5);
+    const CameraPath pinned{{0, atSourceEdge, 2}, {100, cursorNearEdge, 2}, {140, cursorNearEdge, 2},
+        {180, cursorNearEdge, 2}};
+    settings.edgeMargin = .13;
+    EXPECT_EQ(cameraSubjectAt(buildCameraPath(pinned, settings), 180, {}), atSourceEdge)
+        << "edge urgency cannot help a crop already against the source edge";
+}
+
+TEST(HydrocapGuiPlayer, EditorZoomDefaultsPauseThenEaseIntoTheNewFraming)
+{
+    using namespace hydrocap::gui::editor;
+    const auto zoom = zoomFollowDefaults();
+    const QPointF start(.45, .45);
+    const QPointF target(.62, .58);
+    CameraPath samples{{0, start, 1.4}};
+    for (int time = 100; time <= 1500; time += 10) {
+        samples.append(CameraSample{time, target, 1.4});
+    }
+    const auto path = buildCameraPath(samples, zoom);
+    const auto at = [&](int time) { return cameraSubjectAt(path, time, {}).x(); };
+    EXPECT_EQ(zoom.mode, CameraMode::Follow);
+    EXPECT_DOUBLE_EQ(at(390), start.x());
+    EXPECT_DOUBLE_EQ(at(400), start.x()) << "An accepted target must not jump";
+    EXPECT_GT(at(440), at(400));
+    EXPECT_LT(at(440) - at(400), at(480) - at(440));
+    EXPECT_LT(at(1100) - at(1050), at(650) - at(600));
+    EXPECT_NEAR(at(1500), target.x(), .003);
+    EXPECT_GT(cameraSubjectAt(buildCameraPath(samples, CameraSettings{}), 250, {}).x(), start.x());
+
+    // Even at the edge the zoom preset should pause instead of reacting almost immediately.
+    samples.front().zoom = 2.0;
+    for (qsizetype i = 1; i < samples.size(); ++i) {
+        samples[i].zoom = 2.0;
+        samples[i].subject = {.85, .45};
+    }
+    const auto nearEdge = buildCameraPath(samples, zoom);
+    EXPECT_DOUBLE_EQ(cameraSubjectAt(nearEdge, 300, {}).x(), start.x());
+    EXPECT_GT(cameraSubjectAt(nearEdge, 380, {}).x(), start.x());
+}
+
+TEST(HydrocapGuiPlayer, EditorCameraMapsFramingAndClampsToSource)
+{
+    using namespace hydrocap::gui::editor;
+    CameraSettings settings;
+    settings.framing = {.65, .35};
+    const QPointF subject(.60, .45);
+    const CameraPose pose = cameraAt(subject, 2, settings);
+    const QPointF mapped = pose.map(subject);
+    EXPECT_NEAR(mapped.x(), settings.framing.x(), 1e-12);
+    EXPECT_NEAR(mapped.y(), settings.framing.y(), 1e-12);
+    const QPointF sample(.37, .72);
+    const QPointF roundTrip = pose.unmap(pose.map(sample));
+    EXPECT_NEAR(roundTrip.x(), sample.x(), 1e-12);
+    EXPECT_NEAR(roundTrip.y(), sample.y(), 1e-12);
+
+    const CameraPose clamped = clampCameraPose({{.05, .95}, 2}, true);
+    EXPECT_EQ(clamped.center, QPointF(.25, .75));
+    EXPECT_EQ(clamped.unmap(QPointF(0, 0)), QPointF(0, .5));
+    EXPECT_EQ(clamped.unmap(QPointF(1, 1)), QPointF(.5, 1));
+    EXPECT_EQ(clampCameraPose({{.05, .95}, 2}, false).center, QPointF(.05, .95));
+    const CameraPose unity = cameraAt(subject, 1, settings);
+    EXPECT_EQ(unity.center, QPointF(.5, .5));
+    EXPECT_EQ(unity.map(sample), sample);
+}
+
+TEST(HydrocapGuiPlayer, EditorCameraAndZoomUseCollapsibleScrollableSettings)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("camera.png"));
+    QImage still(320, 180, QImage::Format_RGB32);
+    still.fill(QColor("#507090"));
+    ASSERT_TRUE(still.save(path));
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    editor.show();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* timelineZoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* timelineScroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* remove = editor.findChild<QPushButton*>(QStringLiteral("editorDeleteSelection"));
+    auto* inspector = editor.findChild<QWidget*>(QStringLiteral("editorEffectInspector"));
+    ASSERT_TRUE(preview && effects && track && timelineZoom && timelineScroll && remove && inspector);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull(); }, 4000));
+    ASSERT_EQ(effects->count(), 7);
+    auto* camera = effects->item(6);
+    EXPECT_EQ(camera->text(), QStringLiteral("摄像机"));
+    EXPECT_EQ(camera->data(Qt::UserRole).toInt(), 6);
+    EXPECT_FALSE(camera->data(Qt::UserRole + 1).toString().isEmpty());
+
+    timelineZoom->setValue(86);
+    hydrocap::test::pumpEvents();
+    timelineScroll->horizontalScrollBar()->setValue(0);
+    hydrocap::test::pumpEvents();
+    const auto checkForm = [](QWidget& form, bool cameraEffect) {
+        auto* scroll = form.findChild<QScrollArea*>(QStringLiteral("editorEffectSettingsScroll"));
+        auto* fold = form.findChild<QToolButton*>(cameraEffect
+                ? QStringLiteral("editorCameraAdvanced") : QStringLiteral("editorCameraInheritance"));
+        auto* zoom = form.findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom"));
+        auto* follow = form.findChild<QCheckBox*>(QStringLiteral("editorEffectFollow"));
+        auto* threshold = form.findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraThreshold"));
+        ASSERT_TRUE(scroll && scroll->widget() && fold && zoom && follow && threshold);
+        EXPECT_TRUE(scroll->widgetResizable());
+        EXPECT_TRUE(scroll->isAncestorOf(fold));
+        EXPECT_TRUE(fold->isCheckable());
+        EXPECT_FALSE(fold->isChecked());
+        EXPECT_TRUE(zoom->isVisibleTo(scroll->widget()));
+        EXPECT_EQ(follow->isVisibleTo(scroll->widget()), cameraEffect);
+        EXPECT_FALSE(threshold->isVisibleTo(scroll->widget()));
+        fold->click();
+        EXPECT_TRUE(fold->isChecked());
+        EXPECT_TRUE(follow->isVisibleTo(scroll->widget()));
+        EXPECT_TRUE(threshold->isVisibleTo(scroll->widget()));
+        fold->click();
+        EXPECT_FALSE(threshold->isVisibleTo(scroll->widget()));
+    };
+    const auto checkSide = [&](bool cameraEffect) {
+        auto* pane = inspector->findChild<QWidget*>(QStringLiteral("editorSettingsPane"));
+        ASSERT_TRUE(pane && pane->isVisible());
+        checkForm(*pane, cameraEffect);
+    };
+
+    const QPoint effectPoint(108 + 43, 95); // 500 ms, first effect track.
+    effects->itemDoubleClicked(camera);
+    ASSERT_TRUE(remove->isEnabled());
+    checkSide(true);
+    for (const bool change : {true, false}) {
+        inspectEditorSettings(editor, track, effectPoint, [&](QDialog& dialog) {
+            EXPECT_EQ(dialog.windowTitle(), camera->text());
+            checkForm(dialog, true);
+            auto* zoom = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom"));
+            auto* follow = dialog.findChild<QCheckBox*>(QStringLiteral("editorEffectFollow"));
+            auto* threshold = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraThreshold"));
+            ASSERT_TRUE(zoom && follow && threshold);
+            EXPECT_EQ(follow->isChecked(), !change);
+            if (change) {
+                auto* buttons = dialog.findChild<QDialogButtonBox*>();
+                ASSERT_TRUE(buttons && buttons->button(QDialogButtonBox::Ok));
+                zoom->setValue(1.75);
+                follow->setChecked(true);
+                threshold->setValue(24);
+                buttons->button(QDialogButtonBox::Ok)->click();
+            } else {
+                EXPECT_DOUBLE_EQ(zoom->value(), 1.75);
+                EXPECT_DOUBLE_EQ(threshold->value(), 24);
+            }
+        });
+    }
+    remove->click();
+    auto* zoom = effects->item(0);
+    effects->itemDoubleClicked(zoom);
+    ASSERT_TRUE(remove->isEnabled());
+    checkSide(false);
+    inspectEditorSettings(editor, track, effectPoint, [&](QDialog& dialog) {
+        EXPECT_EQ(dialog.windowTitle(), zoom->text());
+        checkForm(dialog, false);
     });
-    enterModal.start(20);
-    const QPoint secondEffectPoint(306, 95);
-    QMouseEvent secondDoubleClick(QEvent::MouseButtonDblClick, QPointF(secondEffectPoint),
-                                  QPointF(track->mapToGlobal(secondEffectPoint)), Qt::LeftButton,
-                                  Qt::LeftButton, Qt::NoModifier);
-    QCoreApplication::sendEvent(track, &secondDoubleClick);
-    enterModal.stop();
-    ASSERT_TRUE(enterDialogFound);
-    EXPECT_FALSE(enterInitiallyChecked) << "与上一段连续的片段开始动画应默认关闭";
-    seekTo(1900);
-    EXPECT_FALSE(sameImage(frame(), secondFull)) << "重新开启开始动画后片段起始处应有动画";
+}
+
+TEST(HydrocapGuiPlayer, EditorZoomSettingsPreviewUsesEditorAndIsTransactional)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("settings-gradient.png"));
+    QImage image(320, 180, QImage::Format_RGB32);
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            image.setPixel(x, y, qRgb(x * 255 / image.width(), y * 255 / image.height(), 110));
+        }
+    }
+    ASSERT_TRUE(image.save(path));
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    editor.show();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* effects = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* pixelsPerSecond = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    ASSERT_TRUE(preview && time && effects && track && pixelsPerSecond && scroll);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull(); }, 4000));
+    ASSERT_NE(effects->item(0), nullptr);
+    EXPECT_EQ(effects->item(0)->text(), QStringLiteral("放大"));
+    effects->itemDoubleClicked(effects->item(0));
+    pixelsPerSecond->setValue(200);
+    scroll->horizontalScrollBar()->setValue(0);
+    const int x = 108 + 100; // 500 ms, inside the zoom effect and past its entry animation.
+    const QPoint ruler(x, 12);
+    QMouseEvent press(QEvent::MouseButtonPress, ruler, track->mapToGlobal(ruler),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, ruler, track->mapToGlobal(ruler),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(track, &release);
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:00.500")));
+    const QString committedTime = time->text();
+    const QImage committedFrame = preview->pixmap().toImage();
+    ASSERT_FALSE(committedFrame.isNull());
+
+    const QPoint effectPoint(x, 95);
+    const QPoint clipPoint(x, 50);
+    const auto zoomField = [](QDialog* dialog) {
+        return dialog->findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom"));
+    };
+    const auto trimField = [](QDialog* dialog) {
+        return dialog->findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimStart"));
+    };
+    for (const auto answer : {QMessageBox::Discard, QMessageBox::Save}) {
+        openEditorSettings(editor, track, effectPoint);
+        const auto effectDialogs = visibleEditorSettings(editor);
+        ASSERT_EQ(effectDialogs.size(), 1);
+        const QPointer<QDialog> effectDialog(effectDialogs.front());
+        EXPECT_EQ(effectDialog->windowModality(), Qt::NonModal);
+        EXPECT_EQ(effectDialog->findChild<QLabel*>(QStringLiteral("editorSettingsPreview")), nullptr);
+        EXPECT_TRUE(effectDialog->findChildren<QSlider*>().isEmpty());
+        auto* zoom = zoomField(effectDialog.data());
+        ASSERT_NE(zoom, nullptr);
+        auto* key = effectDialog->findChild<QToolButton*>(QStringLiteral("editorEffectScaleKey"));
+        ASSERT_TRUE(key && key->isEnabled());
+        EXPECT_EQ(key->parentWidget(), zoom->parentWidget());
+        EXPECT_FALSE(key->isChecked()) << "Discard must also revert the trial keyframe";
+        EXPECT_DOUBLE_EQ(zoom->value(), 1.8) << "Discard must not persist the trial zoom";
+        ASSERT_TRUE(hydrocap::test::spinUntil([&] {
+            return preview->pixmap().toImage() == committedFrame;
+        }, 4000));
+        zoom->setValue(2.5);
+        if (answer == QMessageBox::Discard) {
+            key->click();
+            EXPECT_TRUE(key->isChecked());
+        }
+        ASSERT_TRUE(hydrocap::test::spinUntil([&] {
+            const QImage after = preview->pixmap().toImage();
+            return !after.isNull() && after.size() == committedFrame.size() && after != committedFrame;
+        }, 4000)) << "Trial zoom must render in the main preview before saving";
+        const QImage trialFrame = preview->pixmap().toImage();
+        EXPECT_EQ(time->text(), committedTime);
+
+        if (answer == QMessageBox::Discard) {
+            openEditorSettings(editor, track, effectPoint);
+            const auto repeated = visibleEditorSettings(editor);
+            ASSERT_EQ(repeated.size(), 1);
+            ASSERT_EQ(repeated.front(), effectDialog.data());
+            ASSERT_NE(zoomField(repeated.front()), nullptr);
+            EXPECT_DOUBLE_EQ(zoomField(repeated.front())->value(), 2.5)
+                << "Reopening the same target must keep the draft";
+
+            openEditorSettings(editor, track, clipPoint, QMessageBox::Cancel);
+            const auto cancelled = visibleEditorSettings(editor);
+            ASSERT_EQ(cancelled.size(), 1);
+            ASSERT_EQ(cancelled.front(), effectDialog.data());
+            ASSERT_NE(zoomField(cancelled.front()), nullptr);
+            EXPECT_DOUBLE_EQ(zoomField(cancelled.front())->value(), 2.5);
+            EXPECT_EQ(trimField(cancelled.front()), nullptr);
+            EXPECT_EQ(time->text(), committedTime);
+            EXPECT_EQ(preview->pixmap().toImage(), trialFrame);
+        }
+
+        openEditorSettings(editor, track, clipPoint, answer);
+        const auto switched = visibleEditorSettings(editor);
+        ASSERT_EQ(switched.size(), 1);
+        EXPECT_EQ(switched.front()->windowModality(), Qt::NonModal);
+        EXPECT_NE(trimField(switched.front()), nullptr);
+        EXPECT_EQ(zoomField(switched.front()), nullptr);
+        EXPECT_EQ(time->text(), committedTime);
+        const QImage expected = answer == QMessageBox::Save ? trialFrame : committedFrame;
+        EXPECT_TRUE(hydrocap::test::spinUntil([&] {
+            return preview->pixmap().toImage() == expected;
+        }, 4000));
+    }
+    inspectEditorSettings(editor, track, effectPoint, [&](QDialog& dialog) {
+        auto* zoom = zoomField(&dialog);
+        ASSERT_NE(zoom, nullptr);
+        EXPECT_DOUBLE_EQ(zoom->value(), 2.5) << "Save must commit before switching targets";
+    });
+}
+
+TEST(HydrocapGuiPlayer, ClosingEditorReleasesMediaAndReopenRestoresPreview)
+{
+    using namespace hydrocap::media;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("close-editor.mp4"));
+    HydrocapMediaExportSession encoding;
+    std::string error;
+    ASSERT_TRUE(encoding.open(path.toStdString(), HydrocapExportFormat::Mp4, 96, 64, 30, {}, &error))
+        << error;
+    HydrocapBgraFrame frame;
+    frame.width = 96;
+    frame.height = 64;
+    frame.pixels.assign(96 * 64 * 4, 255);
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_TRUE(encoding.writeFrame(frame, &error)) << error;
+    }
+    ASSERT_TRUE(encoding.finish(&error)) << error;
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    auto* player = editor.findChild<QMediaPlayer*>();
+    auto* sink = editor.findChild<QVideoSink*>();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    ASSERT_TRUE(player && sink && preview);
+    const auto previewReady = [&] {
+        return !player->source().isEmpty() && sink->videoFrame().isValid() && !preview->pixmap().isNull();
+    };
+    ASSERT_TRUE(hydrocap::test::spinUntil(previewReady, 8000));
+    const std::filesystem::path original(path.toStdWString());
+    const std::filesystem::path renamed(dir.filePath(QStringLiteral("renamed.mp4")).toStdWString());
+    for (bool escape : {false, true}) {
+        if (escape) {
+            QKeyEvent key(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QCoreApplication::sendEvent(&editor, &key);
+        } else {
+            ASSERT_TRUE(editor.close());
+        }
+        EXPECT_FALSE(editor.isVisible());
+        EXPECT_TRUE(player->source().isEmpty());
+        std::error_code moveError;
+        ASSERT_TRUE(hydrocap::test::spinUntil([&] {
+            std::filesystem::rename(original, renamed, moveError);
+            return !moveError;
+        })) << moveError.message();
+        std::filesystem::rename(renamed, original, moveError);
+        ASSERT_FALSE(moveError) << moveError.message();
+        editor.openRecording(path, dir.path());
+        ASSERT_TRUE(hydrocap::test::spinUntil(previewReady, 8000));
+    }
+}
+
+TEST(HydrocapGuiPlayer, EditorClipSettingsPreviewSamplesTrimEndpointsWithoutCommitting)
+{
+    // Four runs of flat colors distinguish the hovered endpoints from the current playhead
+    // and from the original final frame. Use the in-process exporter for a portable fixture.
+    using namespace hydrocap::media;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("settings-trim.mp4"));
+    HydrocapMediaExportSession encoding;
+    std::string error;
+    ASSERT_TRUE(encoding.open(path.toStdString(), HydrocapExportFormat::Mp4, 96, 64, 20, {}, &error))
+        << error;
+    HydrocapBgraFrame frame;
+    frame.width = 96;
+    frame.height = 64;
+    frame.pixels.resize(96 * 64 * 4);
+    for (int i = 0; i < 60; ++i) {
+        const int channel = i < 15 || i >= 54 ? 2 : i < 33 ? 1 : 0; // red, green, blue, red
+        for (size_t offset = 0; offset < frame.pixels.size(); offset += 4) {
+            for (int c = 0; c < 3; ++c) {
+                frame.pixels[offset + c] = c == channel ? 255 : 0;
+            }
+            frame.pixels[offset + 3] = 255;
+        }
+        ASSERT_TRUE(encoding.writeFrame(frame, &error)) << error;
+    }
+    ASSERT_TRUE(encoding.finish(&error)) << error;
+    HydrocapMediaProbe fixture;
+    ASSERT_TRUE(HydrocapMediaEngine::probe(path.toStdString(), fixture, &error)) << error;
+    ASSERT_GE(fixture.durationSeconds, 2.9);
+    const double originalLength = qRound64(fixture.durationSeconds * 1000.0) / 1000.0;
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    editor.show();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* inspector = editor.findChild<QWidget*>(QStringLiteral("editorEffectInspector"));
+    ASSERT_TRUE(preview && time && track && zoom && scroll && inspector);
+    const auto showsColor = [](const QLabel* monitor, int component) {
+        const QImage image = monitor->pixmap().toImage();
+        if (image.isNull()) {
+            return false;
+        }
+        const QRgb rgb = image.pixel(image.width() / 2, image.height() / 2);
+        const int channels[] = {qRed(rgb), qGreen(rgb), qBlue(rgb)};
+        return channels[component] > 160 && channels[(component + 1) % 3] < 75
+            && channels[(component + 2) % 3] < 75;
+    };
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return showsColor(preview, 0); }, 8000));
+    zoom->setValue(200);
+    scroll->horizontalScrollBar()->setValue(0);
+    const QString originalTime = time->text();
+    ASSERT_TRUE(originalTime.startsWith(QStringLiteral("00:00.000 / 00:03.")));
+
+    for (const bool accept : {false, true}) {
+        inspectEditorSettings(editor, track, QPoint(208, 50), [&](QDialog& dialog) {
+            EXPECT_EQ(dialog.findChild<QLabel*>(QStringLiteral("editorSettingsPreview")), nullptr);
+            auto* start = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimStart"));
+            auto* end = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimEnd"));
+            auto* buttons = dialog.findChild<QDialogButtonBox*>();
+            ASSERT_TRUE(start && end && buttons);
+            EXPECT_DOUBLE_EQ(start->value(), 0.0);
+            EXPECT_DOUBLE_EQ(end->value(), originalLength);
+            auto* side = inspector->findChild<QWidget*>(QStringLiteral("editorSettingsPane"));
+            ASSERT_TRUE(side && side->isVisible());
+            auto* sideStart = side->findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimStart"));
+            auto* sideEnd = side->findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimEnd"));
+            ASSERT_TRUE(sideStart && sideEnd);
+            EXPECT_NE(sideStart, start);
+            EXPECT_DOUBLE_EQ(sideStart->value(), 0.0);
+            EXPECT_DOUBLE_EQ(sideEnd->value(), originalLength);
+            ASSERT_TRUE(hydrocap::test::spinUntil([&] { return showsColor(preview, 0); }, 4000));
+            const QImage committedTimeline = track->grab().toImage();
+            start->setValue(1.350);
+            ASSERT_TRUE(hydrocap::test::spinUntil([&] { return showsColor(preview, 1); }, 4000))
+                << "Moving the start should preview the green frame at the new start";
+            EXPECT_EQ(time->text(), originalTime);
+            EXPECT_EQ(track->grab().toImage(), committedTimeline);
+            end->setValue(2.450);
+            ASSERT_TRUE(hydrocap::test::spinUntil([&] { return showsColor(preview, 2); }, 4000))
+                << "Moving the end should preview the blue frame just inside the new end";
+            EXPECT_EQ(time->text(), originalTime);
+            EXPECT_EQ(track->grab().toImage(), committedTimeline);
+            auto* close = buttons->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel);
+            ASSERT_TRUE(close && close->isEnabled());
+            close->click();
+        });
+        if (accept) {
+            EXPECT_EQ(time->text(), QStringLiteral("00:00.000 / 00:02.450"));
+            // The old playhead is now in a gap left by the accepted start trim.
+            EXPECT_TRUE(preview->pixmap().isNull());
+        } else {
+            EXPECT_EQ(time->text(), originalTime);
+            EXPECT_TRUE(hydrocap::test::spinUntil([&] { return showsColor(preview, 0); }, 4000));
+        }
+    }
+    inspectEditorSettings(editor, track, QPoint(448, 50), [&](QDialog& dialog) {
+        const auto* end = dialog.findChild<QDoubleSpinBox*>(QStringLiteral("editorClipTrimEnd"));
+        ASSERT_NE(end, nullptr);
+        EXPECT_DOUBLE_EQ(end->value(), 1.1) << "Reopening must show the retained 1.350–2.450 s clip";
+    });
+}
+
+TEST(HydrocapGuiPlayer, EditorInspectorAndTimelineEditGroupedPositionKeys)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("keyframe-lanes.png"));
+    QImage image(320, 180, QImage::Format_RGB32);
+    image.fill(QColor("#507090"));
+    ASSERT_TRUE(image.save(path));
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    editor.show();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* library = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    auto* inspector = editor.findChild<QWidget*>(QStringLiteral("editorEffectInspector"));
+    auto* toggle = editor.findChild<QAbstractButton*>(QStringLiteral("editorToggleKeyframeLanes"));
+    auto* lane = editor.findChild<QWidget*>(QStringLiteral("editorKeyframeLane"));
+    ASSERT_TRUE(preview && library && track && scroll && zoom && time && inspector && toggle && lane);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull(); }, 4000));
+
+    zoom->setValue(200); // 5 ms per pixel; the test times round-trip exactly.
+    scroll->horizontalScrollBar()->setValue(0);
+    const auto sendMouse = [](QWidget* widget, QEvent::Type type, const QPoint& point,
+                              Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, widget->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(widget, &event);
+    };
+    const auto click = [&](QWidget* widget, const QPoint& point) {
+        sendMouse(widget, QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(widget, QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto timelineX = [zoom](int ms) { return 108 + qRound(ms * zoom->value() / 1000.0); };
+    const auto seek = [&](int ms) { click(track, QPoint(timelineX(ms), 12)); };
+    seek(200); // Begin the one-second Camera effect away from the timeline origin.
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:00.200 /")));
+    ASSERT_EQ(library->count(), 7);
+    library->itemDoubleClicked(library->item(6));
+
+    // The native pane follows the selected effect, and can be rebuilt after a timeline edit.
+    QDoubleSpinBox* x = nullptr;
+    QDoubleSpinBox* y = nullptr;
+    QDoubleSpinBox* scale = nullptr;
+    QToolButton* positionKey = nullptr;
+    QToolButton* scaleKey = nullptr;
+    const auto lookupRows = [&] {
+        x = inspector->findChild<QDoubleSpinBox*>(QStringLiteral("editorEffectPositionX"));
+        y = inspector->findChild<QDoubleSpinBox*>(QStringLiteral("editorEffectPositionY"));
+        scale = inspector->findChild<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom"));
+        positionKey = inspector->findChild<QToolButton*>(QStringLiteral("editorEffectPositionKey"));
+        scaleKey = inspector->findChild<QToolButton*>(QStringLiteral("editorEffectScaleKey"));
+        return x && y && scale && positionKey && scaleKey;
+    };
+    ASSERT_TRUE(lookupRows());
+    EXPECT_EQ(inspector->findChildren<QDoubleSpinBox*>(QStringLiteral("editorCameraZoom")).size(), 1);
+    EXPECT_EQ(x->parentWidget(), positionKey->parentWidget());
+    EXPECT_EQ(y->parentWidget(), positionKey->parentWidget());
+    EXPECT_EQ(scale->parentWidget(), scaleKey->parentWidget());
+    EXPECT_NE(positionKey->parentWidget(), scaleKey->parentWidget());
+    ASSERT_TRUE(inspector->isVisible() && x->isVisible() && y->isVisible() && scale->isVisible());
+    ASSERT_TRUE(x->isEnabled() && y->isEnabled() && scale->isEnabled() && positionKey->isEnabled());
+
+    x->setValue(12.0);
+    y->setValue(-10.0);
+    seek(400);
+    EXPECT_DOUBLE_EQ(x->value(), 12.0);
+    EXPECT_DOUBLE_EQ(y->value(), -10.0);
+    EXPECT_FALSE(positionKey->isChecked()) << "Static edits must not create a Position key";
+    positionKey->click();
+    ASSERT_TRUE(positionKey->isChecked());
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◆"));
+    scale->setValue(2.25);
+    EXPECT_FALSE(scaleKey->isChecked());
+
+    seek(1000);
+    EXPECT_DOUBLE_EQ(scale->value(), 2.25);
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◇"));
+    y->setValue(50.0); // Already animated: editing Y keys the pair at this time.
+    ASSERT_EQ(positionKey->text(), QStringLiteral("◆"));
+    scaleKey->click();
+    ASSERT_TRUE(scaleKey->isChecked());
+    seek(850);
+    const double yWithoutMiddleKey = y->value();
+    seek(700);
+    const double yAtMiddleKey = y->value();
+    EXPECT_GT(yAtMiddleKey, -10.0);
+    EXPECT_LT(yAtMiddleKey, 50.0) << "The first diamond must capture Y as well as X";
+    ASSERT_GT(yWithoutMiddleKey, yAtMiddleKey);
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◇"));
+    x->setValue(42.0); // This new key must also preserve the sampled Y value.
+    ASSERT_EQ(positionKey->text(), QStringLiteral("◆"));
+
+    ASSERT_TRUE(toggle->isCheckable());
+    if (!toggle->isChecked()) {
+        toggle->click();
+    }
+    hydrocap::test::pumpEvents();
+    scroll->horizontalScrollBar()->setValue(0);
+    ASSERT_TRUE(lane->isVisible());
+    const auto marker = [&](int ms, int row) {
+        const int xInLane = timelineX(ms) + scroll->viewport()->geometry().left()
+            - scroll->horizontalScrollBar()->value();
+        return QPoint(xInLane, (2 * row + 1) * lane->height() / 4); // Camera: Position, Scale.
+    };
+    seek(1350);
+    EXPECT_FALSE(x->isEnabled());
+    EXPECT_FALSE(y->isEnabled());
+    EXPECT_FALSE(scale->isEnabled());
+    ASSERT_TRUE(lane->rect().contains(marker(700, 0)));
+    click(lane, marker(700, 0));
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:00.700 /")));
+    EXPECT_DOUBLE_EQ(x->value(), 42.0);
+
+    sendMouse(lane, QEvent::MouseButtonPress, marker(700, 0), Qt::LeftButton, Qt::LeftButton);
+    sendMouse(lane, QEvent::MouseMove, marker(850, 0), Qt::NoButton, Qt::LeftButton);
+    sendMouse(lane, QEvent::MouseButtonRelease, marker(850, 0), Qt::LeftButton, Qt::NoButton);
+    ASSERT_TRUE(time->text().startsWith(QStringLiteral("00:00.850 /")));
+    ASSERT_TRUE(lookupRows());
+    EXPECT_DOUBLE_EQ(x->value(), 42.0);
+    EXPECT_DOUBLE_EQ(y->value(), yAtMiddleKey) << "Dragging Position must move both channels";
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◆"));
+
+    QKeyEvent erase(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+    QCoreApplication::sendEvent(lane, &erase);
+    ASSERT_TRUE(lookupRows());
+    ASSERT_TRUE(x->isEnabled() && y->isEnabled()) << "Delete must leave the selected effect intact";
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◇"));
+    EXPECT_DOUBLE_EQ(x->value(), 12.0);
+    EXPECT_DOUBLE_EQ(y->value(), yWithoutMiddleKey);
+    click(lane, marker(1000, 1));
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:01.000 /")));
+    EXPECT_EQ(scaleKey->text(), QStringLiteral("◆")) << "Deleting Position must not touch the Scale lane";
+
+    seek(650);
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◇"));
+    const auto beforeDragX = x->value();
+    const auto beforeDragY = y->value();
+    const QPoint center = preview->rect().center();
+    const QPoint right = center + QPoint(45, 0);
+    sendMouse(preview, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(preview, QEvent::MouseMove, right, Qt::NoButton, Qt::LeftButton);
+    sendMouse(preview, QEvent::MouseButtonRelease, right, Qt::LeftButton, Qt::NoButton);
+    ASSERT_TRUE(lookupRows());
+    EXPECT_EQ(positionKey->text(), QStringLiteral("◆")) << "Dragging the preview should record a Position key";
+    EXPECT_LT(x->value(), beforeDragX);
+    EXPECT_DOUBLE_EQ(y->value(), beforeDragY);
+}
+
+TEST(HydrocapGuiPlayer, EditorAnimationPanelEditsKeysInPreviewAndExport)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("animation.png"));
+    QImage image(320, 180, QImage::Format_RGB32);
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            image.setPixel(x, y, qRgb(x * 230 / image.width(), y * 230 / image.height(), 110));
+        }
+    }
+    ASSERT_TRUE(image.save(path));
+
+    hydrocap::gui::HydrocapEditorWindow editor;
+    editor.openRecording(path, dir.path());
+    editor.show();
+    auto* preview = editor.findChild<QLabel*>(QStringLiteral("editorPreview"));
+    auto* library = editor.findChild<QListWidget*>(QStringLiteral("editorEffectLibrary"));
+    auto* track = editor.findChild<QWidget*>(QStringLiteral("editorTimeline"));
+    auto* scroll = editor.findChild<QScrollArea*>(QStringLiteral("editorTimelineScroll"));
+    auto* zoom = editor.findChild<QSlider*>(QStringLiteral("editorTimelineZoom"));
+    auto* toggle = editor.findChild<QPushButton*>(QStringLiteral("editorToggleAnimation"));
+    auto* key = editor.findChild<QPushButton*>(QStringLiteral("editorAddKey"));
+    auto* previous = editor.findChild<QPushButton*>(QStringLiteral("editorPreviousKey"));
+    auto* next = editor.findChild<QPushButton*>(QStringLiteral("editorNextKey"));
+    auto* value = editor.findChild<QDoubleSpinBox*>(QStringLiteral("editorAnimationValue"));
+    auto* curve = editor.findChild<QComboBox*>(QStringLiteral("editorKeyframeInterpolation"));
+    auto* time = editor.findChild<QLabel*>(QStringLiteral("editorTime"));
+    ASSERT_TRUE(preview && library && track && scroll && zoom && toggle && key && previous && next
+                && value && curve && time);
+    ASSERT_TRUE(hydrocap::test::spinUntil([&] { return !preview->pixmap().isNull(); }, 4000));
+    library->itemDoubleClicked(library->item(0));
+    ASSERT_TRUE(toggle->isEnabled());
+    toggle->click();
+    hydrocap::test::pumpEvents();
+    zoom->setValue(200);
+    scroll->horizontalScrollBar()->setValue(0);
+    const auto seek = [track](int ms) {
+        const QPoint point(108 + ms / 5, 12);
+        QMouseEvent press(QEvent::MouseButtonPress, point, track->mapToGlobal(point),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, point, track->mapToGlobal(point),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(track, &release);
+    };
+    seek(200);
+    ASSERT_TRUE(key->isEnabled());
+    key->click();
+    value->setValue(2.0);
+    seek(800);
+    key->click();
+    value->setValue(4.0);
+    seek(500);
+    EXPECT_DOUBLE_EQ(value->value(), 3.0);
+    const QImage smoothPreview = preview->pixmap().toImage();
+    ASSERT_FALSE(smoothPreview.isNull());
+    ASSERT_TRUE(previous->isEnabled());
+    previous->click();
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:00.200")));
+    ASSERT_TRUE(curve->isEnabled());
+    const int hold = int(hydrocap::gui::editor::Curve::Hold);
+    curve->setCurrentIndex(hold);
+    curve->activated(hold);
+    seek(500);
+    EXPECT_DOUBLE_EQ(value->value(), 2.0);
+    const auto heldPreview = preview->pixmap().toImage();
+    EXPECT_NE(heldPreview, smoothPreview);
+
+    auto* exportButton = editor.findChild<QPushButton*>(QStringLiteral("editorExport"));
+    ASSERT_NE(exportButton, nullptr);
+    const auto output = dir.filePath(QStringLiteral("keyframed.mp4"));
+    int stage = 0;
+    QTimer acceptDialogs;
+    QObject::connect(&acceptDialogs, &QTimer::timeout, &editor, [&] {
+        auto* modal = QApplication::activeModalWidget();
+        if (stage == 0 && modal && modal->findChild<QComboBox*>(QStringLiteral("editorExportScope"))) {
+            if (auto* buttons = modal->findChild<QDialogButtonBox*>()) {
+                ++stage;
+                buttons->button(QDialogButtonBox::Ok)->click();
+            }
+        } else if (stage == 1) {
+            if (auto* file = qobject_cast<QFileDialog*>(modal)) {
+                file->selectFile(output);
+                if (auto* name = file->findChild<QLineEdit*>(QStringLiteral("fileNameEdit"))) {
+                    name->setText(QFileInfo(output).fileName());
+                }
+                ++stage;
+                QMetaObject::invokeMethod(file, "accept", Qt::QueuedConnection);
+            }
+        }
+    });
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &editor, [] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            dialog->reject();
+        }
+    });
+    acceptDialogs.start(20);
+    deadline.start(5000);
+    exportButton->click();
+    deadline.stop();
+    acceptDialogs.stop();
+    ASSERT_EQ(stage, 2);
+    ASSERT_TRUE(hydrocap::test::spinUntil([exportButton] {
+        return exportButton->toolTip() == QStringLiteral("导出…");
+    }, 15000));
+
+    // Decode the exported frame using the in-process backend, not an external ffmpeg.exe fixture.
+    using hydrocap::media::HydrocapMediaDecoder;
+    HydrocapMediaDecoder decoder;
+    hydrocap::media::HydrocapBgraFrame decoded;
+    std::string error;
+    ASSERT_TRUE(decoder.open(output.toStdString(), image.width(), image.height(), 30, 0.0, &error)) << error;
+    for (int frame = 0; frame <= 15; ++frame) {
+        ASSERT_EQ(decoder.read(decoded, &error), HydrocapMediaDecoder::ReadResult::Frame) << error;
+    }
+    ASSERT_EQ(decoded.width, image.width());
+    ASSERT_EQ(decoded.height, image.height());
+    const QImage exported(decoded.pixels.data(), decoded.width, decoded.height,
+                          decoded.width * 4, QImage::Format_ARGB32);
+    // Screen-space gradient measures zoom and is insensitive to small encoder color shifts.
+    const auto redSpan = [](const QImage& frame) {
+        double sum = 0;
+        for (int i = 3; i <= 7; ++i) {
+            const int y = frame.height() * i / 10;
+            sum += qRed(frame.pixel(frame.width() * 3 / 4, y))
+                 - qRed(frame.pixel(frame.width() / 4, y));
+        }
+        return sum / 5;
+    };
+    EXPECT_NEAR(redSpan(exported), redSpan(heldPreview), 8.0);
+    EXPECT_GT(redSpan(exported), redSpan(smoothPreview) + 8.0);
+
+    ASSERT_TRUE(next->isEnabled());
+    next->click();
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:00.800")));
+    EXPECT_DOUBLE_EQ(value->value(), 4.0);
+    auto* graph = editor.findChild<QWidget*>(QStringLiteral("editorAnimationCurve"));
+    ASSERT_NE(graph, nullptr);
+    const auto graphPoint = [graph, value](double tick, double scale) {
+        return QPointF(64 + (graph->width() - 77) * tick,
+                       graph->height() - 22 - (graph->height() - 33)
+                           * (scale - value->minimum()) / (value->maximum() - value->minimum()));
+    };
+    const auto sendGraph = [graph](QEvent::Type type, const QPointF& point,
+                                  Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, graph->mapToGlobal(point.toPoint()), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(graph, &event);
+    };
+    sendGraph(QEvent::MouseButtonPress, graphPoint(0.8, 4), Qt::LeftButton, Qt::LeftButton);
+    sendGraph(QEvent::MouseMove, graphPoint(0.85, 4.5), Qt::NoButton, Qt::LeftButton);
+    sendGraph(QEvent::MouseButtonRelease, graphPoint(0.85, 4.5), Qt::LeftButton, Qt::NoButton);
+    EXPECT_TRUE(time->text().startsWith(QStringLiteral("00:00.850")));
+    EXPECT_DOUBLE_EQ(value->value(), 4.5);
+    key->click();
+    seek(500);
+    EXPECT_DOUBLE_EQ(value->value(), 2.0);
 }
 
 TEST(HydrocapGuiPlayer, RealBackendRendersClickFocus)

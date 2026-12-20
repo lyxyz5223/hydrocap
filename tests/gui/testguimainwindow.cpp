@@ -697,6 +697,57 @@ TEST(HydrocapGuiWindow, StartsIdleWithOnlyStartEnabled)
         << "就绪状态灯应当是灰色";
 }
 
+TEST(HydrocapGuiWindow, FullModeSettings60FpsReachesRecordingSession)
+{
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
+    harness.setAdvancedMode(true);
+    auto* settings = harness.require<QPushButton>(QStringLiteral("settingsButton"));
+    ASSERT_NE(settings, nullptr);
+    bool edited = false;
+    QTimer::singleShot(0, harness.window.get(), [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* fps = dialog->findChild<QComboBox*>(QStringLiteral("settingsFpsCombo"));
+        if (!fps || fps->findData(60) < 0) {
+            dialog->reject();
+            return;
+        }
+        EXPECT_EQ(fps->currentData().toInt(), 30);
+        fps->setCurrentIndex(fps->findData(60));
+        edited = true;
+        dialog->accept();
+    });
+    settings->click();
+    ASSERT_TRUE(edited);
+    EXPECT_EQ(hydrocap::gui::HydrocapSettingsStore(harness.settingsFilePath).load().frameRate, 60);
+
+    harness.clickStart();
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("正在录制"); }));
+    EXPECT_EQ(harness.factory->frameRate().num, 60);
+    EXPECT_EQ(harness.factory->frameRate().den, 1);
+    harness.start->click();
+    ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("已完成")
+                                      && harness.start->isEnabled(); }));
+
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        SendMessageW(reinterpret_cast<HWND>(harness.window->winId()), WM_HOTKEY, 102, 0);
+        QWidget* bar = nullptr;
+        ASSERT_TRUE(spinUntil([&] {
+            bar = findTopLevelWidget<QWidget>(QStringLiteral("quickRecordingBar"));
+            return bar != nullptr && bar->isVisible();
+        }));
+        auto* current = bar->findChild<QPushButton*>(QStringLiteral("quickCurrentConfig"));
+        auto* record = bar->findChild<QPushButton*>(QStringLiteral("quickCapture"));
+        ASSERT_TRUE(current && record);
+        current->click();
+        record->click();
+        ASSERT_TRUE(spinUntil([&] { return harness.stateText->text() == QStringLiteral("正在录制"); }));
+        EXPECT_EQ(harness.factory->created(), 2);
+        EXPECT_EQ(harness.factory->frameRate().num, 60);
+        EXPECT_EQ(harness.factory->frameRate().den, 1);
+    }
+}
+
 TEST(HydrocapGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
 {
     if (QGuiApplication::platformName() != QStringLiteral("windows")) {
