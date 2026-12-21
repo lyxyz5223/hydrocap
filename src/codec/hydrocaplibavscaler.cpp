@@ -1,4 +1,5 @@
 #include "codec/hydrocaplibavscaler.h"
+#include "logging/hydrocaplog.h"
 
 #include "hydrocap/media/hydrocapframebuffer.h"
 #include "hydrocap/media/hydrocapvideoframe.h"
@@ -18,10 +19,8 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -36,57 +35,6 @@ bool scalerProfileEnabled() noexcept
     static const bool enabled = std::getenv("HYDROCAP_PROFILE") != nullptr;
     return enabled;
 }
-
-std::atomic<std::int64_t> g_allocNs{0};
-std::atomic<std::int64_t> g_swsNs{0};
-std::atomic<std::int64_t> g_scaleCalls{0};
-std::atomic<std::int64_t> g_ctxCalls{0};
-// 排障探针：把"重建上下文"与"真正转换"彻底分开。上面 g_ctxCalls 只数 >200 μs 的慢重建，
-// 数不出"每次都重建但都不慢"这种情况；g_ctxNs 把每次调用都计入，两者一减就知道真相。
-std::atomic<std::int64_t> g_ctxNs{0};
-// 源尺寸：sws 的开销由**源**像素量决定，目标尺寸只是输出。若源恒为整屏，
-// 那么所有目标尺寸的转换耗时都会接近——这正好能解释"像素涨 6 倍耗时只涨 1.3 倍"。
-std::atomic<int> g_srcW{0};
-std::atomic<int> g_srcH{0};
-std::atomic<int> g_dstW{0};
-std::atomic<int> g_dstH{0};
-// "与上一帧内容相同、直接复用结果"的帧数。它不进 g_scaleCalls：那些帧根本没调 sws，
-// 混进去会把"平均转换耗时"算低，反而看不出真实单帧成本。
-std::atomic<std::int64_t> g_reuseCount{0};
-
-struct ScalerProfileFlusher {
-    ~ScalerProfileFlusher()
-    {
-        if (!scalerProfileEnabled()) {
-            return;
-        }
-        const auto calls = g_scaleCalls.load();
-        std::fprintf(stderr,
-                     "[profile-scaler] 调用 %lld 次 | 分配平均 %.2f ms | sws_scale 平均 %.2f ms | "
-                     "慢重建（>200 μs） %lld 次\n",
-                     static_cast<long long>(calls),
-                     calls > 0 ? g_allocNs.load() / 1.0e6 / calls : 0.0,
-                     calls > 0 ? g_swsNs.load() / 1.0e6 / calls : 0.0,
-                     static_cast<long long>(g_ctxCalls.load()));
-        // 分项：sws_getCachedContext 与 sws_scale 各占多少；以及源→目标的真实尺寸。
-        // sws 的耗时由**源**像素量决定，目标只决定写多少——这是"像素涨 6 倍、耗时只涨
-        // 1.3 倍"的唯一合理解释，必须把源尺寸打出来才能验证。
-        std::fprintf(stderr,
-                     "[profile-scaler] 分项：重建 累计 %.1f ms（平均 %.3f ms，每次都计）| "
-                     "转换 平均 %.2f ms | 源 %dx%d -> 目标 %dx%d\n",
-                     g_ctxNs.load() / 1.0e6,
-                     calls > 0 ? g_ctxNs.load() / 1.0e6 / static_cast<double>(calls) : 0.0,
-                     calls > 0 ? g_swsNs.load() / 1.0e6 / static_cast<double>(calls) : 0.0,
-                     g_srcW.load(), g_srcH.load(), g_dstW.load(), g_dstH.load());
-        const auto reused = g_reuseCount.load();
-        if (reused > 0) {
-            std::fprintf(stderr, "[profile-scaler] 复用上一帧结果 %lld 帧（未调用 sws）\n",
-                         static_cast<long long>(reused));
-        }
-    }
-};
-
-[[maybe_unused]] const ScalerProfileFlusher g_scalerProfileFlusher;
 
 /**
  * @brief 像素格式映射。
@@ -121,6 +69,17 @@ HydrocapLibavScaler::HydrocapLibavScaler(std::int32_t targetWidth, std::int32_t 
 
 HydrocapLibavScaler::~HydrocapLibavScaler()
 {
+    // 复用的帧没有调用 sws，不参与平均值计算。
+    if (m_profile.scaleCalls > 0) {
+        const double divisor = 1.0e6 * static_cast<double>(m_profile.scaleCalls);
+        logging::log(logging::Level::Trace, "profile-scaler",
+                     "源 {}x{} -> 目标 {}x{} | 调用 {} 次 | 分配平均 {:.2f} ms | sws_scale 平均 {:.2f} ms | "
+                     "慢重建（>200 μs） {} 次 | 重建累计 {:.1f} ms（平均 {:.3f} ms）| 复用 {} 帧",
+                     m_profile.sourceWidth, m_profile.sourceHeight, m_targetWidth, m_targetHeight,
+                     m_profile.scaleCalls, m_profile.allocNs / divisor, m_profile.swsNs / divisor,
+                     m_profile.slowRebuilds, m_profile.contextNs / 1.0e6, m_profile.contextNs / divisor,
+                     m_profile.reused);
+    }
     if (m_sws != nullptr) {
         sws_freeContext(m_sws);
         m_sws = nullptr;
@@ -214,7 +173,7 @@ HydrocapStatus HydrocapLibavScaler::process(const media::HydrocapVideoFrame& in,
                       });
     if (sameSource) {
         if (scalerProfileEnabled()) {
-            g_reuseCount.fetch_add(1);
+            ++m_profile.reused;
         }
         media::HydrocapVideoFormat reuseFormat = sourceFormat;
         reuseFormat.width = m_targetWidth;
@@ -293,14 +252,13 @@ HydrocapStatus HydrocapLibavScaler::process(const media::HydrocapVideoFrame& in,
         // 这里计的是"真正重建上下文"的慢路径，标签也照这个口径写。
         const auto ctxElapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - ctxStart);
-        g_ctxNs.fetch_add(ctxElapsed.count());
-        g_ctxCalls.fetch_add(
-            std::chrono::duration_cast<std::chrono::microseconds>(ctxElapsed).count() > 200 ? 1 : 0);
+        m_profile.contextNs += ctxElapsed.count();
+        if (std::chrono::duration_cast<std::chrono::microseconds>(ctxElapsed).count() > 200) {
+            ++m_profile.slowRebuilds;
+        }
         // 源尺寸每次覆盖写：稳态下所有帧的源都一样，最后写入的就是实际值。
-        g_srcW.store(sourceFormat.width);
-        g_srcH.store(sourceFormat.height);
-        g_dstW.store(m_targetWidth);
-        g_dstH.store(m_targetHeight);
+        m_profile.sourceWidth = sourceFormat.width;
+        m_profile.sourceHeight = sourceFormat.height;
     }
     if (m_sws == nullptr) {
         return HydrocapStatus{HydrocapErrorCode::Internal, "cannot create the scaling context"};
@@ -319,9 +277,9 @@ HydrocapStatus HydrocapLibavScaler::process(const media::HydrocapVideoFrame& in,
         return HydrocapStatus{HydrocapErrorCode::Internal, "cannot allocate the scaled frame"};
     }
     if (profiling) {
-        g_allocNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - allocStart)
-                                .count());
+        m_profile.allocNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - allocStart)
+                                 .count();
     }
 
     const std::uint8_t* sourceData[4]{};
@@ -342,10 +300,10 @@ HydrocapStatus HydrocapLibavScaler::process(const media::HydrocapVideoFrame& in,
     const int scaled = sws_scale(m_sws, sourceData, sourceStride, 0, sourceFormat.height,
                                  targetData, targetStride);
     if (profiling) {
-        g_swsNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - swsStart)
-                              .count());
-        g_scaleCalls.fetch_add(1);
+        m_profile.swsNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - swsStart)
+                               .count();
+        ++m_profile.scaleCalls;
     }
     if (scaled <= 0) {
         return HydrocapStatus{HydrocapErrorCode::Internal, "scaling produced no rows"};

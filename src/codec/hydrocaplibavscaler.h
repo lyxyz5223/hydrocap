@@ -103,6 +103,19 @@ public:
     [[nodiscard]] bool sourceReuseEnabled() const noexcept { return m_sourceReuse; }
 
 private:
+    // process 串行调用，随对象销毁时一次汇总；多路缩放不共用计数器。
+    struct HydrocapScaleProfile {
+        std::int64_t allocNs{0};
+        std::int64_t swsNs{0};
+        std::int64_t scaleCalls{0};
+        std::int64_t slowRebuilds{0};
+        std::int64_t contextNs{0};
+        std::int64_t reused{0};
+        std::int32_t sourceWidth{0};
+        std::int32_t sourceHeight{0};
+    };
+    HydrocapScaleProfile m_profile;
+
     std::int32_t m_targetWidth{0};   /**< 目标宽。 */
     std::int32_t m_targetHeight{0};  /**< 目标高。 */
     /** 目标像素格式；空表示跟随输入。 */

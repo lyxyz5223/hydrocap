@@ -7,6 +7,7 @@
 #include "codec/hydrocaplibavvideoencoder.h"
 
 #include "codec/hydrocappackettiming.h"
+#include "logging/hydrocaplog.h"
 
 #include "hydrocap/media/hydrocaptimebase.h"
 
@@ -34,7 +35,6 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -584,11 +584,9 @@ AVCodecContext* openVerifiedBackend(std::string_view backend,
     const auto reopenBegan = std::chrono::steady_clock::now();
     AVCodecContext* context = tryOpenBackend(backend, format, config, error);
     if (trace) {
-        std::fprintf(stderr,
-                     "[startup]   %.*s：首次 open %lld ms / 试编 %lld ms / 重开 %lld ms\n",
-                     static_cast<int>(backend.size()), backend.data(),
-                     static_cast<long long>(openMs), static_cast<long long>(smokeMs),
-                     static_cast<long long>(millisSince(reopenBegan)));
+        logging::log(logging::Level::Trace, "startup",
+                     "{}：首次 open {} ms / 试编 {} ms / 重开 {} ms",
+                     backend, openMs, smokeMs, millisSince(reopenBegan));
     }
     return context;
 }
@@ -717,7 +715,8 @@ HydrocapStatus HydrocapLibavVideoEncoder::open(const media::HydrocapVideoFormat&
         const double fps = format.frameRate.num > 0 && format.frameRate.den > 0
             ? static_cast<double>(format.frameRate.num) / static_cast<double>(format.frameRate.den)
             : 0.0;
-        std::fprintf(stderr, "[startup] 目标 %dx%d@%.1f：%s\n", format.width, format.height, fps,
+        logging::log(logging::Level::Trace, "startup", "目标 {}x{}@{:.1f}：{}",
+                     format.width, format.height, fps,
                      forcedBackend != nullptr && forcedBackend[0] != '\0'
                          ? "使用 HYDROCAP_VIDEO_BACKEND 指定的后端"
                          : (preference == port::HydrocapEncoderPreference::Software
@@ -750,10 +749,8 @@ HydrocapStatus HydrocapLibavVideoEncoder::open(const media::HydrocapVideoFormat&
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                            std::chrono::steady_clock::now() - started)
                                            .count();
-                std::fprintf(stderr, "[startup] 视频后端 %.*s：%lld ms %s\n",
-                             static_cast<int>(backend.size()), backend.data(),
-                             static_cast<long long>(elapsedMs),
-                             context != nullptr ? "（选中）" : "失败");
+                logging::log(logging::Level::Trace, "startup", "视频后端 {}：{} ms {}",
+                             backend, elapsedMs, context != nullptr ? "（选中）" : "失败");
             }
             if (context != nullptr) {
                 chosen.assign(backend);
@@ -848,8 +845,8 @@ HydrocapStatus HydrocapLibavVideoEncoder::open(const media::HydrocapVideoFormat&
     // （后端把宽高对齐到自己的宏块/stride 边界），每帧都要在编码器内部多做一次拉伸或
     // 拷贝，这部分耗时不会出现在 convertFrame 里，只能靠这里看出来。仅 HYDROCAP_PROFILE=1。
     if (traceBackends) {
-        std::fprintf(stderr, "[encoder] %s 请求 %dx%d -> 协商 %dx%d %s | 转换缓冲 linesize %d\n",
-                     m_backendName.c_str(), format.width, format.height, m_context->width,
+        logging::log(logging::Level::Trace, "encoder", "{} 请求 {}x{} -> 协商 {}x{} {} | 转换缓冲 linesize {}",
+                     m_backendName, format.width, format.height, m_context->width,
                      m_context->height, av_get_pix_fmt_name(m_context->pix_fmt),
                      m_convertFrames[0] != nullptr ? m_convertFrames[0]->linesize[0] : 0);
     }
@@ -969,11 +966,10 @@ HydrocapStatus HydrocapLibavVideoEncoder::convertFrame(const media::HydrocapVide
     //   sameLayout=false —— 每帧都要过一次 sws_getCachedContext + sws_scale。
     // linesize 与 width 不等说明调用方的平面带 stride 填充，读回时按整行拷贝，带宽更高。
     // 仅 HYDROCAP_PROFILE=1，且只打一次。
-    if (!m_layoutTraced && std::getenv("HYDROCAP_PROFILE") != nullptr) {
+    if (!m_layoutTraced && profiling) {
         m_layoutTraced = true;
-        std::fprintf(stderr,
-                     "[encoder] 首帧输入 %dx%d %s linesize[0]=%d / 编码器 %dx%d %s "
-                     "| %s\n",
+        logging::log(logging::Level::Trace, "encoder",
+                     "首帧输入 {}x{} {} linesize[0]={} / 编码器 {}x{} {} | {}",
                      frame.format().width, frame.format().height,
                      av_get_pix_fmt_name(sourceFormat),
                      planes.empty() ? 0 : static_cast<int>(planes[0].stride), target->width,
@@ -1234,32 +1230,32 @@ HydrocapStatus HydrocapLibavVideoEncoder::flush(port::IHydrocapPacketSink& sink)
 
     if (std::getenv("HYDROCAP_PROFILE") != nullptr && m_sendCount > 0) {
         const std::int64_t packets = m_drainPacketCount;
-        std::fprintf(stderr,
-                     "[encoder] send 汇总：%lld 帧 平均 %.2f ms | 队列(%dx%d) 平均 %.2f ms | "
-                     "取包 %lld 个 / 平均出包延迟 %.2f ms\n",
+        logging::log(logging::Level::Trace, "encoder",
+                     "send 汇总：{} 帧 平均 {:.2f} ms | 队列({}x{}) 平均 {:.2f} ms | "
+                     "取包 {} 个 / 平均出包延迟 {:.2f} ms",
                      m_sendCount,
                      static_cast<double>(m_sendNs) / 1.0e6 / static_cast<double>(m_sendCount), m_context->width,
                      m_context->height, static_cast<double>(m_drainNs) / 1.0e6 / static_cast<double>(m_sendCount),
-                     static_cast<long long>(packets),
+                     packets,
                      packets > 0 ? static_cast<double>(m_drainNs) / 1.0e6 / static_cast<double>(packets) : 0.0);
         // 转换步骤的分项：sws 重建、sws 转换、直搬各占多少。三者的优化手段完全不同，
         // 不拆开就分不清"编码慢"到底是转换慢、还是 avcodec 内部慢。
         if (m_swsCount > 0) {
-            std::fprintf(stderr,
-                         "[encoder] 转换汇总(sws)：%lld 帧 | 重建 累计 %.1f ms（平均 %.2f ms）| "
-                         "转换 平均 %.2f ms\n",
+            logging::log(logging::Level::Trace, "encoder",
+                         "转换汇总(sws)：{} 帧 | 重建 累计 {:.1f} ms（平均 {:.2f} ms）| "
+                         "转换 平均 {:.2f} ms",
                          m_swsCount, static_cast<double>(m_swsBuildNs) / 1.0e6,
                          static_cast<double>(m_swsBuildNs) / 1.0e6 / static_cast<double>(m_swsCount),
                          static_cast<double>(m_swsScaleNs) / 1.0e6 / static_cast<double>(m_swsCount));
         }
         if (m_copyCount > 0) {
-            std::fprintf(stderr, "[encoder] 转换汇总(直搬)：%lld 帧 | 平均 %.2f ms\n", m_copyCount,
+            logging::log(logging::Level::Trace, "encoder", "转换汇总(直搬)：{} 帧 | 平均 {:.2f} ms", m_copyCount,
                          static_cast<double>(m_copyNs) / 1.0e6 / static_cast<double>(m_copyCount));
         }
         // 分带并行单独报：它是 converting 走 sws 那条路的替代品，两者互斥。
         // 若这里为 0 而 sws 有值，说明分带没接管（尺寸在变或分带建不出来）。
         if (m_bandCount > 0) {
-            std::fprintf(stderr, "[encoder] 转换汇总(分带)：%lld 帧 | 平均 %.2f ms | %d 带\n",
+            logging::log(logging::Level::Trace, "encoder", "转换汇总(分带)：{} 帧 | 平均 {:.2f} ms | {} 带",
                          m_bandCount,
                          static_cast<double>(m_bandNs) / 1.0e6 / static_cast<double>(m_bandCount),
                          m_bandScaler.bandCount());
@@ -1267,7 +1263,7 @@ HydrocapStatus HydrocapLibavVideoEncoder::flush(port::IHydrocapPacketSink& sink)
         // 复用上一份转换结果的帧：省掉的那次转换就是这一栏的能量。
         // 录屏时重复帧很多（静止画面、补帧），这一项越大，总 CPU 越低。
         if (m_reuseCount > 0) {
-            std::fprintf(stderr, "[encoder] 转换汇总(复用)：%lld 帧 | 搬运 平均 %.2f ms\n",
+            logging::log(logging::Level::Trace, "encoder", "转换汇总(复用)：{} 帧 | 搬运 平均 {:.2f} ms",
                          m_reuseCount,
                          static_cast<double>(m_reuseNs) / 1.0e6 / static_cast<double>(m_reuseCount));
         }
