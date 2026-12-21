@@ -32,39 +32,34 @@ Hydrocap, Light. Smooth. Instant.
 4. 点「停止」后，程序在后台完成文件收尾。成品默认保存在系统视频目录下的 `hydrocap` 文件夹中，保存目录可以在设置中修改。
 5. 点「录制历史」打开播放器，双击列表中的文件即可播放。播放器中可以打开「字幕」和「剪辑」面板完成相应操作。
 
-界面设置保存在 `%LOCALAPPDATA%\hydrocap\hydrocap\settings.ini`，这是一个标准 INI 文件。
+界面设置保存在 `%LOCALAPPDATA%\hydrocap\hydrocap\settings.ini`，这是一个标准 INI 文件。运行日志和崩溃诊断也保存在同一目录下，便于反馈问题时一并提供。
 
 ### 命令行
 
-| 命令                   | 说明                                |
-| -------------------- | --------------------------------- |
-| `--record`           | 在前台录制，可指定时长；未指定时长时录制到按 Ctrl+C 停止。 |
-| `--start` / `--stop` | 在后台开始录制，以及停止后台录制并保存文件。            |
-| `--status`           | 输出当前录制状态，结果为一行 JSON。              |
-| `--recover`          | 处理上次异常退出留下的 `.part` 文件。           |
-| `--trim`             | 裁剪视频的首尾。                          |
-| `--split`            | 在指定时间点拆分视频。                       |
-| `--join`             | 按输入顺序合并多段视频。                      |
-| `--version`          | 显示版本号。                            |
-
-常用示例：
+直接运行 `hydrocap_cli.exe` 或使用 `help` 查看总览。每个子命令都支持 `help <命令>`、`<命令> -h` 和 `<命令> --help`，无需填写必选参数。`--help-all` 一次展开全部命令。旧式 `--record`、`--start` 等写法仍可用；旧式 `--record` 仍要求指定时长。
 
 ```bat
-hydrocap_cli.exe --record --duration 10 --output out.mp4 --res 1280x720 --fps 30 --encoder auto
-hydrocap_cli.exe --start --output bg.mp4
-hydrocap_cli.exe --status
-hydrocap_cli.exe --stop
-hydrocap_cli.exe --recover --dir out
-hydrocap_cli.exe --trim --input a.mp4 --begin 1:30 --end 2:00 --output b.mp4
-hydrocap_cli.exe --split --input a.mp4 --at 2:00 --at 4:00 --out-dir parts
-hydrocap_cli.exe --join --input parts/a_part1.mp4 --input parts/a_part2.mp4 --output c.mp4
+hydrocap_cli.exe help record
+hydrocap_cli.exe split --help
+hydrocap_cli.exe devices
+hydrocap_cli.exe record -d 1:30 -o out.mp4 --audio mix --res 1280x720
+hydrocap_cli.exe record --region 0,0,1280,720 --res native --highlight-clicks -o demo.mp4
+hydrocap_cli.exe start --audio system -o bg.mp4
+hydrocap_cli.exe status
+hydrocap_cli.exe stop
+hydrocap_cli.exe recover --dir out
+hydrocap_cli.exe trim a.mp4 --begin 1:30 --end 2:00 -o b.mp4
+hydrocap_cli.exe split a.mp4 --at 2:00 --at 4:00 --out-dir parts
+hydrocap_cli.exe join parts/a_part1.mp4 parts/a_part2.mp4 -o c.mp4
 ```
 
 说明：
 
-- 命令的结果路径写入标准输出，日志和错误信息写入标准错误输出。
-- `--recover` 默认在遇到冲突时保留原文件并报告；`--rename` 会将恢复出的文件改名，`--overwrite` 会先备份已有成品，`--discard` 会删除冲突的 `.part` 文件。
-- `--trim`、`--split`、`--join` 的时间可以写成秒数、`分:秒` 或 `时:分:秒.毫秒`，例如 `90`、`1:30`、`0:01:30.500`。
+- `record` 在前台录制，省略 `-d` 时按 Ctrl+C 保存（退出码 130）。`start` 在后台录制，用 `stop` 保存。默认录主屏、无声音；`--audio` 可选 `mic`、`system` 或 `mix`。
+- `devices --json` 列出设备 ID，供 `--monitor`、`--mic-device`、`--system-device` 使用。`--region` 指定采集范围，`--res` 只控制输出尺寸。
+- 结果路径和 `status` 的单行 JSON 写入标准输出，日志和错误写入标准错误。`-v`/`--verbose`（可写在子命令前后）将诊断级别提高到 `debug`，并显示前台录制统计或剪辑进度；`--log-file` 同时保存日志（文件默认 `info`），`--log-level` 设置最低级别，`--quiet`/`-q` 只保留命令结果和必要错误，与 `-v`/`--verbose` 互斥；`help` 和 `version` 只输出结果，不接受诊断开关。`start` 的日志由后台进程写入应用日志目录或 `--log-file` 指定的文件。
+- `recover` 默认在遇到冲突时保留原文件并报告；`--rename` 会将恢复出的文件改名，`--overwrite` 会先备份已有成品，`--discard` 会删除冲突的 `.part` 文件。
+- `trim`、`split` 的时间可以写成秒数、`分:秒` 或 `时:分:秒.毫秒`，例如 `90`、`1:30`、`0:01:30.500`。
 - 剪辑命令不会覆盖已存在的输出文件。合并时要求各段文件的流参数一致，否则会报错，不会自动重新编码。
 - `--encoder` 可选 `auto`、`software` 或 `hardware`，默认为 `auto`。
 
@@ -111,6 +106,7 @@ docs/             设计与实现文档
 - Windows x64，支持 C++20 的 Visual Studio 2022（MSVC 19.3x）或 GCC 13+ / Clang 16+。
 - CMake 3.20 或更高版本，以及 Ninja。
 - FFmpeg 开发包，包含头文件、库文件；使用共享版时还需要 DLL。
+- CLI11 2.5+。构建命令行时优先使用本地安装，否则自动下载并校验 2.5.0。离线构建可通过 `-DFETCHCONTENT_SOURCE_DIR_CLI11=<源码目录>` 指定本地源码。
 - Qt6，包含 Widgets、Multimedia、MultimediaWidgets 和 Svg 组件。
 - GoogleTest。配置时可使用 `-DHYDROCAP_FETCH_GTEST=ON` 下载，或使用本地的 `third_party/googletest-1.15.2`。
 
@@ -157,6 +153,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Layout 
 | [会话模块实现](docs/07-会话模块实现.md)           | 录制流程、停止顺序、`.part` 收尾和恢复 |
 | [代码评审记录](docs/08-代码评审记录.md)           | 多轮评审的问题、修复和验证           |
 | [剪辑预览硬解帧缓冲排查](docs/09-剪辑预览硬解帧缓冲排查.md) | 剪辑预览中硬件解码帧缓冲问题的排查记录     |
+| [统一输出与故障诊断设计](docs/10-统一输出与故障诊断设计.md) | 日志现状分析、选型、过载分级处理与故障追溯   |
 
 ## 许可证
 

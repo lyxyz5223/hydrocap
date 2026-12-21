@@ -17,6 +17,7 @@ set(HYDROCAP_DOCS_SOURCES
     06-编码模块实现.md
     07-会话模块实现.md
     08-代码评审记录.md
+    10-统一输出与故障诊断设计.md
 )
 
 # 落到 build/docs 而不是 build/docs/docs：CMAKE_CURRENT_BINARY_DIR 本身就是构建树里的
