@@ -1,4 +1,5 @@
 #include "capture/hydrocapdesktopvideosource.h"
+#include "logging/hydrocaplog.h"
 
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
@@ -14,7 +15,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
@@ -131,70 +131,18 @@ std::int64_t elapsedNs(std::chrono::steady_clock::time_point from,
     return std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
 }
 
-struct ProfileCounters {
-    std::atomic<std::int64_t> grabNs{0};        /**< grab() 累计耗时。 */
-    std::atomic<std::int64_t> grabCount{0};     /**< grab() 次数。 */
-    std::atomic<std::int64_t> emitNs{0};        /**< emitOneFrame 累计耗时（含入队等待）。 */
-    std::atomic<std::int64_t> encodeNs{0};      /**< 下游 onVideoFrame 累计耗时（缩放+编码）。 */
-    std::atomic<std::int64_t> encodeCount{0};   /**< 下游调用次数。 */
-    std::atomic<std::int64_t> encodeMaxNs{0};   /**< 下游单次最长耗时（找卡顿用）。 */
-    std::atomic<std::int64_t> queueFullWait{0}; /**< 队列满进入等待的次数。 */
-    std::atomic<std::int64_t> skipped{0};       /**< pacer 跳过帧数。 */
-    std::atomic<std::int64_t> dropped{0};       /**< 队列满丢弃帧数。 */
-    std::atomic<std::int64_t> loopNs{0};        /**< 采集循环总时长。 */
-    std::atomic<std::int64_t> waitNs{0};        /**< 等节拍累计耗时（循环里"干等"的部分）。 */
-    std::atomic<std::int64_t> waitSlices{0};    /**< sleep_for 实际被调用的次数。 */
-};
-
-ProfileCounters g_profile;
-
-void printProfile() noexcept
-{
-    const auto grabCount = g_profile.grabCount.load();
-    const auto encodeCount = g_profile.encodeCount.load();
-    const auto grabMs = grabCount > 0 ? (g_profile.grabNs.load() / 1.0e6) / grabCount : 0.0;
-    const auto emitMs = grabCount > 0 ? (g_profile.emitNs.load() / 1.0e6) / grabCount : 0.0;
-    const auto encodeMs =
-        encodeCount > 0 ? (g_profile.encodeNs.load() / 1.0e6) / encodeCount : 0.0;
-        std::fprintf(stderr,
-                     "[profile] 循环 %.2f s | grab %lld 次 平均 %.2f ms | emit 平均 %.2f ms | "
-                     "下游 %lld 次 平均 %.2f ms 最长 %.2f ms | 队列满等待 %lld 次 | "
-                     "pacer 跳过 %lld | 队列丢弃 %lld\n",
-                     g_profile.loopNs.load() / 1.0e9, static_cast<long long>(grabCount), grabMs,
-                     emitMs, static_cast<long long>(encodeCount), encodeMs,
-                     g_profile.encodeMaxNs.load() / 1.0e6,
-                     static_cast<long long>(g_profile.queueFullWait.load()),
-                     static_cast<long long>(g_profile.skipped.load()),
-                     static_cast<long long>(g_profile.dropped.load()));
-    // 等节拍单独报一行：它常常才是"抓都在跑、帧率却上不去"的真正去处。
-    std::fprintf(stderr, "[profile] 等节拍 累计 %.2f s | 分片睡眠 %lld 次\n",
-                 g_profile.waitNs.load() / 1.0e9,
-                 static_cast<long long>(g_profile.waitSlices.load()));
-}
-
 /** @brief 采集循环作用域计时：提前 return 也能记下总时长。 */
-struct ProfileLoopTimer {
-    std::chrono::steady_clock::time_point start;
+struct HydrocapProfileLoopTimer {
+    std::int64_t& total;
+    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
 
-    ProfileLoopTimer() : start(std::chrono::steady_clock::now()) {}
-
-    ~ProfileLoopTimer()
-    {
-        g_profile.loopNs.fetch_add(elapsedNs(start, std::chrono::steady_clock::now()));
-    }
-};
-
-/** @brief 进程退出时打印，避免采集线程提前 return 时漏掉。 */
-struct ProfileFlusher {
-    ~ProfileFlusher()
+    ~HydrocapProfileLoopTimer()
     {
         if (profileEnabled()) {
-            printProfile();
+            total += elapsedNs(start, std::chrono::steady_clock::now());
         }
     }
 };
-
-[[maybe_unused]] const ProfileFlusher g_profileFlusher;
 
 } // namespace
 
@@ -241,6 +189,21 @@ HydrocapDesktopVideoSource::~HydrocapDesktopVideoSource()
 {
     // 析构必须把线程收掉：否则线程会碰已销毁的成员
     stop();
+    if (m_profile.grabCount > 0 || m_profile.encodeCount > 0) {
+        const auto averageMs = [](std::int64_t ns, std::int64_t count) {
+            return count > 0 ? static_cast<double>(ns) / 1.0e6 / static_cast<double>(count) : 0.0;
+        };
+        logging::log(logging::Level::Trace, "profile",
+                     "循环 {:.2f} s | grab {} 次 平均 {:.2f} ms | emit 平均 {:.2f} ms | "
+                     "下游 {} 次 平均 {:.2f} ms 最长 {:.2f} ms | 队列满等待 {} 次 | "
+                     "pacer 跳过 {} | 队列丢弃 {}",
+                     m_profile.loopNs / 1.0e9, m_profile.grabCount, averageMs(m_profile.grabNs, m_profile.grabCount),
+                     averageMs(m_profile.emitNs, m_profile.grabCount), m_profile.encodeCount,
+                     averageMs(m_profile.encodeNs, m_profile.encodeCount), m_profile.encodeMaxNs / 1.0e6,
+                     m_profile.queueFullWait, m_profile.skipped, m_profile.dropped);
+        logging::log(logging::Level::Trace, "profile", "等节拍 累计 {:.2f} s | 分片睡眠 {} 次",
+                     m_profile.waitNs / 1.0e9, m_profile.waitSlices);
+    }
 }
 
 HydrocapStatus HydrocapDesktopVideoSource::prepare()
@@ -509,7 +472,7 @@ void HydrocapDesktopVideoSource::waitFor(media::HydrocapMediaTime delta)
     // 别的线程同时睡眠而抢同一个句柄。
     thread_local HydrocapHighResolutionTimer timer;
     if (profileEnabled()) {
-        g_profile.waitSlices.fetch_add(1);
+        ++m_profile.waitSlices;
     }
     const std::int64_t nanos =
         delta > g_waitSlice ? g_waitSlice.count() : delta.count();
@@ -548,8 +511,7 @@ void HydrocapDesktopVideoSource::runLoop()
         m_startupDelayNs.load(std::memory_order_relaxed)};
 
     const bool profiling = profileEnabled();
-    const auto profilingLoop = profiling ? std::make_unique<ProfileLoopTimer>()
-                                         : std::unique_ptr<ProfileLoopTimer>{};
+    const HydrocapProfileLoopTimer profilingLoop{m_profile.loopNs};
 
     while (!m_stopRequested.load(std::memory_order_acquire)) {
         const auto deadline = pacer.nextDeadline();
@@ -569,14 +531,13 @@ void HydrocapDesktopVideoSource::runLoop()
             waitFor(deadline - now);
         }
         if (profiling) {
-            g_profile.waitNs.fetch_add(
-                elapsedNs(waitStart, std::chrono::steady_clock::now()));
+            m_profile.waitNs += elapsedNs(waitStart, std::chrono::steady_clock::now());
         }
 
         const auto emitStart = std::chrono::steady_clock::now();
         const auto status = emitOneFrame(pacer.pts() + startupOffset);
         if (profiling) {
-            g_profile.emitNs.fetch_add(elapsedNs(emitStart, std::chrono::steady_clock::now()));
+            m_profile.emitNs += elapsedNs(emitStart, std::chrono::steady_clock::now());
         }
         if (failed(status)) {
             // 下游拒绝或抓屏出错：原样记录并停下，等待调用方 stop() 收线程
@@ -586,7 +547,7 @@ void HydrocapDesktopVideoSource::runLoop()
         const auto skipped = pacer.advance(m_clock.now());
         m_skipped.fetch_add(skipped, std::memory_order_relaxed);
         if (profiling) {
-            g_profile.skipped.fetch_add(skipped);
+            m_profile.skipped += skipped;
         }
     }
 
@@ -603,10 +564,6 @@ void HydrocapDesktopVideoSource::runLoop()
     // 这里是采集线程 join 编码线程，编码线程只读队列与 m_sink，不存在来回等待，不会死锁。
     if (m_encodeThread.joinable()) {
         m_encodeThread.join();
-    }
-
-    if (profiling) {
-        g_profile.dropped.store(m_droppedByQueue.load());
     }
 
     m_running.store(false, std::memory_order_release);
@@ -658,11 +615,10 @@ void HydrocapDesktopVideoSource::encodeLoop()
         if (profiling) {
             const std::int64_t tookNs =
                 elapsedNs(encodeStart, std::chrono::steady_clock::now());
-            g_profile.encodeNs.fetch_add(tookNs);
-            g_profile.encodeCount.fetch_add(1);
-            std::int64_t seen = g_profile.encodeMaxNs.load();
-            while (tookNs > seen
-                   && !g_profile.encodeMaxNs.compare_exchange_weak(seen, tookNs)) {
+            m_profile.encodeNs += tookNs;
+            ++m_profile.encodeCount;
+            if (tookNs > m_profile.encodeMaxNs) {
+                m_profile.encodeMaxNs = tookNs;
             }
         }
         // 交出去就算"产出"了一帧，**不管下游接受与否**：emittedFrames() 回答的是
@@ -690,8 +646,8 @@ HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime
     const auto grabStart = std::chrono::steady_clock::now();
     const auto status = m_grabber->grab(m_grabRegion, result);
     if (profiling) {
-        g_profile.grabNs.fetch_add(elapsedNs(grabStart, std::chrono::steady_clock::now()));
-        g_profile.grabCount.fetch_add(1);
+        m_profile.grabNs += elapsedNs(grabStart, std::chrono::steady_clock::now());
+        ++m_profile.grabCount;
     }
     if (failed(status)) {
         return status;
@@ -714,7 +670,7 @@ HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime
         // （实测测试里 50 个循环换 1 帧，pts 直接跳到 16 秒）。
         if (m_queue.size() >= m_queueLimit) {
             if (profiling) {
-                g_profile.queueFullWait.fetch_add(1);
+                ++m_profile.queueFullWait;
             }
             m_queueCv.wait_for(lock, std::chrono::milliseconds(2), [this] {
                 return m_queue.size() < m_queueLimit
@@ -734,6 +690,9 @@ HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime
             }
             m_queue.pop_front();
             m_droppedByQueue.fetch_add(1, std::memory_order_relaxed);
+            if (profiling) {
+                ++m_profile.dropped;
+            }
         }
         m_queue.push_back(
             PendingFrame{result.buffer, pts, result.stride, result.stride2, result.pixelFormat});

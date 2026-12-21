@@ -220,6 +220,24 @@ public:
     [[nodiscard]] HydrocapStatus lastError() const;
 
 private:
+    // 每项仅由采集线程或编码线程中的一个写入。stop() 回收两条线程后才汇总，
+    // 既不要求每帧抢锁，也不会把多个采集实例的统计混在一起。
+    struct HydrocapCaptureProfile {
+        std::int64_t grabNs{0};
+        std::int64_t grabCount{0};
+        std::int64_t emitNs{0};
+        std::int64_t encodeNs{0};
+        std::int64_t encodeCount{0};
+        std::int64_t encodeMaxNs{0};
+        std::int64_t queueFullWait{0};
+        std::int64_t skipped{0};
+        std::int64_t dropped{0};
+        std::int64_t loopNs{0};
+        std::int64_t waitNs{0};
+        std::int64_t waitSlices{0};
+    };
+    HydrocapCaptureProfile m_profile;
+
     /** @brief 采集线程主体：等节拍 → 抓帧 → 入队。 */
     void runLoop();
 

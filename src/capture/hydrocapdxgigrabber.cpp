@@ -8,6 +8,7 @@
 #endif
 
 #include "capture/hydrocapdxgigrabber.h"
+#include "logging/hydrocaplog.h"
 
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
@@ -41,7 +42,7 @@ using Microsoft::WRL::ComPtr;
  * @note 用来回答"每帧那 20 多毫秒花在哪一段"，不拿推测代替测量：
  *       GPU 拷贝 / Map 同步 / 逐行 memcpy / 保留上一帧 / 叠加层 各自累计。
  */
-struct DxgiProfile {
+struct HydrocapDxgiProfile {
     std::atomic<std::int64_t> copyNs{0};      /**< CopySubresourceRegion + CopyResource + Flush。 */
     std::atomic<std::int64_t> mapNs{0};       /**< Map 到拿到指针（GPU 同步点）。 */
     std::atomic<std::int64_t> allocNs{0};     /**< 帧缓冲分配。 */
@@ -50,9 +51,23 @@ struct DxgiProfile {
     std::atomic<std::int64_t> overlayNs{0};   /**< 光标/点击光圈叠加。 */
     std::atomic<std::int64_t> noPresent{0};   /**< 无桌面呈现且跳过读回的帧数。 */
     std::atomic<std::int64_t> frames{0};      /**< 完成读回的帧数。 */
-};
 
-DxgiProfile g_dxgiProfile;
+    ~HydrocapDxgiProfile()
+    {
+        const auto count = frames.load();
+        if (count <= 0) {
+            return;
+        }
+        const auto per = [count](const std::atomic<std::int64_t>& value) {
+            return value.load() / 1.0e6 / static_cast<double>(count);
+        };
+        logging::log(logging::Level::Trace, "profile-dxgi",
+                     "{} 帧 | copy {:.2f} ms | map {:.2f} ms | alloc {:.2f} ms | "
+                     "memcpy {:.2f} ms | lastFrame {:.2f} ms | overlay {:.2f} ms | 无呈现 {} 次",
+                     count, per(copyNs), per(mapNs), per(allocNs), per(memcpyNs),
+                     per(lastFrameNs), per(overlayNs), noPresent.load());
+    }
+};
 
 bool dxgiProfileEnabled() noexcept
 {
@@ -65,32 +80,6 @@ std::int64_t elapsedNs(std::chrono::steady_clock::time_point from,
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
 }
-
-struct DxgiProfileFlusher {
-    ~DxgiProfileFlusher()
-    {
-        if (!dxgiProfileEnabled()) {
-            return;
-        }
-        const auto frames = g_dxgiProfile.frames.load();
-        if (frames <= 0) {
-            return;
-        }
-        const auto per = [frames](const std::atomic<std::int64_t>& value) {
-            return value.load() / 1.0e6 / static_cast<double>(frames);
-        };
-        std::fprintf(stderr,
-                     "[profile-dxgi] %lld 帧 | copy %.2f ms | map %.2f ms | alloc %.2f ms | "
-                     "memcpy %.2f ms | lastFrame %.2f ms | overlay %.2f ms | 无呈现 %lld 次\n",
-                     static_cast<long long>(frames), per(g_dxgiProfile.copyNs),
-                     per(g_dxgiProfile.mapNs), per(g_dxgiProfile.allocNs),
-                     per(g_dxgiProfile.memcpyNs), per(g_dxgiProfile.lastFrameNs),
-                     per(g_dxgiProfile.overlayNs),
-                     static_cast<long long>(g_dxgiProfile.noPresent.load()));
-    }
-};
-
-[[maybe_unused]] const DxgiProfileFlusher g_dxgiProfileFlusher;
 
 /**
  * @brief AcquireNextFrame 的等待上限。
@@ -274,6 +263,8 @@ OutputPick pickOutputForPoint(std::int32_t screenX, std::int32_t screenY) noexce
  * @brief DDA 抓屏后端实现。
  */
 class HydrocapDxgiScreenGrabber final : public HydrocapScreenGrabber {
+    HydrocapDxgiProfile m_profile;
+
 public:
     ~HydrocapDxgiScreenGrabber() override { release(); }
 
@@ -429,7 +420,7 @@ public:
                 const bool pointerMoved = frameInfo.LastMouseUpdateTime.QuadPart != 0;
                 if (!m_hasFullFrame || !pointerMoved) {
                     if (dxgiProfileEnabled()) {
-                        g_dxgiProfile.noPresent.fetch_add(1);
+                        m_profile.noPresent.fetch_add(1);
                     }
                     (void)m_duplication->ReleaseFrame();
                     if (m_lastCompleted != nullptr) {
@@ -658,7 +649,7 @@ private:
         // Flush 不能省：命令还在 D3D 批处理队列里，Map 前的同步要等它提交。
         m_context->Flush();
         if (profiling) {
-            g_dxgiProfile.copyNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
+            m_profile.copyNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
         }
         stageStart = std::chrono::steady_clock::now();
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -666,7 +657,7 @@ private:
             return {HydrocapErrorCode::Internal, "Map 读回纹理失败"};
         }
         if (profiling) {
-            g_dxgiProfile.mapNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
+            m_profile.mapNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
             stageStart = std::chrono::steady_clock::now();
         }
         const std::size_t rowBytes = static_cast<std::size_t>(m_region.width) * 4U;
@@ -674,7 +665,7 @@ private:
         // 直接写进交出去的帧缓冲，不经中转（省一次全屏拷贝）。
         auto buffer = acquireBuffer(totalBytes);
         if (profiling) {
-            g_dxgiProfile.allocNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
+            m_profile.allocNs.fetch_add(elapsedNs(stageStart, std::chrono::steady_clock::now()));
             stageStart = std::chrono::steady_clock::now();
         }
         if (buffer == nullptr || buffer->data() == nullptr) {
@@ -689,7 +680,7 @@ private:
         }
         m_context->Unmap(m_staging.Get(), 0);
         if (profiling) {
-            g_dxgiProfile.memcpyNs.fetch_add(
+            m_profile.memcpyNs.fetch_add(
                 elapsedNs(stageStart, std::chrono::steady_clock::now()));
             stageStart = std::chrono::steady_clock::now();
         }
@@ -698,9 +689,9 @@ private:
         // 叠加层画完之后才是可以复用给下一帧的最终像素，所以在这里记下这一帧。
         m_lastCompleted = buffer;
         if (profiling) {
-            g_dxgiProfile.overlayNs.fetch_add(
+            m_profile.overlayNs.fetch_add(
                 elapsedNs(stageStart, std::chrono::steady_clock::now()));
-            g_dxgiProfile.frames.fetch_add(1);
+            m_profile.frames.fetch_add(1);
         }
 
         result.buffer = std::move(buffer);
