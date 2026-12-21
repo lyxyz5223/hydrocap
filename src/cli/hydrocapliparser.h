@@ -16,6 +16,7 @@
 #include "hydrocap/config/hydrocaprecordingconfig.h"
 #include "hydrocap/core/hydrocapresult.h"
 #include "hydrocap/media/hydrocaptimebase.h"
+#include "hydrocap/port/ihydrocaplogger.h"
 
 #include <chrono>
 #include <filesystem>
@@ -29,13 +30,15 @@ namespace hydrocap::cli {
 using ipc::HydrocapRecoveryPolicy;
 
 /**
- * @brief 子命令。九个之间互斥，必须恰好指定一个。
+ * @brief 互斥的子命令。
  *
- * 前六个是录制生命周期（需求 §5.7 的契约）；后三个是剪辑（FR-B5-3/4/5）：
+ * 除设备查询和录制生命周期外，还有三个剪辑命令（FR-B5-3/4/5）：
  * 裁剪首尾、按时间点拆分、多段合并。剪辑组不碰录制锁，录制进程在跑时也能剪
  * 已有文件——这也是把它们做成独立子命令、而不是挂在 `--record` 上的原因。
  */
 enum class HydrocapCliCommand : int {
+    Help,
+    Devices,
     Version, /**< 打印版本号后退出。 */
     Record,  /**< 前台录制指定时长。 */
     Start,   /**< 起后台录制并立即返回。 */
@@ -55,6 +58,8 @@ enum class HydrocapCliCommand : int {
 [[nodiscard]] constexpr const char* commandName(HydrocapCliCommand command) noexcept
 {
     switch (command) {
+    case HydrocapCliCommand::Help: return "help";
+    case HydrocapCliCommand::Devices: return "devices";
     case HydrocapCliCommand::Version: return "version";
     case HydrocapCliCommand::Record: return "record";
     case HydrocapCliCommand::Start: return "start";
@@ -84,6 +89,9 @@ enum class HydrocapCliCommand : int {
  */
 struct HydrocapCliRequest {
     HydrocapCliCommand command{HydrocapCliCommand::Version}; /**< 子命令。 */
+    bool showHelp{false}; /**< 仅显示 command 对应的帮助，绝不执行命令。 */
+    std::string helpText; /**< CLI11 按命令注册信息生成的帮助。 */
+    bool json{false}; /**< devices 的机器可读输出。 */
 
     /**
      * @brief 完整录制配置。
@@ -100,11 +108,19 @@ struct HydrocapCliRequest {
      */
     std::vector<std::string> appliedNotices;
 
-    /** @brief `--record` 的录制时长；其它子命令为 0。 */
+    /** @brief 前台录制时长；record 省略时为 0，持续到 Ctrl+C。 */
     std::chrono::seconds duration{0};
 
-    /** @brief `--verbose`：把逐条统计打到 stderr。 */
+    /**
+     * @brief `-v/--verbose`：把终端诊断门槛提高到 Debug（等同 `--log-level debug`）。
+     * @note record 同时输出逐条录制统计，trim/split/join 同时输出剪辑进度；
+     *       其它执行子命令只影响诊断日志，不改变标准输出的结果。
+     */
     bool verbose{false};
+    bool quiet{false}; /**< 仅显示结果和必要错误，不关闭文件日志。 */
+    port::HydrocapLogLevel logLevel{port::HydrocapLogLevel::Warn};
+    port::HydrocapLogLevel consoleLevel{port::HydrocapLogLevel::Warn};
+    std::filesystem::path logFile; /**< 前台默认不写文件，后台默认写独立运行日志。 */
 
     /**
      * @brief `--worker`：本进程是被 `--start` 拉起来的后台录制者。

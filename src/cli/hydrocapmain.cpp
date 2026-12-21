@@ -2,11 +2,13 @@
 #include "cli/hydrocapliexitcode.h"
 #include "cli/hydrocapliparser.h"
 #include "cli/hydrocapliworker.h"
+#include "cli/hydrocapconsole.h"
+#include "hydrocaputf8path.h"
+#include "logging/hydrocaplog.h"
 
+#include <fmt/format.h>
 #include <windows.h>
 
-#include <cstdio>
-#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -16,6 +18,10 @@
 #endif
 
 namespace {
+
+namespace console = hydrocap::cli::console;
+namespace logging = hydrocap::logging;
+using Command = hydrocap::cli::HydrocapCliCommand;
 
 /**
  * @brief 宽字符转 UTF-8。
@@ -39,6 +45,31 @@ std::string toUtf8(const wchar_t* text)
     return converted;
 }
 
+int dispatch(const hydrocap::cli::HydrocapCliRequest& request)
+{
+    if (request.worker) return hydrocap::cli::runWorker(request);
+    for (const auto& notice : request.appliedNotices) {
+        console::notice(fmt::format("[调整] {}", notice));
+    }
+
+    switch (request.command) {
+    case Command::Help: return 0;
+    case Command::Devices: return hydrocap::cli::runDevices(request.json);
+    case Command::Version:
+        console::println(fmt::format("hydrocap {} (build {} {})", HYDROCAP_CLI_VERSION, __DATE__, __TIME__));
+        return 0;
+    case Command::Record: return hydrocap::cli::runRecord(request);
+    case Command::Start: return hydrocap::cli::runStart(request);
+    case Command::Stop: return hydrocap::cli::runStop();
+    case Command::Status: return hydrocap::cli::runStatus();
+    case Command::Recover: return hydrocap::cli::runRecover(request);
+    case Command::Trim: return hydrocap::cli::runTrim(request);
+    case Command::Split: return hydrocap::cli::runSplit(request);
+    case Command::Join: return hydrocap::cli::runJoin(request);
+    }
+    return hydrocap::cli::exitValue(hydrocap::cli::HydrocapExitCode::Usage);
+}
+
 } // namespace
 
 /**
@@ -49,45 +80,46 @@ std::string toUtf8(const wchar_t* text)
  */
 int wmain(int argc, wchar_t** argv)
 {
-    // 让中文/重定向都按 UTF-8 走：脚本读 stdout 时不该依赖控制台代码页。
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
-
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc));
     for (int index = 0; index < argc; ++index) {
         args.push_back(toUtf8(argv[index]));
     }
 
+    if (argc == 1) args.emplace_back("--help");
     auto parsed = hydrocap::cli::parseArguments(args);
     if (!parsed.ok()) {
-        std::fprintf(stderr, "%s\n", std::string(parsed.status().message()).c_str());
+        console::logLine(fmt::format("错误：{}\n用 hydrocap_cli help 查看命令，或用 hydrocap_cli help <命令> 查看参数。\n",
+                                     parsed.status().message()));
         return hydrocap::cli::exitValue(hydrocap::cli::exitCodeFor(parsed.status()));
     }
     const hydrocap::cli::HydrocapCliRequest& request = parsed.value();
 
-    if (request.worker) {
-        return hydrocap::cli::runWorker(request);
+    if (request.showHelp) {
+        console::print(request.helpText);
+        return 0;
     }
+    if (request.command == Command::Version) return dispatch(request);
 
-    // 解析期做过的自动调整要告诉用户（如 avi 存不了 aac、已换成 mp3）。
-    // 走 stderr：stdout 要被 `--status` 的 JSON 独占，混一行提示进去评测脚本就解析不了。
-    for (const std::string& notice : request.appliedNotices) {
-        std::fprintf(stderr, "[调整] %s\n", notice.c_str());
+    console::setQuiet(request.quiet);
+    logging::Options options;
+    options.level = request.logLevel;
+    options.consoleLevel = request.consoleLevel;
+    options.console = !request.quiet && !request.worker;
+    options.consoleWriter = console::logLine;
+    // start 与 worker 使用同一份 argv；文件只由 worker 打开，避免跨进程竞争轮换。
+    if (request.command != Command::Start || request.worker) options.file = request.logFile;
+    if (request.worker && options.file.empty()) {
+        options.file = logging::defaultDirectory() / fmt::format("worker-{}.log", GetCurrentProcessId());
     }
-
-    switch (request.command) {
-    case hydrocap::cli::HydrocapCliCommand::Version:
-        std::printf("hydrocap %s (build %s %s)\n", HYDROCAP_CLI_VERSION, __DATE__, __TIME__);
-        return hydrocap::cli::exitValue(hydrocap::cli::HydrocapExitCode::Ok);
-    case hydrocap::cli::HydrocapCliCommand::Record: return hydrocap::cli::runRecord(request);
-    case hydrocap::cli::HydrocapCliCommand::Start: return hydrocap::cli::runStart(request);
-    case hydrocap::cli::HydrocapCliCommand::Stop: return hydrocap::cli::runStop();
-    case hydrocap::cli::HydrocapCliCommand::Status: return hydrocap::cli::runStatus();
-    case hydrocap::cli::HydrocapCliCommand::Recover: return hydrocap::cli::runRecover(request);
-    case hydrocap::cli::HydrocapCliCommand::Trim: return hydrocap::cli::runTrim(request);
-    case hydrocap::cli::HydrocapCliCommand::Split: return hydrocap::cli::runSplit(request);
-    case hydrocap::cli::HydrocapCliCommand::Join: return hydrocap::cli::runJoin(request);
+    logging::Session logs{options};
+    if (!options.file.empty() && !logging::fileReady() && !request.worker) {
+        console::error(fmt::format("无法打开日志文件：{}，将继续执行命令。", hydrocap::utf8FromPath(options.file)));
     }
-    return hydrocap::cli::exitValue(hydrocap::cli::HydrocapExitCode::Usage);
+    const auto name = request.worker ? "worker" : commandName(request.command);
+    logging::log(logging::Level::Info, "cli", "{} 开始，PID={}", name, GetCurrentProcessId());
+    const int code = dispatch(request);
+    logging::log(code == 0 || code == 130 ? logging::Level::Info : logging::Level::Error,
+                 "cli", "{} 结束，退出码 {}", name, code);
+    return code;
 }

@@ -5,12 +5,12 @@
 #include "ipc/hydrocaplipipe.h"
 #include "ipc/hydrocaplisessionfile.h"
 #include "ipc/hydrocaplisessionlock.h"
+#include "logging/hydrocaplog.h"
 #include "runtime/hydrocapruntime.h"
 
 #include <windows.h>
 
 #include <chrono>
-#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -239,6 +239,7 @@ int runWorker(const HydrocapCliRequest& request)
                 // stop() 成功时携带产物描述，失败时携带原因；两者都要回给 --stop，
                 // 否则调用方只知道"失败了"，不知道是设备、输出还是状态冲突。
                 const auto stopped = session->stop();
+                if (!stopped.ok()) logging::write(logging::Level::Error, "worker.stop", stopped.status().message());
                 exitCodeValue = exitValue(stopped.ok() ? HydrocapExitCode::Ok
                                                        : exitCodeFor(stopped.status()));
                 const auto result = stopped.ok() ? std::filesystem::path{stopped.value().outputPath}
@@ -258,13 +259,22 @@ int runWorker(const HydrocapCliRequest& request)
         }
 
         if (received.status().code() != HydrocapErrorCode::Timeout) {
+            logging::write(logging::Level::Warn, "worker.pipe", received.status().message());
             // 管道坏了但会话还在：继续录，只是没人能控制它。等会话自己结束再退出。
             std::this_thread::sleep_for(std::chrono::milliseconds{200});
         }
 
         // 每 200 ms 刷一次状态文件（需求 §7.3），顺便看会话是不是已经自己结束了。
-        (void)refreshSessionRecord(*session, pipeName, session->outputPath(), startedAt);
+        if (const auto refreshed = refreshSessionRecord(*session, pipeName, session->outputPath(), startedAt);
+            !refreshed.ok()) {
+            logging::write(logging::Level::Warn, "worker.status", refreshed.message());
+        }
         if (const std::optional<int> endedCode = workerExitCodeForState(session->state())) {
+            if (*endedCode != 0) {
+                const auto failure = session->failureSummary();
+                logging::log(logging::Level::Error, "worker", "后台录制异常结束，首次原因={}，错误次数={}",
+                             failure.first.message(), failure.count);
+            }
             exitCodeValue = *endedCode;
             finished = true;
         }
@@ -277,6 +287,7 @@ int runWorker(const HydrocapCliRequest& request)
 
 void writeLastError(const std::string& message)
 {
+    logging::write(logging::Level::Error, "worker.start", message);
     const std::filesystem::path path = lastErrorPath();
     std::error_code error;
     if (path.has_parent_path()) {

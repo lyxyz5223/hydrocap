@@ -15,7 +15,20 @@ if (NOT (TARGET hydrocap_session AND TARGET hydrocap_capture AND TARGET hydrocap
     return()
 endif()
 
+find_package(CLI11 2.5 CONFIG QUIET)
+if (NOT TARGET CLI11::CLI11)
+    include(FetchContent)
+    if (POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(cli11
+        URL https://codeload.github.com/CLIUtils/CLI11/tar.gz/refs/tags/v2.5.0
+        URL_HASH SHA256=17e02b4cddc2fa348e5dbdbb582c59a3486fa2b2433e70a0c3bacb871334fd55)
+    FetchContent_MakeAvailable(cli11)
+endif()
+
 add_library(hydrocap_cli_lib STATIC
+    hydrocapconsole.cpp
     hydrocaplicommands.cpp
     hydrocapliexitcode.h
     hydrocapliparser.cpp
@@ -26,13 +39,15 @@ add_library(hydrocap::cli ALIAS hydrocap_cli_lib)
 
 target_link_libraries(hydrocap_cli_lib
     PUBLIC hydrocap::api
-    PRIVATE hydrocap::ipc
+    PRIVATE CLI11::CLI11
+            hydrocap::logging
+            hydrocap::ipc
             hydrocap::runtime)
 target_include_directories(hydrocap_cli_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 hydrocap_set_warnings(hydrocap_cli_lib)
 
 add_executable(hydrocap_cli hydrocapmain.cpp)
-target_link_libraries(hydrocap_cli PRIVATE hydrocap::cli)
+target_link_libraries(hydrocap_cli PRIVATE hydrocap::cli hydrocap::logging)
 hydrocap_set_warnings(hydrocap_cli)
 target_compile_definitions(hydrocap_cli PRIVATE
     HYDROCAP_CLI_VERSION="${PROJECT_VERSION}")

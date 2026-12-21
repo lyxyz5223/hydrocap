@@ -1,4 +1,7 @@
 #include "cli/hydrocaplicommands.h"
+#include "cli/hydrocapconsole.h"
+#include "logging/hydrocaplog.h"
+#include "hydrocaputf8path.h"
 
 #include "cli/hydrocapliexitcode.h"
 #include "cli/hydrocapliworker.h"
@@ -11,15 +14,14 @@
 #include "hydrocap/config/hydrocaprecordingconfig.h"
 #include "hydrocap/port/ihydrocaptranscoder.h"
 
+#include <fmt/format.h>
 #include <windows.h>
 
 #include <atomic>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
-#include <iostream>
+#include <ostream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +48,7 @@ using ipc::HydrocapRecoveryPolicy;
 using ipc::HydrocapRecoveryReport;
 using ipc::HydrocapSessionRecord;
 using runtime::createRuntime;
+using logging::Level;
 
 /** @brief 前台录制期间被 Ctrl+C 打断的标志。 */
 std::atomic<bool> g_interrupted{false};
@@ -79,8 +82,7 @@ BOOL WINAPI consoleInterruptHandler(DWORD type)
  */
 std::string toUtf8(const std::filesystem::path& path)
 {
-    const std::u8string text = path.u8string();
-    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+    return utf8FromPath(path);
 }
 
 /**
@@ -96,7 +98,7 @@ public:
 
     void onStateChanged(port::HydrocapSessionState state) override
     {
-        std::cerr << "[state] " << port::toString(state) << '\n';
+        logging::write(Level::Info, "state", port::toString(state));
     }
 
     void onStats(const port::HydrocapSessionStats& stats) override
@@ -104,18 +106,18 @@ public:
         if (!m_verbose) {
             return;
         }
-        std::cerr << "[stats] elapsed=" << stats.elapsed.count() / 1'000'000 << "ms frames="
-                  << stats.frameCount << " fps=" << stats.fps << '\n';
+        logging::log(Level::Info, "stats", "elapsed={}ms frames={} fps={:.1f}",
+                     stats.elapsed.count() / 1'000'000, stats.frameCount, stats.fps);
     }
 
     void onError(const HydrocapStatus& status) override
     {
-        std::cerr << "[error] " << status.message() << '\n';
+        logging::write(Level::Error, "record", status.message());
     }
 
     void onCompleted(const port::HydrocapSessionResult& result) override
     {
-        std::cerr << "[done] " << toUtf8(result.outputPath) << '\n';
+        logging::write(Level::Info, "done", toUtf8(result.outputPath));
     }
 
 private:
@@ -177,6 +179,30 @@ int normalizeWorkerExitCode(DWORD code)
     }
 }
 
+// IPC 恢复接口只接受 ostream。按行转换而不是缓存整次扫描，也不会拆开中文字符。
+class HydrocapRecoveryBuffer final : public std::streambuf {
+    int_type overflow(int_type ch) override
+    {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) return traits_type::not_eof(ch);
+        if (traits_type::to_char_type(ch) == '\n') {
+            console::notice(m_line);
+            m_line.clear();
+        } else {
+            m_line.push_back(traits_type::to_char_type(ch));
+        }
+        return ch;
+    }
+    std::string m_line;
+};
+
+HydrocapRecoveryReport recoverDirectory(const std::filesystem::path& directory,
+                                       port::IHydrocapMuxerFactory& muxers, HydrocapRecoveryPolicy policy)
+{
+    HydrocapRecoveryBuffer buffer;
+    std::ostream messages(&buffer);
+    return recoverStaleParts(directory, muxers, policy, &messages);
+}
+
 /**
  * @brief 回收残留 `.part` 并把过程写 stderr。
  * @param[in] directory 输出目录。
@@ -188,16 +214,15 @@ int normalizeWorkerExitCode(DWORD code)
 void recoverPartFiles(const std::filesystem::path& directory, port::IHydrocapMuxerFactory& muxers)
 {
     const HydrocapRecoveryReport report =
-        recoverStaleParts(directory, muxers, HydrocapRecoveryPolicy::Keep, &std::cerr);
+        recoverDirectory(directory, muxers, HydrocapRecoveryPolicy::Keep);
     if (report.recovered > 0 || report.failed > 0 || report.conflicts > 0
         || report.leftovers > 0) {
-        std::cerr << "[recover] 已处理 " << report.recovered << "，失败 " << report.failed
-                  << "，冲突 " << report.conflicts << "，未处理 " << report.leftovers << '\n';
+        console::notice(fmt::format("[recover] 已处理 {}，失败 {}，冲突 {}，未处理 {}",
+                                    report.recovered, report.failed, report.conflicts, report.leftovers));
     }
     if (report.conflicts > 0) {
-        std::cerr << "[recover] 冲突项的两份文件均已保留；如需处理，请运行 --recover --dir \""
-                  << toUtf8(directory)
-                  << "\" 并指定 --rename / --overwrite / --discard\n";
+        console::notice(fmt::format("[recover] 冲突项的两份文件均已保留；如需处理，请运行 recover --dir \"{}\" "
+                                    "并指定 --rename / --overwrite / --discard", toUtf8(directory)));
     }
 }
 
@@ -254,6 +279,7 @@ public:
      * @param[in] verbose true 表示往 stderr 打进度。
      */
     explicit HydrocapSilentProgress(bool verbose) : m_verbose(verbose) {}
+    ~HydrocapSilentProgress() override { if (m_verbose) console::finishProgress(); }
 
     void onProgress(double fraction) override
     {
@@ -262,14 +288,11 @@ public:
         }
         // 每 10% 一次：再细对终端没意义，还会拖慢转码循环。
         const int percent = static_cast<int>(fraction * 100.0);
-        if (percent == m_lastPercent) {
+        if (percent / 10 == m_lastPercent / 10 && m_lastPercent >= 0) {
             return;
         }
         m_lastPercent = percent;
-        std::fprintf(stderr, "\r[progress] %3d%%", percent);
-        if (percent >= 100) {
-            std::fputc('\n', stderr);
-        }
+        console::progress(percent);
     }
 
     [[nodiscard]] bool cancelled() const override
@@ -302,6 +325,45 @@ HydrocapStatus prepareEdit(std::unique_ptr<runtime::HydrocapRuntime>& runtime)
 
 } // namespace
 
+int runDevices(bool json)
+{
+    auto runtime = createRuntime();
+    if (!runtime.ok()) {
+        console::error(runtime.status().message());
+        return exitValue(exitCodeFor(runtime.status()));
+    }
+    auto& devices = *runtime.value()->devices;
+    const auto video = devices.videoDevices();
+    const auto audio = devices.audioDevices();
+    if (!video.ok() || !audio.ok()) {
+        const auto& error = !video.ok() ? video.status() : audio.status();
+        console::error(error.message());
+        return exitValue(exitCodeFor(error));
+    }
+    bool first = true;
+    if (json) console::print("[");
+    else console::println("类型\t名称（* 默认）\t设备 ID");
+    const auto emitDevice = [&](const port::HydrocapDeviceInfo& device, const char* type) {
+        if (json) {
+            console::print(fmt::format("{}{{\"type\":{},\"id\":{},\"name\":{},\"default\":{},"
+                                       "\"width\":{},\"height\":{},\"sampleRate\":{},\"channels\":{}}}",
+                                       first ? "" : ",", ipc::jsonQuote(type), ipc::jsonQuote(device.id),
+                                       ipc::jsonQuote(device.displayName), device.isDefault, device.width,
+                                       device.height, device.sampleRate, device.channels));
+            first = false;
+        } else {
+            auto line = fmt::format("{}\t{}{}", type, device.isDefault ? "* " : "  ", device.displayName);
+            if (device.width) line += fmt::format(" {}x{}", device.width, device.height);
+            if (device.sampleRate) line += fmt::format(" {} Hz", device.sampleRate);
+            console::println(fmt::format("{}\t{}", line, device.id));
+        }
+    };
+    for (const auto& device : video.value()) emitDevice(device, "monitor");
+    for (const auto& device : audio.value()) emitDevice(device, device.isLoopback ? "system" : "mic");
+    if (json) console::println("]");
+    return 0;
+}
+
 int runRecord(const HydrocapCliRequest& request)
 {
     // 录制独占锁。三态必须分开：Busy 是"别人在录"，Failed 是"互斥体建不出来"
@@ -312,16 +374,16 @@ int runRecord(const HydrocapCliRequest& request)
     case ipc::HydrocapSessionLock::Outcome::Acquired:
         break;
     case ipc::HydrocapSessionLock::Outcome::Busy:
-        std::cerr << "已有录制正在进行，无法开始新的录制\n";
+        console::error("已有录制正在进行，无法开始新的录制");
         return exitValue(HydrocapExitCode::StateConflict);
     case ipc::HydrocapSessionLock::Outcome::Failed:
-        std::cerr << "无法建立录制锁（错误码 " << lock.lastError() << "），录制未开始\n";
+        console::error(fmt::format("无法建立录制锁（错误码 {}），录制未开始", lock.lastError()));
         return exitValue(HydrocapExitCode::Failure);
     }
 
     auto runtime = createRuntime();
     if (!runtime.ok()) {
-        std::cerr << runtime.status().message() << '\n';
+        console::error(runtime.status().message());
         return exitValue(exitCodeFor(runtime.status()));
     }
     recoverPartFiles(request.config.output.directory, *runtime.value()->muxers);
@@ -331,7 +393,7 @@ int runRecord(const HydrocapCliRequest& request)
 
     auto created = runtime.value()->sessions->create(request.config);
     if (!created.ok()) {
-        std::cerr << created.status().message() << '\n';
+        console::error(created.status().message());
         return exitValue(exitCodeFor(created.status()));
     }
     auto session = std::move(created).value();
@@ -342,15 +404,12 @@ int runRecord(const HydrocapCliRequest& request)
     g_interrupted.store(false, std::memory_order_relaxed);
     SetConsoleCtrlHandler(consoleInterruptHandler, TRUE);
 
-    if (std::getenv("HYDROCAP_SYNC_MARK") != nullptr) {
-        std::fprintf(stderr, "[sync-mark] start-begin\n");
-    }
+    const bool syncMark = GetEnvironmentVariableW(L"HYDROCAP_SYNC_MARK", nullptr, 0) != 0;
+    if (syncMark) console::notice("[sync-mark] start-begin");
     const HydrocapStatus started = session->start();
-    if (std::getenv("HYDROCAP_SYNC_MARK") != nullptr) {
-        std::fprintf(stderr, "[sync-mark] start-returned\n");
-    }
+    if (syncMark) console::notice("[sync-mark] start-returned");
     if (!started.ok()) {
-        std::cerr << started.message() << '\n';
+        console::error(started.message());
         SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
         return exitValue(exitCodeFor(started));
     }
@@ -365,7 +424,9 @@ int runRecord(const HydrocapCliRequest& request)
     record.foreground = true;
     (void)writeSessionRecord(sessionFilePath(), record);
 
-    const auto deadline = std::chrono::steady_clock::now() + request.duration;
+    const auto deadline = request.duration.count() == 0 ? std::chrono::steady_clock::time_point::max()
+                                                       : std::chrono::steady_clock::now() + request.duration;
+    if (request.duration.count() == 0) console::notice("正在录制，按 Ctrl+C 停止并保存。");
     while (!g_interrupted.load(std::memory_order_relaxed)
            && std::chrono::steady_clock::now() < deadline) {
         if (session->state() == port::HydrocapSessionState::Failed) {
@@ -382,23 +443,19 @@ int runRecord(const HydrocapCliRequest& request)
     lock.release();
 
     if (!stopped.ok()) {
-        std::cerr << stopped.status().message() << '\n';
+        console::error(stopped.status().message());
         return exitValue(exitCodeFor(stopped.status()));
     }
 
-    std::cout << toUtf8(stopped.value().outputPath) << '\n';
+    console::println(toUtf8(stopped.value().outputPath));
 
     // 指标写 stderr：stdout 按契约只有产物路径一行，不能多。这段是"排除帧率不达标"的依据：
     // 写了多少帧、平均多少 fps、有多少帧被会话拒收，一次看全。
     const port::HydrocapSessionStats stats = session->stats();
-    char line[256]{};
-    std::snprintf(line, sizeof(line), "[record] 时长 %.2f s，写入 %llu 帧，平均 %.1f fps，"
-                                      "拒收 %llu 帧，码率 %.0f kbps，%llu 字节\n",
-                  static_cast<double>(stats.elapsed.count()) / 1e9,
-                  static_cast<unsigned long long>(stats.frameCount), stats.fps,
-                  static_cast<unsigned long long>(stats.droppedFrames), stats.bitrateKbps,
-                  static_cast<unsigned long long>(stats.bytesWritten));
-    std::cerr << line;
+    console::notice(fmt::format("[record] 时长 {:.2f} s，写入 {} 帧，平均 {:.1f} fps，"
+                                "拒收 {} 帧，码率 {:.0f} kbps，{} 字节",
+                                std::chrono::duration<double>(stats.elapsed).count(), stats.frameCount,
+                                stats.fps, stats.droppedFrames, stats.bitrateKbps, stats.bytesWritten));
     return interrupted ? exitValue(HydrocapExitCode::Interrupted) : exitValue(HydrocapExitCode::Ok);
 }
 
@@ -409,11 +466,10 @@ int runStart(const HydrocapCliRequest& request)
     HydrocapSessionRecord existing;
     if (readSessionRecord(sessionFilePath(), existing)) {
         if (isProcessAlive(existing.pid)) {
-            std::cerr << "已有录制正在进行（pid " << existing.pid << "，输出 "
-                      << toUtf8(existing.output) << "）\n";
+            console::error(fmt::format("已有录制正在进行（pid {}，输出 {}）", existing.pid, toUtf8(existing.output)));
             return exitValue(HydrocapExitCode::StateConflict);
         }
-        std::cerr << "[start] 清理上次未正常结束的录制状态（pid " << existing.pid << "）\n";
+        console::notice(fmt::format("[start] 清理上次未正常结束的录制状态（pid {}）", existing.pid));
         removeSessionRecord(sessionFilePath());
     }
 
@@ -421,7 +477,7 @@ int runStart(const HydrocapCliRequest& request)
     //    正在写的 `.part` 当成残骸。
     auto runtime = createRuntime();
     if (!runtime.ok()) {
-        std::cerr << runtime.status().message() << '\n';
+        console::error(runtime.status().message());
         return exitValue(exitCodeFor(runtime.status()));
     }
     recoverPartFiles(request.config.output.directory, *runtime.value()->muxers);
@@ -452,7 +508,7 @@ int runStart(const HydrocapCliRequest& request)
                                  &process);
     }
     if (created == FALSE) {
-        std::cerr << "无法启动后台录制进程\n";
+        console::error("无法启动后台录制进程");
         return exitValue(HydrocapExitCode::OutputFailed);
     }
     CloseHandle(process.hThread);
@@ -491,12 +547,11 @@ int runStart(const HydrocapCliRequest& request)
         removeSessionRecord(sessionFilePath());
 
         if (!reason.empty()) {
-            std::cerr << reason << '\n';
+            console::error(reason);
         } else if (exited) {
-            std::cerr << "后台录制进程未在 15 秒内就绪（退出码 " << exitCode << "）\n";
+            console::error(fmt::format("后台录制进程未在 15 秒内就绪（退出码 {}）", exitCode));
         } else {
-            std::cerr << "后台录制进程在 15 秒内无响应，已终止；若其已开始录制，"
-                         "残留的 .part 文件可通过 --recover 处理\n";
+            console::error("后台录制进程在 15 秒内无响应，已终止；若其已开始录制，残留的 .part 文件可通过 recover 处理");
         }
         // 已经退出的进程才谈得上"透传它的退出码"；被我们终止的那条路径没有原始码可用。
         return exited ? normalizeWorkerExitCode(exitCode)
@@ -507,7 +562,7 @@ int runStart(const HydrocapCliRequest& request)
     // ⑤ 输出成品路径，让脚本知道该去开哪个文件。
     HydrocapSessionRecord record;
     if (readSessionRecord(sessionFilePath(), record)) {
-        std::cout << toUtf8(record.output) << '\n';
+        console::println(toUtf8(record.output));
     }
     return exitValue(HydrocapExitCode::Ok);
 }
@@ -516,25 +571,24 @@ int runStop()
 {
     HydrocapSessionRecord record;
     if (!readSessionRecord(sessionFilePath(), record)) {
-        std::cerr << "当前没有录制\n";
+        console::error("当前没有录制");
         return exitValue(HydrocapExitCode::StateConflict);
     }
     if (!isProcessAlive(record.pid)) {
-        std::cerr << "当前没有录制（上次的状态文件已过期，已清理）\n";
+        console::error("当前没有录制（上次的状态文件已过期，已清理）");
         removeSessionRecord(sessionFilePath());
         return exitValue(HydrocapExitCode::StateConflict);
     }
     if (record.foreground) {
         // 前台录制没有控制通道：可能是 `--record`，也可能是 GUI（两者都写 foreground=true）。
         // 这里不能"顺手杀掉"：那是用户正在录的那一份，杀掉等于替用户决定丢弃。
-        std::cerr << "当前为前台录制（--record 或 GUI，pid " << record.pid
-                  << "）：--record 请在窗口内按 Ctrl+C 结束，GUI 请点击「停止」\n";
+        console::error(fmt::format("当前为前台录制（record 或 GUI，pid {}）：record 请在窗口内按 Ctrl+C 结束，GUI 请点击「停止」", record.pid));
         return exitValue(HydrocapExitCode::StateConflict);
     }
 
     const auto response = pipeRequest(record.pipeName, "{\"cmd\":\"stop\"}", 20000);
     if (!response.ok()) {
-        std::cerr << "无法联系录制进程：" << response.status().message() << '\n';
+        console::error(fmt::format("无法联系录制进程：{}", response.status().message()));
         return exitValue(HydrocapExitCode::StateConflict);
     }
 
@@ -550,16 +604,16 @@ int runStop()
     // worker 应答之后还要走完 removeSessionRecord 与退出，给它一点时间，避免
     // "stop 返回后立刻 start" 撞上一个还没退干净的进程。
     if (!waitForProcessExit(record.pid, 15000)) {
-        std::cerr << "录制进程未在 15 秒内退出\n";
+        console::error("录制进程未在 15 秒内退出");
     }
     removeSessionRecord(sessionFilePath());
 
     if (!ok) {
-        std::cerr << (message.empty() ? std::string{"处理失败"} : message) << '\n';
+        console::error(message.empty() ? "处理失败" : message);
         return static_cast<int>(code);
     }
     if (hasOutput) {
-        std::cout << output << '\n';
+        console::println(output);
     }
     return exitValue(HydrocapExitCode::Ok);
 }
@@ -568,7 +622,7 @@ int runStatus()
 {
     HydrocapSessionRecord record;
     if (!readSessionRecord(sessionFilePath(), record) || !isProcessAlive(record.pid)) {
-        std::cout << buildIdleStatusJson() << '\n';
+        console::println(buildIdleStatusJson());
         return exitValue(HydrocapExitCode::Ok);
     }
 
@@ -577,7 +631,7 @@ int runStatus()
         const auto response = pipeRequest(record.pipeName, "{\"cmd\":\"status\"}", 3000);
         if (response.ok()) {
             // 原样打印：worker 组的就是契约里的那一行，重新拼一次只会多一个不一致的机会。
-            std::cout << response.value() << '\n';
+            console::println(response.value());
             return exitValue(HydrocapExitCode::Ok);
         }
     }
@@ -590,10 +644,9 @@ int runStatus()
                                               : port::HydrocapSessionState::Recording;
     snapshot.memoryMb = sampleProcess(record.pid).workingSetMb();
     snapshot.output = record.output;
-    std::cerr << (record.foreground
-                      ? "[status] 前台录制（--record / GUI）无控制通道，已降级为进程级读数\n"
-                      : "[status] 控制通道不可用，已降级为进程级读数\n");
-    std::cout << buildStatusJson(snapshot) << '\n';
+    console::notice(record.foreground ? "[status] 前台录制（record / GUI）无控制通道，已降级为进程级读数"
+                                      : "[status] 控制通道不可用，已降级为进程级读数");
+    console::println(buildStatusJson(snapshot));
     return exitValue(HydrocapExitCode::Ok);
 }
 
@@ -606,38 +659,35 @@ int runRecover(const HydrocapCliRequest& request)
     case ipc::HydrocapSessionLock::Outcome::Acquired:
         break;
     case ipc::HydrocapSessionLock::Outcome::Busy:
-        std::cerr << "已有录制正在进行，无法处理残留文件（请先执行 --stop）\n";
+        console::error("已有录制正在进行，无法处理残留文件（请先执行 --stop）");
         return exitValue(HydrocapExitCode::StateConflict);
     case ipc::HydrocapSessionLock::Outcome::Failed:
-        std::cerr << "无法建立录制锁（错误码 " << lock.lastError()
-                  << "），未处理残留文件\n";
+        console::error(fmt::format("无法建立录制锁（错误码 {}），未处理残留文件", lock.lastError()));
         return exitValue(HydrocapExitCode::Failure);
     }
 
     auto runtime = createRuntime();
     if (!runtime.ok()) {
-        std::cerr << runtime.status().message() << '\n';
+        console::error(runtime.status().message());
         return exitValue(exitCodeFor(runtime.status()));
     }
 
     const HydrocapRecoveryReport report =
-        recoverStaleParts(request.recoveryDirectory, *runtime.value()->muxers,
-                          request.recoveryPolicy, &std::cerr);
+        recoverDirectory(request.recoveryDirectory, *runtime.value()->muxers, request.recoveryPolicy);
     lock.release();
 
     // stdout 一行 JSON，逐条过程在 stderr：脚本读这一行判断结果，不用去解析中文日志。
-    std::printf("{\"recovered\":%d,\"failed\":%d,\"conflicts\":%d,\"leftovers\":%d,"
-                "\"discarded\":%d,\"backups\":%d}\n",
-                report.recovered, report.failed, report.conflicts, report.leftovers,
-                report.discarded, report.backups);
+    console::println(fmt::format("{{\"recovered\":{},\"failed\":{},\"conflicts\":{},\"leftovers\":{},"
+                                 "\"discarded\":{},\"backups\":{}}}",
+                                 report.recovered, report.failed, report.conflicts, report.leftovers,
+                                 report.discarded, report.backups));
 
     if (report.failed > 0) {
+        console::error(fmt::format("[recover] {} 项恢复失败", report.failed));
         return exitValue(HydrocapExitCode::OutputFailed);
     }
     if (report.conflicts > 0) {
-        std::cerr << "[recover] 有 " << report.conflicts
-                  << " 个冲突未处理，两份文件均已保留。请指定 --rename / --overwrite / --discard "
-                     "后继续\n";
+        console::error(fmt::format("[recover] 有 {} 个冲突未处理，两份文件均已保留。请指定 --rename / --overwrite / --discard 后继续", report.conflicts));
         return exitValue(HydrocapExitCode::StateConflict);
     }
     return exitValue(HydrocapExitCode::Ok);
@@ -647,13 +697,13 @@ int runTrim(const HydrocapCliRequest& request)
 {
     std::unique_ptr<runtime::HydrocapRuntime> runtime;
     if (const HydrocapStatus prepared = prepareEdit(runtime); !prepared.ok()) {
-        std::cerr << prepared.message() << '\n';
+        console::error(prepared.message());
         return exitValue(exitCodeFor(prepared));
     }
 
     auto transcoder = runtime->postProcess->createTranscoder();
     if (!transcoder.ok()) {
-        std::cerr << transcoder.status().message() << '\n';
+        console::error(transcoder.status().message());
         return exitValue(exitCodeFor(transcoder.status()));
     }
 
@@ -674,13 +724,12 @@ int runTrim(const HydrocapCliRequest& request)
     SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
 
     if (!status.ok()) {
-        std::cerr << status.message() << '\n';
+        console::error(status.message());
         return exitValue(exitCodeFor(status));
     }
 
-    std::cout << toUtf8(request.editOutput) << '\n';
-    std::cerr << "[trim] " << toUtf8(request.inputs.front()) << " → "
-              << toUtf8(request.editOutput) << '\n';
+    console::println(toUtf8(request.editOutput));
+    console::notice(fmt::format("[trim] {} → {}", toUtf8(request.inputs.front()), toUtf8(request.editOutput)));
     return exitValue(HydrocapExitCode::Ok);
 }
 
@@ -688,23 +737,23 @@ int runSplit(const HydrocapCliRequest& request)
 {
     std::unique_ptr<runtime::HydrocapRuntime> runtime;
     if (const HydrocapStatus prepared = prepareEdit(runtime); !prepared.ok()) {
-        std::cerr << prepared.message() << '\n';
+        console::error(prepared.message());
         return exitValue(exitCodeFor(prepared));
     }
 
     auto transcoder = runtime->postProcess->createTranscoder();
     if (!transcoder.ok()) {
-        std::cerr << transcoder.status().message() << '\n';
+        console::error(transcoder.status().message());
         return exitValue(exitCodeFor(transcoder.status()));
     }
 
     const std::filesystem::path& input = request.inputs.front();
     // 拆分沿用输入的扩展名：切一段出来还是同一种文件，没必要让它换容器。
     const std::filesystem::path extension = input.extension();
-    const std::string container = config::containerFromExtension(extension.string());
+    const std::string container = config::containerFromExtension(toUtf8(extension));
     if (container.empty()) {
-        std::cerr << "输入文件的扩展名无法用于拆分：\"" << extension.string() << "\"（支持 "
-                  << config::availableContainerList() << "）\n";
+        console::error(fmt::format("输入文件的扩展名无法用于拆分：\"{}\"（支持 {}）",
+                                   toUtf8(extension), config::availableContainerList()));
         return exitValue(HydrocapExitCode::Usage);
     }
 
@@ -720,8 +769,7 @@ int runSplit(const HydrocapCliRequest& request)
         std::error_code dirError;
         std::filesystem::create_directories(request.splitDirectory, dirError);
         if (dirError) {
-            std::cerr << "无法创建输出目录：" << toUtf8(request.splitDirectory) << "（"
-                      << dirError.message() << "）\n";
+            console::error(fmt::format("无法创建输出目录：{}（错误码 {}）", toUtf8(request.splitDirectory), dirError.value()));
             return exitValue(HydrocapExitCode::OutputFailed);
         }
     }
@@ -729,20 +777,20 @@ int runSplit(const HydrocapCliRequest& request)
     // 预检全部产物路径：先确认没有任何一段会撞上已存在的文件。
     // 不预检的话，要到第 N 段才报 AlreadyExists——前面几段已经切出来了，用户既没拿到
     // 完整结果，又得自己挑拣哪些文件是这次新生成的。GUI 的拆分页一开始就是全量预检。
-    const std::string stem = input.stem().string();
+    const auto partPath = [&](std::size_t index) {
+        return request.splitDirectory / pathFromUtf8(toUtf8(input.stem()) + "_part"
+            + std::to_string(index + 1) + toUtf8(extension));
+    };
     for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
-        const std::filesystem::path part =
-            request.splitDirectory
-            / (stem + "_part" + std::to_string(index + 1) + toUtf8(extension));
+        const auto part = partPath(index);
         std::error_code probeError;
         const bool exists = std::filesystem::exists(part, probeError);
         if (probeError) {
-            std::cerr << "无法检查拆分产物是否已存在：" << toUtf8(part) << '\n';
+            console::error(fmt::format("无法检查拆分产物是否已存在：{}", toUtf8(part)));
             return exitValue(HydrocapExitCode::OutputFailed);
         }
         if (exists) {
-            std::cerr << "拆分目标已存在：" << toUtf8(part)
-                      << "（换一个 --out-dir，或先清理旧产物）\n";
+            console::error(fmt::format("拆分目标已存在：{}（换一个 --out-dir，或先清理旧产物）", toUtf8(part)));
             return exitValue(HydrocapExitCode::StateConflict);
         }
     }
@@ -754,26 +802,23 @@ int runSplit(const HydrocapCliRequest& request)
     for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
         port::HydrocapTranscodeRequest edit;
         edit.input = input;
-        edit.output = request.splitDirectory
-                      / (stem + "_part" + std::to_string(index + 1)
-                         + toUtf8(extension));
+        edit.output = partPath(index);
         edit.trimBegin = boundaries[index];
         edit.trimEnd = boundaries[index + 1];
         edit.container = container;
         edit.copyStreams = true;
 
-        std::cerr << "[split] " << toUtf8(edit.output) << " ("
-                  << boundaries[index].count() / 1'000'000 << " ms ~ "
-                  << boundaries[index + 1].count() / 1'000'000 << " ms)\n";
+        const auto end = edit.trimEnd.count() == 0 ? "结尾" : fmt::format("{} ms", edit.trimEnd.count() / 1'000'000);
+        console::notice(fmt::format("[split] {} ({} ms ~ {})", toUtf8(edit.output), edit.trimBegin.count() / 1'000'000, end));
         const HydrocapStatus status = transcoder.value()->run(edit, observer);
         if (!status.ok()) {
             SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
-            std::cerr << status.message() << '\n';
+            console::error(status.message());
             // 已经切出来的段落留在盘上不删：它们各自是完整可播的文件，删掉只是把
             // 一次白干变成一次白干外加丢了已经做好的部分。
             return exitValue(exitCodeFor(status));
         }
-        std::cout << toUtf8(edit.output) << '\n';
+        console::println(toUtf8(edit.output));
     }
 
     SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
@@ -784,13 +829,13 @@ int runJoin(const HydrocapCliRequest& request)
 {
     std::unique_ptr<runtime::HydrocapRuntime> runtime;
     if (const HydrocapStatus prepared = prepareEdit(runtime); !prepared.ok()) {
-        std::cerr << prepared.message() << '\n';
+        console::error(prepared.message());
         return exitValue(exitCodeFor(prepared));
     }
 
     auto joiner = runtime->postProcess->createJoiner();
     if (!joiner.ok()) {
-        std::cerr << joiner.status().message() << '\n';
+        console::error(joiner.status().message());
         return exitValue(exitCodeFor(joiner.status()));
     }
 
@@ -805,7 +850,7 @@ int runJoin(const HydrocapCliRequest& request)
     const auto joined = joiner.value()->join(request.inputs, request.editOutput, observer);
     SetConsoleCtrlHandler(consoleInterruptHandler, FALSE);
     if (!joined.ok()) {
-        std::cerr << joined.status().message() << '\n';
+        console::error(joined.status().message());
         if (joined.status().code() == HydrocapErrorCode::Cancelled) {
             std::error_code ignored;
             std::filesystem::remove(request.editOutput, ignored);
@@ -813,9 +858,8 @@ int runJoin(const HydrocapCliRequest& request)
         return exitValue(exitCodeFor(joined.status()));
     }
 
-    std::cout << toUtf8(request.editOutput) << '\n';
-    std::cerr << "[join] " << request.inputs.size() << " 段 → "
-              << toUtf8(request.editOutput) << '\n';
+    console::println(toUtf8(request.editOutput));
+    console::notice(fmt::format("[join] {} 段 → {}", request.inputs.size(), toUtf8(request.editOutput)));
     return exitValue(HydrocapExitCode::Ok);
 }
 

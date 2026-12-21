@@ -2,7 +2,7 @@
 
 #include "ipc/hydrocaplijson.h"
 
-#include <cstdio>
+#include <fmt/format.h>
 #include <string_view>
 
 namespace hydrocap::cli {
@@ -50,10 +50,6 @@ std::string buildStatusJson(const HydrocapStatusSnapshot& snapshot)
 {
     const std::int64_t seconds = snapshot.durationNs / 1'000'000'000;
 
-    char fps[32]{};
-    // 1 位小数是需求原文；用 snprintf 而不是 std::to_string，后者会给 6 位小数。
-    std::snprintf(fps, sizeof(fps), "%.1f", snapshot.averageFps);
-
     std::string json;
     json.reserve(160);
     json.append("{\"state\":");
@@ -63,7 +59,7 @@ std::string buildStatusJson(const HydrocapStatusSnapshot& snapshot)
     json.append(",\"frames_written\":");
     json.append(std::to_string(snapshot.framesWritten));
     json.append(",\"avg_fps\":");
-    json.append(fps);
+    json.append(fmt::format("{:.1f}", snapshot.averageFps));
     json.append(",\"mem_mb\":");
     json.append(std::to_string(snapshot.memoryMb));
     json.append(",\"cpu_pct\":");

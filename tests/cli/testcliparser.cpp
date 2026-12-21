@@ -2,8 +2,7 @@
 //
 // 这一层不碰设备、不碰 FFmpeg，所以"参数写错返回 2"这条需求可以完整钉住。
 // 重点两条：
-//   ① `--res` 必须同时落到采集区域上（只写 format 的话输出仍是整屏，见 hydrocapliparser.cpp
-//      里 applyResolution 的注释）；
+//   ① `--res` 只控制输出尺寸，不能改变采集区域；
 //   ② 认不出来的参数一律报错——静默忽略会产出"命令成功但结果不是要的"。
 
 #include "cli/hydrocapliparser.h"
@@ -39,6 +38,266 @@ void expectRejected(const HydrocapResult<HydrocapCliRequest>& result, HydrocapEr
 {
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.status().code(), code) << result.status().message();
+}
+
+TEST(CliParserTest, EveryCommandHasConsistentLibraryGeneratedHelp)
+{
+    using Command = HydrocapCliCommand;
+    for (const auto command : {Command::Help, Command::Version, Command::Devices, Command::Record,
+                               Command::Start, Command::Stop, Command::Status, Command::Recover,
+                               Command::Trim, Command::Split, Command::Join}) {
+        const std::string name = commandName(command);
+        SCOPED_TRACE(name);
+        const auto topic = parse({"help", name});
+        ASSERT_TRUE(topic.ok()) << topic.status().message();
+        ASSERT_TRUE(topic.value().showHelp);
+        EXPECT_EQ(topic.value().command, command);
+        const auto& text = topic.value().helpText;
+        EXPECT_NE(text.find("hydrocap_cli " + name), std::string::npos);
+        EXPECT_NE(text.find("--help"), std::string::npos);
+        EXPECT_EQ(text.find("--worker"), std::string::npos);
+        EXPECT_EQ(text.find("--pipe"), std::string::npos);
+        std::vector<std::vector<std::string>> forms{{name, "-h"}, {name, "--help"}, {"--help", name}};
+        if (command != Command::Help) {
+            forms.push_back({"--" + name, "--help"});
+            forms.push_back({"help", "--" + name});
+        }
+        for (const auto& args : forms) {
+            SCOPED_TRACE(args.front() + " " + args.back());
+            const auto result = parse(args);
+            ASSERT_TRUE(result.ok()) << result.status().message();
+            EXPECT_TRUE(result.value().showHelp);
+            EXPECT_EQ(result.value().helpText, text);
+        }
+    }
+}
+
+TEST(CliParserTest, OverviewAndExpandedHelpAreDistinct)
+{
+    const auto overview = parse({"help"});
+    const auto expanded = parse({"--help-all"});
+    ASSERT_TRUE(overview.ok() && expanded.ok());
+    EXPECT_EQ(overview.value().helpText, parse({"-h"}).value().helpText);
+    EXPECT_EQ(overview.value().helpText.find("--duration"), std::string::npos);
+    for (const auto* option : {"--json", "--duration", "--region", "--discard", "--begin", "--at", "--out-dir"}) {
+        EXPECT_NE(expanded.value().helpText.find(option), std::string::npos) << option;
+    }
+    EXPECT_EQ(expanded.value().helpText.find("--worker"), std::string::npos);
+    EXPECT_NE(parse({"help", "recover"}).value().helpText.find("--discard"), std::string::npos);
+    EXPECT_EQ(parse({"help", "start"}).value().helpText.find("--duration"), std::string::npos);
+    EXPECT_FALSE(parse({"help", "start", "stop"}).ok());
+}
+
+TEST(CliParserTest, HelpNeverRequiresOrRunsTheTarget)
+{
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"help", "trim"}, {"trim", "-h"}, {"--trim", "--help"}}) {
+        const auto result = parse(args);
+        ASSERT_TRUE(result.ok());
+        EXPECT_TRUE(result.value().showHelp);
+        EXPECT_EQ(result.value().command, HydrocapCliCommand::Trim);
+    }
+    EXPECT_TRUE(parse({"--help"}).value().showHelp);
+    EXPECT_FALSE(parse({"help", "unknown"}).ok());
+}
+
+TEST(CliParserTest, DiagnosticOptionsDoNotChangeCommandResults)
+{
+    using Level = port::HydrocapLogLevel;
+    auto result = parse({"devices", "--json", "--quiet", "--log-file", "日志 01.log"});
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    EXPECT_TRUE(result.value().json);
+    EXPECT_TRUE(result.value().quiet);
+    EXPECT_EQ(result.value().logFile.wstring(), L"日志 01.log");
+    EXPECT_EQ(result.value().logLevel, Level::Info);
+    EXPECT_EQ(result.value().consoleLevel, Level::Warn);
+
+    const auto debug = parse({"--record", "--duration", "3", "-v"});
+    ASSERT_TRUE(debug.ok());
+    EXPECT_EQ(debug.value().logLevel, Level::Debug);
+    EXPECT_EQ(debug.value().consoleLevel, Level::Debug);
+    const auto worker = parse({"start", "--log-level=trace", "--worker", "--pipe", "p"});
+    ASSERT_TRUE(worker.ok());
+    EXPECT_EQ(worker.value().logLevel, Level::Trace);
+    EXPECT_EQ(worker.value().consoleLevel, Level::Trace);
+    EXPECT_FALSE(parse({"record", "-v", "-q"}).ok());
+    EXPECT_FALSE(parse({"status", "--log-level", "nope"}).ok());
+    EXPECT_FALSE(parse({"recover", "--log-file", "--discard"}).ok());
+    EXPECT_FALSE(parse({"record", "--log-file", "record.mp4"}).ok());
+    EXPECT_FALSE(parse({"record", "--log-file", "record.mp4.part"}).ok());
+}
+
+TEST(CliParserTest, VerboseIsAvailableToEveryExecutableSubcommand)
+{
+    using Command = HydrocapCliCommand;
+    using Level = port::HydrocapLogLevel;
+    struct Case {
+        Command command;
+        std::vector<std::string> tail;
+    };
+    const std::vector<Case> cases{
+        {Command::Record, {}}, {Command::Start, {}}, {Command::Devices, {}},
+        {Command::Status, {}}, {Command::Stop, {}}, {Command::Recover, {}},
+        {Command::Trim, {"in.mp4", "-o", "out.mp4"}},
+        {Command::Split, {"in.mp4", "--at", "2", "--out-dir", "parts"}},
+        {Command::Join, {"a.mp4", "b.mp4", "-o", "merged.mp4"}},
+    };
+    for (const auto& item : cases) {
+        const std::string name = commandName(item.command);
+        for (const auto* flag : {"-v", "--verbose"}) {
+            std::vector<std::string> middle{name, flag};
+            middle.insert(middle.end(), item.tail.begin(), item.tail.end());
+            std::vector<std::string> after{name};
+            after.insert(after.end(), item.tail.begin(), item.tail.end());
+            after.emplace_back(flag);
+            std::vector<std::string> before{flag, name};
+            before.insert(before.end(), item.tail.begin(), item.tail.end());
+            for (const auto& [position, args] : std::vector<std::pair<std::string, std::vector<std::string>>>{
+                     {"middle", middle}, {"after", after}, {"before", before}}) {
+                SCOPED_TRACE(name + " / " + flag + " / " + position);
+                const auto result = parse(args);
+                ASSERT_TRUE(result.ok()) << result.status().message();
+                EXPECT_EQ(result.value().command, item.command);
+                EXPECT_TRUE(result.value().verbose);
+                EXPECT_EQ(result.value().logLevel, Level::Debug);
+                EXPECT_EQ(result.value().consoleLevel, Level::Debug);
+            }
+        }
+    }
+}
+
+TEST(CliParserTest, VerboseWorksOnQueryCommandsAndBeforeTheSubcommand)
+{
+    using Level = port::HydrocapLogLevel;
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"status", "-v"}, {"devices", "-v"}, {"start", "-v"}, {"--verbose", "status"},
+             {"--verbose", "devices"}, {"--verbose", "recover"}, {"-v", "stop"}}) {
+        SCOPED_TRACE(args.front() + " " + args.back());
+        const auto result = parse(args);
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_TRUE(result.value().verbose);
+        EXPECT_EQ(result.value().logLevel, Level::Debug);
+        EXPECT_EQ(result.value().consoleLevel, Level::Debug);
+    }
+    // 统一诊断组也让 --quiet 可写在子命令前后；它不改变结果，只影响终端诊断。
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--quiet", "status"}, {"status", "--quiet"}, {"-q", "devices", "--json"}}) {
+        const auto result = parse(args);
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_TRUE(result.value().quiet);
+        EXPECT_FALSE(result.value().verbose);
+        EXPECT_EQ(result.value().consoleLevel, Level::Warn);
+    }
+    const auto explicitLevel = parse({"status", "-v", "--log-level", "warn"});
+    ASSERT_TRUE(explicitLevel.ok()) << explicitLevel.status().message();
+    EXPECT_TRUE(explicitLevel.value().verbose);
+    EXPECT_EQ(explicitLevel.value().consoleLevel, Level::Warn);
+}
+
+TEST(CliParserTest, VerboseAndQuietConflictWithinOrAcrossCommandLevels)
+{
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"status", "-v", "--quiet"}, {"status", "--verbose", "-q"},
+             {"devices", "-v", "--quiet"}, {"stop", "-q", "--verbose"},
+             {"recover", "--verbose", "-q"}, {"record", "-v", "-q"},
+             {"trim", "-v", "a.mp4", "--quiet", "-o", "b.mp4"},
+             {"split", "-q", "a.mp4", "--at", "2", "--out-dir", "d", "-v"},
+             {"join", "--verbose", "a.mp4", "b.mp4", "-o", "c.mp4", "-q"},
+             {"-v", "status", "--quiet"}, {"--verbose", "devices", "-q"},
+             {"-q", "status", "--verbose"}, {"--quiet", "record", "-v"},
+             {"-v", "-q", "stop"}, {"--quiet", "--verbose", "recover"}}) {
+        SCOPED_TRACE(args.front() + " " + args.back());
+        expectRejected(parse(args), HydrocapErrorCode::InvalidArgument);
+    }
+}
+
+TEST(CliParserTest, HelpAndVersionDoNotAcceptDiagnosticSwitches)
+{
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"help", "-v"}, {"-v", "help"}, {"help", "status", "--verbose"},
+             {"--verbose", "help", "status"}, {"version", "-v"}, {"-v", "version"},
+             {"--verbose", "-V"}, {"-V", "--quiet"}, {"help", "-q"}, {"-q", "help"}}) {
+        SCOPED_TRACE(args.front() + " " + args.back());
+        expectRejected(parse(args), HydrocapErrorCode::InvalidArgument);
+    }
+    const auto help = parse({"help", "status"});
+    ASSERT_TRUE(help.ok()) << help.status().message();
+    EXPECT_TRUE(help.value().showHelp);
+    const auto version = parse({"-V"});
+    ASSERT_TRUE(version.ok()) << version.status().message();
+    EXPECT_EQ(version.value().command, HydrocapCliCommand::Version);
+}
+
+TEST(CliParserTest, ModernRecordAllowsManualStopAndClockDuration)
+{
+    const auto manual = parse({"record"});
+    ASSERT_TRUE(manual.ok());
+    EXPECT_EQ(manual.value().duration.count(), 0);
+    const auto timed = parse({"record", "-d", "1:30", "-o", "课堂 录制.mp4", "-v"});
+    ASSERT_TRUE(timed.ok());
+    EXPECT_EQ(timed.value().duration.count(), 90);
+    EXPECT_EQ(timed.value().config.output.nameTemplate, "课堂 录制");
+    EXPECT_TRUE(timed.value().verbose);
+    for (const auto* invalid : {"0", "-1", "24:00:01", "0.5", "1:60"}) {
+        EXPECT_FALSE(parse({"record", "-d", invalid}).ok()) << invalid;
+    }
+}
+
+TEST(CliParserTest, DeviceSelectionSurvivesWorkerArgumentsAndAudioOrdering)
+{
+    const auto list = parse({"devices", "--json"});
+    ASSERT_TRUE(list.ok());
+    EXPECT_EQ(list.value().command, HydrocapCliCommand::Devices);
+    EXPECT_TRUE(list.value().json);
+    const auto result = parse({"start", "--monitor", "monitor:1", "--mic-device", "mic1",
+        "--audio", "mix", "--system-device", "out1", "--worker", "--pipe", "p"});
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    const auto& config = result.value().config;
+    EXPECT_EQ(config.video.deviceId, "monitor:1");
+    EXPECT_EQ(config.audio.deviceId, "mic1");
+    ASSERT_TRUE(config.audioMixWith);
+    EXPECT_EQ(config.audioMixWith->deviceId, "out1");
+}
+
+TEST(CliParserTest, RegionAndOutputSizeAreIndependent)
+{
+    const auto result = parse({"record", "--region", "-1280,0,1280,720", "--res", "native",
+        "--hide-cursor", "--highlight-clicks", "--video-format", "hevc"});
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    const auto& video = result.value().config.video;
+    EXPECT_TRUE(video.regionEnabled);
+    EXPECT_EQ(video.regionX, -1280);
+    EXPECT_EQ(video.regionWidth, 1280);
+    EXPECT_EQ(video.format.width, 0);
+    EXPECT_FALSE(video.drawCursor);
+    EXPECT_TRUE(video.clickHighlight);
+    EXPECT_EQ(video.codecId, "hevc");
+}
+
+TEST(CliParserTest, PositionalInputsPreserveOrderAndUnicode)
+{
+    const auto result = parse({"join", "片段 一.mp4", "-i", "二.mp4", "三.mp4", "-o", "成品.mp4"});
+    ASSERT_TRUE(result.ok());
+    const auto& inputs = result.value().inputs;
+    ASSERT_EQ(inputs.size(), 3u);
+    EXPECT_EQ(inputs[0].wstring(), L"片段 一.mp4");
+    EXPECT_EQ(inputs[1].wstring(), L"二.mp4");
+    EXPECT_EQ(inputs[2].wstring(), L"三.mp4");
+    EXPECT_EQ(result.value().editOutput.wstring(), L"成品.mp4");
+}
+
+TEST(CliParserTest, RejectsConflictsMissingValuesAndIgnoredOptions)
+{
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"status", "--json"}, {"status", "--hide-cursor"}, {"record", "--monitor", "monitor:x"},
+             {"start", "--monitor", "monitor:0", "--region", "0,0,640,480"},
+             {"record", "--region", "0,0,641,480"}, {"record", "--region", "0,0,640,480,"},
+             {"record", "--audio", "mic", "--system-device", "out"}, {"start", "--pipe", "p"},
+             {"recover", "--dir", "--discard"}, {"record", "-o", "a.mp4", "--output=b.mp4"},
+             {"record", "--audio", "mix", "--audio", "mic"}, {"record", "--backend="},
+             {"record", "--video-format", "hevc", "-o", "a.avi"}}) {
+        expectRejected(parse(args), HydrocapErrorCode::InvalidArgument);
+    }
 }
 
 TEST(CliParserTest, VersionIsItsOwnCommand)

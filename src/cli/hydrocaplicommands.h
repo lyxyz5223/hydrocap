@@ -2,7 +2,7 @@
 
 /**
  * @file hydrocaplicommands.h
- * @brief 九个子命令的实现。main 只负责解析与分派，成败都在这里。
+ * @brief 子命令的实现。main 只负责解析与分派。
  *
  * 约定（需求 §5.7.1）：结果写 stdout，日志与错误写 stderr。这条在下面的实现里是硬规矩：
  * stdout 只出现成品路径或那一行 JSON，任何"顺手打个提示"都走 stderr，否则脚本
@@ -12,6 +12,8 @@
 #include "cli/hydrocapliparser.h"
 
 namespace hydrocap::cli {
+
+[[nodiscard]] int runDevices(bool json);
 
 /**
  * @brief `--record`：前台录制到时长，然后收尾并打印成品路径。

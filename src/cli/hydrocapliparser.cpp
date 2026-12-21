@@ -1,4 +1,7 @@
 #include "cli/hydrocapliparser.h"
+#include "hydrocaputf8path.h"
+
+#include <CLI/CLI.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -6,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -139,7 +144,7 @@ bool parseTime(std::string_view text, media::HydrocapMediaTime& value)
         const std::string_view part =
             colon == std::string_view::npos ? whole.substr(start) : whole.substr(start, colon - start);
         long long number = 0;
-        if (!parseUnsigned(part, number) || number > kMaxField) {
+        if (!parseUnsigned(part, number) || number > kMaxField || (parts > 0 && number >= 60)) {
             return false;
         }
         // 乘之前先把上一次的结果也夹一遍：`1:1:1:...` 到第四段已经被 parts > 3 拒了，
@@ -189,769 +194,459 @@ std::string containerFromExtension(std::string extension)
  */
 HydrocapStatus applyOutputPath(const std::filesystem::path& path, config::HydrocapOutputConfig& config)
 {
-    const std::string container = containerFromExtension(path.extension().string());
+    const std::string container = containerFromExtension(utf8FromPath(path.extension()));
     if (container.empty()) {
         // 支持哪些格式只能有一个出处（容器表），不在报错文案里写死一份清单。
         return HydrocapStatus{HydrocapErrorCode::NotSupported,
-                            "不支持的容器扩展名：\"" + path.extension().string() + "\"（支持 "
+                            "不支持的容器扩展名：\"" + utf8FromPath(path.extension()) + "\"（支持 "
                                 + config::availableContainerList() + "，请使用对应的扩展名）"};
     }
     if (path.stem().empty()) {
         return HydrocapStatus{HydrocapErrorCode::InvalidArgument,
-                            "--output 缺少文件名：" + path.string()};
+                            "--output 缺少文件名：" + utf8FromPath(path)};
     }
 
     // 只给文件名时落到当前目录：脚本传相对路径是常态，凭空换到别的目录会让它找不到文件。
     config.directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
     // 文件名直接当模板用：模板展开只认 {date}/{time}/{datetime}，普通名字原样保留。
-    config.nameTemplate = path.stem().string();
+    config.nameTemplate = utf8FromPath(path.stem());
     config.container = container;
     return {};
 }
 
-/**
- * @brief 参数游标：统一处理 `--opt value` 与 `--opt=value` 两种写法。
- */
-class HydrocapArgCursor {
-public:
-    /**
-     * @brief 构造。
-     * @param[in] args 去掉程序名之后的参数。
-     */
-    explicit HydrocapArgCursor(const std::vector<std::string>& args) : m_args(args) {}
-
-    /**
-     * @brief 是否还有参数。
-     * @return true 表示可以继续取。
-     */
-    [[nodiscard]] bool hasNext() const noexcept { return m_index < m_args.size(); }
-
-    /**
-     * @brief 取下一个参数。
-     * @return 当前参数并把游标后移。
-     */
-    std::string next()
-    {
-        return m_args[m_index++];
-    }
-
-    /**
-     * @brief 取某个选项的取值。
-     * @param[in]  option 选项名（含 `--`），用于报错文案。
-     * @param[out] value  取到的值。
-     * @return 成功返回空状态；缺值返回 InvalidArgument。
-     * @note `--fps=30` 这种写法也支持：Windows 下脚本里拼接参数很常见。
-     */
-    HydrocapStatus valueFor(std::string_view option, std::string& value)
-    {
-        if (!hasNext()) {
-            return HydrocapStatus{HydrocapErrorCode::InvalidArgument,
-                                std::string(option) + " 缺少取值"};
+bool parseRegion(std::string_view text, config::HydrocapVideoTrackConfig& video)
+{
+    for (auto* field : {&video.regionX, &video.regionY, &video.regionWidth, &video.regionHeight}) {
+        const auto end = text.data() + text.size();
+        const auto [ptr, error] = std::from_chars(text.data(), end, *field);
+        if (error != std::errc{}) return false;
+        if (field == &video.regionHeight) {
+            if (ptr != end) return false;
+        } else {
+            if (ptr == end || *ptr != ',') return false;
+            text.remove_prefix(static_cast<std::size_t>(ptr - text.data()) + 1);
         }
-        value = next();
-        return {};
     }
+    const auto valid = [](std::int32_t origin, std::int32_t size) {
+        return size > 0 && size <= 16384 && size % 2 == 0 && origin <= INT32_MAX - size;
+    };
+    video.regionEnabled = valid(video.regionX, video.regionWidth) && valid(video.regionY, video.regionHeight);
+    return video.regionEnabled;
+}
 
-private:
-    const std::vector<std::string>& m_args; /**< 参数表。 */
-    std::size_t m_index{0};                 /**< 当前下标。 */
+using Command = HydrocapCliCommand;
+
+// CLI11 负责命令结构、类型、必填项、互斥关系及帮助；解析后才做媒体配置转换。
+struct HydrocapCliOptions {
+    std::string logFile, logLevel;
+    std::string topic, output, directory{"."}, duration, region, monitor;
+    std::string resolution{"1920x1080"}, backend{"auto"}, encoder{"auto"};
+    std::string audio{"none"}, micDevice, systemDevice;
+    int fps{30}, bitrate{0};
+    bool hideCursor{false};
+    std::vector<std::string> inputs, cuts;
+    std::string begin{"0"}, end{"0"};
 };
 
-/**
- * @brief 把 `--res` 落成"输出分辨率"。
- * @param[in,out] config 录制配置。
- * @param[in]     width  目标宽（偶数）。
- * @param[in]     height 目标高（偶数）。
- *
- * 语义只做**缩放**，不碰区域。早先这里同时写了 `regionEnabled` + 区域尺寸，
- * 结果是两种完全不同的行为混在一个参数上：
- *   * 目标比屏幕小 → 只抓左上角那一块（裁切，画面内容被切掉）；
- *   * 目标比屏幕大 → 抓不满，会话层转而按 format 缩放（因为源尺寸与目标不同）。
- * 同一个 `--res` 在不同屏幕上含义不同，用户没法预测。
- *
- * 现在统一成"整屏采集 + 缩放到目标尺寸"：会话层看到 `format` 与源真实尺寸不同就会
- * 插一个缩放处理器（见 openPipeline）。这样 AC-02（ffprobe 显示 1280x720）在任意
- * 屏幕上都能满足，且画面内容始终是完整屏幕。
- */
-void applyResolution(config::HydrocapRecordingConfig& config, std::int32_t width,
-                     std::int32_t height)
+// CLI11 允许选项值以 '-' 开头。路径等缺值时不能把下一项开关当作路径。
+std::string checkValue(const std::string& value)
 {
-    config.video.format.width = width;
-    config.video.format.height = height;
-    // 区域保持关闭：让采集层抓整屏，交给缩放处理器改尺寸。
-    config.video.regionEnabled = false;
-    config.video.regionX = 0;
-    config.video.regionY = 0;
-    config.video.regionWidth = 0;
-    config.video.regionHeight = 0;
+    if (value.empty() || value.starts_with("--")
+        || (value.size() == 2 && value.front() == '-' && std::isalpha(static_cast<unsigned char>(value[1])))) {
+        return "缺少取值；以短横线开头的文件名请加 ./ 前缀";
+    }
+    return {};
+}
+
+void addRecordingOptions(CLI::App& app, HydrocapCliOptions& options, HydrocapCliRequest& request)
+{
+    auto& video = request.config.video;
+    app.add_option("-o,--output", options.output, "输出路径，默认按日期时间生成 MP4；支持 "
+                   + config::availableContainerList())->type_name("文件")->check(checkValue);
+    auto* monitor = app.add_option("--monitor", options.monitor, "显示器 ID，默认主屏；用 devices 查看")
+                        ->type_name("ID")->check(checkValue);
+    app.add_option("--region", options.region, "虚拟桌面坐标，宽高为 2–16384 的偶数")
+        ->type_name("X,Y,W,H")->check(checkValue)->excludes(monitor);
+    app.add_option("--res", options.resolution, "输出尺寸，native 保留采集尺寸")
+        ->type_name("宽x高")->capture_default_str();
+    app.add_option("--fps", options.fps, "每秒帧数，范围 1–120")->check(CLI::Range(1, 120).description(""))->capture_default_str();
+    app.add_option("--bitrate", options.bitrate, "视频码率 500–50000 kbps，省略时按画质编码")
+        ->check(CLI::Range(500, 50000).description(""));
+    app.add_option("--backend", options.backend, "采集后端：auto / wgc / dxgi / gdi")
+        ->capture_default_str()->check(checkValue);
+    app.add_option("--encoder", options.encoder, "编码模式：auto / hardware / software")
+        ->capture_default_str()->check(checkValue);
+    app.add_option("--video-format", video.codecId, "视频编码：h264 / hevc，须与容器兼容")->check(checkValue);
+    app.add_flag("--hide-cursor", options.hideCursor, "隐藏鼠标指针");
+    app.add_flag("--highlight-clicks", video.clickHighlight, "高亮鼠标点击");
+    app.add_option("--audio", options.audio, "来源：none 关闭 / mic 麦克风 / system 系统声音 / mix 混音")
+        ->check(CLI::IsMember({"none", "mic", "system", "mix"}).description(""))->capture_default_str();
+    app.add_option("--mic-device", options.micDevice, "mic 或 mix 的麦克风，ID 见 devices")
+        ->type_name("ID")->check(checkValue);
+    app.add_option("--system-device", options.systemDevice, "system 或 mix 的回放设备，ID 见 devices")
+        ->type_name("ID")->check(checkValue);
+    app.add_option("--audio-format", request.config.audio.codecId,
+                   "音频编码：aac / mp3 / opus / pcm_s16le，不兼容时提示并调整")->check(checkValue);
+}
+
+using Commands = std::map<CLI::App*, Command>;
+
+class HydrocapHelpFormatter final : public CLI::Formatter {
+public:
+    std::string make_description(const CLI::App* app) const override
+    {
+        return app->get_description();
+    }
+
+    std::string make_expanded(const CLI::App* sub, CLI::AppFormatMode mode) const override
+    {
+        // 互斥选项组不是子命令，只显示组内选项，不重复输出命令标题和帮助开关。
+        if (sub->get_name().empty()) return make_groups(sub, mode);
+        return CLI::Formatter::make_expanded(sub, mode);
+    }
+
+    std::string make_positionals(const CLI::App* app) const override
+    {
+        const auto positional = app->get_options([](const CLI::Option* option) {
+            return option->get_positional() && !option->nonpositional();
+        });
+        return positional.empty() ? std::string{} : make_group("位置参数", true, positional);
+    }
+};
+
+Commands registerCommands(CLI::App& app, HydrocapCliOptions& options, HydrocapCliRequest& request)
+{
+    app.require_subcommand(1);
+    app.option_defaults()->disable_flag_override()->group("选项");
+    app.set_help_flag("-h,--help", "显示当前命令的帮助");
+    app.set_help_all_flag("--help-all", "展开所有子命令的帮助");
+    auto formatter = std::make_shared<HydrocapHelpFormatter>();
+    app.formatter(formatter);
+    formatter->label("OPTIONS", "选项");
+    formatter->label("SUBCOMMAND", "命令");
+    formatter->label("REQUIRED", "必填");
+    formatter->label("TEXT", "值");
+    formatter->label("INT", "整数");
+    formatter->label("Excludes", "互斥");
+    formatter->column_width(36);
+    formatter->right_column_width(100);
+    formatter->footer_paragraph_width(140);
+
+    // 诊断开关也在根命令上注册一份：CLI11 不会把子命令的选项提前匹配，
+    // 只在子命令上注册时 `--verbose status`、`-v devices` 这类前置写法会报未知参数。
+    // 根与子命令绑定同一组 request 字段，并通过 excludes 覆盖跨层级的互相冲突。
+    constexpr const char* kQuietHelp = "只显示命令结果和必要错误，不影响文件日志";
+    constexpr const char* kVerboseHelp = "详细诊断：等同 --log-level debug；录制显示统计，剪辑显示进度";
+    auto* rootQuiet = app.add_flag("-q,--quiet", request.quiet, kQuietHelp)->group("诊断");
+    auto* rootVerbose = app.add_flag("-v,--verbose", request.verbose, kVerboseHelp)->group("诊断");
+    rootVerbose->excludes(rootQuiet);
+
+    Commands commands;
+    const auto add = [&](Command command, const char* group, const char* description) {
+        auto* sub = app.add_subcommand(commandName(command), description)->group(group);
+        if (command != Command::Help) sub->alias(std::string{"--"} + commandName(command));
+        sub->set_help_flag("-h,--help", "显示当前命令的帮助");
+        sub->set_help_all_flag();
+        if (command != Command::Help && command != Command::Version) {
+            auto* quiet = sub->add_flag("-q,--quiet", request.quiet, kQuietHelp)->group("诊断");
+            auto* verbose = sub->add_flag("-v,--verbose", request.verbose, kVerboseHelp)->group("诊断");
+            verbose->excludes(quiet);
+            // 根层与子命令层各有一份开关：任意一侧的 -v 都不能与另一侧的 --quiet 同时出现。
+            verbose->excludes(rootQuiet);
+            quiet->excludes(rootVerbose);
+            sub->add_option("--log-level", options.logLevel, "最低日志级别，默认 warn；文件默认 info，-v 默认 debug")
+                ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error"}))->group("诊断");
+            sub->add_option("--log-file", options.logFile, command == Command::Start
+                            ? "后台录制进程的日志路径（默认写入应用日志目录）" : "同时写入日志文件")
+                ->type_name("文件")->check(checkValue)->group("诊断");
+        }
+        commands.emplace(sub, command);
+        return sub;
+    };
+    auto* help = add(Command::Help, "查询", "查看命令总览或指定子命令的完整帮助");
+    help->add_option("command", options.topic, "要查询的子命令，例如 record、split 或 help");
+    help->footer("示例：hydrocap_cli help join\n全部命令：hydrocap_cli --help-all");
+    add(Command::Version, "查询", "显示版本号和构建时间")->alias("-V");
+    add(Command::Devices, "查询", "列出显示器、麦克风和回放设备，* 表示默认设备")
+        ->add_flag("--json", request.json, "输出设备信息 JSON 数组");
+
+    auto* record = add(Command::Record, "录制", "前台录制；省略时长时按 Ctrl+C 停止并保存");
+    record->add_option("-d,--duration", options.duration, "整秒、分:秒或时:分:秒，最多 24 小时；旧式 --record 必填")
+        ->type_name("时长")->check(checkValue);
+    addRecordingOptions(*record, options, request);
+    record->footer("示例：hydrocap_cli record -d 1:30 --region 0,0,1280,720 --res native -o demo.mp4");
+    auto* start = add(Command::Start, "录制", "开始后台录制，用 status 查询状态，用 stop 停止并保存");
+    addRecordingOptions(*start, options, request);
+    start->footer("示例：hydrocap_cli start --audio system -o bg.mp4");
+    auto* worker = start->add_flag("--worker", request.worker)->group("");
+    auto* pipe = start->add_option("--pipe", request.pipeName)->group("")->check(checkValue);
+    worker->needs(pipe);
+    pipe->needs(worker);
+    add(Command::Status, "录制", "输出单行状态 JSON；未录制时状态为 idle");
+    add(Command::Stop, "录制", "停止后台录制并输出成品路径；前台录制请按 Ctrl+C");
+    auto* recover = add(Command::Recover, "录制", "恢复异常退出留下的 .part 文件，输出 JSON 报告");
+    recover->add_option("--dir", options.directory, "扫描目录，默认当前目录")->type_name("目录")->check(checkValue);
+    auto* policy = recover->add_option_group("成品冲突策略（最多选一项）")->require_option(0, 1);
+    policy->set_help_flag();
+    const auto strategy = [&](const char* flag, HydrocapRecoveryPolicy value, const char* description) {
+        policy->add_flag_callback(flag, [&request, value] { request.recoveryPolicy = value; }, description)
+            ->group(policy->get_group());
+    };
+    strategy("--keep", HydrocapRecoveryPolicy::Keep, "保留并报告（默认）");
+    strategy("--rename", HydrocapRecoveryPolicy::Rename, "改名恢复");
+    strategy("--overwrite", HydrocapRecoveryPolicy::Overwrite, "备份已有成品后覆盖");
+    strategy("--discard", HydrocapRecoveryPolicy::Discard, "删除冲突的 .part 文件");
+
+    auto* trim = add(Command::Trim, "剪辑", "保留指定时间段，默认从开头到结尾");
+    auto* split = add(Command::Split, "剪辑", "按时间点拆分并逐行输出文件路径");
+    auto* join = add(Command::Join, "剪辑", "按输入顺序合并，要求各段流参数一致");
+    for (auto* edit : {trim, split, join}) {
+        auto* inputs = edit->add_option("input,-i,--input", options.inputs,
+            edit == join ? "至少两个输入文件，可直接按顺序列出" : "输入文件，可直接写文件名")
+                           ->type_name("文件")->required()->check(checkValue);
+        if (edit == join) inputs->expected(2, -1);
+        else inputs->expected(1)->allow_extra_args(false);
+        if (edit != split) {
+            edit->add_option("-o,--output", options.output, edit == join ? "输出文件（MP4 / MOV / MKV）" : "输出文件")
+                ->type_name("文件")->required()->check(checkValue);
+        }
+    }
+    trim->add_option("--begin", options.begin, "起点，默认 0")->type_name("时间");
+    trim->add_option("--end", options.end, "终点，默认到结尾")->type_name("时间");
+    trim->footer("示例：hydrocap_cli trim a.mp4 --begin 1:30 --end 2:00 -o b.mp4\n时间可写成 90、1:30 或 0:01:30.500。");
+    split->add_option("--at", options.cuts, "切分点，可重复，支持秒数或时:分:秒.毫秒")
+        ->type_name("时间")->required()->expected(1)->allow_extra_args(false)->take_all();
+    split->add_option("--out-dir", options.directory, "输出目录")->type_name("目录")->required()->check(checkValue);
+    split->footer("示例：hydrocap_cli split a.mp4 --at 30 --at 60 --out-dir parts");
+    join->footer("示例：hydrocap_cli join a.mp4 b.mp4 -o merged.mp4");
+    // help --record 等旧式拼法也从同一份别名定义生成，不再维护第二份命令表。
+    help->require_option(0, 1);
+    for (const auto& [sub, command] : commands) {
+        for (const auto& alias : sub->get_aliases()) {
+            help->add_flag_callback(alias, [&options, command] { options.topic = commandName(command); })->group("");
+        }
+    }
+    app.footer("示例：hydrocap_cli record -d 30 -o demo.mp4 --audio mix\n"
+               "帮助：hydrocap_cli help trim  或  hydrocap_cli trim -h\n"
+               "退出码：0 成功，1 内部错误，2 参数错误，3 设备不可用，4 输出失败，5 状态冲突，130 中断。");
+    return commands;
+}
+
+HydrocapResultOfRequest makeEditRequest(HydrocapCliRequest request, const HydrocapCliOptions& options)
+{
+    for (const auto& input : options.inputs) request.inputs.push_back(pathFromUtf8(input));
+    if (request.command == Command::Split) {
+        request.splitDirectory = pathFromUtf8(options.directory);
+        for (const auto& cut : options.cuts) {
+            media::HydrocapMediaTime time{};
+            if (!parseTime(cut, time) || time.count() <= 0) return usageError("--at 需要正时间点：" + cut);
+            request.splitPoints.push_back(time);
+        }
+        auto& points = request.splitPoints;
+        std::sort(points.begin(), points.end());
+        if (std::adjacent_find(points.begin(), points.end()) != points.end()) return usageError("--at 时间点不能重复");
+        return request;
+    }
+    request.editOutput = pathFromUtf8(options.output);
+    request.editContainer = containerFromExtension(utf8FromPath(request.editOutput.extension()));
+    if (request.editContainer.empty()) return usageError("不支持的输出格式，支持 " + config::availableContainerList());
+    if (request.command == Command::Trim) {
+        if (!parseTime(options.begin, request.trimBegin)) return usageError("--begin 时间无效：" + options.begin);
+        if (!parseTime(options.end, request.trimEnd)) return usageError("--end 时间无效：" + options.end);
+        if (request.trimEnd.count() > 0 && request.trimEnd <= request.trimBegin) return usageError("--end 必须晚于 --begin");
+    } else if (request.editContainer != "mp4" && request.editContainer != "mov" && request.editContainer != "mkv") {
+        return usageError("join 的输出扩展名必须是 .mp4 / .mov / .mkv");
+    }
+    return request;
+}
+
+HydrocapResultOfRequest makeRecordingRequest(HydrocapCliRequest request, const HydrocapCliOptions& options)
+{
+    auto& video = request.config.video;
+    auto& audio = request.config.audio;
+    auto& output = request.config.output;
+    output.directory = ".";
+    output.nameTemplate = "hydrocap_{date}_{time}";
+    if (!options.output.empty()) {
+        auto status = applyOutputPath(pathFromUtf8(options.output), output);
+        if (!status.ok()) return status;
+    }
+    if (!options.duration.empty()) {
+        media::HydrocapMediaTime time{};
+        if (!parseTime(options.duration, time) || time.count() <= 0 || time > std::chrono::hours{24}
+            || (time % std::chrono::seconds{1}).count() != 0) {
+            return usageError("--duration 需要正整数秒或时:分:秒，上限 24 小时");
+        }
+        request.duration = std::chrono::duration_cast<std::chrono::seconds>(time);
+    }
+    if (!options.region.empty() && !parseRegion(options.region, video)) {
+        return usageError("--region 需要 X,Y,宽,高，宽高为 2–16384 的偶数");
+    }
+    if (!options.monitor.empty()) {
+        long long index = 0;
+        if (!options.monitor.starts_with("monitor:") || !parseUnsigned(std::string_view{options.monitor}.substr(8), index)
+            || index > INT32_MAX) return usageError("--monitor 需要 devices 列出的 ID，如 monitor:0");
+        video.deviceId = "monitor:" + std::to_string(index);
+    }
+    video.drawCursor = !options.hideCursor;
+    if (options.resolution == "native") {
+        video.format.width = video.format.height = 0;
+    } else if (!parseSize(options.resolution, video.format.width, video.format.height)) {
+        return usageError("--res 需要 native 或形如 1280x720 的偶数尺寸");
+    }
+    video.format.frameRate = media::HydrocapRational{options.fps, 1};
+    video.encoder.quality = options.bitrate ? 0 : 23;
+    if (options.bitrate) video.encoder.bitrateKbps = static_cast<std::uint32_t>(options.bitrate);
+    video.encoder.preset = "veryfast";
+    video.encoder.zeroLatency = true;
+    if (!config::parseCaptureBackend(options.backend, video.captureBackend)) {
+        return usageError("--backend 请选择 auto / wgc / dxgi / gdi");
+    }
+    if (!port::parseEncoderPreference(options.encoder, video.encoder.preference)) {
+        return usageError("--encoder 请选择 auto / hardware / software");
+    }
+    audio.enabled = options.audio != "none";
+    audio.loopback = options.audio == "system";
+    if (!audio.enabled && !audio.codecId.empty()) return usageError("--audio-format 需要启用音频");
+    if (!options.micDevice.empty() && (!audio.enabled || audio.loopback)) {
+        return usageError("--mic-device 需要 --audio mic 或 mix");
+    }
+    if (!options.systemDevice.empty() && !audio.loopback && options.audio != "mix") {
+        return usageError("--system-device 需要 --audio system 或 mix");
+    }
+    audio.deviceId = audio.loopback ? options.systemDevice : options.micDevice;
+    if (options.audio == "mix") {
+        request.config.audioMixWith = audio;
+        request.config.audioMixWith->loopback = true;
+        request.config.audioMixWith->deviceId = options.systemDevice;
+    }
+
+    const config::HydrocapContainerProfile* profile =
+        config::findContainer(request.config.output.container);
+    if (profile != nullptr) {
+        if (!profile->acceptsVideo && request.config.video.enabled) {
+            if (!request.config.video.codecId.empty()) return usageError("纯音频容器不接受 --video-format");
+            // wav 是纯音频容器。用户选了 .wav 就是想要音频，自动关视频比报错更贴合
+            // 意图——否则他还得再补一个不存在的 --no-video。
+            request.config.video.enabled = false;
+            request.appliedNotices.push_back("容器 " + request.config.output.container
+                                             + " 只存音频，已自动关闭视频");
+        }
+        if (!request.config.video.enabled && !request.config.audio.enabled) {
+            return usageError("容器 " + request.config.output.container
+                              + " 无视频流，且音频已关闭，此配置不会产生任何内容");
+        }
+
+        if (request.config.audio.enabled) {
+            std::string rejected;
+            const std::string resolved = config::resolveAudioCodecForContainer(
+                *profile, request.config.audio.codecId, rejected);
+            if (resolved.empty()) {
+                return usageError("容器 " + request.config.output.container
+                                  + " 不支持任何音频编码，请使用 --audio none 关闭音频");
+            }
+            if (!rejected.empty()) {
+                request.appliedNotices.push_back("容器 " + request.config.output.container
+                                                 + " 不支持 " + rejected + " 音频，已自动改用 "
+                                                 + resolved);
+            }
+            request.config.audio.codecId = resolved;
+            if (request.config.audioMixWith) {
+                request.config.audioMixWith->codecId = resolved;
+            }
+        }
+
+        if (request.config.video.enabled) {
+            if (request.config.video.codecId.empty()) {
+                request.config.video.codecId =
+                    profile->videoCodecs != nullptr && profile->videoCodecs[0] != nullptr
+                        ? profile->videoCodecs[0]
+                        : std::string{};
+            } else if (!config::containerAcceptsVideoCodec(*profile,
+                                                           request.config.video.codecId)) {
+                return usageError("容器 " + request.config.output.container
+                                  + " 不支持视频编码 " + request.config.video.codecId
+                                  + "，请改用该容器支持的编码或更换容器");
+            }
+        }
+    }
+
+    std::string reason;
+    if (!config::validate(request.config, &reason)) return usageError(reason);
+    return request;
 }
 
 } // namespace
 
 HydrocapResult<HydrocapCliRequest> parseArguments(const std::vector<std::string>& args)
 {
+    if (args.size() < 2) return usageError("缺少子命令");
     HydrocapCliRequest request;
-    bool sawCommand = false;
-    bool sawDuration = false;
-    bool sawOutput = false;
-    bool sawResolution = false;
-    bool sawFps = false;
-    bool sawBitrate = false;
-    bool sawAudio = false;
-    bool sawAudioFormat = false;
-    bool sawBackend = false;
-    bool sawEncoder = false;
-    bool sawRecoveryPolicy = false;
-    bool sawRecoveryDirectory = false;
-
-    // 剪辑组。`--output` 的语义随子命令变，所以只记原文、末尾再分发。
-    bool sawInput = false;
-    bool sawBegin = false;
-    bool sawEnd = false;
-    bool sawSplitDirectory = false;
-    std::string outputPathText;
-
-    // 需求 §5.7.2 的默认值：CLI 的默认必须可预测，不跟随 GUI 的"开箱有声"。
-    applyResolution(request.config, 1920, 1080);
-    request.config.video.format.frameRate = media::HydrocapRational{30, 1};
-    request.config.video.encoder.quality = 23;
-    request.config.video.encoder.preset = "veryfast";
-    request.config.video.encoder.zeroLatency = true;
-    request.config.audio.enabled = false;
-    request.config.output.directory = std::filesystem::path{"."};
-    request.config.output.nameTemplate = "hydrocap_{date}_{time}";
-    request.config.output.container = "mp4";
-    request.config.output.fastStart = true;
-
-    HydrocapArgCursor cursor{args};
-    if (cursor.hasNext()) {
-        cursor.next(); // 程序名
-    }
-
-    while (cursor.hasNext()) {
-        std::string token = cursor.next();
-
-        // `--opt=value` 拆成选项名与待取值，后面按选项名走同一条路。
-        std::string inlineValue;
-        bool hasInlineValue = false;
-        if (token.rfind("--", 0) == 0) {
-            if (const std::size_t equals = token.find('='); equals != std::string::npos) {
-                inlineValue = token.substr(equals + 1);
-                token = token.substr(0, equals);
-                hasInlineValue = true;
-            }
-        }
-
-        auto takeValue = [&](std::string& value) -> HydrocapStatus {
-            if (hasInlineValue) {
-                value = inlineValue;
-                hasInlineValue = false;
-                return {};
-            }
-            return cursor.valueFor(token, value);
-        };
-        // `--verbose=1` 这类"给开关带值"的写法必须报错：它多半意味着调用方以为
-        // 这个选项能吃参数，静默当成开关用会让它以为设置生效了。
-        auto rejectInlineValue = [&]() -> HydrocapStatus {
-            if (hasInlineValue) {
-                return HydrocapStatus{HydrocapErrorCode::InvalidArgument, token + " 不接受取值"};
-            }
-            return {};
-        };
-
-        if (token == "--version" || token == "--record" || token == "--start" || token == "--stop"
-            || token == "--status" || token == "--recover" || token == "--trim"
-            || token == "--split" || token == "--join") {
-            if (sawCommand) {
-                return usageError("只能指定一个子命令（--version / --record / --start / --stop "
-                                  "/ --status / --recover / --trim / --split / --join）");
-            }
-            sawCommand = true;
-            if (const HydrocapStatus rejected = rejectInlineValue(); !rejected.ok()) {
-                return rejected;
-            }
-            if (token == "--version") {
-                request.command = HydrocapCliCommand::Version;
-            } else if (token == "--record") {
-                request.command = HydrocapCliCommand::Record;
-            } else if (token == "--start") {
-                request.command = HydrocapCliCommand::Start;
-            } else if (token == "--stop") {
-                request.command = HydrocapCliCommand::Stop;
-            } else if (token == "--status") {
-                request.command = HydrocapCliCommand::Status;
-            } else if (token == "--trim") {
-                request.command = HydrocapCliCommand::Trim;
-            } else if (token == "--split") {
-                request.command = HydrocapCliCommand::Split;
-            } else if (token == "--join") {
-                request.command = HydrocapCliCommand::Join;
-            } else {
-                request.command = HydrocapCliCommand::Recover;
-            }
-            continue;
-        }
-
-        // 恢复策略：只在 --recover 下有意义，四个之间互斥。
-        if (token == "--keep" || token == "--rename" || token == "--overwrite"
-            || token == "--discard") {
-            if (const HydrocapStatus rejected = rejectInlineValue(); !rejected.ok()) {
-                return rejected;
-            }
-            if (sawRecoveryPolicy) {
-                return usageError("恢复策略只能指定一个（--keep / --rename / --overwrite / "
-                                  "--discard）");
-            }
-            sawRecoveryPolicy = true;
-            if (token == "--keep") {
-                request.recoveryPolicy = HydrocapRecoveryPolicy::Keep;
-            } else if (token == "--rename") {
-                request.recoveryPolicy = HydrocapRecoveryPolicy::Rename;
-            } else if (token == "--overwrite") {
-                request.recoveryPolicy = HydrocapRecoveryPolicy::Overwrite;
-            } else {
-                request.recoveryPolicy = HydrocapRecoveryPolicy::Discard;
-            }
-            continue;
-        }
-
-        if (token == "--dir") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            if (value.empty()) {
-                return usageError("--dir 不能为空");
-            }
-            sawRecoveryDirectory = true;
-            request.recoveryDirectory = std::filesystem::path{value};
-            continue;
-        }
-
-        if (token == "--verbose") {
-            if (const HydrocapStatus rejected = rejectInlineValue(); !rejected.ok()) {
-                return rejected;
-            }
-            request.verbose = true;
-            continue;
-        }
-
-        if (token == "--worker") {
-            if (const HydrocapStatus rejected = rejectInlineValue(); !rejected.ok()) {
-                return rejected;
-            }
-            request.worker = true;
-            continue;
-        }
-
-        if (token == "--pipe") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            if (value.empty()) {
-                return usageError("--pipe 不能为空");
-            }
-            request.pipeName = value;
-            continue;
-        }
-
-        // `--output` 的落点取决于子命令：录制写进输出配置（拆成目录+模板+容器），
-        // 剪辑就是一个目标文件。子命令可能写在它后面，所以这里只记原文，末尾再分发。
-        if (token == "--output") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawOutput = true;
-            outputPathText = value;
-            continue;
-        }
-
-        // ── 剪辑组的参数 ────────────────────────────────────────────────────
-        if (token == "--input") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            if (value.empty()) {
-                return usageError("--input 不能为空");
-            }
-            sawInput = true;
-            // 可重复给：Join 的多段就是靠它列出来的，顺序即拼接顺序。
-            request.inputs.emplace_back(std::filesystem::path{value});
-            continue;
-        }
-
-        if (token == "--begin") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawBegin = true;
-            if (!parseTime(value, request.trimBegin)) {
-                return usageError("--begin 取值非法：\"" + value
-                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
-            }
-            continue;
-        }
-
-        if (token == "--end") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawEnd = true;
-            if (!parseTime(value, request.trimEnd)) {
-                return usageError("--end 取值非法：\"" + value
-                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
-            }
-            continue;
-        }
-
-        if (token == "--at") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            media::HydrocapMediaTime point{0};
-            if (!parseTime(value, point)) {
-                return usageError("--at 取值非法：\"" + value
-                                  + "\"（形如 90 / 1:30 / 0:01:30.500）");
-            }
-            if (point.count() <= 0) {
-                return usageError("--at 必须大于 0：0 位置不存在可切分内容");
-            }
-            request.splitPoints.push_back(point);
-            continue;
-        }
-
-        if (token == "--out-dir") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            if (value.empty()) {
-                return usageError("--out-dir 不能为空");
-            }
-            sawSplitDirectory = true;
-            request.splitDirectory = std::filesystem::path{value};
-            continue;
-        }
-
-        if (token == "--res") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawResolution = true;
-            std::int32_t width = 0;
-            std::int32_t height = 0;
-            if (!parseSize(value, width, height)) {
-                return usageError("--res 取值非法：\"" + value
-                                  + "\"（形如 1280x720，宽高须为偶数且大于 0）");
-            }
-            applyResolution(request.config, width, height);
-            continue;
-        }
-
-        if (token == "--fps") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawFps = true;
-            long long fps = 0;
-            if (!parseUnsigned(value, fps) || fps < 1 || fps > 120) {
-                return usageError("--fps 取值非法：\"" + value + "\"（1–120 的整数）");
-            }
-            request.config.video.format.frameRate = media::HydrocapRational{
-                static_cast<std::int32_t>(fps), 1};
-            continue;
-        }
-
-        if (token == "--bitrate") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawBitrate = true;
-            long long kbps = 0;
-            if (!parseUnsigned(value, kbps) || kbps < 500 || kbps > 50000) {
-                return usageError("--bitrate 取值非法：\"" + value + "\"（500–50000 kbps）");
-            }
-            request.config.video.encoder.bitrateKbps = static_cast<std::uint32_t>(kbps);
-            // 指定码率时 CRF 失效：两个都填会让"到底按哪个走"取决于编码器实现。
-            request.config.video.encoder.quality = 0;
-            continue;
-        }
-
-        if (token == "--audio") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawAudio = true;
-            if (value == "none") {
-                request.config.audio.enabled = false;
-            } else if (value == "mic") {
-                request.config.audio.enabled = true;
-                request.config.audio.loopback = false;
-            } else if (value == "system") {
-                request.config.audio.enabled = true;
-                request.config.audio.loopback = true;
-            } else if (value == "mix") {
-                // 混音（FR-B3-3）：主路是麦克风（输入设备），第二路是系统回环。
-                //
-                // 方向固定成"麦克风 + 系统声"而不是让用户再选一次：需求原文就是这两个，
-                // 而两路同向（都是麦克风或都是回环）既没意义也会抢同一台设备，
-                // config::validate() 也会拒。
-                request.config.audio.enabled = true;
-                request.config.audio.loopback = false;
-                config::HydrocapAudioTrackConfig systemTrack{};
-                systemTrack.enabled = true;
-                systemTrack.loopback = true;
-                // 编码参数与增益留到最后统一同步（见函数末尾）：命令行里
-                // `--audio mix` 可能写在 `--bitrate` 前面，此刻复制会拿到默认值。
-                request.config.audioMixWith = systemTrack;
-            } else {
-                return usageError("--audio 取值非法：\"" + value
-                                  + "\"（none / mic / system / mix）");
-            }
-            continue;
-        }
-
-        if (token == "--backend") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            config::HydrocapCaptureBackend backend{};
-            if (!config::parseCaptureBackend(value, backend)) {
-                return usageError("--backend 取值非法：\"" + value + "\"（auto / wgc / dxgi / gdi）");
-            }
-            request.config.video.captureBackend = backend;
-            sawBackend = true;
-            continue;
-        }
-
-        if (token == "--encoder") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            port::HydrocapEncoderPreference preference{};
-            if (!port::parseEncoderPreference(value, preference)) {
-                return usageError("--encoder 取值非法：\"" + value
-                                  + "\"（auto / software / hardware）");
-            }
-            request.config.video.encoder.preference = preference;
-            sawEncoder = true;
-            continue;
-        }
-
-        if (token == "--audio-format") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            // 只记下来；能不能用由后面的容器适配决定（avi 存不了 aac 等）。
-            request.config.audio.codecId = value;
-            sawAudioFormat = true;
-            continue;
-        }
-
-        if (token == "--duration") {
-            std::string value;
-            if (const HydrocapStatus taken = takeValue(value); !taken.ok()) {
-                return usageError(taken.message());
-            }
-            sawDuration = true;
-            long long seconds = 0;
-            if (!parseUnsigned(value, seconds) || seconds <= 0 || seconds > 24 * 3600) {
-                return usageError("--duration 取值非法：\"" + value + "\"（正整数秒，上限 24 小时）");
-            }
-            request.duration = std::chrono::seconds{seconds};
-            continue;
-        }
-
-        if (token.rfind("--", 0) == 0) {
-            return usageError("未知参数：" + token);
-        }
-        return usageError("无法识别的参数：" + token);
-    }
-
-    if (!sawCommand) {
-        return usageError("缺少子命令（--version / --record / --start / --stop / --status / "
-                          "--recover / --trim / --split / --join）");
-    }
-
-    // 录制参数只对 Record / Start 有意义。其余子命令带了就报错，而不是安静忽略：
-    // `--stop --output b.mp4` 这种写法说明调用方以为输出路径能改，实际停的是另一个文件。
-    const bool records = request.command == HydrocapCliCommand::Record
-                         || request.command == HydrocapCliCommand::Start;
-    const bool edits = isEditCommand(request.command);
-    if (!records) {
-        // 录制参数只对录制子命令有意义。剪辑组共用 `--output`（目标文件本身），
-        // 所以它单独放行，其余一并无条件拒。
-        if (sawResolution || sawFps || sawBitrate || sawAudio || sawDuration || sawAudioFormat
-            || sawBackend || sawEncoder) {
-            return usageError(std::string{"--"} + commandName(request.command)
-                              + " 不接受录制参数（--res / --fps / --bitrate / --audio / "
-                                "--audio-format / --backend / --encoder / --duration）");
-        }
-        if (sawOutput && !edits) {
-            return usageError(std::string{"--"} + commandName(request.command)
-                              + " 不接受录制参数（--output）");
-        }
-    }
-
-    // 剪辑参数与录制参数互不通用：`--record --input a.mp4` 看起来像"录进这个文件"，
-    // 实际 --record 只会新建文件，把用户指的现成文件晾在一边。
-    if (!edits) {
-        if (sawInput || sawBegin || sawEnd || sawSplitDirectory || !request.splitPoints.empty()) {
-            return usageError(std::string{"--"} + commandName(request.command)
-                              + " 不接受剪辑参数（--input / --begin / --end / --at / --out-dir）");
-        }
-    }
-
-    // ── 剪辑组的收尾校验与分发 ─────────────────────────────────────────────
-    //
-    // 中心原则：能在这里拒掉的，就不要留到转码器里才报。转码器的错误只剩一句
-    // "transcode target already exists"，用户看不出是哪个参数写错了。
-    if (edits) {
-        // 恢复策略与剪辑无关，理由同上：`--trim --rename` 看着像"裁剪时顺手改名"。
-        if (sawRecoveryPolicy) {
-            return usageError("恢复策略（--keep / --rename / --overwrite / --discard）只能与 "
-                              "--recover 一起使用");
-        }
-        if (sawRecoveryDirectory) {
-            return usageError("--dir 只能与 --recover 一起使用");
-        }
-        if (request.worker) {
-            return usageError("--worker 只能与 --start 一起使用");
-        }
-
-        // `--output` 在剪辑组里是目标文件本身（不拆成目录+模板）。
-        if (sawOutput) {
-            if (outputPathText.empty()) {
-                return usageError("--output 不能为空");
-            }
-            request.editOutput = std::filesystem::path{outputPathText};
-            request.editContainer = containerFromExtension(request.editOutput.extension().string());
-            if (request.editContainer.empty()) {
-                return usageError("不支持的容器扩展名：\""
-                                  + request.editOutput.extension().string() + "\"（支持 "
-                                  + config::availableContainerList() + "，请使用对应的扩展名）");
-            }
-            if (request.editOutput.stem().empty()) {
-                return usageError("--output 缺少文件名：" + request.editOutput.string());
-            }
-        }
-
-        for (const std::filesystem::path& input : request.inputs) {
-            // 只查"给没给"、"是不是重复"，不查存在性：检查文件的活儿在执行期做一次就够，
-            // 这里做等于在解析器里塞 IO，单测就得准备临时文件了。
-            if (input.empty()) {
-                return usageError("--input 不能为空");
-            }
-        }
-
-        if (request.command == HydrocapCliCommand::Trim) {
-            if (request.inputs.size() != 1) {
-                return usageError("--trim 需要且只接受一个 --input <文件>");
-            }
-            if (!sawOutput) {
-                return usageError("--trim 需要 --output <文件>");
-            }
-            if (request.trimEnd.count() > 0 && request.trimEnd <= request.trimBegin) {
-                return usageError("--end 必须晚于 --begin（得到空片段）");
-            }
-            if (sawSplitDirectory) {
-                return usageError("--out-dir 只与 --split 一起使用");
-            }
-            if (!request.splitPoints.empty()) {
-                return usageError("--at 只与 --split 一起使用");
-            }
-        } else if (request.command == HydrocapCliCommand::Split) {
-            if (request.inputs.size() != 1) {
-                return usageError("--split 需要且只接受一个 --input <文件>");
-            }
-            if (!sawSplitDirectory) {
-                return usageError("--split 需要 --out-dir <目录>");
-            }
-            if (request.splitPoints.empty()) {
-                return usageError("--split 需要至少一个 --at <时间点>");
-            }
-            if (sawOutput) {
-                // 拆分会产出多个文件，单个 --output 只能覆盖其中一段，剩下的去哪没说。
-                return usageError("--split 不接受 --output：请使用 --out-dir <目录>");
-            }
-            if (sawBegin || sawEnd) {
-                return usageError("--split 不接受 --begin / --end：如需裁剪首尾，请先执行 --trim");
-            }
-
-            // 刀口必须升序且不重复。自己排一下，不要求用户按顺序敲：命令行里的顺序
-            // 本来就不该有语义，`--at 60 --at 30` 与 `--at 30 --at 60` 是同一组刀口。
-            std::sort(request.splitPoints.begin(), request.splitPoints.end());
-            for (std::size_t index = 1; index < request.splitPoints.size(); ++index) {
-                if (request.splitPoints[index] == request.splitPoints[index - 1]) {
-                    return usageError("--at 存在重复的时间点（会产生零长度片段）");
-                }
-            }
-        } else { // Join
-            if (request.inputs.size() < 2) {
-                return usageError("--join 需要至少两个 --input（顺序即拼接顺序）");
-            }
-            if (!sawOutput) {
-                return usageError("--join 需要 --output <文件>");
-            }
-            if (sawBegin || sawEnd) {
-                return usageError("--join 不接受 --begin / --end：如需裁剪首尾，请对产物执行 --trim");
-            }
-            if (sawSplitDirectory || !request.splitPoints.empty()) {
-                return usageError("--join 不接受 --out-dir / --at");
-            }
-
-            // 拼接器按**输出**扩展名推断容器，只认 mp4 / mov / mkv；推断不出来就拒绝。
-            // 在解析期拦住：用户拿到的是"用法错误"（退出码 2），而不是等它打开文件、
-            // 往磁盘里写了半个头才拿到"输出失败"（4）。扩展名大小写不敏感。
-            std::string joinExtension = request.editOutput.extension().string();
-            std::transform(joinExtension.begin(), joinExtension.end(), joinExtension.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (joinExtension != ".mp4" && joinExtension != ".mov" && joinExtension != ".mkv") {
-                return usageError("--join 的 --output 扩展名必须是 .mp4 / .mov / .mkv（得到 \""
-                                  + (joinExtension.empty() ? std::string{"<无>"} : joinExtension)
-                                  + "\"）");
-            }
-        }
+    HydrocapCliOptions options;
+    CLI::App app{"Hydrocap 屏幕录制与剪辑", "hydrocap_cli"};
+    const auto commands = registerCommands(app, options, request);
+    const auto showHelp = [&](CLI::App* target, CLI::AppFormatMode mode = CLI::AppFormatMode::Normal) {
+        request.showHelp = true;
+        request.command = target == &app ? Command::Help : commands.at(target);
+        const auto name = target == &app ? app.get_name() : app.get_name() + " " + target->get_name();
+        request.helpText = target->get_formatter()->make_help(target, name, mode);
         return request;
+    };
+    try {
+        // CLI11 的 vector 重载从尾部取参数，不含程序名。
+        app.parse(std::vector<std::string>(args.rbegin(), args.rend() - 1));
+    } catch (const CLI::CallForAllHelp&) {
+        return showHelp(&app, CLI::AppFormatMode::All);
+    } catch (const CLI::CallForHelp&) {
+        const auto selected = app.get_subcommands();
+        return showHelp(selected.empty() ? &app : selected.front());
+    } catch (const CLI::ParseError& error) {
+        return usageError(error.what());
     }
-
-    // `--output` 在录制组里还是老规矩：拆成目录 + 文件名模板 + 容器。
-    if (records && sawOutput) {
-        if (outputPathText.empty()) {
-            return usageError("--output 不能为空");
+    request.command = commands.at(app.get_subcommands().front());
+    // help / version 不参与统一诊断组，也不产生诊断输出；根层前置的开关同样不接受，
+    // 避免“参数被收下但没有效果”。
+    if ((request.command == Command::Help || request.command == Command::Version)
+        && (request.verbose || request.quiet)) {
+        return usageError("help 和 version 不接受 -v/--verbose 或 -q/--quiet");
+    }
+    if (request.command == Command::Help) {
+        if (options.topic.empty()) return showHelp(&app);
+        auto* target = app.get_subcommand_no_throw(options.topic);
+        if (!target) return usageError("未知帮助主题：" + options.topic);
+        return showHelp(target);
+    }
+    using Level = port::HydrocapLogLevel;
+    if (!options.logFile.empty()) {
+        request.logFile = pathFromUtf8(options.logFile);
+        // 在日志后端打开文件之前阻止把日志追加到输入素材、已有成品或可恢复的临时文件。
+        auto ext = utf8FromPath(request.logFile.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (request.logFile.filename().empty() || !containerFromExtension(ext).empty() || ext == ".part") {
+            return usageError("--log-file 请指定日志文件，不要使用录制格式或 .part 扩展名");
         }
-        if (const HydrocapStatus applied = applyOutputPath(std::filesystem::path{outputPathText},
-                                                         request.config.output);
-            !applied.ok()) {
-            return applied;
-        }
-    }
-
-    // `--recover` 的两个专属参数：装到别的子命令上，说明调用方以为它们会生效。
-    // 例如 `--record --rename` 看起来像"录制时顺手改名"，实际什么都不会发生。
-    if (request.command != HydrocapCliCommand::Recover) {
-        if (sawRecoveryPolicy) {
-            return usageError("恢复策略（--keep / --rename / --overwrite / --discard）只能与 "
-                              "--recover 一起使用");
-        }
-        if (sawRecoveryDirectory) {
-            return usageError("--dir 只能与 --recover 一起使用");
-        }
-    }
-
-    if (request.command == HydrocapCliCommand::Record && !sawDuration) {
-        return usageError("--record 需要 --duration <秒>");
-    }
-    if (request.command == HydrocapCliCommand::Start && sawDuration) {
-        return usageError("--start 不接受 --duration：后台录制由 --stop 结束");
-    }
-    if (request.worker) {
-        // worker 只由 --start 生成：子命令必须是 --start，且必须带管道名。
-        // 少了这两条约束，手敲出来的 `--worker` 会变成一个没人能停的录制进程。
-        if (request.command != HydrocapCliCommand::Start) {
-            return usageError("--worker 只能与 --start 一起使用");
-        }
-        if (request.pipeName.empty()) {
-            return usageError("--worker 需要 --pipe <管道名>");
-        }
-    }
-    // 混音的第二路复用第一路的编码参数与音量。
-    //
-    // 这不是"漏了第二个音量参数"：需求 §5.7.2 的 `--audio` 只接受一个取值
-    // （none/mic/system/mix），**没有**为混音的两路各开一个音量开关。所以 CLI 层面
-    // 一份音量、两路共用是符合契约的。
-    // 真正需要分别调音量的场景（麦克风比系统声小很多）由配置对象承担：
-    // `HydrocapRecordingConfig::audioMixWith->volume` 是独立字段，GUI 或手写配置可以填不同值，
-    // 这里只在不被显式指定时沿用第一路的默认值。
-    //
-    // 必须放在解析结束之后做——`--audio mix` 与 `--bitrate` 的先后顺序不该影响结果。
-    if (request.config.isMixedAudio()) {
-        request.config.audioMixWith->encoder = request.config.audio.encoder;
-        request.config.audioMixWith->volume = request.config.audio.volume;
-        request.config.audioMixWith->codecId = request.config.audio.codecId;
-    }
-
-    // ── 按容器落定轨道与编码器 ──────────────────────────────────────────────
-    // 容器与编码器不是自由组合（见 HydrocapContainerProfile）。这里做三件事：
-    //   1. 纯音频容器（wav）自动关掉视频，并记一条提示；视频音频都关时明确报错。
-    //   2. 用户指定了容器**存不了**的音频编码 → 换成容器支持的第一个，并把换掉的
-    //      写进 appliedNotices，由 CLI 打印。不静默。
-    //   3. 视频编码为空 → 用容器支持的第一个；非空但容器不接受 → 明确报错。
-    //
-    // 为什么音频可以自动换、视频不换：换音频只影响音质（aac→mp3 对这个用途几乎无差别），
-    // 用户关心的"能听见"不受影响；换视频编码会改变整个产物的兼容性，用户点名了
-    // h264/hevc 通常是有意的，静默换掉等于骗他。视频冲突交给 validate() 报错。
-    if (records) {
-        const config::HydrocapContainerProfile* profile =
-            config::findContainer(request.config.output.container);
-        if (profile != nullptr) {
-            if (!profile->acceptsVideo && request.config.video.enabled) {
-                // wav 是纯音频容器。用户选了 .wav 就是想要音频，自动关视频比报错更贴合
-                // 意图——否则他还得再补一个不存在的 --no-video。
-                request.config.video.enabled = false;
-                request.appliedNotices.push_back("容器 " + request.config.output.container
-                                                 + " 只存音频，已自动关闭视频");
-            }
-            if (!request.config.video.enabled && !request.config.audio.enabled) {
-                return usageError("容器 " + request.config.output.container
-                                  + " 无视频流，且音频已关闭，此配置不会产生任何内容");
-            }
-
-            if (request.config.audio.enabled) {
-                std::string rejected;
-                const std::string resolved = config::resolveAudioCodecForContainer(
-                    *profile, request.config.audio.codecId, rejected);
-                if (resolved.empty()) {
-                    return usageError("容器 " + request.config.output.container
-                                      + " 不支持任何音频编码，请使用 --audio none 关闭音频");
-                }
-                if (!rejected.empty()) {
-                    request.appliedNotices.push_back("容器 " + request.config.output.container
-                                                     + " 不支持 " + rejected + " 音频，已自动改用 "
-                                                     + resolved);
-                }
-                request.config.audio.codecId = resolved;
-                if (request.config.audioMixWith) {
-                    request.config.audioMixWith->codecId = resolved;
-                }
-            }
-
-            if (request.config.video.enabled) {
-                if (request.config.video.codecId.empty()) {
-                    request.config.video.codecId =
-                        profile->videoCodecs != nullptr && profile->videoCodecs[0] != nullptr
-                            ? profile->videoCodecs[0]
-                            : std::string{};
-                } else if (!config::containerAcceptsVideoCodec(*profile,
-                                                               request.config.video.codecId)) {
-                    return usageError("容器 " + request.config.output.container
-                                      + " 不支持视频编码 " + request.config.video.codecId
-                                      + "，请改用该容器支持的编码或更换容器");
-                }
+        for (const auto& input : options.inputs) {
+            std::error_code error;
+            if (std::filesystem::equivalent(request.logFile, pathFromUtf8(input), error)) {
+                return usageError("--log-file 不能指向输入素材");
             }
         }
     }
-
-    if (records) {
-        // 用与会话工厂完全相同的校验：两处各写一套的话，"参数能过 CLI、过不了工厂"
-        // 会变成一条只在某些取值下出现的失败路径。
-        std::string reason;
-        if (!config::validate(request.config, &reason)) {
-            return usageError(reason);
+    if (options.logLevel.empty()) {
+        if (request.verbose) request.logLevel = Level::Debug;
+        else if (request.worker || !request.logFile.empty()) request.logLevel = Level::Info;
+    } else {
+        for (auto level : {Level::Trace, Level::Debug, Level::Info, Level::Warn, Level::Error}) {
+            if (options.logLevel == port::toString(level)) request.logLevel = level;
         }
+    }
+    if (!options.logLevel.empty() || request.verbose) request.consoleLevel = request.logLevel;
+    if (isEditCommand(request.command)) return makeEditRequest(std::move(request), options);
+    if (request.command == Command::Recover) request.recoveryDirectory = pathFromUtf8(options.directory);
+    if (request.command == Command::Record || request.command == Command::Start) {
+        // CLI11 将别名与主命令视为同一命令；仅旧脚本要求必须指定时长。
+        if (args[1] == "--record" && options.duration.empty()) return usageError("--record 需要 --duration <秒>");
+        return makeRecordingRequest(std::move(request), options);
     }
     return request;
 }
