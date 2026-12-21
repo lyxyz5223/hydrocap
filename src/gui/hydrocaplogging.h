@@ -2,28 +2,36 @@
 
 #include <QString>
 
+#include <memory>
+
+namespace hydrocap::logging {
+class HydrocapLogSession;
+}
+
 namespace hydrocap::gui {
 
 /**
- * @brief 应用运行日志与崩溃捕获的安装入口。
+ * @brief 管理 GUI 进程的共享日志会话及 Qt 消息桥接。
  *
- * 安装后：
- *   * 所有 qDebug / qInfo / qWarning / qCritical / qFatal 同时写入日志文件；
- *   * 未处理异常、std::terminate、致命信号会往同一个文件追加崩溃报告和调用栈。
+ * 在主线程创建一次，先于窗口和运行时构造、晚于它们析构。原生崩溃捕获由入口单独安装。
  *
  * 日志文件位于系统应用配置目录下（Windows 为
- * %LOCALAPPDATA%/hydrocap/hydrocap/hydrocap-日期-时间-PID.log），保留最近 30 个。
+ * %LOCALAPPDATA%/hydrocap/hydrocap/hydrocap-日期-时间-PID.log），启动时清理历史文件。
  * 安装时应已设置 QCoreApplication 的 applicationName / organizationName。
  */
 class HydrocapLogging final {
 public:
-    HydrocapLogging() = delete;
+    explicit HydrocapLogging(QString directory = {});
+    ~HydrocapLogging();
+    HydrocapLogging(const HydrocapLogging&) = delete;
+    HydrocapLogging& operator=(const HydrocapLogging&) = delete;
 
-    /** @brief 安装日志处理器与崩溃捕获；重复调用只生效一次。 */
-    static void install();
+    /** @return 供原生崩溃捕获使用的目标路径。 */
+    const QString& logPath() const noexcept { return m_logPath; }
 
-    /** @return 当前日志文件的完整路径；未安装或无法创建时为空。 */
-    static QString logPath();
+private:
+    QString m_logPath;
+    std::unique_ptr<logging::HydrocapLogSession> m_session;
 };
 
 } // namespace hydrocap::gui

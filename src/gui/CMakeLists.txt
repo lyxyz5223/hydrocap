@@ -36,6 +36,8 @@ add_library(hydrocap_gui STATIC
     hydrocapclickoverlay.h
     hydrocapcamera.cpp
     hydrocapcamera.h
+    hydrocapcrashhandler.cpp
+    hydrocapcrashhandler.h
     hydrocapeditorwindow.cpp
     hydrocapeditorwindow.h
     hydrocapffmpeg.cpp
@@ -170,12 +172,14 @@ add_library(hydrocap::gui ALIAS hydrocap_gui)
 set_target_properties(hydrocap_gui PROPERTIES AUTOMOC ON)
 
 target_link_libraries(hydrocap_gui
+    PRIVATE hydrocap::logging
     PUBLIC hydrocap::runtime hydrocap::ipc hydrocap::codec Qt6::Widgets Qt6::Multimedia
            Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent hydrocap::media)
 
 if (WIN32)
-    # SHAppBarMessage 在 shell32 里；崩溃日志解析调用栈符号需要 dbghelp。
-    target_link_libraries(hydrocap_gui PRIVATE shell32 dbghelp)
+# SHAppBarMessage 在 shell32 里。崩溃报告只在独立线程里调用 Win32（VirtualQuery /
+# GetMappedFileNameW）写原始地址与模块偏移，不再链接或加载 dbghelp。
+target_link_libraries(hydrocap_gui PRIVATE shell32)
     # window band 是 Windows 8 才有的未公开接口；目标系统版本不够时整段代码不编译。
     if (CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 6.2)
         target_compile_definitions(hydrocap_gui PRIVATE HYDROCAP_HAS_WINDOW_BAND=1)

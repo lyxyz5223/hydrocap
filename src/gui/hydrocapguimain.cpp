@@ -11,6 +11,7 @@
  *     之间持有。入口只在"启动时把残留 .part 补写完整"这一小段借用一下。
  */
 
+#include "gui/hydrocapcrashhandler.h"
 #include "gui/hydrocapicons.h"
 #include "gui/hydrocaplogging.h"
 #include "gui/hydrocapmainwindow.h"
@@ -122,7 +123,8 @@ int main(int argc, char* argv[])
     QApplication::setOrganizationName(QStringLiteral("hydrocap"));
     // 尽可能早地装上日志：之后启动、录制、剪辑各阶段的 qInfo/qWarning 都会落盘，
     // 崩溃时也会往同一个文件追加调用栈。
-    hydrocap::gui::HydrocapLogging::install();
+    const hydrocap::gui::HydrocapLogging logging;
+    hydrocap::gui::installCrashHandlers(logging.logPath());
     // 程序图标：设成"应用程序级"的那一份，所有顶层窗口（主窗口、悬浮条、标注层、
     // 倒计时叠层、对话框）自动继承，不必一个个 setWindowIcon。
     // 与 exe 里的图标资源是同一张图（assets/hydrocapappicon.*，同一个脚本生成）。

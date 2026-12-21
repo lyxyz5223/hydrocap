@@ -1,545 +1,193 @@
 #include "gui/hydrocaplogging.h"
 
+#include "gui/hydrocapcrashhandler.h"
+#include "logging/hydrocaplog.h"
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QMutex>
-#include <QMutexLocker>
+#include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 #include <QStringList>
-#include <QThread>
 #include <QtGlobal>
 
-#include <algorithm>
 #include <atomic>
-#include <csignal>
-#include <cstdarg>
-#include <cstdio>
-#include <cstdlib>
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
-#include <cwchar>
-#include <exception>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #ifdef Q_OS_WIN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
-#include <dbghelp.h>
-#endif
-
-#ifdef _MSC_VER
-#include <crtdbg.h>
 #endif
 
 namespace hydrocap::gui {
 namespace {
 
-QFile* g_logFile = nullptr;
-QMutex g_logMutex;
-QtMessageHandler g_previousHandler = nullptr;
-bool g_installed = false;
-bool g_exitMarkerRegistered = false;
-QString g_logPath;
-std::atomic_bool g_crashReported{false};
-thread_local bool t_inMessageHandler = false;
-
+std::atomic<QtMessageHandler> g_previousHandler{nullptr};
+thread_local bool g_inMessageHandler = false;
 constexpr int g_keepLogCount = 30;
+constexpr std::size_t g_maxCategoryLength = 96;
 
-#ifdef Q_OS_WIN
-wchar_t g_crashLogPath[32768];
-void crashReportFromMessage(const char* message);
-#endif
-
-QString levelLabel(QtMsgType type)
+logging::Level levelFor(QtMsgType type) noexcept
 {
     switch (type) {
-    case QtDebugMsg:
-        return QStringLiteral("DEBUG");
-    case QtInfoMsg:
-        return QStringLiteral("INFO ");
-    case QtWarningMsg:
-        return QStringLiteral("WARN ");
+    case QtDebugMsg: return logging::Level::Debug;
+    case QtInfoMsg: return logging::Level::Info;
+    case QtWarningMsg: return logging::Level::Warn;
     case QtCriticalMsg:
-        return QStringLiteral("ERROR");
-    case QtFatalMsg:
-        return QStringLiteral("FATAL");
+    case QtFatalMsg: return logging::Level::Error;
     }
-    return QStringLiteral("INFO ");
+    return logging::Level::Info;
 }
 
-void writeNormalExitMarker()
+bool processStillRunning(quint32 pid)
 {
-    QMutexLocker locker(&g_logMutex);
-    if (g_logFile == nullptr || !g_logFile->isOpen()) {
-        return;
+#ifdef Q_OS_WIN
+    // 单实例检查前另一进程可能还在录制。无法确认已退出时，宁可多留一份。
+    const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (process == nullptr) return GetLastError() != ERROR_INVALID_PARAMETER;
+    const bool running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+    CloseHandle(process);
+    return running;
+#else
+    return pid == QCoreApplication::applicationPid();
+#endif
+}
+
+// 分类名可以由任意调用方传入，不能原样写进日志的 [%n] 字段：只保留可打印 ASCII，
+// 并把 ']' 也替换掉，避免换行或提前闭合字段伪造日志行；空名与 Qt 的 "default" 沿用
+// 原来的回退名 "qt"。限长与 FFmpeg 桥的分类一致（96 个字符）。
+std::string categoryFor(const QMessageLogContext& context)
+{
+    if (context.category == nullptr) return "qt";
+    const std::string_view name{context.category};
+    if (name.empty() || name == "default") return "qt";
+    std::string category;
+    category.reserve(std::min(name.size(), g_maxCategoryLength));
+    for (const char raw : name) {
+        if (category.size() >= g_maxCategoryLength) break;
+        const auto ch = static_cast<unsigned char>(raw);
+        const bool printable = ch >= 0x20 && ch < 0x7f;
+        category.push_back(printable && ch != static_cast<unsigned char>(']')
+                               ? static_cast<char>(ch)
+                               : '?');
     }
-    const QByteArray line =
-        (QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"))
-         + QStringLiteral(" [INFO ] [logging] 进程正常退出\r\n"))
-            .toUtf8();
-    g_logFile->write(line);
-    g_logFile->flush();
+    return category;
 }
 
 void rotateOldLogs(const QDir& dir)
 {
-    const QStringList names = dir.entryList({QStringLiteral("hydrocap-*.log")},
-                                            QDir::Files, QDir::Name);
-    int excess = names.size() - (g_keepLogCount - 1);
-    for (const QString& name : names) {
-        if (excess <= 0) {
-            break;
-        }
-        QFile::remove(dir.filePath(name));
-        --excess;
+    // 只清理本程序产生的时间戳-PID 日志及 spdlog 的数字轮转副本。
+    const QRegularExpression pattern(QStringLiteral(R"(^hydrocap-[0-9]{8}-[0-9]{6}-([0-9]+)(?:\.[12])?\.log$)"));
+    const auto names = dir.entryList({QStringLiteral("hydrocap-*.log")},
+                                     QDir::Files | QDir::NoSymLinks);
+    std::vector<QFileInfo> history;
+    history.reserve(static_cast<std::size_t>(names.size()));
+    for (const auto& name : names) {
+        if (!pattern.match(name).hasMatch()) continue;
+        history.emplace_back(dir.filePath(name));
+    }
+    // QDir 的 Time 排序方向依赖默认顺序约定；这里显式按修改时间从新到旧排序。
+    std::sort(history.begin(), history.end(), [](const QFileInfo& left, const QFileInfo& right) {
+        const auto leftTime = left.lastModified();
+        const auto rightTime = right.lastModified();
+        if (leftTime != rightTime) return leftTime > rightTime;
+        return left.fileName() > right.fileName();
+    });
+    int retained = 0;
+    for (const auto& item : history) {
+        const auto name = item.fileName();
+        const auto match = pattern.match(name);
+        if (++retained < g_keepLogCount) continue;
+        const auto pid = match.captured(1).toUInt();
+        if (pid && !processStillRunning(pid)) QFile::remove(dir.filePath(name));
     }
 }
 
 void messageHandler(QtMsgType type, const QMessageLogContext& context, const QString& message)
 {
-    if (t_inMessageHandler) {
-        if (g_previousHandler != nullptr) {
-            g_previousHandler(type, context, message);
-        }
+    if (type == QtFatalMsg) reportQtFatal(message);
+    // 保存安装时的上一个处理器。为空或就是自己时不转发：前者无处理对象，后者直接
+    // 调用会绕开 Qt 的分发并无限递归。
+    const auto previous = g_previousHandler.load();
+    const bool forward = previous != nullptr && previous != messageHandler;
+    if (g_inMessageHandler) {
+        // 递归保护只阻止再次进入统一日志。Qt 6.7 的 qt_message_print 在处理器重入时
+        // 会直接写 stderr、根本不调用本函数，所以真实 Qt 消息到不了这里；若宿主直接
+        // 重入调用本处理器，仍把消息交还给 previous，避免它的诊断被吞掉。
+        if (forward) previous(type, context, message);
         return;
     }
-    t_inMessageHandler = true;
-
-    QString text = message;
-    text.replace(QLatin1Char('\n'), QStringLiteral("\n    "));
-    QString line = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
-    line += QStringLiteral(" [") + levelLabel(type) + QStringLiteral("] [T");
-    line += QString::number(reinterpret_cast<quintptr>(QThread::currentThreadId()));
-    line += QLatin1Char(']');
-    if (context.category != nullptr && std::strcmp(context.category, "default") != 0) {
-        line += QStringLiteral(" [") + QString::fromUtf8(context.category) + QLatin1Char(']');
-    }
-    if (context.file != nullptr) {
-        const QString file = QString::fromUtf8(context.file).section(QLatin1Char('/'), -1);
-        line += QLatin1Char(' ') + file;
-        if (context.line > 0) {
-            line += QLatin1Char(':') + QString::number(context.line);
+    QScopedValueRollback<bool> guard(g_inMessageHandler, true);
+    const auto level = levelFor(type);
+    // 与 FFmpeg 桥同理：后端不接受该级别时不构造 QString、不拼前缀、不做 std::string
+    // 转换；previous 处理器的转发不经过级别过滤，始终照常执行。
+    if (logging::detail::accepts(level)) {
+        const auto category = categoryFor(context);
+        QString text = message;
+        text.replace(QLatin1Char('\n'), QStringLiteral("\n    "));
+        if (context.file) {
+            const QString file = QDir::fromNativeSeparators(QString::fromUtf8(context.file))
+                                     .section(QLatin1Char('/'), -1);
+            text.prepend(file + QLatin1Char(':') + QString::number(context.line) + QLatin1Char(' '));
         }
+        logging::write(level, category, text.toStdString());
     }
-    line += QLatin1Char(' ') + text + QStringLiteral("\r\n");
-
-    const QByteArray bytes = line.toUtf8();
-    {
-        QMutexLocker locker(&g_logMutex);
-        if (g_logFile != nullptr && g_logFile->isOpen()) {
-            g_logFile->write(bytes);
-            g_logFile->flush();
-        }
-    }
-
-    t_inMessageHandler = false;
-
-#ifdef Q_OS_WIN
-    if (type == QtFatalMsg) {
-        // qFatal 会紧跟着 abort；趁这里调用栈还在，先写一份带有消息的崩溃报告。
-        const QByteArray description = message.toUtf8();
-        crashReportFromMessage(description.constData());
-    }
-#endif
-    if (g_previousHandler != nullptr) {
-        g_previousHandler(type, context, message);
-    }
+    // 保留原调试器/宿主处理器，但避免转发环路。
+    if (forward) previous(type, context, message);
 }
-
-#ifdef Q_OS_WIN
-
-void crashWriteText(HANDLE file, const char* text)
-{
-    if (file == INVALID_HANDLE_VALUE || text == nullptr) {
-        return;
-    }
-    DWORD written = 0;
-    WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
-}
-
-void crashPrintf(HANDLE file, const char* format, ...)
-{
-    char buffer[2048];
-    va_list args;
-    va_start(args, format);
-    const int length = std::vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
-    if (length > 0) {
-        crashWriteText(file, buffer);
-    }
-}
-
-void wideToUtf8(const wchar_t* text, char* output, int outputSize)
-{
-    if (output == nullptr || outputSize <= 0) {
-        return;
-    }
-    output[0] = '\0';
-    if (text != nullptr) {
-        WideCharToMultiByte(CP_UTF8, 0, text, -1, output, outputSize, nullptr, nullptr);
-    }
-}
-
-const char* exceptionLabel(DWORD code)
-{
-    switch (code) {
-    case EXCEPTION_ACCESS_VIOLATION:
-        return "访问冲突 (EXCEPTION_ACCESS_VIOLATION)";
-    case EXCEPTION_IN_PAGE_ERROR:
-        return "页错误 (EXCEPTION_IN_PAGE_ERROR)";
-    case EXCEPTION_STACK_OVERFLOW:
-        return "栈溢出 (EXCEPTION_STACK_OVERFLOW)";
-    case EXCEPTION_INT_DIVIDE_BY_ZERO:
-        return "整数除零 (EXCEPTION_INT_DIVIDE_BY_ZERO)";
-    case EXCEPTION_INT_OVERFLOW:
-        return "整数溢出 (EXCEPTION_INT_OVERFLOW)";
-    case EXCEPTION_ILLEGAL_INSTRUCTION:
-        return "非法指令 (EXCEPTION_ILLEGAL_INSTRUCTION)";
-    case EXCEPTION_PRIV_INSTRUCTION:
-        return "特权指令 (EXCEPTION_PRIV_INSTRUCTION)";
-    case EXCEPTION_FLT_DIVIDE_BY_ZERO:
-        return "浮点除零 (EXCEPTION_FLT_DIVIDE_BY_ZERO)";
-    case EXCEPTION_DATATYPE_MISALIGNMENT:
-        return "数据未对齐 (EXCEPTION_DATATYPE_MISALIGNMENT)";
-    case EXCEPTION_GUARD_PAGE:
-        return "保护页 (EXCEPTION_GUARD_PAGE)";
-    case EXCEPTION_BREAKPOINT:
-        return "断点 (EXCEPTION_BREAKPOINT)";
-    default:
-        return "未知异常";
-    }
-}
-
-bool modulePathForAddress(void* address, wchar_t* path, int pathChars, DWORD64& base)
-{
-    HMODULE module = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(address), &module)
-        == 0
-        || module == nullptr) {
-        return false;
-    }
-    base = reinterpret_cast<DWORD64>(module);
-    const DWORD length = GetModuleFileNameW(module, path, static_cast<DWORD>(pathChars));
-    return length > 0;
-}
-
-void crashWriteStack(HANDLE file)
-{
-    void* frames[64];
-    const USHORT count = CaptureStackBackTrace(0, 64, frames, nullptr);
-    crashPrintf(file, "\r\n---- 调用栈（%u 帧）----\r\n", static_cast<unsigned>(count));
-    const HANDLE process = GetCurrentProcess();
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-    const BOOL symbols = SymInitialize(process, nullptr, TRUE);
-    for (USHORT i = 0; i < count; ++i) {
-        const DWORD64 address = reinterpret_cast<DWORD64>(frames[i]);
-        wchar_t modulePath[1024];
-        DWORD64 base = 0;
-        if (modulePathForAddress(frames[i], modulePath, 1024, base)) {
-            char utf8Path[2048];
-            wideToUtf8(modulePath, utf8Path, sizeof(utf8Path));
-            crashPrintf(file, "  #%02u %s+0x%llX", static_cast<unsigned>(i), utf8Path,
-                        static_cast<unsigned long long>(address - base));
-        } else {
-            crashPrintf(file, "  #%02u 0x%llX", static_cast<unsigned>(i),
-                        static_cast<unsigned long long>(address));
-        }
-        if (symbols) {
-            alignas(SYMBOL_INFO) unsigned char symbolBuffer[sizeof(SYMBOL_INFO)
-                                                            + MAX_SYM_NAME * sizeof(TCHAR)];
-            ZeroMemory(symbolBuffer, sizeof(symbolBuffer));
-            auto* symbol = reinterpret_cast<SYMBOL_INFO*>(symbolBuffer);
-            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-            symbol->MaxNameLen = MAX_SYM_NAME;
-            DWORD64 displacement = 0;
-            if (SymFromAddr(process, address, &displacement, symbol) != 0) {
-                crashPrintf(file, " %s+0x%llX", symbol->Name,
-                            static_cast<unsigned long long>(displacement));
-            }
-            IMAGEHLP_LINE64 lineInfo;
-            ZeroMemory(&lineInfo, sizeof(lineInfo));
-            lineInfo.SizeOfStruct = sizeof(lineInfo);
-            DWORD lineDisplacement = 0;
-            if (SymGetLineFromAddr64(process, address, &lineDisplacement, &lineInfo) != 0
-                && lineInfo.FileName != nullptr) {
-                crashPrintf(file, " (%s:%lu)", lineInfo.FileName,
-                            static_cast<unsigned long>(lineInfo.LineNumber));
-            }
-        }
-        crashWriteText(file, "\r\n");
-    }
-    if (symbols) {
-        SymCleanup(process);
-    }
-}
-
-void crashWriteRegisters(HANDLE file, const EXCEPTION_POINTERS* info)
-{
-    if (info == nullptr || info->ContextRecord == nullptr) {
-        return;
-    }
-    const CONTEXT* context = info->ContextRecord;
-    crashWriteText(file, "---- 寄存器 ----\r\n");
-#if defined(_M_X64)
-    crashPrintf(file, "RIP=0x%016llX RSP=0x%016llX RBP=0x%016llX\r\n",
-                static_cast<unsigned long long>(context->Rip),
-                static_cast<unsigned long long>(context->Rsp),
-                static_cast<unsigned long long>(context->Rbp));
-    crashPrintf(file, "RAX=0x%016llX RBX=0x%016llX RCX=0x%016llX RDX=0x%016llX\r\n",
-                static_cast<unsigned long long>(context->Rax),
-                static_cast<unsigned long long>(context->Rbx),
-                static_cast<unsigned long long>(context->Rcx),
-                static_cast<unsigned long long>(context->Rdx));
-    crashPrintf(file, "RSI=0x%016llX RDI=0x%016llX R8 =0x%016llX R9 =0x%016llX\r\n",
-                static_cast<unsigned long long>(context->Rsi),
-                static_cast<unsigned long long>(context->Rdi),
-                static_cast<unsigned long long>(context->R8),
-                static_cast<unsigned long long>(context->R9));
-#elif defined(_M_IX86)
-    crashPrintf(file, "EIP=0x%08lX ESP=0x%08lX EBP=0x%08lX\r\n",
-                static_cast<unsigned long>(context->Eip),
-                static_cast<unsigned long>(context->Esp),
-                static_cast<unsigned long>(context->Ebp));
-    crashPrintf(file, "EAX=0x%08lX EBX=0x%08lX ECX=0x%08lX EDX=0x%08lX\r\n",
-                static_cast<unsigned long>(context->Eax),
-                static_cast<unsigned long>(context->Ebx),
-                static_cast<unsigned long>(context->Ecx),
-                static_cast<unsigned long>(context->Edx));
-#endif
-}
-
-void crashWriteReport(const char* trigger, EXCEPTION_POINTERS* info, const char* detail)
-{
-    if (g_crashReported.exchange(true)) {
-        return;
-    }
-    if (g_crashLogPath[0] == L'\0') {
-        return;
-    }
-    HANDLE file = CreateFileW(g_crashLogPath, FILE_APPEND_DATA,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    SYSTEMTIME time;
-    GetLocalTime(&time);
-    crashWriteText(file, "\r\n================ 崩溃报告 ================\r\n");
-    crashPrintf(file, "时间: %04u-%02u-%02u %02u:%02u:%02u.%03u\r\n",
-                static_cast<unsigned>(time.wYear), static_cast<unsigned>(time.wMonth),
-                static_cast<unsigned>(time.wDay), static_cast<unsigned>(time.wHour),
-                static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond),
-                static_cast<unsigned>(time.wMilliseconds));
-    crashPrintf(file, "触发: %s\r\n", trigger);
-    if (detail != nullptr && detail[0] != '\0') {
-        crashPrintf(file, "说明: %s\r\n", detail);
-    }
-    crashPrintf(file, "进程: PID=%lu 线程=%lu\r\n",
-                static_cast<unsigned long>(GetCurrentProcessId()),
-                static_cast<unsigned long>(GetCurrentThreadId()));
-
-    if (info != nullptr && info->ExceptionRecord != nullptr) {
-        const EXCEPTION_RECORD* record = info->ExceptionRecord;
-        crashPrintf(file, "异常代码: 0x%08lX %s\r\n",
-                    static_cast<unsigned long>(record->ExceptionCode),
-                    exceptionLabel(record->ExceptionCode));
-        wchar_t modulePath[1024];
-        DWORD64 base = 0;
-        char utf8Path[2048];
-        if (modulePathForAddress(record->ExceptionAddress, modulePath, 1024, base)) {
-            wideToUtf8(modulePath, utf8Path, sizeof(utf8Path));
-            crashPrintf(file, "异常地址: 0x%llX (%s+0x%llX)\r\n",
-                        static_cast<unsigned long long>(
-                            reinterpret_cast<DWORD64>(record->ExceptionAddress)),
-                        utf8Path,
-                        static_cast<unsigned long long>(
-                            reinterpret_cast<DWORD64>(record->ExceptionAddress) - base));
-        } else {
-            crashPrintf(file, "异常地址: 0x%llX\r\n",
-                        static_cast<unsigned long long>(
-                            reinterpret_cast<DWORD64>(record->ExceptionAddress)));
-        }
-        if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-            && record->NumberParameters >= 2) {
-            const ULONG_PTR operation = record->ExceptionInformation[0];
-            const char* action = operation == 0 ? "读取" : (operation == 1 ? "写入" : "执行");
-            crashPrintf(file, "访问冲突: %s地址 0x%llX\r\n", action,
-                        static_cast<unsigned long long>(record->ExceptionInformation[1]));
-        }
-    }
-    crashWriteRegisters(file, info);
-    crashWriteStack(file);
-    crashWriteText(file, "---- 崩溃报告结束 ----\r\n");
-    FlushFileBuffers(file);
-    CloseHandle(file);
-}
-
-void crashReportFromMessage(const char* message)
-{
-    crashWriteReport("Qt qFatal", nullptr, message);
-}
-
-LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* info)
-{
-    crashWriteReport("未处理的 Win32 异常", info, "进程即将终止；下面给出异常信息与调用栈。");
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
-void terminateHandler()
-{
-    crashWriteReport("std::terminate（未捕获的 C++ 异常，或线程析构时仍可 join）", nullptr, nullptr);
-    std::abort();
-}
-
-void signalHandler(int signalNumber)
-{
-    const char* name = "未知信号";
-    switch (signalNumber) {
-    case SIGABRT:
-        name = "SIGABRT（qFatal / abort）";
-        break;
-    case SIGSEGV:
-        name = "SIGSEGV（段错误）";
-        break;
-    case SIGFPE:
-        name = "SIGFPE（算术异常）";
-        break;
-    case SIGILL:
-        name = "SIGILL（非法指令）";
-        break;
-    default:
-        break;
-    }
-    crashWriteReport("致命信号", nullptr, name);
-    std::signal(signalNumber, SIG_DFL);
-    std::raise(signalNumber);
-    std::_Exit(128 + signalNumber);
-}
-
-#ifdef _MSC_VER
-void invalidParameterHandler(const wchar_t* expression, const wchar_t* function,
-                             const wchar_t* file, unsigned int line, uintptr_t)
-{
-    char buffer[2048];
-    char functionText[512];
-    char fileName[1024];
-    wideToUtf8(function, functionText, sizeof(functionText));
-    wideToUtf8(file, fileName, sizeof(fileName));
-    std::snprintf(buffer, sizeof(buffer), "函数=%s 文件=%s:%u", functionText, fileName, line);
-    (void)expression;
-    crashWriteReport("CRT 无效参数处理", nullptr, buffer);
-}
-
-void purecallHandler()
-{
-    crashWriteReport("调用纯虚函数 (purecall)", nullptr, nullptr);
-    std::abort();
-}
-#endif
-
-void installCrashHandlers(const QString& path)
-{
-    const QString native = QDir::toNativeSeparators(path);
-    const std::wstring wide = native.toStdWString();
-    const size_t copyLength = std::min(wide.size(), size_t(32767));
-    std::wmemcpy(g_crashLogPath, wide.c_str(), copyLength);
-    g_crashLogPath[copyLength] = L'\0';
-
-    SetUnhandledExceptionFilter(unhandledExceptionFilter);
-    std::set_terminate(terminateHandler);
-    std::signal(SIGABRT, signalHandler);
-    std::signal(SIGSEGV, signalHandler);
-    std::signal(SIGFPE, signalHandler);
-    std::signal(SIGILL, signalHandler);
-#ifdef _MSC_VER
-    _set_invalid_parameter_handler(invalidParameterHandler);
-    _set_purecall_handler(purecallHandler);
-#endif
-}
-
-#else
-
-void installCrashHandlers(const QString&)
-{
-    std::set_terminate([] {
-        std::fputs("hydrocap: std::terminate\n", stderr);
-        std::abort();
-    });
-}
-
-#endif
 
 } // namespace
 
-void HydrocapLogging::install()
+HydrocapLogging::HydrocapLogging(QString directory)
 {
-    if (g_installed) {
-        return;
-    }
-    g_installed = true;
-
-    QString directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (directory.isEmpty() && QCoreApplication::instance() != nullptr) {
+    if (directory.isEmpty()) directory = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (directory.isEmpty() && QCoreApplication::instance()) {
         directory = QCoreApplication::applicationDirPath() + QStringLiteral("/logs");
     }
-    if (directory.isEmpty()) {
-        directory = QDir::tempPath() + QStringLiteral("/hydrocap-logs");
-    }
+    if (directory.isEmpty()) directory = QDir::tempPath() + QStringLiteral("/hydrocap-logs");
     QDir().mkpath(directory);
     const QDir dir(directory);
     rotateOldLogs(dir);
 
-    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-    const QString fileName = QStringLiteral("hydrocap-%1-%2.log")
-                                 .arg(stamp)
-                                 .arg(QCoreApplication::applicationPid());
-    g_logPath = dir.filePath(fileName);
+    const auto now = QDateTime::currentDateTime();
+    const auto pid = QCoreApplication::applicationPid();
+    m_logPath = dir.filePath(QStringLiteral("hydrocap-%1-%2.log")
+                                 .arg(now.toString(QStringLiteral("yyyyMMdd-HHmmss"))).arg(pid));
+    logging::Options options;
+    options.file = m_logPath.toStdWString();
+#ifdef QT_DEBUG
+    options.level = logging::Level::Debug;
+#endif
+    m_session = std::make_unique<logging::Session>(std::move(options));
+    g_previousHandler.store(qInstallMessageHandler(messageHandler));
 
-    g_logFile = new QFile(g_logPath);
-    if (g_logFile->open(QIODevice::WriteOnly | QIODevice::Append)) {
-        if (g_logFile->size() == 0) {
-            g_logFile->write("\xEF\xBB\xBF");
-        }
-    } else {
-        delete g_logFile;
-        g_logFile = nullptr;
+    const auto startup = [](const QString& message) {
+        logging::write(logging::Level::Info, "logging", message.toStdString());
+    };
+    startup(QStringLiteral("日志文件: %1").arg(QDir::toNativeSeparators(m_logPath)));
+    startup(QStringLiteral("启动 hydrocap PID=%1 时间=%2").arg(pid).arg(now.toString(Qt::ISODateWithMs)));
+    startup(QStringLiteral("编译时间 %1 %2").arg(QStringLiteral(__DATE__), QStringLiteral(__TIME__)));
+    startup(QStringLiteral("工作目录: %1").arg(QDir::currentPath()));
+    if (QCoreApplication::instance()) {
+        startup(QStringLiteral("命令行: %1").arg(QCoreApplication::arguments().join(QLatin1Char(' '))));
     }
-
-    installCrashHandlers(g_logPath);
-    g_previousHandler = qInstallMessageHandler(messageHandler);
-    if (!g_exitMarkerRegistered) {
-        g_exitMarkerRegistered = true;
-        std::atexit(writeNormalExitMarker);
-    }
-
-    qInfo().noquote() << QStringLiteral("[logging] 日志文件: %1")
-                             .arg(QDir::toNativeSeparators(g_logPath));
-    QStringList args;
-    if (QCoreApplication::instance() != nullptr) {
-        args = QCoreApplication::arguments();
-    }
-    qInfo().noquote() << QStringLiteral("[logging] 启动 hydrocap PID=%1 时间=%2")
-                             .arg(QCoreApplication::applicationPid())
-                             .arg(QDateTime::currentDateTime().toString(
-                                 Qt::ISODateWithMs));
-    qInfo().noquote() << QStringLiteral("[logging] 编译时间 %1 %2")
-                             .arg(QStringLiteral(__DATE__), QStringLiteral(__TIME__));
-    qInfo().noquote() << QStringLiteral("[logging] 工作目录: %1")
-                             .arg(QDir::currentPath());
-    qInfo().noquote() << QStringLiteral("[logging] 命令行: %1")
-                             .arg(args.join(QLatin1Char(' ')));
+    logging::flush(); // 启动阶段即使异常退出，也有进程标识可供关联。
 }
 
-QString HydrocapLogging::logPath()
+HydrocapLogging::~HydrocapLogging()
 {
-    return g_logPath;
+    qInstallMessageHandler(g_previousHandler.load());
+    // 窗口和运行时已析构。先排空积压以保留退出标记，随后 Session 析构收尾。
+    logging::flush();
+    logging::write(logging::Level::Info, "logging", "进程正常退出");
 }
 
 } // namespace hydrocap::gui
