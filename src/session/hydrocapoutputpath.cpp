@@ -1,4 +1,5 @@
 #include "session/hydrocapoutputpath.h"
+#include "hydrocaputf8path.h"
 
 #include "hydrocap/config/hydrocaprecordingconfig.h"
 
@@ -141,7 +142,7 @@ HydrocapResult<std::filesystem::path> resolveOutputPath(const config::HydrocapOu
     const std::string stem = expandNameTemplate(output.nameTemplate, now);
     const std::string extension = extensionFor(output.container);
 
-    std::filesystem::path candidate = output.directory / (stem + extension);
+    std::filesystem::path candidate = output.directory / pathFromUtf8(stem + extension);
 
     // 同一秒内连开两次会话时模板会算出同一个名字；加序号而不是覆盖，
     // 是因为"已经录好的那一段"比"新文件名好看"值钱得多。
@@ -158,7 +159,7 @@ HydrocapResult<std::filesystem::path> resolveOutputPath(const config::HydrocapOu
     bool taken = isNameTaken(candidate, error);
     int index = 1;
     while (!error && taken && index < 10'000) {
-        candidate = output.directory / (stem + "-" + std::to_string(index) + extension);
+        candidate = output.directory / pathFromUtf8(stem + "-" + std::to_string(index) + extension);
         ++index;
         taken = isNameTaken(candidate, error);
     }
@@ -171,7 +172,7 @@ HydrocapResult<std::filesystem::path> resolveOutputPath(const config::HydrocapOu
     if (taken) {
         // 一万个候选都被占用：再往下试也只是拖时间，而且目录状态本身就可疑。
         return HydrocapStatus{HydrocapErrorCode::IoError,
-                            "cannot find a free output file name: " + candidate.filename().string()};
+                            "cannot find a free output file name: " + utf8FromPath(candidate.filename())};
     }
     return candidate;
 }
