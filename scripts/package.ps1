@@ -343,7 +343,6 @@ function New-PackageDefinition {
         Stage     = $stage
         ZipPath   = Join-Path $PackDir "$base-win64.zip"
         SetupPath = Join-Path $PackDir "$base-setup.exe"
-        SetupName = "$base-setup.exe"
         Display   = $display
         ExeName   = $exeName
     }
@@ -416,50 +415,7 @@ function New-PackageStage {
 
     Add-RuntimeFiles $Pkg.Stage
 
-    $readme = Join-Path $Pkg.Stage 'README.txt'
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("hydrocap $Version - Windows 桌面录屏")
-    $lines.Add('==================================================')
-    $lines.Add('')
-    $lines.Add('运行环境：Windows 10 1903 及以上（WGC 抓屏要求）；不需要装 Qt、FFmpeg 或 Visual Studio。')
-    if ($Pkg.HasGui) {
-        $lines.Add('免安装：解压到任意目录，双击 hydrocap.exe 即可（卸载 = 删掉这个目录）。')
-    }
-    else {
-        $lines.Add('免安装：解压到任意目录，在命令行里运行 hydrocap_cli.exe --help。')
-    }
-    $lines.Add("安装版：运行 $($Pkg.SetupName)，装到当前用户的")
-    $lines.Add("        %LOCALAPPDATA%\Programs\$($Pkg.Key)，控制面板/设置里会出现卸载项。")
-    $lines.Add('')
-    if ($Pkg.HasGui) {
-        $lines.Add('图形界面（hydrocap.exe）')
-        $lines.Add('  - 选目标（显示器 / 自定义区域 / 某个窗口）、帧率、分辨率、音源、容器，点“开始录制”。')
-        $lines.Add('  - 录制时主窗口收起、右下角留一个悬浮条（计时 + 暂停 + 停止）。')
-        $lines.Add('  - 从录制列表点击“剪辑”，在素材库导入视频或图片，将素材和效果拖到时间线。')
-        $lines.Add('  - 剪辑导出支持 MP4、MKV 和 WebM，可导出整个时间线、区间或选中范围。')
-        $lines.Add('  - 字幕烧录、语音识别与剪辑导出均在进程内完成，无需外部 ffmpeg.exe。')
-        $lines.Add('  - 设置落在 %LOCALAPPDATA%\hydrocap\hydrocap\settings.ini，重启后仍然生效。')
-        $lines.Add('')
-    }
-    if ($Pkg.HasCli) {
-        $lines.Add('命令行（hydrocap_cli.exe）')
-        $lines.Add('  hydrocap_cli.exe --record --output D:\rec\a.mp4 --fps 60 --res 1920x1080 --duration 10')
-        $lines.Add('  hydrocap_cli.exe --status                      查看当前会话状态（单行 JSON）')
-        $lines.Add('  hydrocap_cli.exe --stop                        停止正在进行的录制')
-        $lines.Add('  hydrocap_cli.exe --recover --dir D:\rec        给上次异常退出留下的 .part 收尾')
-        $lines.Add('  hydrocap_cli.exe --trim --input a.mp4 --begin 5 --end 20 --output b.mp4')
-        $lines.Add('  hydrocap_cli.exe --split --input a.mp4 --at 30 --at 60 --out-dir parts')
-        $lines.Add('  hydrocap_cli.exe --join --input p1.mp4 --input p2.mp4 --output c.mp4')
-        $lines.Add('  hydrocap_cli.exe --version / --help            版本与全部参数')
-        $lines.Add('')
-        $lines.Add('  退出码：0 成功、1 内部错误、2 参数错误、3 环境不可用、4 已是录制中、5 文件已存在、130 被 Ctrl+C 中断。')
-        $lines.Add('')
-    }
-    $lines.Add('性能：整屏 1080p60 录制时裁剪、缩放与 BGRA→NV12 都在 GPU 上完成（WGC 走')
-    $lines.Add('ID3D11VideoProcessor），一台 18 逻辑核的机器上整机 CPU 约 1.5%。')
-    [System.IO.File]::WriteAllText($readme, ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
-
-    $must = @('README.txt', 'avcodec-62.dll', 'avformat-62.dll', 'swscale-9.dll',
+    $must = @('avcodec-62.dll', 'avformat-62.dll', 'swscale-9.dll',
         'swresample-6.dll', 'avutil-60.dll', 'vcruntime140.dll')
     if ($Pkg.HasGui) {
         $must += @('hydrocap.exe', 'Qt6Core.dll', 'Qt6Widgets.dll', 'Qt6Multimedia.dll',
