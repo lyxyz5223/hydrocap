@@ -57,6 +57,7 @@ add_subdirectory(mux)
 add_subdirectory(codec)
 add_subdirectory(cli)
 add_subdirectory(media)
+add_subdirectory(logging)
 
 # GUI 的控制器状态机测试。它自带 QCoreApplication 入口，不属于上面那个 gtest_main。
 if (TARGET hydrocap_gui)
@@ -71,6 +72,9 @@ endif()
 #  mux / codec 的头要额外挂 FFmpeg 的 include，按模块挂进来是另一件事，暂不纳入。
 # ─────────────────────────────────────────────────────────────────────
 set(_internal_headers)
+if (TARGET hydrocap_logging)
+    list(APPEND _internal_headers logging/hydrocaplog.h)
+endif()
 if (TARGET hydrocap_session)
     file(GLOB _session_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
          ${CMAKE_SOURCE_DIR}/src/session/*.h)
@@ -115,6 +119,9 @@ if (_internal_headers)
 
     add_library(hydrocap_internal_header_check OBJECT ${_internal_sources})
     target_link_libraries(hydrocap_internal_header_check PRIVATE hydrocap::api)
+    if (TARGET hydrocap_logging)
+        target_link_libraries(hydrocap_internal_header_check PRIVATE hydrocap::logging)
+    endif()
     target_include_directories(hydrocap_internal_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
     hydrocap_set_warnings(hydrocap_internal_header_check)
 endif()

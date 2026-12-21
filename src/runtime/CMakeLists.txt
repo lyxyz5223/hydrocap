@@ -12,6 +12,8 @@ if (NOT (TARGET hydrocap_session AND TARGET hydrocap_capture AND TARGET hydrocap
 endif()
 
 add_library(hydrocap_runtime STATIC
+    hydrocapffmpegbridge.cpp
+    hydrocapffmpegbridge.h
     hydrocapruntime.cpp
     hydrocapruntime.h
 )
@@ -22,7 +24,9 @@ target_link_libraries(hydrocap_runtime
     PRIVATE hydrocap::session
             hydrocap::capture
             hydrocap::codec
-            hydrocap::mux)
+            hydrocap::mux
+            hydrocap::ffmpeg
+            hydrocap::logging)
 
 target_include_directories(hydrocap_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 hydrocap_set_warnings(hydrocap_runtime)

@@ -6,6 +6,7 @@
 #include "capture/hydrocapwindowsdeviceenumerator.h"
 #include "codec/hydrocaplibavencoderfactory.h"
 #include "mux/hydrocaplibavmuxerfactory.h"
+#include "runtime/hydrocapffmpegbridge.h"
 #include "session/hydrocapdefaultsessionfactory.h"
 
 #include <utility>
@@ -15,6 +16,8 @@ namespace hydrocap::runtime {
 HydrocapResult<std::unique_ptr<HydrocapRuntime>> createRuntime(
     capture::HydrocapClickHighlightHooks clickHooks)
 {
+    // 先接管 libav 全局日志，再创建任何编码器、封装器或枚举器。
+    installFfmpegLogBridge();
     auto runtime = std::make_unique<HydrocapRuntime>();
     runtime->clock = capture::createSteadyClock();
     if (runtime->clock == nullptr) {
