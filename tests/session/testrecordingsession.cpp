@@ -8,6 +8,7 @@
 #include "fake/fakesession.h"
 
 #include "session/hydrocapdefaultsessionfactory.h"
+#include "session/hydrocapflighthistory.h"
 #include "hydrocap/media/hydrocapaudioformat.h"
 #include "hydrocap/media/hydrocapcodecparameters.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
@@ -496,8 +497,8 @@ public:
      * @brief 用指定格式构造。
      * @param[in] format 报给会话的格式（编码器按它 open）。
      */
-    explicit FirstBlockRejectedAudioSource(media::HydrocapAudioFormat format)
-        : m_format(format)
+    explicit FirstBlockRejectedAudioSource(media::HydrocapAudioFormat format, bool failStart)
+        : m_format(format), m_failStart(failStart)
     {
     }
 
@@ -522,7 +523,7 @@ public:
     /**
      * @brief 绑定 sink，并立刻交出一块"格式与 open() 时不同"的音频。
      * @param[in] sink 下游出口。
-     * @return 恒为 ok：这一块被下游拒绝的事按接口约定由源自己承担（真源记在 lastError() 上）。
+     * @return 默认 ok，也可模拟首块被拒后源启动再独立报错。
      */
     HydrocapStatus start(port::IHydrocapAudioFrameSink& sink) override
     {
@@ -539,6 +540,7 @@ public:
             static_cast<std::size_t>(frames) * mismatched.bytesPerFrame());
         const media::HydrocapAudioFrame frame(mismatched, media::HydrocapMediaTime{0}, buffer, frames);
         (void)sink.onAudioFrame(frame);
+        if (m_failStart) return HydrocapStatus{HydrocapErrorCode::DeviceUnavailable, "secondary failure"};
         return HydrocapStatus{};
     }
 
@@ -573,6 +575,7 @@ public:
 
 private:
     media::HydrocapAudioFormat m_format;                     /**< 报给会话的格式。 */
+    bool m_failStart;
     std::atomic<port::IHydrocapAudioFrameSink*> m_sink{nullptr}; /**< 下游出口。 */
 };
 
@@ -581,6 +584,7 @@ private:
  */
 class FirstBlockRejectedSourceFactory final : public port::IHydrocapSourceFactory {
 public:
+    bool failStart{false};
     /**
      * @brief 本工厂不提供视频源。
      * @return NotSupported。
@@ -600,7 +604,7 @@ public:
         const config::HydrocapAudioTrackConfig& trackConfig) override
     {
         return std::unique_ptr<port::IHydrocapAudioSource>{
-            std::make_unique<FirstBlockRejectedAudioSource>(trackConfig.format)};
+            std::make_unique<FirstBlockRejectedAudioSource>(trackConfig.format, failStart)};
     }
 };
 
@@ -1458,6 +1462,108 @@ TEST(RecordingSessionTest, StartFailsWhenTheFirstAudioBlockIsRejectedDuringPrehe
     EXPECT_EQ(std::count(states.begin(), states.end(), HydrocapSessionState::Recording), 0)
         << "观察者收到了 Recording：失败被 transition(Recording) 又翻回来了";
     EXPECT_EQ(observer.errors().size(), 1U) << "只该上报首个错误";
+}
+
+TEST(RecordingSessionTest, SecondaryStartupFailureDoesNotHideEncoderRootCause)
+{
+    Harness harness;
+    harness.enableAudio();
+    harness.config.video.enabled = false;
+    FirstBlockRejectedSourceFactory sources;
+    sources.failStart = true;
+    session::HydrocapDefaultSessionFactory factory(sources, harness.encoders, harness.muxers);
+    auto result = factory.create(harness.config);
+    ASSERT_TRUE(result.ok());
+    auto recording = std::move(result).value();
+    recording->attach(&harness.observer);
+    EXPECT_EQ(recording->failureSummary().count, 0U);
+    const auto started = recording->start();
+    EXPECT_EQ(started.code(), HydrocapErrorCode::InvalidArgument);
+    const auto failures = recording->failureSummary();
+    EXPECT_EQ(failures.count, 2U);
+    EXPECT_EQ(failures.stateAtFailure, HydrocapSessionState::Preparing);
+    EXPECT_EQ(failures.first.message(), started.message());
+    EXPECT_EQ(failures.last.code(), HydrocapErrorCode::DeviceUnavailable);
+    EXPECT_EQ(failures.byCode[static_cast<std::size_t>(HydrocapErrorCode::InvalidArgument)], 1U);
+    EXPECT_EQ(failures.byCode[static_cast<std::size_t>(HydrocapErrorCode::DeviceUnavailable)], 1U);
+    EXPECT_EQ(harness.observer.errors().size(), 1U);
+    const auto stopped = recording->stop();
+    EXPECT_EQ(stopped.status().message(), started.message());
+    EXPECT_EQ(recording->failureSummary().count, 2U);
+}
+
+TEST(RecordingSessionTest, FlightHistoryIsBoundedAndExcludesFramesOutsideTheFailureWindow)
+{
+    session::HydrocapFlightHistory history;
+    constexpr auto capacity = session::HydrocapFlightHistory::capacity;
+    for (std::size_t i = 0; i <= capacity; ++i) {
+        history.begin();
+        history.packet(4000);
+        history.finish(static_cast<std::int64_t>(i) * 1000, static_cast<std::int64_t>(i), 9000,
+                       i == capacity ? HydrocapErrorCode::MuxFailed : HydrocapErrorCode::Ok);
+    }
+    std::string snapshot;
+    const auto end = static_cast<std::int64_t>(capacity) * 1000;
+    history.appendTo(snapshot, "video", end);
+    EXPECT_EQ(std::count(snapshot.begin(), snapshot.end(), '\n'), static_cast<std::ptrdiff_t>(capacity + 2));
+    EXPECT_EQ(snapshot.find("\n1,"), std::string::npos);
+    EXPECT_NE(snapshot.find("\n2,"), std::string::npos);
+    EXPECT_NE(snapshot.find(",9,4,1,muxFailed\n"), std::string::npos);
+    snapshot.clear();
+    history.appendTo(snapshot, "video", end + session::HydrocapFlightHistory::windowNs);
+    EXPECT_EQ(std::count(snapshot.begin(), snapshot.end(), '\n'), 3);
+    EXPECT_NE(snapshot.find("muxFailed"), std::string::npos);
+}
+
+TEST(RecordingSessionTest, FlightHistoryOmitsHeaderWhenFailureWindowHasNoSamples)
+{
+    session::HydrocapFlightHistory history;
+    std::string snapshot;
+    history.appendTo(snapshot, "video", 0);
+    EXPECT_TRUE(snapshot.empty()) << "没有样本时不能输出只有表头的空表";
+
+    history.begin();
+    history.packet(1000);
+    history.finish(5000, 1, 7000, HydrocapErrorCode::Ok);
+    // 样本在 failureNs 之后（relative > 0）与早于窗口（relative < -windowNs）都不算。
+    history.appendTo(snapshot, "video", 4999);
+    EXPECT_TRUE(snapshot.empty());
+    history.appendTo(snapshot, "video", 5000 + session::HydrocapFlightHistory::windowNs + 1);
+    EXPECT_TRUE(snapshot.empty());
+
+    history.appendTo(snapshot, "video", 5000);
+    EXPECT_NE(snapshot.find("video: frame,relative_us"), std::string::npos);
+    EXPECT_NE(snapshot.find("\n1,0,1,7,1,1,ok\n"), std::string::npos);
+}
+
+TEST(RecordingSessionTest, PauseRecordsErrorRaisedWhileStoppingSourcesAndNeverPublishesPaused)
+{
+    Harness harness;
+    ASSERT_TRUE(harness.create());
+    ASSERT_TRUE(harness.session->start().ok());
+    ASSERT_TRUE(harness.emit(0).ok());
+
+    auto* source = harness.sources.lastVideoSource();
+    harness.muxers.lastMuxer()->failOnWrite(true);
+    // 采集源 stop() 的钩子在 sink 解绑前跑：此刻 pause() 正在 stopSources() 里，
+    // 状态仍是 Recording、闸门仍开着，这一帧会真的编码并写盘失败 → recordError。
+    source->setStopHook([&harness] { (void)harness.emit(1); });
+
+    const HydrocapStatus paused = harness.session->pause();
+    source->setStopHook({});
+    EXPECT_FALSE(paused.ok()) << "停源期间已经记录了错误，pause() 不能再报成功";
+    EXPECT_EQ(paused.code(), HydrocapErrorCode::MuxFailed);
+    EXPECT_EQ(harness.session->state(), HydrocapSessionState::Failed)
+        << "pause() 把已记录的失败覆盖成了 Paused";
+
+    const auto errors = harness.observer.errors();
+    ASSERT_EQ(errors.size(), 1U) << "只该上报首个错误";
+    EXPECT_EQ(errors.front().message(), paused.message())
+        << "调用方必须拿到 recordError 记下的同一个首错";
+    const auto states = harness.observer.states();
+    EXPECT_EQ(std::count(states.begin(), states.end(), HydrocapSessionState::Failed), 1);
+    EXPECT_EQ(std::count(states.begin(), states.end(), HydrocapSessionState::Paused), 0)
+        << "观察者收到 onError/Failed 之后不该再收到 Paused";
 }
 
 TEST(RecordingSessionTest, PauseReportsTheStopFailureWithTheSameContextAsTheObserver)

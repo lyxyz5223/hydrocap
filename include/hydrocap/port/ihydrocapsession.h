@@ -39,6 +39,8 @@
 #include "hydrocap/core/hydrocapstatus.h"
 #include "hydrocap/media/hydrocaptimebase.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string_view>
@@ -78,6 +80,31 @@ constexpr std::string_view toString(HydrocapSessionState state) noexcept
     }
     return "unknown";
 }
+
+/**
+ * @brief byCode 计数数组的容量。
+ * @note 不再等于"当前枚举末项 + 1"：尾部新增错误码只要落在容量内就会自动按取值进入
+ *       对应槽位，不需要再回来改数组大小与统计循环；越界的上报也不会被静默丢掉，
+ *       而是累计到 HydrocapSessionFailureSummary::uncategorizedCodeReports 并写进快照。
+ */
+inline constexpr std::size_t g_hydrocapFailureCodeCapacity = 64;
+
+static_assert(static_cast<std::size_t>(HydrocapErrorCode::Internal) < g_hydrocapFailureCodeCapacity,
+              "byCode capacity must cover every known HydrocapErrorCode");
+static_assert(static_cast<int>(HydrocapErrorCode::Ok) == 0,
+              "byCode indexes error codes directly; Ok must stay at slot 0");
+
+/** 会话内部失败报告的独立快照。按上报次数统计（同一错误可能经多层传播）。 */
+struct HydrocapSessionFailureSummary {
+    HydrocapStatus first;
+    HydrocapStatus last;
+    std::uint64_t count{0};
+    std::array<std::uint64_t, g_hydrocapFailureCodeCapacity> byCode{};
+    HydrocapSessionState stateAtFailure{HydrocapSessionState::Idle};
+    std::uint64_t videoPacketsAtFailure{0};
+    std::uint64_t droppedFramesAtFailure{0};  /**< 首个错误被记录时冻结的丢帧累计，与 videoPacketsAtFailure 同一时刻。 */
+    std::uint64_t uncategorizedCodeReports{0};  /**< 取值超出 byCode 容量的错误上报次数；不允许静默丢弃。 */
+};
 
 /**
  * @brief 录制过程中的实时统计。
@@ -240,6 +267,9 @@ public:
      *       不是为了强制每个实现都去统计；不统计的实现返回 false 也自洽。
      */
     [[nodiscard]] virtual bool observerThrew() const noexcept { return false; }
+
+    /** 日志未启用或队列已满时仍可查询；不维护故障统计的实现返回空快照。 */
+    [[nodiscard]] virtual HydrocapSessionFailureSummary failureSummary() const { return {}; }
 
 protected:
     IHydrocapRecordingSession() = default;

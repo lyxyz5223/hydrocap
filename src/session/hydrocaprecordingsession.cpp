@@ -1,4 +1,5 @@
 #include "session/hydrocaprecordingsession.h"
+#include "logging/hydrocaplog.h"
 
 #include "session/hydrocapoutputpath.h"
 #include "session/hydrocappacketwriter.h"
@@ -11,7 +12,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string_view>
@@ -27,30 +27,6 @@ bool videoProfileEnabled() noexcept
     static const bool enabled = std::getenv("HYDROCAP_PROFILE") != nullptr;
     return enabled;
 }
-
-std::atomic<std::int64_t> g_scaleNs{0};
-std::atomic<std::int64_t> g_scaleCount{0};
-std::atomic<std::int64_t> g_encodeNs{0};
-std::atomic<std::int64_t> g_encodeCount{0};
-
-struct VideoProfileFlusher {
-    ~VideoProfileFlusher()
-    {
-        if (!videoProfileEnabled()) {
-            return;
-        }
-        const auto scaleCount = g_scaleCount.load();
-        const auto encodeCount = g_encodeCount.load();
-        std::fprintf(stderr,
-                     "[profile-video] 缩放 %lld 次 平均 %.2f ms | 编码 %lld 次 平均 %.2f ms\n",
-                     static_cast<long long>(scaleCount),
-                     scaleCount > 0 ? g_scaleNs.load() / 1.0e6 / scaleCount : 0.0,
-                     static_cast<long long>(encodeCount),
-                     encodeCount > 0 ? g_encodeNs.load() / 1.0e6 / encodeCount : 0.0);
-    }
-};
-
-[[maybe_unused]] const VideoProfileFlusher g_videoProfileFlusher;
 
 /**
  * @brief 给失败状态补一句"在哪一步失败的"。
@@ -402,13 +378,16 @@ HydrocapStatus HydrocapRecordingSession::prepare()
             return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "session is not idle; create a new one"};
         }
+        // 状态写入与 Failed 守卫在同一把 m_stateMutex 下完成；锁序固定为
+        // m_stateMutex → m_errorMutex（recordError 从不持 m_errorMutex 再取状态锁）。
+        if (hasError()) return firstError();
         m_state = port::HydrocapSessionState::Preparing;
     }
     notifyState(port::HydrocapSessionState::Preparing);
 
     const HydrocapStatus assembled = openPipeline();
     if (!assembled.ok()) {
-        recordError(assembled);
+        recordError(assembled, "prepare");
         teardown();
         return assembled;
     }
@@ -437,6 +416,7 @@ HydrocapStatus HydrocapRecordingSession::start()
             case port::HydrocapSessionState::Paused:
                 return HydrocapStatus{HydrocapErrorCode::AlreadyExists, "session already started"};
             case port::HydrocapSessionState::Idle:
+                if (hasError()) return firstError();
                 m_state = port::HydrocapSessionState::Preparing;
                 break;
             default:
@@ -450,7 +430,7 @@ HydrocapStatus HydrocapRecordingSession::start()
         notifyState(port::HydrocapSessionState::Preparing);
         const HydrocapStatus assembled = openPipeline();
         if (!assembled.ok()) {
-            recordError(assembled);
+            recordError(assembled, "openPipeline");
             teardown();
             return assembled;
         }
@@ -462,9 +442,9 @@ HydrocapStatus HydrocapRecordingSession::start()
     const HydrocapStatus startedSources = startSources();
     if (!startedSources.ok()) {
         m_acceptingFrames.store(false, std::memory_order_release);
-        recordError(startedSources);
+        recordError(startedSources, "startSources");
         teardown();
-        return startedSources;
+        return firstError();
     }
     m_pipelinePrepared = false;
 
@@ -822,7 +802,7 @@ HydrocapStatus HydrocapRecordingSession::openPipeline()
 HydrocapStatus HydrocapRecordingSession::startSources()
 {
     // 音画起点诊断，仅 HYDROCAP_PROFILE 存在时打印。
-    const bool startSourcesTracing = std::getenv("HYDROCAP_PROFILE") != nullptr;
+    const bool startSourcesTracing = videoProfileEnabled();
     for (auto& delivered : m_audioEverDelivered) {
         delivered.store(false, std::memory_order_relaxed);
     }
@@ -855,13 +835,13 @@ HydrocapStatus HydrocapRecordingSession::startSources()
         }
         if (startSourcesTracing) {
             if (audioProducedFirstFrame) {
-                std::fprintf(stderr,
-                             "[sync] 音频 start 返回 %.3f ms 后首块到达（视频零点按它算）\n",
+                logging::log(logging::Level::Info, "profile.sync",
+                             "音频 start 返回 {:.3f} ms 后首块到达（视频零点按它算）",
                              (audioFirstFrameNs - audioOriginNs) / 1.0e6);
             } else {
-                std::fprintf(stderr,
-                             "[sync] 预热 %.0f ms 内没有音频块：视频当主时钟，音频晚到的首块"
-                             "会按自己的到达时刻平移\n",
+                logging::log(logging::Level::Info, "profile.sync",
+                             "预热 {:.0f} ms 内没有音频块：视频当主时钟，音频晚到的首块"
+                             "会按自己的到达时刻平移",
                              static_cast<double>(kAudioPreheatTimeout.count()));
             }
         }
@@ -939,9 +919,9 @@ HydrocapStatus HydrocapRecordingSession::startSources()
                 offsetNs = 0;
             }
             if (startSourcesTracing) {
-                std::fprintf(stderr,
-                             "[sync] 视频零点比音频首块晚 %.3f ms（减去首块 %.3f ms、预缓冲 %.3f ms）"
-                             "→ 偏移 %.3f ms\n",
+                logging::log(logging::Level::Info, "profile.sync",
+                             "视频零点比音频首块晚 {:.3f} ms（减去首块 {:.3f} ms、预缓冲 {:.3f} ms）"
+                             "→ 偏移 {:.3f} ms",
                              (videoOriginNs - audioFirstFrameNs) / 1.0e6, wakeSlackNs / 1.0e6,
                              (audioFirstFrameNs - audioOriginNs) / 1.0e6, offsetNs / 1.0e6);
             }
@@ -1107,9 +1087,11 @@ HydrocapStatus HydrocapRecordingSession::pause()
             return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "pause() requires the recording state"};
         }
-        m_state = port::HydrocapSessionState::Paused;
+        // 先只确认状态与"尚无错误"（锁序 m_stateMutex → m_errorMutex）。
+        // 不在这里写 Paused：recordError 可能已经记下首个错误、还没走到 transition(Failed)，
+        // 此时写 Paused 会绕过 Failed 守卫，并让调用方拿到 Ok。
+        if (hasError()) return firstError();
     }
-    notifyState(port::HydrocapSessionState::Paused);
 
     // 暂停**不 flush 编码器**：编码器 flush 会结束这次编码会话（延迟编码器收到 EOS
     // 后回不去），那样 resume 就只能新建编码器 + 新建分段。暂停要做的只是"别再来帧"。
@@ -1136,9 +1118,12 @@ HydrocapStatus HydrocapRecordingSession::pause()
     // "观察者收到的说明比调用方多一句"的错位。
     if (!stopped.ok()) {
         const HydrocapStatus failing = withContext(stopped, "while pausing the capture sources");
-        recordError(failing);
-        return failing;
+        recordError(failing, "pause");
+        return firstError();
     }
+    // 停止采集源期间采集/写盘线程可能已经 recordError：此时状态尚未（或已经）转 Failed，
+    // 绝不能置 Paused、更不能返回成功。
+    if (hasError()) return firstError();
 
     // 混音器尾巴：**锁外**调，理由与 stop() 那里相同（flush 会回调进
     // encodeAudioFrame，那里取同一把非递归流水线锁）。
@@ -1158,6 +1143,8 @@ HydrocapStatus HydrocapRecordingSession::pause()
             (void)tail;
         }
     }
+    // flush 会同步回调进 encodeAudioFrame，失败时可能在这里 recordError。
+    if (hasError()) return firstError();
 
     // 恢复时采集源的 pts 会从 0 重新开始（pacer 重新对齐、WASAPI 重新计数），
     // 会话负责把两路都接到同一个位置上——共用 anchor 才不会在恢复后音画错开。
@@ -1179,6 +1166,34 @@ HydrocapStatus HydrocapRecordingSession::pause()
                 true, std::memory_order_release);
         }
     }
+
+    // 只有到这里仍无错误，才在 m_stateMutex 下提交 Paused。
+    // 若期间已被 recordError 抢先一步，则不再写状态、不再发 Paused 通知。
+    {
+        std::lock_guard lock(m_stateMutex);
+        if (m_state == port::HydrocapSessionState::Failed || hasError()) {
+            const HydrocapStatus error = firstError();
+            if (!error.ok()) return error;
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
+                                "cannot pause a failed session"};
+        }
+        if (m_state != port::HydrocapSessionState::Recording) {
+            return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
+                                "pause() requires the recording state"};
+        }
+        m_state = port::HydrocapSessionState::Paused;
+    }
+    notifyState(port::HydrocapSessionState::Paused);
+
+    // 通知回调里（或回调返回前）仍可能同步触发 recordError；返回前再看一眼，
+    // 防止调用方拿到成功而 state() 已是 Failed。
+    if (hasError()) return firstError();
+    if (state() == port::HydrocapSessionState::Failed) {
+        const HydrocapStatus error = firstError();
+        if (!error.ok()) return error;
+        return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
+                            "cannot pause a failed session"};
+    }
     return HydrocapStatus{};
 }
 
@@ -1194,9 +1209,14 @@ HydrocapStatus HydrocapRecordingSession::resume()
             return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
                                 "resume() requires the paused state"};
         }
+        // 与 pause() 同一条守卫：错误已被记录但状态还没切到 Failed 的窗口里，
+        // 不能再把 Paused 改回 Recording 并发出一个"恢复成功"的通知。
+        if (hasError()) return firstError();
         m_state = port::HydrocapSessionState::Recording;
     }
+    if (hasError()) return firstError();
     notifyState(port::HydrocapSessionState::Recording);
+    if (hasError()) return firstError();
 
     if (m_source == nullptr && m_audioSource == nullptr) {
         return HydrocapStatus{HydrocapErrorCode::Internal, "no capture source to resume"};
@@ -1228,8 +1248,8 @@ HydrocapStatus HydrocapRecordingSession::resume()
             withContext(m_audioSource->start(*m_audioFrameSink), "while resuming the audio source");
         if (!started.ok()) {
             m_acceptingFrames.store(false, std::memory_order_release);
-            recordError(started);
-            return started;
+            recordError(started, "resume.audio");
+            return firstError();
         }
         audioOriginNs = steadyNowNs();
     }
@@ -1251,8 +1271,8 @@ HydrocapStatus HydrocapRecordingSession::resume()
                 for (std::size_t j = 0; j < i; ++j) {
                     (void)m_extraAudioSources[j]->stop();
                 }
-                recordError(started);
-                return started;
+                recordError(started, "resume.extraAudio");
+                return firstError();
             }
             audioStartTimesNs.push_back(steadyNowNs());
         }
@@ -1274,8 +1294,8 @@ HydrocapStatus HydrocapRecordingSession::resume()
             for (auto& extra : m_extraAudioSources) {
                 (void)extra->stop();
             }
-            recordError(started);
-            return started;
+            recordError(started, "resume.video");
+            return firstError();
         }
     }
 
@@ -1299,7 +1319,15 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
         std::lock_guard lock(m_stateMutex);
         switch (m_state) {
         case port::HydrocapSessionState::Recording:
-        case port::HydrocapSessionState::Paused: m_state = port::HydrocapSessionState::Finalizing; break;
+        case port::HydrocapSessionState::Paused:
+            // 错误已被记录但 recordError 尚未走到 transition(Failed)：不写 Finalizing，
+            // 直接走清理路径，返回首个错误（锁序 m_stateMutex → m_errorMutex）。
+            if (hasError()) {
+                alreadyFailed = true;
+                break;
+            }
+            m_state = port::HydrocapSessionState::Finalizing;
+            break;
         case port::HydrocapSessionState::Failed:
             // 录制期间已经出过错。这里不"复活"会话，只做清理并把首个错误交回去，
             // 否则调用方拿到的是一句"状态不对"，真正的原因被吞掉。
@@ -1337,7 +1365,7 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
     //    先停源的话，那一帧到达时闸门还开着，它被正常编码——那本来就是"停下之前录到的画面"。
     //    闸门在 join 之后才关，这时采集线程已经退出，它的职责只剩"挡住仍持有 sink 的迟到调用"。
     if (const HydrocapStatus stopped = stopSources(); !stopped.ok()) {
-        recordError(stopped);
+        recordError(stopped, "stopSources");
     }
     m_acceptingFrames.store(false, std::memory_order_release);
 
@@ -1412,7 +1440,7 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
     flushAndClose(media::HydrocapMediaKind::Audio, m_audioEncoder.get());
 
     if (!flushed.ok()) {
-        recordError(withContext(flushed, "while flushing the encoders"));
+        recordError(withContext(flushed, "while flushing the encoders"), "flush");
         return finishWithError();
     }
     if (hasError()) {
@@ -1424,7 +1452,7 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
     if (m_writer != nullptr) {
         const HydrocapStatus finalized = m_writer->finalize();
         if (!finalized.ok()) {
-            recordError(withContext(finalized, "while writing the container trailer"));
+            recordError(withContext(finalized, "while writing the container trailer"), "finalize");
             return finishWithError();
         }
     }
@@ -1433,18 +1461,26 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
     //    提前换封装会搬出一个缺末尾数据的文件。
     const HydrocapStatus published = publishOutput();
     if (!published.ok()) {
-        recordError(published);
+        recordError(published, "publish");
         return finishWithError();
     }
 
     const port::HydrocapSessionResult result = buildResult();
+    finishDiagnostics();
 
     // 这里一个成员都不销毁。几个对象此刻都是惰性状态（源已停、编码器已 close、
     // 写盘线程已退出、封装器已 finalize），留着它们的唯一作用是让"录制结束后还能查
     // 产物/查统计"成立；真正的释放交给析构。曾经在这里 reset 过，结果测试拿到的是
     // 野指针读出的随机值——那不是测试的问题，是"对象在调用方还想看它的时候就消失"本身不合理。
 
+    if (hasError()) {
+        return finishWithError();
+    }
     transition(port::HydrocapSessionState::Completed);
+    if (state() != port::HydrocapSessionState::Completed) {
+        // transition() 拒绝离开 Failed：此时错误已被记录，不能把成功结果交出去。
+        return finishWithError();
+    }
 
     port::IHydrocapSessionObserver* observer = nullptr;
     {
@@ -1634,13 +1670,13 @@ HydrocapStatus HydrocapRecordingSession::acceptFrame(const media::HydrocapVideoF
         const auto processStart = std::chrono::steady_clock::now();
         const HydrocapStatus processed = processor->process(frame, *downstream);
         if (profiling) {
-            g_scaleNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            m_processNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now() - processStart)
                                     .count());
-            g_scaleCount.fetch_add(1);
+            m_processCount.fetch_add(1);
         }
         if (!processed.ok()) {
-            recordError(processed);
+            recordError(processed, "process.video");
         }
         return processed;
     }
@@ -1666,24 +1702,22 @@ HydrocapStatus HydrocapRecordingSession::encodeVideoFrame(const media::HydrocapV
         // 接续基准记的是"编码器已经拿到的最后一帧"，所以用 rebase 之后的 pts。
         // 用输出包的 pts 只有当编码器逐帧出包时才等价（h264_mf 基线档成立）；
         // 换成带重排或 lookahead 的编码器，包会晚于帧，基准就跟不上了。
+        m_videoHistory.begin();
+        const auto encodeStart = steadyNowNs();
         status = padVideoCadence(adjusted);
         if (status.ok()) {
             noteInputFrame(media::HydrocapMediaKind::Video, adjusted.pts().count(),
                            adjusted.duration().count());
-            const bool profiling = videoProfileEnabled();
-            const auto encodeStart = std::chrono::steady_clock::now();
             status = m_encoder->encode(adjusted, *m_packetSink);
-            if (profiling) {
-                g_encodeNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - encodeStart)
-                                         .count());
-                g_encodeCount.fetch_add(1);
-            }
+        }
+        if (m_failureNs.load(std::memory_order_relaxed) == 0) {
+            const auto end = steadyNowNs();
+            m_videoHistory.finish(end, adjusted.pts().count(), end - encodeStart, status.code());
         }
     }
 
     if (!status.ok()) {
-        recordError(status);
+        recordError(status, "encode.video");
     }
     return status;
 }
@@ -1743,10 +1777,6 @@ HydrocapStatus HydrocapRecordingSession::padVideoCadence(const media::HydrocapVi
     noteInputFrame(media::HydrocapMediaKind::Video, filler.pts().count(),
                    filler.duration().count());
     rebase.filledFrames.fetch_add(1, std::memory_order_relaxed);
-    if (std::getenv("HYDROCAP_PROFILE") != nullptr) {
-        std::fprintf(stderr, "[sync] 补一帧：pts %.3f ms（前一个已编码 %.3f ms，间隔 %.3f ms）\n",
-                     filler.pts().count() / 1.0e6, lastNs / 1.0e6, intervalNs / 1.0e6);
-    }
     return {};
 }
 
@@ -1786,9 +1816,9 @@ HydrocapStatus HydrocapRecordingSession::acceptAudioFrame(const media::HydrocapA
                 0, arrivedNs - thisBlockNs - m_audioOriginNs.load(std::memory_order_relaxed));
             m_rebase[static_cast<std::size_t>(media::HydrocapMediaKind::Audio)].offsetNs.store(
                 offsetNs, std::memory_order_release);
-            if (std::getenv("HYDROCAP_PROFILE") != nullptr) {
-                std::fprintf(stderr,
-                             "[sync] 预热超时后首块才到：按到达时刻把音频整体后移 %.3f ms\n",
+            if (videoProfileEnabled()) {
+                logging::log(logging::Level::Info, "profile.sync",
+                             "预热超时后首块才到：按到达时刻把音频整体后移 {:.3f} ms",
                              offsetNs / 1.0e6);
             }
         }
@@ -1821,7 +1851,7 @@ HydrocapStatus HydrocapRecordingSession::acceptAudioFrame(const media::HydrocapA
         m_audioProcessor->setCurrentInput(input);
         const HydrocapStatus processed = m_audioProcessor->process(frame, *m_mixedSink);
         if (!processed.ok()) {
-            recordError(processed);
+            recordError(processed, "process.audio");
         }
 
         // 预热信号：混音路径**必须在这里**置位，不能只靠 encodeAudioFrame。
@@ -1876,13 +1906,20 @@ HydrocapStatus HydrocapRecordingSession::encodeAudioFrame(const media::HydrocapA
             m_audioBlockNs.store(blockNs, std::memory_order_relaxed);
         }
         noteInputFrame(media::HydrocapMediaKind::Audio, adjusted.pts().count(), blockNs);
-        return m_audioEncoder->encode(adjusted, *m_packetSink);
+        m_audioHistory.begin();
+        const auto start = steadyNowNs();
+        const auto encoded = m_audioEncoder->encode(adjusted, *m_packetSink);
+        if (m_failureNs.load(std::memory_order_relaxed) == 0) {
+            const auto end = steadyNowNs();
+            m_audioHistory.finish(end, adjusted.pts().count(), end - start, encoded.code());
+        }
+        return encoded;
     }();
 
     notifyFirstAudioFrame();
 
     if (!status.ok()) {
-        recordError(status);
+        recordError(status, "encode.audio");
     }
     return status;
 }
@@ -1925,7 +1962,10 @@ HydrocapStatus HydrocapRecordingSession::routePacket(const media::HydrocapEncode
 
     // 写盘是同步交接：返回 Ok 就代表这个包已经交给封装器了，所以下面几行计数
     // 与"真的写进去了"是同一时刻成立的。
+    const auto start = steadyNowNs();
     const HydrocapStatus status = m_writer->write(outgoing);
+    auto& history = outgoing.kind() == media::HydrocapMediaKind::Video ? m_videoHistory : m_audioHistory;
+    history.packet(steadyNowNs() - start);
     if (!status.ok()) {
         return status; // 由 encode()/flush() 的调用方记录，避免在锁内回调观察者
     }
@@ -2071,21 +2111,40 @@ bool HydrocapRecordingSession::isKindEnabled(media::HydrocapMediaKind kind) cons
     return kind == media::HydrocapMediaKind::Video ? videoEnabled() : audioEnabled();
 }
 
-void HydrocapRecordingSession::recordError(const HydrocapStatus& status)
+void HydrocapRecordingSession::recordError(const HydrocapStatus& status, const char* operation)
 {
     if (status.ok()) {
         return;
     }
 
+    const auto failureState = state();
     bool first = false;
     {
         std::lock_guard lock(m_errorMutex);
-        if (!m_hasError) {
-            m_error = status;
-            m_hasError = true;
+        if (m_failures.count == 0) {
+            m_failureNs.store(steadyNowNs(), std::memory_order_relaxed);
+            m_failureUnixMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            m_failedOperation = operation;
+            m_failures.first = status;
+            m_failures.stateAtFailure = failureState;
+            m_failures.videoPacketsAtFailure = static_cast<std::uint64_t>(
+                m_videoPacketCount.load(std::memory_order_relaxed));
+            m_failures.droppedFramesAtFailure = m_droppedFrames.load(std::memory_order_relaxed);
             first = true;
         }
+        m_failures.last = status;
+        ++m_failures.count;
+        const auto code = static_cast<std::size_t>(status.code());
+        if (code < m_failures.byCode.size()) {
+            ++m_failures.byCode[code];
+        } else {
+            // 枚举尾部新增错误码超出容量时也不能悄悄消失：单独累计并写进快照的 counts: 行。
+            ++m_failures.uncategorizedCodeReports;
+        }
     }
+    logging::log(logging::Level::Error, "session", "{} {} {}: {}",
+                 first ? "first" : "secondary", operation, toString(status.code()), status.message());
     if (!first) {
         return; // 只上报首个错误，后续的都只是它的余波
     }
@@ -2115,7 +2174,12 @@ void HydrocapRecordingSession::transition(port::HydrocapSessionState next)
 {
     {
         std::lock_guard lock(m_stateMutex);
-        if (m_state == next) {
+        if (m_state == next || m_state == port::HydrocapSessionState::Failed) {
+            return;
+        }
+        // 首个错误已记录、只差 Failed 状态写入时，任何"向前"的状态迁移都必须被吸收，
+        // 否则会出现 Failed → Recording / Finalizing / Completed 的复活。
+        if (next != port::HydrocapSessionState::Failed && hasError()) {
             return;
         }
         m_state = next;
@@ -2128,6 +2192,12 @@ void HydrocapRecordingSession::notifyState(port::HydrocapSessionState state)
     port::IHydrocapSessionObserver* observer = nullptr;
     {
         std::lock_guard lock(m_stateMutex);
+        // 通知是异步补发的一步：期间状态可能已被 recordError 推到 Failed。
+        // 状态已经变了就不再补发旧状态的 onStateChanged（尤其不能在 onError 之后发 Paused）。
+        // recordError() 先登记错误、回调 onError，之后才把状态切到 Failed；这段窗口里
+        // m_state 仍可能是 Paused，所以非 Failed 通知还必须同时确认错误槽为空。
+        if (m_state != state) return;
+        if (state != port::HydrocapSessionState::Failed && hasError()) return;
         observer = m_observer;
     }
     if (observer != nullptr) {
@@ -2141,13 +2211,77 @@ void HydrocapRecordingSession::notifyState(port::HydrocapSessionState state)
 HydrocapStatus HydrocapRecordingSession::firstError() const
 {
     std::lock_guard lock(m_errorMutex);
-    return m_hasError ? m_error : HydrocapStatus{};
+    return m_failures.first;
 }
 
 bool HydrocapRecordingSession::hasError() const
 {
     std::lock_guard lock(m_errorMutex);
-    return m_hasError;
+    return m_failures.count != 0;
+}
+
+port::HydrocapSessionFailureSummary HydrocapRecordingSession::failureSummary() const
+{
+    std::lock_guard lock(m_errorMutex);
+    return m_failures;
+}
+
+void HydrocapRecordingSession::finishDiagnostics() noexcept
+{
+    // “已检查”与“已提交”分开：成功 stop() 会先检查一次（此时无错），若之后又 recordError，
+    // 析构/teardown 的兜底调用仍必须能提交快照；只有确认有错并尝试提交后才置“已提交”。
+    if (!m_diagnosticsChecked) {
+        m_diagnosticsChecked = true;
+        if (videoProfileEnabled()) {
+            m_videoHistory.reportProfile("video");
+            m_audioHistory.reportProfile("audio");
+            const auto count = m_processCount.load();
+            const auto& video = m_rebase[static_cast<std::size_t>(media::HydrocapMediaKind::Video)];
+            logging::log(logging::Level::Info, "profile.session",
+                         "video process_incl_encode_count={} avg_ms={:.3f} filled={}", count,
+                         count ? m_processNs.load() / 1.0e6 / static_cast<double>(count) : 0.0,
+                         video.filledFrames.load());
+        }
+    }
+    if (m_diagnosticsSubmitted || !hasError()) return;
+    // 在 stop / teardown 上格式化，避开采集线程与流水线锁；应急队列不依赖普通日志等级。
+    try {
+        // 失败时间、步骤名与 summary 必须在同一把锁下取同一份快照，否则读方要么
+        // 看到别的线程写入中的非原子字段，要么拿到与其他字段不同时刻的值。
+        port::HydrocapSessionFailureSummary failure;
+        const char* failedOperation = "";
+        std::int64_t failureUnixMs = 0;
+        std::int64_t failureNs = 0;
+        {
+            std::lock_guard lock(m_errorMutex);
+            failure = m_failures;
+            failedOperation = m_failedOperation;
+            failureUnixMs = m_failureUnixMs;
+            failureNs = m_failureNs.load(std::memory_order_relaxed);
+        }
+        std::string text = fmt::format(
+            "session failure unix_ms={} operation={} state={} video_packets={} dropped={} reports={}\n"
+            "first={}: {:.4096}\nlast={}: {:.4096}\ncounts:",
+            failureUnixMs, failedOperation, port::toString(failure.stateAtFailure),
+            failure.videoPacketsAtFailure, failure.droppedFramesAtFailure, failure.count,
+            toString(failure.first.code()), failure.first.message(), toString(failure.last.code()),
+            failure.last.message());
+        for (std::size_t i = 0; i < failure.byCode.size(); ++i) {
+            if (failure.byCode[i] != 0) {
+                text += fmt::format(" {}={}", toString(static_cast<HydrocapErrorCode>(i)), failure.byCode[i]);
+            }
+        }
+        if (failure.uncategorizedCodeReports != 0) {
+            text += fmt::format(" uncategorized={}", failure.uncategorizedCodeReports);
+        }
+        m_videoHistory.appendTo(text, "video", failureNs);
+        m_audioHistory.appendTo(text, "audio", failureNs);
+        logging::submitSnapshot(std::move(text));
+    } catch (...) {
+        logging::write(logging::Level::Error, "session", "cannot format failure snapshot");
+    }
+    // 已确认有错误并走完提交尝试（成功或异常都算尝试过）；之后重复 stop/teardown 不再提交。
+    m_diagnosticsSubmitted = true;
 }
 
 port::HydrocapSessionResult HydrocapRecordingSession::buildResult() const
@@ -2230,6 +2364,7 @@ void HydrocapRecordingSession::teardown() noexcept
         m_muxer->abort();
     }
 
+    finishDiagnostics();
     // 对象本身也留到析构：调用方在 stop() 失败后往往还要查"到底哪一步坏了"，
     // 这时把封装器/编码器提前释放，能查到的只有野指针。
 }

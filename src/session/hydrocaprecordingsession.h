@@ -10,7 +10,7 @@
  *   Recording：源推帧 → 各自线程上编码 → 交写盘线程落盘
  *   Finalizing：停两路采集 → flush 两个编码器 → close → （写盘线程上）finalize
  *
- * 它只依赖 hydrocap::api：不认识 Win32、不认识 FFmpeg，因此可以用三个假工厂在没有屏幕、
+ * 媒体链路只依赖 hydrocap::api：不认识 Win32、不认识 FFmpeg，因此可以用三个假工厂在没有屏幕、
  * 没有编码器的机器上跑完整的会话行为测试。
  *
  * 时间轴：**音频是主时钟**。先起音频、再起视频，视频 pts 按"视频起点 - 音频首块内容起点"
@@ -31,6 +31,7 @@
 #include "hydrocap/port/ihydrocapsession.h"
 
 #include "hydrocap/media/hydrocapmediakind.h"
+#include "session/hydrocapflighthistory.h"
 
 #include <array>
 #include <atomic>
@@ -98,6 +99,7 @@ public:
     HydrocapResult<port::HydrocapSessionResult> stop() override;
     [[nodiscard]] port::HydrocapSessionState state() const noexcept override;
     [[nodiscard]] port::HydrocapSessionStats stats() const noexcept override;
+    [[nodiscard]] port::HydrocapSessionFailureSummary failureSummary() const override;
     [[nodiscard]] std::filesystem::path outputPath() const override;
 
     /**
@@ -353,7 +355,9 @@ private:
      * @brief 记录首个错误并让会话转入 Failed。
      * @param[in] status 出错原因，成功状态会被忽略。
      */
-    void recordError(const HydrocapStatus& status);
+    void recordError(const HydrocapStatus& status, const char* operation);
+    /** 仅在采集源和编解码链路均已停下后调用。 */
+    void finishDiagnostics() noexcept;
 
     /**
      * @brief 迁移状态并通知观察者。
@@ -602,9 +606,15 @@ private:
     std::atomic<std::uint64_t> m_droppedFrames{0}; /**< 因会话已停止而丢弃的帧数。 */
     std::atomic<bool> m_observerThrew{false};      /**< 观察者回调抛过异常（诊断用，不影响行为）。 */
 
-    mutable std::mutex m_errorMutex;  /**< 保护 m_error。 */
-    bool m_hasError{false};           /**< 是否已经记录过错误。 */
-    HydrocapStatus m_error;             /**< 首个错误，作为 stop() 的返回值。 */
+    mutable std::mutex m_errorMutex; // 保护下面直到 m_failureUnixMs 的失败快照字段（m_failureNs 是原子量）
+    port::HydrocapSessionFailureSummary m_failures;
+    const char* m_failedOperation{""}; // 静态步骤名，不引用临时字符串
+    std::atomic<std::int64_t> m_failureNs{0}; // 非零时两路都停止覆盖帧历史
+    std::int64_t m_failureUnixMs{0}; // 写方与快照读方都必须持 m_errorMutex
+    HydrocapFlightHistory m_videoHistory, m_audioHistory;
+    std::atomic<std::int64_t> m_processNs{0}, m_processCount{0};
+    bool m_diagnosticsChecked{false};   // 已检查过"有无错误"并输出过 profile 汇总；无错时不能吞掉之后的兜底提交
+    bool m_diagnosticsSubmitted{false}; // 已确认有错误并尝试提交过快照，此后不再重复提交
 };
 
 } // namespace hydrocap::session
