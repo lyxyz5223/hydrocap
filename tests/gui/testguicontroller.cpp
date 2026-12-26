@@ -381,6 +381,9 @@ int main(int argc, char** argv)
     const QByteArray platform = qgetenv("HYDROCAP_GUI_TEST_PLATFORM");
     qputenv("QT_QPA_PLATFORM",
             platform.isEmpty() ? QByteArrayLiteral("offscreen") : platform);
+    // QWidget::grab() 依赖 QPainter 重定向抓像素，默认避开真实 HWND 直出；
+    // 需要验证直出的用例只在该用例期间撤销这个开关。
+    qputenv("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT", QByteArrayLiteral("1"));
     // 离屏插件用 FreeType 字体库，Windows 上不会自己找系统字体；不指定目录时
     // 所有文字都会退化成同一个方框，按键帽等文字相关的断言就没法区分内容。
     if (qEnvironmentVariableIsEmpty("QT_QPA_FONTDIR")) {

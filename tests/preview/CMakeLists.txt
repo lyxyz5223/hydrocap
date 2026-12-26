@@ -1,0 +1,6 @@
+add_executable(hydrocap_preview_tests testpreviewrendering.cpp)
+target_link_libraries(hydrocap_preview_tests PRIVATE hydrocap::preview GTest::gtest_main)
+hydrocap_set_warnings(hydrocap_preview_tests)
+
+include(GoogleTest)
+gtest_discover_tests(hydrocap_preview_tests DISCOVERY_TIMEOUT 60)

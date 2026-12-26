@@ -63,6 +63,9 @@ add_subdirectory(logging)
 if (TARGET hydrocap_gui)
     add_subdirectory(gui)
 endif()
+if (TARGET hydrocap_preview)
+    add_subdirectory(preview)
+endif()
 
 # ─────────────────────────────────────────────────────────────────────
 #  内部头自包含检查：与公共头同样的道理，但 target 得等模块建出来之后才存在，

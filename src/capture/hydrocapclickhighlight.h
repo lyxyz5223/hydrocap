@@ -114,6 +114,14 @@ public:
         return m_marks;
     }
 
+    [[nodiscard]] std::vector<HydrocapClickMark> snapshotSince(std::int64_t timeMs) const
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        const auto first = std::lower_bound(m_marks.begin(), m_marks.end(), timeMs,
+            [](const HydrocapClickMark& mark, std::int64_t time) { return mark.timeMs < time; });
+        return {first, m_marks.end()};
+    }
+
     /** @brief 清空（停止采集时调一次，免得下次开录先看见上次的残影）。 */
     void clear()
     {

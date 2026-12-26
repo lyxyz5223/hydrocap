@@ -639,6 +639,22 @@ void HydrocapDesktopVideoSource::encodeLoop()
     }
 }
 
+#ifdef _WIN32
+bool HydrocapDesktopVideoSource::supportsGpuPreview() const noexcept
+{
+    return m_grabber && m_grabber->backendId() == "wgc";
+}
+
+bool HydrocapDesktopVideoSource::setPreviewDevice(ID3D11Device* device, PreviewTextureSink sink)
+{
+    if (running() || !supportsGpuPreview() || !device || !sink || !m_grabber->setPreviewDevice(device)) {
+        return false;
+    }
+    m_previewTextureSink = std::move(sink);
+    return true;
+}
+#endif
+
 HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime pts)
 {
     HydrocapGrabResult result;
@@ -652,6 +668,13 @@ HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime
     if (failed(status)) {
         return status;
     }
+#ifdef _WIN32
+    if (result.previewView && m_previewTextureSink) {
+        m_previewTextureSink(std::move(result.previewView), pts);
+        m_emitted.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+#endif
     if (result.buffer == nullptr) {
         return {HydrocapErrorCode::Internal, "抓屏后端返回了空缓冲"};
     }

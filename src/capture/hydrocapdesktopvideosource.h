@@ -120,6 +120,14 @@ public:
 
     ~HydrocapDesktopVideoSource() override;
 
+#ifdef _WIN32
+    using PreviewTextureSink = std::function<void(std::shared_ptr<ID3D11ShaderResourceView>, media::HydrocapMediaTime)>;
+    // Set before start(). GPU frames go to this sink, CPU frames use the normal sink.
+    [[nodiscard]] bool supportsGpuPreview() const noexcept;
+    [[nodiscard]] const HydrocapGrabRegion& previewRegion() const noexcept { return m_options.region; }
+    bool setPreviewDevice(ID3D11Device* device, PreviewTextureSink sink);
+#endif
+
     HydrocapDesktopVideoSource(const HydrocapDesktopVideoSource&) = delete;
     HydrocapDesktopVideoSource& operator=(const HydrocapDesktopVideoSource&) = delete;
 
@@ -287,6 +295,9 @@ private:
      */
     HydrocapGrabRegion m_grabRegion{};
 
+#ifdef _WIN32
+    PreviewTextureSink m_previewTextureSink;
+#endif
     port::IHydrocapVideoFrameSink* m_sink{nullptr};   /**< 下游出口，仅在运行期间有效。 */
     std::thread m_thread;                           /**< 采集线程。 */
     std::atomic<bool> m_running{false};             /**< 是否在采集。 */

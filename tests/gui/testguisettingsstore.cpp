@@ -34,6 +34,7 @@ using hydrocap::gui::sanitizeSettings;
 using hydrocap::gui::HydrocapAudioMode;
 using hydrocap::gui::HydrocapCameraCorner;
 using hydrocap::gui::HydrocapMinimizeMode;
+using hydrocap::gui::HydrocapPreviewBackend;
 using hydrocap::gui::HydrocapRecordingSettings;
 using hydrocap::gui::HydrocapSettingsStore;
 
@@ -103,6 +104,7 @@ HydrocapRecordingSettings customSettings()
     settings.floatingBarHighBand = hydrocap::gui::isWindowBandSupported();
     // 显式选一个非默认值：RoundTrip 才能证明这个字段真的落盘/读回了。
     settings.encoderPreference = hydrocap::port::HydrocapEncoderPreference::Software;
+    settings.previewBackend = HydrocapPreviewBackend::QPainter;
     settings.cameraEnabled = true;
     settings.cameraDeviceId = QStringLiteral("camera-xyz");
     settings.cameraCorner = HydrocapCameraCorner::TopLeft;
@@ -149,6 +151,7 @@ void expectSame(const HydrocapRecordingSettings& actual, const HydrocapRecording
     EXPECT_EQ(actual.clickHighlightShadowColor, expected.clickHighlightShadowColor)
         << "clickHighlightShadowColor";
     EXPECT_EQ(actual.encoderPreference, expected.encoderPreference) << "encoderPreference";
+    EXPECT_EQ(actual.previewBackend, expected.previewBackend) << "previewBackend";
     EXPECT_EQ(actual.resolutionWidth, expected.resolutionWidth) << "resolutionWidth";
     EXPECT_EQ(actual.resolutionHeight, expected.resolutionHeight) << "resolutionHeight";
     EXPECT_EQ(actual.minimizeMode, expected.minimizeMode) << "minimizeMode";
@@ -407,6 +410,19 @@ TEST(HydrocapSettingsStoreTest, SanitizeAcceptsMixButNotValuesPastIt)
     settings.audioMode = static_cast<HydrocapAudioMode>(4);
     EXPECT_EQ(sanitizeSettings(settings).audioMode, HydrocapAudioMode::None)
         << "越界值只能退回不录声音，不能夹到最近的一档";
+}
+
+TEST(HydrocapSettingsStoreTest, SanitizeAcceptsPreviewBackendEnumAndRejectsUnknown)
+{
+    HydrocapRecordingSettings settings;
+    EXPECT_EQ(settings.previewBackend, HydrocapPreviewBackend::Gpu) << "默认优先GPU";
+
+    settings.previewBackend = HydrocapPreviewBackend::QPainter;
+    EXPECT_EQ(sanitizeSettings(settings).previewBackend, HydrocapPreviewBackend::QPainter);
+
+    settings.previewBackend = static_cast<HydrocapPreviewBackend>(3);
+    EXPECT_EQ(sanitizeSettings(settings).previewBackend, HydrocapPreviewBackend::Gpu)
+        << "未知后端不能夹到别的有效档位";
 }
 
 TEST(HydrocapSettingsStoreTest, OddRegionIsMadeEvenAndKeepsNegativeOrigin)

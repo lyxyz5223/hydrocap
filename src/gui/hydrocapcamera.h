@@ -64,6 +64,8 @@ struct HydrocapCameraOptions {
     double rectX{0.0};     /**< 左边距 / 帧宽，0 ~ 1。 */
     double rectY{0.0};     /**< 上边距 / 帧高，0 ~ 1。 */
     double rectWidth{0.3}; /**< 宽 / 帧宽，0.05 ~ 0.8；高度按摄像头画面比例算。 */
+
+    bool operator==(const HydrocapCameraOptions&) const noexcept = default;
 };
 
 /** @brief 画中画在最终帧里的像素矩形。 */

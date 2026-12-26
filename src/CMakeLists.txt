@@ -41,5 +41,6 @@ endif()
 
 # GUI 的依赖（Qt6 Widgets）在它自己的 CMakeLists 里查；没装 Qt 时不进这个目录。
 if (HYDROCAP_BUILD_GUI)
+    add_subdirectory(preview)
     add_subdirectory(gui)
 endif()

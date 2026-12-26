@@ -38,6 +38,7 @@
 #include <winrt/Windows.Graphics.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -223,7 +224,20 @@ public:
 
         release();
         m_region = region;
-        return startSession();
+        auto status = startSession();
+        if (!status.ok() && m_previewDevice) {
+            m_previewDevice.Reset();
+            release();
+            m_region = region;
+            status = startSession();
+        }
+        return status;
+    }
+
+    bool setPreviewDevice(ID3D11Device* device) override
+    {
+        m_previewDevice = device;
+        return true;
     }
 
     HydrocapStatus grab(const HydrocapGrabRegion& region, HydrocapGrabResult& result) override
@@ -252,6 +266,10 @@ public:
         drainFrames();
 
         if (m_pending == nullptr) {
+            if (m_lastPreview) {
+                result.previewView = m_lastPreview;
+                return {};
+            }
             // 没有新帧。已经出过帧就复用上一张——静止桌面本来就不产生新帧，
             // 每秒几十次重新读回同一张图纯属浪费。
             if (m_lastCompleted != nullptr && !highlightActive()) {
@@ -283,6 +301,9 @@ public:
 
     void release() noexcept override
     {
+        m_lastPreview.reset();
+        m_previewPool = {};
+        m_previewTexturesFailed = false;
         m_lastCompleted.reset();
         m_lastRaw.reset();
         m_poolBuffers.clear();
@@ -500,6 +521,11 @@ private:
      */
     HydrocapStatus createDevice()
     {
+        if (m_previewDevice) {
+            m_device = m_previewDevice;
+            m_device->GetImmediateContext(&m_context);
+            return {};
+        }
         const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
@@ -625,6 +651,7 @@ private:
                             g_bufferCount, size);
             m_itemWidth = size.Width;
             m_itemHeight = size.Height;
+            m_lastPreview.reset();
             m_regionTexture.Reset();
             m_staging.Reset();
             m_hasFrame = false;
@@ -674,13 +701,9 @@ private:
 
         // 完全不相交：目标已经整个离开画面，交一帧全黑，等它回来。
         if (clipRight <= clipLeft || clipBottom <= clipTop) {
+            m_lastPreview.reset();
             closePending();
             return makeEmptyFrame(result);
-        }
-
-        if (!ensureTextures()) {
-            closePending();
-            return {HydrocapErrorCode::Internal, "创建区域纹理失败（显存不足？）"};
         }
 
         // 交点在**区域内部**的位置：把裁到的那块贴到目标位置，周围留空。
@@ -694,6 +717,17 @@ private:
         box.right = static_cast<UINT>(clipRight);
         box.bottom = static_cast<UINT>(clipBottom);
         box.back = 1;
+        if (m_previewDevice && m_device.Get() == m_previewDevice.Get()
+            && !m_previewTexturesFailed
+            && copyPreviewTexture(source.Get(), box, static_cast<UINT>(pasteX),
+                                  static_cast<UINT>(pasteY), result)) {
+            closePending();
+            return {};
+        }
+        if (!ensureTextures()) {
+            closePending();
+            return {HydrocapErrorCode::Internal, "创建区域纹理失败（显存不足？）"};
+        }
         m_context->CopySubresourceRegion(m_regionTexture.Get(), 0, static_cast<UINT>(pasteX),
                                          static_cast<UINT>(pasteY), 0, source.Get(), 0, &box);
         closePending();
@@ -1572,6 +1606,57 @@ private:
     }
 
     /** @brief 关掉待处理帧（每次取完像素都要调，否则帧池会被占满）。 */
+    struct PreviewTexture {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+        ComPtr<ID3D11RenderTargetView> target;
+    };
+
+    bool copyPreviewTexture(ID3D11Texture2D* source, const D3D11_BOX& box,
+                            UINT x, UINT y, HydrocapGrabResult& result)
+    {
+        // Pool ownership plus an aliasing shared_ptr keeps a published slot immutable.
+        // All copy and draw commands are ordered by the same immediate context.
+        auto available = std::find_if(m_previewPool.begin(), m_previewPool.end(),
+                                      [](const auto& slot) { return !slot || slot.use_count() == 1; });
+        if (available == m_previewPool.end()) {
+            result.previewView = m_lastPreview;
+            return result.previewView != nullptr;
+        }
+        auto& slot = *available;
+        const auto width = static_cast<UINT>(m_region.width);
+        const auto height = static_cast<UINT>(m_region.height);
+        if (!slot) {
+            auto created = std::make_shared<PreviewTexture>();
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = width;
+            desc.Height = height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &created->texture))
+                || FAILED(m_device->CreateShaderResourceView(created->texture.Get(), nullptr, &created->view))
+                || FAILED(m_device->CreateRenderTargetView(created->texture.Get(), nullptr, &created->target))) {
+                m_previewTexturesFailed = true;
+                m_lastPreview.reset();
+                m_previewPool = {};
+                return false;
+            }
+            slot = std::move(created);
+        }
+        if (box.right - box.left != width || box.bottom - box.top != height) {
+            constexpr float black[]{0.0f, 0.0f, 0.0f, 1.0f};
+            m_context->ClearRenderTargetView(slot->target.Get(), black);
+        }
+        m_context->CopySubresourceRegion(slot->texture.Get(), 0, x, y, 0, source, 0, &box);
+        m_lastPreview = std::shared_ptr<ID3D11ShaderResourceView>(slot, slot->view.Get());
+        result.previewView = m_lastPreview;
+        return true;
+    }
+
     void closePending() noexcept
     {
         if (m_pending != nullptr) {
@@ -1580,6 +1665,10 @@ private:
         }
     }
 
+    ComPtr<ID3D11Device> m_previewDevice;
+    std::array<std::shared_ptr<PreviewTexture>, 3> m_previewPool;
+    std::shared_ptr<ID3D11ShaderResourceView> m_lastPreview;
+    bool m_previewTexturesFailed{false};
     HydrocapWgcTarget m_target;                                          /**< 捕获目标。 */
     captureapi::GraphicsCaptureItem m_item{nullptr};                   /**< 捕获项。 */
     captureapi::Direct3D11CaptureFramePool m_pool{nullptr};            /**< 帧池。 */

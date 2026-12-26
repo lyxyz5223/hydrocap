@@ -2322,10 +2322,13 @@ TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     harness.window->setWindowFlag(Qt::WindowStaysOnTopHint);
     harness.window->show();
     harness.window->raise();
-    ASSERT_TRUE(spinUntil([&] { return !preview->pixmap().isNull(); }))
+    ASSERT_TRUE(spinUntil([&] {
+        return !preview->property("previewFrameImage").value<QImage>().isNull();
+    }))
         << preview->text().toStdString() << ' ' << preview->toolTip().toStdString();
 
-    const auto paintSize = preview->pixmap().deviceIndependentSize().toSize();
+    const QImage capturedFrame = preview->property("previewFrameImage").value<QImage>();
+    const auto paintSize = (QSizeF(capturedFrame.size()) / capturedFrame.devicePixelRatio()).toSize();
     QRect frame(QPoint(), paintSize);
     frame.moveCenter(preview->contentsRect().center());
     const auto boxes = hydrocap::gui::sourceLayerRects(paintSize, {{sticker, std::nullopt}});
@@ -2336,11 +2339,11 @@ TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
         QMouseEvent event(type, point, preview->mapToGlobal(point), button, buttons, Qt::NoModifier);
         QCoreApplication::sendEvent(preview, &event);
     };
-    const auto beforeDrag = preview->pixmap().cacheKey();
+    const auto beforeDrag = preview->property("previewFrameSerial").toULongLong();
     sendPointer(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
     sendPointer(QEvent::MouseMove, finish, Qt::NoButton, Qt::LeftButton);
     sendPointer(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
-    EXPECT_EQ(preview->pixmap().cacheKey(), beforeDrag);
+    EXPECT_EQ(preview->property("previewFrameSerial").toULongLong(), beforeDrag);
     const auto positions = store.load().fullSourcePositions;
     ASSERT_EQ(positions.size(), 1);
     const auto coordinates = positions.front().split(',');
@@ -2370,13 +2373,13 @@ TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     const auto rotated = QJsonDocument::fromJson(store.load().fullSourceProperties.value(0).toUtf8()).object();
     EXPECT_DOUBLE_EQ(rotated.value(QStringLiteral("rotation")).toDouble(), 90.0);
 
-    qint64 lastKey = preview->pixmap().cacheKey();
+    quint64 lastKey = preview->property("previewFrameSerial").toULongLong();
     int newFrames = 0;
     QEventLoop measurement;
     QTimer sampler;
     sampler.setTimerType(Qt::PreciseTimer);
     QObject::connect(&sampler, &QTimer::timeout, &measurement, [&] {
-        const qint64 key = preview->pixmap().cacheKey();
+        const quint64 key = preview->property("previewFrameSerial").toULongLong();
         if (key != lastKey) {
             lastKey = key;
             ++newFrames;
@@ -2387,6 +2390,250 @@ TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     measurement.exec();
     RecordProperty("displayed_frames", newFrames);
     EXPECT_GE(newFrames, 14) << "Preview update count over one second";
+}
+
+TEST(HydrocapGuiWindow, MainPreviewUsesGpuAndFallsBackThroughCpuToLegacy)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    hydrocap::gui::HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    ASSERT_NE(preview, nullptr);
+
+    QImage frame(160, 90, QImage::Format_RGB32);
+    frame.fill(QColor(24, 80, 160));
+    preview->setPixmap(QPixmap::fromImage(frame));
+    const QPixmap gpuResult = preview->grab();
+    const QString gpuFallback = preview->property("previewFallbackReason").toString();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"))
+        << gpuFallback.toStdString();
+    EXPECT_TRUE(gpuFallback.isEmpty());
+    const qulonglong renderedFrames = preview->property("previewRenderCount").toULongLong();
+    ASSERT_GE(renderedFrames, 1u);
+    const QImage gpuImage = gpuResult.toImage();
+    const QPoint center(gpuImage.width() / 2, gpuImage.height() / 2);
+    const QColor gpuPixel = gpuImage.pixelColor(center);
+    EXPECT_NEAR(gpuPixel.red(), 24, 1);
+    EXPECT_NEAR(gpuPixel.green(), 80, 1);
+    EXPECT_NEAR(gpuPixel.blue(), 160, 1);
+
+    // 默认偏好是 GPU；D3D11 失败必须在同一帧回退到 CPU，且画面不变。
+    preview->setProperty("_hydrocapForceD3D11Failure", true);
+    const QPixmap cpuResult = preview->grab();
+    const QString cpuFallback = preview->property("previewFallbackReason").toString();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("cpu"))
+        << cpuFallback.toStdString();
+    EXPECT_TRUE(cpuFallback.contains(QStringLiteral("D3D11"))) << cpuFallback.toStdString();
+    EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 1);
+    EXPECT_EQ(cpuResult.toImage().pixelColor(center), gpuPixel);
+    const qulonglong cpuRenders = preview->property("previewCpuRenderCount").toULongLong();
+    ASSERT_EQ(cpuRenders, 1u);
+
+    // 画面和编辑状态都没有变化时，第二次 CPU 绘制直接复用合成结果。
+    const QImage cachedFrame = preview->grab().toImage();
+    EXPECT_EQ(preview->property("previewCpuRenderCount").toULongLong(), cpuRenders);
+    EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 2);
+    EXPECT_EQ(cachedFrame.pixelColor(center), gpuPixel);
+
+    // 换一张图必须让缓存失效；不能因为 revision 没走 setFrame 就继续显示旧画面。
+    QImage nextFrame(160, 90, QImage::Format_RGB32);
+    nextFrame.fill(QColor(190, 120, 40));
+    preview->setPixmap(QPixmap::fromImage(nextFrame));
+    const QColor updatedPixel(190, 120, 40);
+    const QPixmap refreshed = preview->grab();
+    EXPECT_EQ(preview->property("previewCpuRenderCount").toULongLong(), cpuRenders + 1);
+    EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 3);
+    EXPECT_EQ(refreshed.toImage().pixelColor(center), updatedPixel);
+
+    // CPU 也失败时旧 QPainter 路径兜底：画面仍一致，后端帧计数不再增加。
+    preview->setProperty("_hydrocapForceCpuFailure", true);
+    const QPixmap legacyResult = preview->grab();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("legacy"));
+    const QString legacyFallback = preview->property("previewFallbackReason").toString();
+    EXPECT_TRUE(legacyFallback.contains(QStringLiteral("D3D11"))) << legacyFallback.toStdString();
+    EXPECT_TRUE(legacyFallback.contains(QStringLiteral("CPU"))) << legacyFallback.toStdString();
+    EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 3);
+    const QImage legacyImage = legacyResult.toImage();
+    EXPECT_EQ(legacyImage.pixelColor(center), updatedPixel);
+
+    preview->setProperty("_hydrocapForceD3D11Failure", false);
+    preview->setProperty("_hydrocapForceCpuFailure", false);
+    preview->grab();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"));
+    EXPECT_TRUE(preview->property("previewFallbackReason").toString().isEmpty());
+    EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 4);
+
+    // 调度式开关仍可单独强行走旧路径，撤销后恢复所选的 GPU 后端。
+    preview->setProperty("_hydrocapForceLegacyPreview", true);
+    preview->grab();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("legacy"));
+    EXPECT_FALSE(preview->property("previewFallbackReason").toString().isEmpty());
+    preview->setProperty("_hydrocapForceLegacyPreview", false);
+    preview->grab();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"));
+}
+
+TEST(HydrocapGuiWindow, NativeMainPreviewPresentsDirectSwapChain)
+{
+    if (QGuiApplication::platformName() != QStringLiteral("windows"))
+        GTEST_SKIP() << "The direct D3D11 swap chain requires the native Windows platform";
+    struct DirectPaintEnv {
+        QByteArray previous{qgetenv("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT")};
+        DirectPaintEnv() { qunsetenv("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT"); }
+        ~DirectPaintEnv()
+        {
+            if (previous.isNull())
+                qunsetenv("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT");
+            else
+                qputenv("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT", previous);
+        }
+    } directPaintEnv;
+
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    hydrocap::gui::HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    ASSERT_NE(preview, nullptr);
+
+    QImage frame(160, 90, QImage::Format_RGB32);
+    frame.fill(QColor(24, 80, 160));
+    preview->setPixmap(QPixmap::fromImage(frame));
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 3000
+           && (!preview->property("previewDirectPresent").toBool()
+               || preview->property("previewBackend").toString() != QStringLiteral("d3d11"))) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QEventLoop tick;
+        QTimer::singleShot(10, &tick, &QEventLoop::quit);
+        tick.exec();
+    }
+    const QString fallback = preview->property("previewFallbackReason").toString();
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"))
+        << fallback.toStdString();
+    EXPECT_TRUE(preview->property("previewDirectPresent").toBool());
+    EXPECT_TRUE(fallback.isEmpty()) << fallback.toStdString();
+
+    // grab() 会绕开直出；这里从合成后的桌面取一块，确认 swap-chain 画面确实
+    // 留在 HWND 上，而不是随后被 Qt backing store 盖回旧内容。
+    harness.window->raise();
+    harness.window->activateWindow();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    QEventLoop settle;
+    QTimer::singleShot(80, &settle, &QEventLoop::quit);
+    settle.exec();
+    const QRect area(preview->mapToGlobal(QPoint(0, 0)), preview->size());
+    const QImage desktop = preview->screen()
+        ->grabWindow(0, area.x(), area.y(), area.width(), area.height()).toImage();
+    ASSERT_FALSE(desktop.isNull());
+    const QColor presented = desktop.pixelColor(desktop.width() / 2, desktop.height() / 2);
+    EXPECT_NEAR(presented.red(), 24, 2);
+    EXPECT_NEAR(presented.green(), 80, 2);
+    EXPECT_NEAR(presented.blue(), 160, 2);
+
+    // 尺寸变化要走 ResizeBuffers；失败必须立刻落回可抓图的 CPU/QPainter 路径。
+    preview->resize(preview->size() + QSize(32, 18));
+    preview->repaint();
+    EXPECT_TRUE(preview->property("previewDirectPresent").toBool());
+    EXPECT_TRUE(preview->property("previewFallbackReason").toString().isEmpty());
+    preview->setProperty("_hydrocapForceD3D11Failure", true);
+    preview->repaint();
+    EXPECT_FALSE(preview->property("previewDirectPresent").toBool());
+    EXPECT_EQ(preview->property("previewBackend").toString(), QStringLiteral("cpu"));
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    const QRect fallbackArea(preview->mapToGlobal(QPoint(0, 0)), preview->size());
+    const QImage fallbackDesktop = preview->screen()
+        ->grabWindow(0, fallbackArea.x(), fallbackArea.y(), fallbackArea.width(),
+                     fallbackArea.height()).toImage();
+    ASSERT_FALSE(fallbackDesktop.isNull());
+    const QColor fallbackPixel = fallbackDesktop.pixelColor(fallbackDesktop.width() / 2,
+                                                             fallbackDesktop.height() / 2);
+    EXPECT_NEAR(fallbackPixel.red(), 24, 2);
+    EXPECT_NEAR(fallbackPixel.green(), 80, 2);
+    EXPECT_NEAR(fallbackPixel.blue(), 160, 2);
+}
+
+TEST(HydrocapGuiWindow, SoftwarePageSwitchesPreviewBackendAndPersistsIt)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    hydrocap::gui::HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* settingsButton = harness.require<QPushButton>(QStringLiteral("settingsButton"));
+    ASSERT_NE(preview, nullptr);
+    ASSERT_NE(settingsButton, nullptr);
+    QImage frame(160, 90, QImage::Format_RGB32);
+    frame.fill(QColor(24, 80, 160));
+    preview->setPixmap(QPixmap::fromImage(frame));
+    preview->grab(); // 先确保首帧已经建立渲染状态。
+    ASSERT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"));
+
+    const auto chooseBackend = [&](hydrocap::gui::HydrocapPreviewBackend value) {
+        QTimer::singleShot(0, harness.window.get(), [value] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            auto* tabs = dialog->findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+            auto* combo =
+                dialog->findChild<QComboBox*>(QStringLiteral("settingsPreviewBackendCombo"));
+            ASSERT_NE(tabs, nullptr);
+            ASSERT_NE(combo, nullptr);
+            int softwareTab = -1;
+            for (int i = 0; i < tabs->count(); ++i) {
+                if (tabs->tabText(i) == QStringLiteral("软件")) {
+                    softwareTab = i;
+                    break;
+                }
+            }
+            ASSERT_GE(softwareTab, 0);
+            tabs->setCurrentIndex(softwareTab);
+            EXPECT_TRUE(combo->isVisible());
+            const int index = combo->findData(static_cast<int>(value));
+            ASSERT_GE(index, 0);
+            combo->setCurrentIndex(index);
+            EXPECT_EQ(combo->currentData().toInt(), static_cast<int>(value));
+            dialog->accept();
+        });
+        settingsButton->click();
+    };
+
+    chooseBackend(hydrocap::gui::HydrocapPreviewBackend::QPainter);
+    preview->grab();
+    EXPECT_EQ(preview->property("previewBackend").toString(), QStringLiteral("legacy"));
+    EXPECT_TRUE(preview->property("previewFallbackReason").toString().isEmpty());
+    EXPECT_EQ(store.load().previewBackend, hydrocap::gui::HydrocapPreviewBackend::QPainter);
+
+    chooseBackend(hydrocap::gui::HydrocapPreviewBackend::Cpu);
+    preview->grab();
+    EXPECT_EQ(preview->property("previewBackend").toString(), QStringLiteral("cpu"));
+    EXPECT_TRUE(preview->property("previewFallbackReason").toString().isEmpty());
+    EXPECT_EQ(store.load().previewBackend, hydrocap::gui::HydrocapPreviewBackend::Cpu);
+
+    chooseBackend(hydrocap::gui::HydrocapPreviewBackend::Gpu);
+    preview->grab();
+    EXPECT_EQ(preview->property("previewBackend").toString(), QStringLiteral("d3d11"));
+    EXPECT_TRUE(preview->property("previewFallbackReason").toString().isEmpty());
+    EXPECT_EQ(store.load().previewBackend, hydrocap::gui::HydrocapPreviewBackend::Gpu);
 }
 
 TEST(HydrocapGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)

@@ -17,6 +17,7 @@
 #include <QSpinBox>
 #include <QStyle>
 #include <QStyleOptionSpinBox>
+#include <QTabWidget>
 #include <QTimer>
 
 namespace hydrocap::gui {
@@ -133,6 +134,45 @@ TEST(HydrocapSettingsDialogTest, EditsAreCollectedBack)
     EXPECT_EQ(edited.minimizeMode, HydrocapMinimizeMode::None);
     EXPECT_EQ(edited.clickHighlightRadius, 80);
     EXPECT_FALSE(edited.previewSnapping);
+}
+
+TEST(HydrocapSettingsDialogTest, SoftwarePageSelectsThePreviewBackend)
+{
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
+    HydrocapSettingsDialog dialog(runtime, initial);
+
+    auto* tabs = dialog.findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    auto* backend = dialog.findChild<QComboBox*>(QStringLiteral("settingsPreviewBackendCombo"));
+    ASSERT_NE(tabs, nullptr);
+    ASSERT_NE(backend, nullptr);
+    int softwareTab = -1;
+    for (int i = 0; i < tabs->count(); ++i) {
+        if (tabs->tabText(i) == QStringLiteral("软件")) {
+            softwareTab = i;
+            break;
+        }
+    }
+    ASSERT_GE(softwareTab, 0) << "设置里必须有独立的软件页";
+    tabs->setCurrentIndex(softwareTab);
+    dialog.show();
+    EXPECT_TRUE(backend->isVisible());
+    EXPECT_EQ(backend->count(), 3);
+    EXPECT_EQ(dialog.settings().previewBackend, HydrocapPreviewBackend::Gpu) << "默认GPU";
+    for (const auto value : {HydrocapPreviewBackend::Cpu, HydrocapPreviewBackend::QPainter}) {
+        const int index = backend->findData(static_cast<int>(value));
+        ASSERT_GE(index, 0);
+        backend->setCurrentIndex(index);
+        EXPECT_EQ(dialog.settings().previewBackend, value);
+    }
+
+    initial.previewBackend = HydrocapPreviewBackend::Cpu;
+    HydrocapSettingsDialog reopened(runtime, initial);
+    const auto* reopenedBackend =
+        reopened.findChild<QComboBox*>(QStringLiteral("settingsPreviewBackendCombo"));
+    ASSERT_NE(reopenedBackend, nullptr);
+    EXPECT_EQ(reopenedBackend->currentData().toInt(), static_cast<int>(HydrocapPreviewBackend::Cpu));
+    EXPECT_EQ(reopened.settings().previewBackend, HydrocapPreviewBackend::Cpu);
 }
 
 TEST(HydrocapSettingsDialogTest, MixModeShowsTheSecondDeviceAndCollectsIt)

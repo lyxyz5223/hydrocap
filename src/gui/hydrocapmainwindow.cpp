@@ -23,6 +23,10 @@
 #include "gui/hydrocapscreenshoteditor.h"
 #include "gui/hydrocapsegmentedbuttons.h"
 #include "runtime/hydrocapruntime.h"
+#include "capture/hydrocapdesktopvideosource.h"
+#include "preview/hydrocappreview.h"
+#include "preview/hydrocappreviewcpu.h"
+#include "preview/hydrocappreviewd3d11.h"
 
 #include "capture/hydrocapmousehook.h"
 #include "capture/hydrocapwindowgrabber.h"
@@ -122,8 +126,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 namespace hydrocap::gui {
@@ -201,6 +208,7 @@ HydrocapRecordingSettings withSharedRecordingSettings(HydrocapRecordingSettings 
     sources.fullLockedSources = shared.fullLockedSources;
     sources.fullScreenPlacement = shared.fullScreenPlacement;
     sources.previewSnapping = shared.previewSnapping;
+    sources.previewBackend = shared.previewBackend;
     sources.fullDrawingEnabled = shared.fullDrawingEnabled;
     sources.fullDrawingStrokes = shared.fullDrawingStrokes;
     sources.fullScreenEnabled = shared.fullScreenEnabled;
@@ -529,7 +537,45 @@ public:
     HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
     {
         const QMutexLocker lock(&m_mutex);
+        if (m_latestPts && frame.pts() < *m_latestPts) {
+            return {};
+        }
+        m_latestPts = frame.pts();
         m_latest = frame;
+        m_gpuView.reset();
+        notifyLocked();
+        return {};
+    }
+
+    void onPreviewTexture(std::shared_ptr<ID3D11ShaderResourceView> view,
+                          media::HydrocapMediaTime pts)
+    {
+        const QMutexLocker lock(&m_mutex);
+        m_latestPts = pts;
+        m_latest.reset();
+        if (m_gpuView != view) {
+            m_gpuView = std::move(view);
+            notifyLocked();
+        }
+    }
+
+    [[nodiscard]] std::shared_ptr<ID3D11ShaderResourceView> latestTexture() const
+    {
+        const QMutexLocker lock(&m_mutex);
+        return m_gpuView;
+    }
+
+    bool gpuEnabled{false};
+
+    std::optional<media::HydrocapVideoFrame> latest() const
+    {
+        const QMutexLocker lock(&m_mutex);
+        return m_latest;
+    }
+
+private:
+    void notifyLocked()
+    {
         if (!m_notificationQueued) {
             m_notificationQueued = true;
             // 新帧直接唤醒界面线程。积压时只保留最新帧和一个通知。
@@ -541,19 +587,13 @@ public:
                 m_owner.presentLatestPreviewFrame(false);
             }, Qt::QueuedConnection);
         }
-        return {};
     }
 
-    std::optional<media::HydrocapVideoFrame> latest() const
-    {
-        const QMutexLocker lock(&m_mutex);
-        return m_latest;
-    }
-
-private:
     HydrocapMainWindow& m_owner;
     mutable QMutex m_mutex;
     std::optional<media::HydrocapVideoFrame> m_latest;
+    std::optional<media::HydrocapMediaTime> m_latestPts;
+    std::shared_ptr<ID3D11ShaderResourceView> m_gpuView;
     bool m_notificationQueued{false};
 };
 
@@ -747,36 +787,330 @@ private:
 };
 } // namespace
 
+namespace {
+
+std::shared_ptr<const hydrocap::preview::Image> toPreviewImage(const QImage& source)
+{
+    if (source.isNull()) {
+        return {};
+    }
+    const QImage rgba = source.format() == QImage::Format_RGBA8888_Premultiplied
+        ? source : source.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    if (rgba.isNull()) {
+        return {};
+    }
+    auto image = std::make_shared<hydrocap::preview::Image>();
+    image->width = rgba.width();
+    image->height = rgba.height();
+    const auto rowBytes = static_cast<std::size_t>(image->width) * 4U;
+    image->pixels.resize(rowBytes * static_cast<std::size_t>(image->height));
+    for (int y = 0; y < image->height; ++y) {
+        std::memcpy(image->pixels.data() + rowBytes * static_cast<std::size_t>(y),
+                    rgba.constScanLine(y), rowBytes);
+    }
+    return image;
+}
+
+QImage fromPreviewImage(const hydrocap::preview::Image& source)
+{
+    if (!source.valid()) {
+        return {};
+    }
+    QImage image(source.width, source.height, QImage::Format_RGBA8888_Premultiplied);
+    if (image.isNull()) {
+        return {};
+    }
+    const auto rowBytes = static_cast<std::size_t>(source.width) * 4U;
+    for (int y = 0; y < source.height; ++y) {
+        std::memcpy(image.scanLine(y), source.pixels.data() + rowBytes * static_cast<std::size_t>(y),
+                    rowBytes);
+    }
+    return image;
+}
+
+// 不复制像素：渲染结果或抓帧转成不可变共享 Image 后，显示层只借用它的内存。
+// QImage 的 cleanup 回调持有 shared_ptr，保证预览缓存替换后正在绘制的视图仍然有效。
+QImage viewPreviewImage(std::shared_ptr<const hydrocap::preview::Image> source)
+{
+    if (!source || !source->valid()) {
+        return {};
+    }
+    auto* holder = new std::shared_ptr<const hydrocap::preview::Image>(std::move(source));
+    const auto* data = holder->get();
+    const int imageWidth = data->width;
+    const int imageHeight = data->height;
+    const qsizetype bytesPerLine = static_cast<qsizetype>(imageWidth) * 4;
+    const auto cleanup = [](void* info) {
+        delete static_cast<std::shared_ptr<const hydrocap::preview::Image>*>(info);
+    };
+    QImage image(const_cast<std::uint8_t*>(data->pixels.data()), imageWidth, imageHeight,
+                 bytesPerLine, QImage::Format_RGBA8888_Premultiplied, cleanup, holder);
+    if (image.isNull()) {
+        delete holder;
+    }
+    return image;
+}
+
+QImage rasterizePreviewText(const HydrocapSourceLayerVisual& layer, const QSize& pixelSize)
+{
+    QImage image(pixelSize, QImage::Format_ARGB32_Premultiplied);
+    if (image.isNull()) {
+        return {};
+    }
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    paintSourceLayer(painter, QRectF(QPointF(0.0, 0.0), QSizeF(pixelSize)), layer);
+    return image;
+}
+
+} // namespace
+
 class HydrocapMainWindow::PreviewCanvas final : public QLabel {
 public:
-    using QLabel::QLabel;
+    explicit PreviewCanvas(QWidget* parent = nullptr) : QLabel(parent)
+    {
+        setAttribute(Qt::WA_OpaquePaintEvent);
+        if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+            setAttribute(Qt::WA_NativeWindow);
+        }
+    }
 
     void setScreenVisible(bool visible)
     {
         m_screenVisible = visible;
+        invalidateComposition();
+        update();
+    }
+
+    void setPreviewBackend(HydrocapPreviewBackend backend)
+    {
+        m_previewBackendPreference = backend;
+        m_d3d11PreviewUnavailable = false;
+        m_d3d11PreviewError.clear();
+        m_d3d11PreviewBackend = std::make_unique<hydrocap::preview::D3D11RenderBackend>();
+        m_cachedPreviewImage.reset();
+        invalidateComposition();
         update();
     }
 
     void setScreenPlacement(const QRectF& placement)
     {
+        if (m_screenPlacement == placement)
+            return;
         m_screenPlacement = placement;
+        invalidateComposition();
         update();
+    }
+
+    [[nodiscard]] bool canPresentNativeFrame() const
+    {
+        return m_previewBackendPreference == HydrocapPreviewBackend::Gpu
+            && !m_d3d11PreviewUnavailable
+            && !property("_hydrocapForceLegacyPreview").toBool()
+            && QGuiApplication::platformName() == QStringLiteral("windows")
+            && !qEnvironmentVariableIsSet("HYDROCAP_GUI_TEST_DISABLE_DIRECT_PRESENT");
+    }
+
+    [[nodiscard]] ID3D11Device* deviceForCapture()
+    {
+        return canPresentNativeFrame() ? m_d3d11PreviewBackend->deviceForCapture() : nullptr;
+    }
+
+    void discardGpuFrame()
+    {
+        if (m_gpuView) {
+            m_gpuView.reset();
+            m_previewRings.clear();
+            invalidateComposition();
+            update();
+        }
+    }
+
+    void setPreviewClicks(capture::HydrocapGrabRegion region, HWND window,
+                          const capture::HydrocapClickHotspot& hotspot)
+    {
+        m_clickDurationMs = region.clickHighlight.enabled ? region.clickHighlight.durationMs : 0;
+        for (const auto& style : region.extraClickHighlights) {
+            if (style.enabled) {
+                m_clickDurationMs = std::max(m_clickDurationMs, style.durationMs);
+            }
+        }
+        m_clickRegion = std::move(region);
+        m_clickRegion->clickHotspot = &hotspot;
+        m_clickWindow = window;
+    }
+
+    void clearPreviewClicks()
+    {
+        m_clickRegion.reset();
+        m_clickWindow = nullptr;
+        if (!m_previewRings.empty()) {
+            m_previewRings.clear();
+            update();
+        }
+    }
+
+    void advancePreviewClicks()
+    {
+        if (!m_clickRegion || !m_gpuView) {
+            return;
+        }
+        const bool hadRings = !m_previewRings.empty();
+        m_previewRings.clear();
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto marks = m_clickRegion->clickHotspot->snapshotSince(now - m_clickDurationMs);
+        if (!marks.empty()) {
+            POINT origin{m_clickRegion->x, m_clickRegion->y};
+            if (m_clickWindow) {
+                POINT client{};
+                if (ClientToScreen(m_clickWindow, &client)) {
+                    origin = client;
+                }
+            }
+            using RingRenderer = capture::HydrocapClickHighlightRenderer;
+            const QRect captureBounds(QPoint(), m_sourceSize);
+            const auto addStyle = [&](const capture::HydrocapClickHighlightStyle& style) {
+                if (!style.enabled || !style.valid()) {
+                    return;
+                }
+                for (const auto& mark : marks) {
+                    const auto age = now - mark.timeMs;
+                    const auto radius = RingRenderer::radiusAt(age, style.durationMs, style.radiusPx);
+                    if (radius <= 0) {
+                        continue;
+                    }
+                    const QPoint center(mark.x - origin.x, mark.y - origin.y);
+                    const int extent = static_cast<int>(std::ceil(radius + RingRenderer::edgePadding));
+                    const QRect bounds = QRect(center - QPoint(extent, extent),
+                                               QSize(2 * extent + 1, 2 * extent + 1))
+                                             .intersected(captureBounds);
+                    if (bounds.isEmpty()) {
+                        continue;
+                    }
+                    const hydrocap::preview::D3D11ClickRing ring{
+                        {static_cast<float>(bounds.x() - center.x()) - 0.5f,
+                         static_cast<float>(bounds.y() - center.y()) - 0.5f},
+                        {static_cast<float>(bounds.width()), static_cast<float>(bounds.height())},
+                        static_cast<float>(radius),
+                        static_cast<float>(RingRenderer::thicknessAt(radius, style.ringWidthPx)),
+                        {style.red, style.green, style.blue, 255},
+                        {style.shadowRed, style.shadowGreen, style.shadowBlue, 255},
+                    };
+                    m_previewRings.push_back({bounds, ring,
+                        static_cast<float>(RingRenderer::alphaAt(age, style.durationMs))});
+                }
+            };
+            addStyle(m_clickRegion->clickHighlight);
+            for (const auto& style : m_clickRegion->extraClickHighlights) {
+                addStyle(style);
+            }
+        }
+        if (hadRings || !m_previewRings.empty()) {
+            update();
+        }
+    }
+
+    bool setGpuFrame(std::shared_ptr<ID3D11ShaderResourceView> view)
+    {
+        if (m_gpuView == view) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        view->GetResource(&resource);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        if (!resource || FAILED(resource.As(&texture))) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        m_gpuView = std::move(view);
+        m_videoPixels.reset();
+        m_nativeFrameImage = {};
+        m_immutableFrame.reset();
+        publishFrame({}, QSize(static_cast<int>(desc.Width), static_cast<int>(desc.Height)), false);
+        return true;
+    }
+
+    bool setNativeFrame(const media::HydrocapVideoFrame& frame, bool alreadyComposited)
+    {
+        const auto& format = frame.format();
+        if (!canPresentNativeFrame() || !frame.valid()
+            || format.pixelFormat != media::HydrocapPixelFormat::Bgra) {
+            return false;
+        }
+        const auto& plane = frame.planes().front();
+        const auto& buffer = frame.buffer();
+        const auto rowBytes = static_cast<std::size_t>(format.width) * 4U;
+        const auto address = reinterpret_cast<std::uintptr_t>(plane.data);
+        const auto base = reinterpret_cast<std::uintptr_t>(buffer->data());
+        if (address < base || address - base >= buffer->size() || address % 4U != 0
+            || plane.stride < 0 || plane.stride % 4 != 0 || static_cast<std::size_t>(plane.stride) < rowBytes
+            || static_cast<std::size_t>(plane.stride) > std::numeric_limits<unsigned>::max()) {
+            return false;
+        }
+        const auto available = buffer->size() - (address - base);
+        if (rowBytes > available || static_cast<std::size_t>(format.height - 1)
+            > (available - rowBytes) / static_cast<std::size_t>(plane.stride)) {
+            return false;
+        }
+        auto pixels = std::shared_ptr<const std::uint8_t>(buffer, plane.data);
+        auto* owner = new std::shared_ptr<const std::uint8_t>(pixels);
+        const QImage view(plane.data, format.width, format.height, plane.stride,
+                          QImage::Format_ARGB32, [](void* pointer) {
+                              delete static_cast<std::shared_ptr<const std::uint8_t>*>(pointer);
+                          }, owner);
+        if (view.isNull()) {
+            delete owner;
+            return false;
+        }
+        m_gpuView.reset();
+        m_previewRings.clear();
+        m_videoPixels = std::move(pixels);
+        m_videoStride = static_cast<unsigned>(plane.stride);
+        m_immutableFrame.reset();
+        m_nativeFrameImage = view;
+        publishFrame(view, view.size(), alreadyComposited);
+        return true;
     }
 
     void setFrame(const QImage& image, const QSize& sourceSize, bool alreadyComposited)
     {
+        m_gpuView.reset();
+        m_previewRings.clear();
+        m_videoPixels.reset();
+        m_nativeFrameImage = {};
+        m_immutableFrame = toPreviewImage(image);
+        publishFrame(image, sourceSize, alreadyComposited);
+    }
+
+    void publishFrame(const QImage& image, const QSize& sourceSize, bool alreadyComposited)
+    {
+        const bool overlayChanged = m_sourceSize != sourceSize
+            || m_alreadyComposited != alreadyComposited || !m_status.isEmpty();
         m_sourceSize = sourceSize;
         m_alreadyComposited = alreadyComposited;
         m_status.clear();
-        setPixmap(QPixmap::fromImage(image));
+        m_frameImageDpr = image.devicePixelRatio();
+        setProperty("previewFrameImage", image);
+        setProperty("previewFrameStorage", m_gpuView ? QStringLiteral("wgc-texture")
+                    : m_videoPixels ? QStringLiteral("bgra") : QStringLiteral("image"));
+        setProperty("previewFrameSerial",
+                    property("previewFrameSerial").toULongLong() + 1);
+        if (!pixmap().isNull() || !text().isEmpty()) {
+            QLabel::setPixmap(QPixmap());
+        }
+        invalidateComposition(overlayChanged);
+        update();
     }
 
     void showFrameStatus(const QString& status)
     {
-        if (pixmap().isNull()) {
+        if (frameRect().isEmpty()) {
             setText(status);
         } else if (m_status != status) {
             m_status = status;
+            m_overlayImage.reset();
             update();
         }
     }
@@ -792,22 +1126,29 @@ public:
         m_selectedSource = source;
         m_selectedLocked = locked;
         m_groupSelection = std::move(group);
+        invalidateComposition();
         update();
     }
 
     void setCameraFrame(const QImage& image, const HydrocapCameraOptions& options)
     {
         const bool changed = image.cacheKey() != m_cameraImage.cacheKey();
+        const bool geometryChanged = image.size() != m_cameraImage.size();
         m_cameraImage = image;
+        const bool optionsChanged = m_cameraOptions != options;
         m_cameraOptions = options;
-        if (changed) {
+        if (changed || optionsChanged) {
+            invalidateComposition(optionsChanged || geometryChanged);
             update();
         }
     }
 
     void setCameraPlacement(const HydrocapCameraOptions& options)
     {
+        if (m_cameraOptions == options)
+            return;
         m_cameraOptions = options;
+        invalidateComposition();
         update();
     }
 
@@ -816,7 +1157,23 @@ public:
         m_drawing = drawing;
         m_drawingImage = {};
         m_drawingBounds = {};
+        invalidateComposition();
         update();
+    }
+
+    void invalidateComposition(bool overlayChanged = true)
+    {
+        ++m_compositionRevision;
+        m_compositionCacheValid = false;
+        if (overlayChanged) {
+            m_overlayImage.reset();
+        }
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QLabel::resizeEvent(event);
+        invalidateComposition();
     }
 
     // 把当前配置里的全部图层（屏幕基项、图片/文字、摄像头、绘图）合成到一张原始画面上，
@@ -913,13 +1270,47 @@ public:
         return canvas;
     }
 
+    QImage currentFrameImage() const
+    {
+        if (!pixmap().isNull()) {
+            const QPixmap current = pixmap();
+            if (current.cacheKey() != m_externalFrameKey) {
+                m_externalFrameKey = current.cacheKey();
+                m_externalFrameImage = current.toImage();
+            }
+            return m_externalFrameImage;
+        }
+        return m_videoPixels ? m_nativeFrameImage : viewPreviewImage(m_immutableFrame);
+    }
+
+    [[nodiscard]] std::shared_ptr<const hydrocap::preview::Image> framePreviewImage()
+    {
+        if (!pixmap().isNull()) {
+            const QPixmap current = pixmap();
+            if (!m_externalPreviewImage || current.cacheKey() != m_externalPreviewKey) {
+                m_externalPreviewImage = toPreviewImage(current.toImage());
+                m_externalPreviewKey = current.cacheKey();
+                // QLabel::setPixmap 不是虚函数，外部直接换图时不会经过
+                // setFrame；这里以 pixmap cacheKey 作为不可变帧身份补上失效。
+                invalidateComposition();
+            }
+            return m_externalPreviewImage;
+        }
+        if (!m_immutableFrame && m_videoPixels) {
+            m_immutableFrame = toPreviewImage(m_nativeFrameImage);
+        }
+        return m_immutableFrame;
+    }
+
     QRect frameRect() const
     {
-        const QPixmap current = pixmap();
-        if (current.isNull() || contentsRect().isEmpty()) {
+        const QImage current = m_gpuView ? QImage{} : currentFrameImage();
+        if ((!m_gpuView && current.isNull()) || contentsRect().isEmpty()) {
             return {};
         }
-        const QSize fitted = m_sourceSize.isEmpty() ? current.deviceIndependentSize().toSize()
+        const QSize fitted = m_sourceSize.isEmpty()
+            ? QSize(qRound(current.width() / m_frameImageDpr),
+                    qRound(current.height() / m_frameImageDpr))
             : m_sourceSize.scaled(contentsRect().size(), Qt::KeepAspectRatio);
         QRect rect(QPoint(), fitted);
         rect.moveCenter(contentsRect().center());
@@ -1140,19 +1531,37 @@ protected:
     {
         const QRect frame = frameRect();
         if (frame.isEmpty()) {
+            QPainter background(this);
+            background.fillRect(rect(), palette().color(QPalette::Window));
+            background.end();
             QLabel::paintEvent(event);
             return;
         }
+        // 正常绘制时直接把 D3D11 结果 Present 到控件 HWND。QWidget::grab()
+        // 会把绘制重定向到 QPixmap；自动化用例用下面的测试专用开关走离屏路径。
+        if (canPresentNativeFrame() && (!m_alreadyComposited || m_videoPixels)) {
+            if (paintWithPreviewBackend(nullptr, frame, true)) {
+                return;
+            }
+            if (m_gpuView && !m_d3d11PreviewUnavailable) {
+                m_d3d11PreviewUnavailable = true;
+                m_d3d11PreviewError = property("previewFallbackReason").toString();
+            }
+        }
+        setProperty("previewDirectPresent", false);
         QPainter painter(this);
+        painter.fillRect(rect(), palette().color(QPalette::Window));
         drawFrame(&painter);
         painter.setClipRect(rect());
-        const QPixmap current = pixmap();
+        const QImage current = currentFrameImage();
         // Keep displaying the latest capture while a resize is being processed.
         painter.setRenderHint(QPainter::SmoothPixmapTransform,
                               current.size() != frame.size() * devicePixelRatioF());
-        if (m_alreadyComposited) {
-            painter.drawPixmap(frame, current);
-        } else {
+        if (m_gpuView) {
+            painter.fillRect(frame, Qt::black);
+        } else if (m_alreadyComposited) {
+            painter.drawImage(frame, current);
+        } else if (!paintWithPreviewBackend(&painter, frame)) {
             const auto rects = sourceLayerRects(frame.size(), m_layers);
             const auto drawLayer = [&](qsizetype visual) {
                 if (visual < 0 || visual >= m_layers.size() || !m_layers[visual].visible) {
@@ -1163,7 +1572,7 @@ protected:
                     return;
                 }
                 if (m_layers[visual].sharedCapture) {
-                    painter.drawPixmap(rect, current);
+                    painter.drawImage(rect, current);
                     return;
                 }
                 painter.save();
@@ -1206,7 +1615,7 @@ protected:
                 }
                 const QRectF screen = screenRect();
                 if (!screen.isEmpty()) {
-                    painter.drawPixmap(screen, current, QRectF(current.rect()));
+                    painter.drawImage(screen, current, QRectF(current.rect()));
                 }
             };
             if (!m_zOrder.isEmpty()) {
@@ -1230,7 +1639,7 @@ protected:
                     painter.setRenderHint(QPainter::SmoothPixmapTransform);
                 }
                 if (!screen.isEmpty()) {
-                    painter.drawPixmap(screen, current, QRectF(current.rect()));
+                    painter.drawImage(screen, current, QRectF(current.rect()));
                 }
                 for (qsizetype i = 0; i < m_layers.size(); ++i) {
                     if (m_layers[i].sharedCapture) {
@@ -1242,6 +1651,17 @@ protected:
                 paintDrawing();
             }
         }
+        paintOverlay(painter, frame);
+    }
+
+private:
+    // 只绘制编辑手柄、选框边界和状态文字。主画面由合成后端（或回退的
+    // QPainter）负责；直出 D3D11 时这里会被栅格化到一张透明叠层纹理。
+    void paintOverlay(QPainter& painter, const QRect& frame)
+    {
+        painter.save();
+        painter.setFont(font());
+        painter.setClipRect(rect());
         if (!m_alreadyComposited) {
             const QRect selected = layerRect(m_selected);
             if (!selected.isEmpty()) {
@@ -1333,9 +1753,375 @@ protected:
             painter.setPen(Qt::white);
             painter.drawText(status, Qt::AlignCenter, m_status);
         }
+        painter.restore();
     }
 
-private:
+    [[nodiscard]] std::shared_ptr<const hydrocap::preview::Image> previewImage(const QImage& source)
+    {
+        if (source.isNull()) {
+            return {};
+        }
+        const qint64 key = source.cacheKey();
+        const auto existing = m_previewImages.constFind(key);
+        if (existing != m_previewImages.constEnd()) {
+            return existing.value();
+        }
+        auto converted = toPreviewImage(source);
+        if (!converted) {
+            return {};
+        }
+        if (m_previewImages.size() >= 64) {
+            m_previewImages.clear();
+        }
+        m_previewImages.insert(key, converted);
+        return converted;
+    }
+
+    // 主界面第一条场景驱动渲染路径：只描述“哪张图放在哪里”，合成、旋转、
+    // 裁剪和混合交给 hydrocap::preview 后端。失败时返回 false，paintEvent
+    // 会继续走原来的 QPainter 路径，不让预览因后端问题变空白。
+    bool paintWithPreviewBackend(QPainter* painter, const QRect& frame, bool directDisplay = false)
+    {
+        if (property("_hydrocapForceLegacyPreview").toBool()) {
+            setProperty("previewBackend", QStringLiteral("legacy"));
+            setProperty("previewFallbackReason", QStringLiteral("legacy preview painter requested"));
+            return false;
+        }
+        if (m_previewBackendPreference == HydrocapPreviewBackend::QPainter) {
+            setProperty("previewBackend", QStringLiteral("legacy"));
+            setProperty("previewFallbackReason", QString());
+            return false;
+        }
+        const qreal ratio = std::max<qreal>(0.25, devicePixelRatioF());
+        const int pixelWidth = std::max(1, static_cast<int>(std::ceil(width() * ratio)));
+        const int pixelHeight = std::max(1, static_cast<int>(std::ceil(height() * ratio)));
+        hydrocap::preview::Scene scene;
+        scene.revision = ++m_previewRevision;
+        scene.canvas = {pixelWidth, pixelHeight};
+        // 背景由 QPainter 在帧框内铺黑；其余区域保持透明，允许图层按旧行为伸出帧框。
+        scene.background = {0, 0, 0, 0};
+
+        const auto geometry = [ratio](const QRectF& logical, qreal rotation = 0.0) {
+            hydrocap::preview::Geometry result;
+            result.destination = {
+                static_cast<float>(logical.x() * ratio),
+                static_cast<float>(logical.y() * ratio),
+                static_cast<float>(logical.width() * ratio),
+                static_cast<float>(logical.height() * ratio),
+            };
+            result.rotationDegrees = rotation;
+            result.filter = hydrocap::preview::Filter::Bilinear;
+            return result;
+        };
+        const auto append = [&scene](const std::shared_ptr<const hydrocap::preview::Image>& image,
+                                     hydrocap::preview::Geometry placement) {
+            if (!image || !image->valid() || placement.destination.empty()) {
+                return false;
+            }
+            scene.items.push_back(std::make_shared<hydrocap::preview::ImageItem>(
+                image, std::move(placement)));
+            return true;
+        };
+
+        const auto appendFrame = [&](hydrocap::preview::Geometry placement) {
+            if (directDisplay && m_gpuView && pixmap().isNull()) {
+                scene.items.push_back(std::make_shared<hydrocap::preview::D3D11VideoItem>(
+                    m_gpuView, placement));
+                if (m_previewRings.empty()) {
+                    return true;
+                }
+                const auto& dest = placement.destination;
+                const QRectF layer(dest.x, dest.y, dest.width, dest.height);
+                const auto transform = sourceLayerTransform(layer, placement.rotationDegrees);
+                const qreal scaleX = static_cast<qreal>(dest.width) / m_sourceSize.width();
+                const qreal scaleY = static_cast<qreal>(dest.height) / m_sourceSize.height();
+                for (const auto& ring : m_previewRings) {
+                    QRectF quad(dest.x + ring.bounds.x() * scaleX,
+                                dest.y + ring.bounds.y() * scaleY,
+                                ring.bounds.width() * scaleX, ring.bounds.height() * scaleY);
+                    quad.moveCenter(transform.map(quad.center()));
+                    auto ringPlacement = placement;
+                    ringPlacement.destination = {static_cast<float>(quad.x()),
+                                                 static_cast<float>(quad.y()),
+                                                 static_cast<float>(quad.width()),
+                                                 static_cast<float>(quad.height())};
+                    ringPlacement.opacity *= ring.opacity;
+                    scene.items.push_back(std::make_shared<hydrocap::preview::D3D11ClickRingItem>(
+                        ringPlacement, ring.parameters));
+                }
+                return true;
+            }
+            if (directDisplay && m_videoPixels && pixmap().isNull()) {
+                scene.items.push_back(std::make_shared<hydrocap::preview::D3D11VideoItem>(
+                    m_videoPixels, hydrocap::preview::Size{m_sourceSize.width(), m_sourceSize.height()},
+                    m_videoStride, placement));
+                return true;
+            }
+            return append(framePreviewImage(), placement);
+        };
+        const QRectF frameLogical(frame);
+        const auto rects = sourceLayerRects(frame.size(), m_layers);
+        const auto addLayer = [&](qsizetype visual) {
+            if (visual < 0 || visual >= m_layers.size() || !m_layers[visual].visible) {
+                return true;
+            }
+            const QRect rect = rects[static_cast<std::size_t>(visual)].translated(frame.topLeft());
+            if (rect.isEmpty()) {
+                return true;
+            }
+            if (m_layers[visual].sharedCapture) {
+                return appendFrame(geometry(QRectF(rect), m_layers[visual].rotation));
+            }
+            const bool textLayer = !m_layers[visual].text.isEmpty()
+                && m_layers[visual].image.width() > 0 && m_layers[visual].image.height() > 0;
+            auto image = textLayer
+                ? toPreviewImage(rasterizePreviewText(
+                      m_layers[visual],
+                      QSize(std::max(1, static_cast<int>(std::ceil(rect.width() * ratio))),
+                            std::max(1, static_cast<int>(std::ceil(rect.height() * ratio))))))
+                : previewImage(m_layers[visual].image);
+            return append(image, geometry(QRectF(rect), m_layers[visual].rotation));
+        };
+        const auto addScreen = [&] {
+            if (!m_screenVisible) {
+                return true;
+            }
+            const QRectF screen = screenRect();
+            return screen.isEmpty() || appendFrame(geometry(screen));
+        };
+        const auto addCamera = [&] {
+            if (m_cameraImage.isNull()) {
+                return true;
+            }
+            const QRect camera = cameraRect();
+            return camera.isEmpty() || append(previewImage(m_cameraImage), geometry(QRectF(camera)));
+        };
+        const auto addDrawing = [&] {
+            if (!m_drawing || m_drawing->isVisible()) {
+                return true;
+            }
+            const qreal drawingRatio = devicePixelRatioF();
+            if (!annotationImageMatches(m_drawingImage, frame.size(), drawingRatio)) {
+                m_drawingImage = makeAnnotationImage(frame.size(), drawingRatio);
+                m_drawingStrokes = m_drawing->snapshot();
+                m_drawingBounds = annotationDirtyRect(m_drawingStrokes, frame.size(), false);
+                QPainter drawingPainter(&m_drawingImage);
+                paintAnnotationStrokes(drawingPainter, frame.size(), m_drawingStrokes);
+            }
+            const bool overflow = !QRect(QPoint(), frame.size()).contains(m_drawingBounds);
+            if (overflow) {
+                QImage full(pixelWidth, pixelHeight, QImage::Format_ARGB32_Premultiplied);
+                if (full.isNull()) {
+                    return false;
+                }
+                full.fill(Qt::transparent);
+                full.setDevicePixelRatio(ratio);
+                QPainter drawingPainter(&full);
+                drawingPainter.translate(frame.topLeft());
+                paintAnnotationStrokes(drawingPainter, frame.size(), m_drawingStrokes);
+                auto placement = geometry(QRectF(0, 0, width(), height()));
+                placement.destination = {0.0f, 0.0f, static_cast<float>(pixelWidth),
+                                         static_cast<float>(pixelHeight)};
+                return append(toPreviewImage(full), placement);
+            }
+            return append(previewImage(m_drawingImage), geometry(frameLogical));
+        };
+
+        bool complete = true;
+        if (m_alreadyComposited) {
+            complete = appendFrame(geometry(frameLogical));
+        } else if (!m_zOrder.isEmpty()) {
+            for (const qsizetype token : m_zOrder) {
+                if (!complete) {
+                    break;
+                }
+                if (token >= 0) {
+                    complete = addLayer(visualIndex(token));
+                } else if (token == -1) {
+                    complete = addCamera();
+                } else if (token == -2) {
+                    complete = addDrawing();
+                } else if (token == -3) {
+                    complete = addScreen();
+                }
+            }
+        } else {
+            complete = addScreen();
+            for (qsizetype i = 0; complete && i < m_layers.size(); ++i) {
+                if (m_layers[i].sharedCapture) {
+                    complete = addLayer(i);
+                }
+            }
+            if (complete) {
+                complete = addCamera();
+            }
+            for (qsizetype i = 0; complete && i < m_layers.size(); ++i) {
+                if (!m_layers[i].sharedCapture) {
+                    complete = addLayer(i);
+                }
+            }
+            if (complete) {
+                complete = addDrawing();
+            }
+        }
+        if (complete && directDisplay) {
+            const QSize pixelSize(pixelWidth, pixelHeight);
+            if (!m_overlayImage || m_overlayFrame != frame || m_overlayPixelSize != pixelSize
+                || m_overlayRatio != ratio || m_overlayPalette != palette()
+                || m_overlayFont != font() || m_overlayContents != contentsRect()) {
+                QImage overlay(pixelSize, QImage::Format_ARGB32_Premultiplied);
+                if (!overlay.isNull()) {
+                    overlay.fill(Qt::transparent);
+                    overlay.setDevicePixelRatio(ratio);
+                    QPainter overlayPainter(&overlay);
+                    paintOverlay(overlayPainter, frame);
+                    overlayPainter.end();
+                }
+                m_overlayImage = toPreviewImage(overlay);
+                m_overlayFrame = frame;
+                m_overlayPixelSize = pixelSize;
+                m_overlayRatio = ratio;
+                m_overlayPalette = palette();
+                m_overlayFont = font();
+                m_overlayContents = contentsRect();
+            }
+            auto placement = geometry(QRectF(0, 0, width(), height()));
+            placement.destination = {0.0f, 0.0f, static_cast<float>(pixelWidth),
+                                     static_cast<float>(pixelHeight)};
+            complete = append(m_overlayImage, placement);
+        }
+        if (!complete) {
+            const QString reason = QStringLiteral("preview backend could not convert a scene item");
+            setProperty("previewBackend", QStringLiteral("legacy"));
+            setProperty("previewFallbackReason", reason);
+            return false;
+        }
+
+        QString fallbackReason;
+        const auto appendFallback = [&fallbackReason](const QString& reason) {
+            if (fallbackReason.isEmpty()) {
+                fallbackReason = reason;
+            } else if (!fallbackReason.contains(reason)) {
+                fallbackReason += QStringLiteral("; ") + reason;
+            }
+        };
+        const auto present = [&](const hydrocap::preview::Image& image, const QString& backend) {
+            if (!painter) {
+                return false;
+            }
+            setProperty("previewDirectPresent", false);
+            QImage output = fromPreviewImage(image);
+            if (output.isNull()) {
+                return false;
+            }
+            output.setDevicePixelRatio(ratio);
+            painter->fillRect(frame, Qt::black);
+            painter->drawImage(QPoint(0, 0), output);
+            setProperty("previewBackend", backend);
+            setProperty("previewFallbackReason", fallbackReason);
+            setProperty("previewRenderCount", property("previewRenderCount").toULongLong() + 1);
+            return true;
+        };
+
+        if (m_previewBackendPreference == HydrocapPreviewBackend::Gpu) {
+            if (!m_d3d11PreviewUnavailable) {
+                QString error;
+                const bool forceFailure = property("_hydrocapForceD3D11Failure").toBool();
+                if (forceFailure) {
+                    error = QStringLiteral("D3D11 preview failed: forced unavailable for test");
+                } else {
+                    if (!m_d3d11PreviewBackend->initialized()) {
+                        if (const auto initError = m_d3d11PreviewBackend->initialize(); initError) {
+                            error = QStringLiteral("D3D11 preview initialization failed: ")
+                                + QString::fromStdString(initError.message);
+                        }
+                    }
+                    if (error.isEmpty() && directDisplay) {
+                        if (const auto swapError = m_d3d11PreviewBackend->initializeSwapChain(
+                                reinterpret_cast<HWND>(winId()), {pixelWidth, pixelHeight});
+                            swapError) {
+                            error = QStringLiteral("D3D11 preview swap chain failed: ")
+                                + QString::fromStdString(swapError.message);
+                        } else if (const auto presentError =
+                                       m_d3d11PreviewBackend->renderToSwapChain(scene);
+                                   presentError) {
+                            error = QStringLiteral("D3D11 preview present failed [%1]: %2")
+                                .arg(static_cast<int>(presentError.code))
+                                .arg(QString::fromStdString(presentError.message));
+                        } else {
+                            setProperty("previewBackend", QStringLiteral("d3d11"));
+                            setProperty("previewFallbackReason", fallbackReason);
+                            setProperty("previewRenderCount",
+                                        property("previewRenderCount").toULongLong() + 1);
+                            setProperty("previewDirectPresent", true);
+                            m_d3d11PreviewError.clear();
+                            return true;
+                        }
+                    } else if (error.isEmpty()) {
+                        auto rendered = m_d3d11PreviewBackend->render(scene);
+                        if (!rendered.ok()) {
+                            error = QStringLiteral("D3D11 preview render failed: ")
+                                + QString::fromStdString(rendered.error.message);
+                        } else if (present(rendered->image, QStringLiteral("d3d11"))) {
+                            m_d3d11PreviewError.clear();
+                            return true;
+                        } else {
+                            error = QStringLiteral("D3D11 preview returned invalid pixels");
+                        }
+                    }
+                }
+                if (!error.isEmpty()) {
+                    fallbackReason = error;
+                    if (!forceFailure) {
+                        // 只回退一次：初始化或渲染失败后，后续帧直接使用 CPU，避免每帧重试失败的设备。
+                        m_d3d11PreviewUnavailable = true;
+                        m_d3d11PreviewError = error;
+                    }
+                }
+            }
+            if (fallbackReason.isEmpty()) {
+                fallbackReason = m_d3d11PreviewError;
+            }
+        }
+
+        if (directDisplay) {
+            setProperty("previewFallbackReason", fallbackReason);
+            return false;
+        }
+        QString cpuError;
+        if (property("_hydrocapForceCpuFailure").toBool()) {
+            cpuError = QStringLiteral("CPU preview failed: forced unavailable for test");
+        } else if (!directDisplay && m_compositionCacheValid
+                   && m_cachedPreviewRevision == m_compositionRevision && m_cachedPreviewImage
+                   && present(*m_cachedPreviewImage, QStringLiteral("cpu"))) {
+            return true;
+        } else {
+            auto rendered = m_cpuPreviewBackend.render(scene);
+            if (!rendered.ok()) {
+                cpuError = QStringLiteral("CPU preview render failed: ")
+                    + QString::fromStdString(rendered.error.message);
+            } else {
+                setProperty("previewCpuRenderCount",
+                            property("previewCpuRenderCount").toULongLong() + 1);
+                auto cached = std::make_shared<const hydrocap::preview::Image>(
+                    std::move(rendered->image));
+                if (present(*cached, QStringLiteral("cpu"))) {
+                    m_cachedPreviewImage = std::move(cached);
+                    m_cachedPreviewRevision = m_compositionRevision;
+                    m_compositionCacheValid = true;
+                    m_previewBackendError.clear();
+                    return true;
+                }
+                cpuError = QStringLiteral("CPU preview returned invalid pixels");
+            }
+        }
+        appendFallback(cpuError);
+        m_previewBackendError = fallbackReason;
+        setProperty("previewBackend", QStringLiteral("legacy"));
+        setProperty("previewFallbackReason", fallbackReason);
+        return false;
+    }
+
     [[nodiscard]] qsizetype visualIndex(qsizetype layer) const
     {
         return layer >= 0 ? m_layerIds.indexOf(layer) : -1;
@@ -1359,6 +2145,45 @@ private:
     QImage m_drawingImage;
     QRect m_drawingBounds;
     std::vector<HydrocapAnnotationStroke> m_drawingStrokes;
+    hydrocap::preview::CpuRenderBackend m_cpuPreviewBackend;
+    std::unique_ptr<hydrocap::preview::D3D11RenderBackend> m_d3d11PreviewBackend =
+        std::make_unique<hydrocap::preview::D3D11RenderBackend>();
+    HydrocapPreviewBackend m_previewBackendPreference{HydrocapPreviewBackend::Gpu};
+    bool m_d3d11PreviewUnavailable{false};
+    QString m_d3d11PreviewError;
+    QHash<qint64, std::shared_ptr<const hydrocap::preview::Image>> m_previewImages;
+    std::shared_ptr<const hydrocap::preview::Image> m_immutableFrame;
+    struct PreviewClickRing {
+        QRect bounds;
+        hydrocap::preview::D3D11ClickRing parameters;
+        float opacity;
+    };
+    std::optional<capture::HydrocapGrabRegion> m_clickRegion;
+    HWND m_clickWindow{nullptr};
+    std::uint32_t m_clickDurationMs{0};
+    std::vector<PreviewClickRing> m_previewRings;
+    std::shared_ptr<ID3D11ShaderResourceView> m_gpuView;
+    std::shared_ptr<const std::uint8_t> m_videoPixels;
+    unsigned m_videoStride{0};
+    QImage m_nativeFrameImage;
+    std::shared_ptr<const hydrocap::preview::Image> m_overlayImage;
+    QRect m_overlayFrame;
+    QRect m_overlayContents;
+    QSize m_overlayPixelSize;
+    qreal m_overlayRatio{0};
+    QPalette m_overlayPalette;
+    QFont m_overlayFont;
+    qreal m_frameImageDpr{1.0};
+    mutable QImage m_externalFrameImage;
+    mutable qint64 m_externalFrameKey{0};
+    std::shared_ptr<const hydrocap::preview::Image> m_externalPreviewImage;
+    qint64 m_externalPreviewKey{0};
+    std::uint64_t m_previewRevision{0};
+    std::uint64_t m_compositionRevision{0};
+    std::uint64_t m_cachedPreviewRevision{0};
+    std::shared_ptr<const hydrocap::preview::Image> m_cachedPreviewImage;
+    bool m_compositionCacheValid{false};
+    QString m_previewBackendError;
 };
 
 QString recoveryCommandHint(const QString& directory)
@@ -1622,6 +2447,7 @@ void HydrocapMainWindow::buildUi()
     m_previewLabel->setText(tr("正在获取画面…"));
     m_previewLabel->installEventFilter(this);
     m_previewLabel->setMouseTracking(true);
+    m_previewLabel->setPreviewBackend(m_previewBackend);
     previewLayout->addWidget(m_previewLabel, 1);
     root->addWidget(m_previewBox, 1);
 
@@ -1808,6 +2634,7 @@ void HydrocapMainWindow::buildUi()
             return;
         }
         m_clickColor = picked;
+        schedulePreviewRefresh();
         applyColorSwatch(m_clickColorButton, tr("光圈颜色"), m_clickColor);
         // 改颜色是"立刻看得见"的偏好，不等用户再点保存：面板上没有保存按钮，
         // 不落盘的话下次开窗又回到白色。
@@ -1828,6 +2655,7 @@ void HydrocapMainWindow::buildUi()
             return;
         }
         m_clickShadowColor = picked;
+        schedulePreviewRefresh();
         applyColorSwatch(m_clickShadowColorButton, tr("光圈阴影色"), m_clickShadowColor);
         (void)persistSettings();
     });
@@ -2744,6 +3572,9 @@ void HydrocapMainWindow::editExtraSource(qsizetype layerIndex)
         config.insert(QStringLiteral("shadow"), shadow.name(QColor::HexRgb));
     }
     layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+    if (kind == SourceKind::Click) {
+        schedulePreviewRefresh();
+    }
     refreshSourceList();
     savePreviewLayers();
 }
@@ -2806,9 +3637,10 @@ void HydrocapMainWindow::setSourceState(SourceKind kind, qsizetype layer, bool l
             if (!lock) {
                 stopPreviewCamera();
             }
-        } else if (!lock && (kind == SourceKind::Cursor || kind == SourceKind::Click)) {
-            schedulePreviewRefresh();
         }
+    }
+    if (!lock && (kind == SourceKind::Cursor || kind == SourceKind::Click)) {
+        schedulePreviewRefresh();
     }
     if (enabled && m_previewBoxDrag && m_previewBoxDrag->source == kind) {
         m_previewBoxDrag.reset();
@@ -3077,6 +3909,8 @@ void HydrocapMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
         }
         if (kind == SourceKind::Drawing) {
             editExtraSource(extraLayer);
+        } else if (kind == SourceKind::Click) {
+            schedulePreviewRefresh();
         }
         savePreviewLayers();
         return;
@@ -3126,6 +3960,9 @@ void HydrocapMainWindow::removeSource(SourceKind kind, qsizetype layer)
             m_sourceLayers.removeAt(layer);
             if (m_drawingEditLayer > layer) {
                 --m_drawingEditLayer;
+            }
+            if (kind == SourceKind::Click) {
+                schedulePreviewRefresh();
             }
         }
         return;
@@ -3359,7 +4196,12 @@ void HydrocapMainWindow::connectSignals()
         m_clickDurationSpin->setEnabled(on);
         m_clickColorButton->setEnabled(on);
         m_clickShadowColorButton->setEnabled(on);
+        schedulePreviewRefresh();
     });
+    connect(m_clickRadiusSpin, &QSpinBox::editingFinished,
+            this, &HydrocapMainWindow::schedulePreviewRefresh);
+    connect(m_clickDurationSpin, &QSpinBox::editingFinished,
+            this, &HydrocapMainWindow::schedulePreviewRefresh);
     connect(m_cursorCheck, &QCheckBox::toggled, this,
             &HydrocapMainWindow::schedulePreviewRefresh);
     connect(m_backendCombo, &QComboBox::currentIndexChanged, this,
@@ -3559,6 +4401,15 @@ void HydrocapMainWindow::refreshAudioDeviceList(const QString& preferredId)
 void HydrocapMainWindow::applySettings(const HydrocapRecordingSettings& settings)
 {
     m_previewSnapping = settings.previewSnapping;
+    const bool backendChanged = m_previewBackend != settings.previewBackend;
+    m_previewBackend = settings.previewBackend;
+    if (m_previewLabel) {
+        if (backendChanged || (m_previewTap && m_previewTap->gpuEnabled)) {
+            stopPreviewCapture();
+        }
+        m_previewLabel->discardGpuFrame();
+        m_previewLabel->setPreviewBackend(m_previewBackend);
+    }
     m_inheritFullSources = settings.inheritFullSources;
     // 每个下拉框都按"认得就用、不认得退回默认项"处理：currentIndex 留在 -1 的话，
     // 界面上那一栏是空白，`currentData()` 给出无效值，点开始才会报一个和界面无关的错。
@@ -4202,6 +5053,10 @@ bool HydrocapMainWindow::previewIsVisible() const
 
 void HydrocapMainWindow::stopPreviewCapture()
 {
+    if (m_previewClickHook) {
+        m_previewClickHook.reset();
+        m_previewLabel->clearPreviewClicks();
+    }
     if (m_previewSource != nullptr) {
         (void)m_previewSource->stop();
         m_previewSource.reset();
@@ -4254,6 +5109,10 @@ void HydrocapMainWindow::refreshPreview()
         setPreviewInterval(kPreviewVisibilityIntervalMs);
         return;
     }
+    if (m_previewTap && m_previewTap->gpuEnabled && !m_previewLabel->canPresentNativeFrame()) {
+        stopPreviewCapture();
+        m_previewLabel->discardGpuFrame();
+    }
     if (m_previewSource != nullptr && !m_previewSource->running()) {
         const auto reason = m_previewSource->lastError();
         const auto message = reason.message();
@@ -4272,15 +5131,40 @@ void HydrocapMainWindow::refreshPreview()
             return;
         }
         auto video = currentVideoTrack();
+        appendExtraClickHighlights(video);
         video.format.frameRate = {kPreviewFrameRate, 1};
         auto created = m_runtime.sources->createVideoSource(video);
         if (created.ok()) {
             auto source = std::move(created).value();
             auto tap = std::make_unique<PreviewFrameSink>(*this);
+            auto* desktop = dynamic_cast<capture::HydrocapDesktopVideoSource*>(source.get());
+            if (desktop && desktop->supportsGpuPreview()) {
+                if (auto* device = m_previewLabel->deviceForCapture()) {
+                    tap->gpuEnabled = desktop->setPreviewDevice(device,
+                        [sink = tap.get()](std::shared_ptr<ID3D11ShaderResourceView> view,
+                                          media::HydrocapMediaTime pts) {
+                            sink->onPreviewTexture(std::move(view), pts);
+                        });
+                }
+            }
+            if (desktop && desktop->previewRegion().hasClickHighlight()) {
+                auto hook = std::make_unique<capture::HydrocapMouseHook>();
+                auto& hotspot = desktop->clickHotspot();
+                if (hook->attach(hotspot).ok()) {
+                    hotspot.clear();
+                    m_previewClickHook = std::move(hook);
+                    const auto window = video.windowId.empty()
+                        ? nullptr : reinterpret_cast<HWND>(m_windowId.toULongLong());
+                    m_previewLabel->setPreviewClicks(desktop->previewRegion(), window, hotspot);
+                } else {
+                    setHint(tr("预览无法监听鼠标点击。"));
+                }
+            }
             if (source->start(*tap).ok()) {
                 m_previewSource = std::move(source);
                 m_previewTap = std::move(tap);
             } else {
+                stopPreviewCapture();
                 (void)source->stop();
             }
         }
@@ -4291,16 +5175,29 @@ void HydrocapMainWindow::refreshPreview()
         }
     }
     setPreviewInterval(kPreviewIntervalMs);
-    presentLatestPreviewFrame(busy);
+    presentLatestPreviewFrame(busy, true);
 }
 
-void HydrocapMainWindow::presentLatestPreviewFrame(bool recording)
+void HydrocapMainWindow::presentLatestPreviewFrame(bool recording, bool animateClicks)
 {
     if (m_previewInFlight || !m_advancedMode || !isVisible() || !m_previewVisible
         || isMinimized() || m_loadingTargets
         || (!recording && (m_screenshotInFlight || m_controller->isBusy()
                            || m_teardownPending || m_countdownTimer.isActive()))) {
         return;
+    }
+    if (!recording && m_previewTap && m_previewLabel->canPresentNativeFrame()) {
+        if (auto texture = m_previewTap->latestTexture()) {
+            if (m_previewLabel->setGpuFrame(std::move(texture))) {
+                m_lastPreviewFrame.reset();
+                m_previewLabel->setToolTip(QString());
+                syncPreviewDrawingGeometry();
+            }
+            if (animateClicks) {
+                m_previewLabel->advancePreviewClicks();
+            }
+            return;
+        }
     }
     const auto frame = recording ? (m_frameTap ? m_frameTap->latest() : std::nullopt)
                                  : (m_previewTap ? m_previewTap->latest() : std::nullopt);
@@ -4315,6 +5212,11 @@ void HydrocapMainWindow::presentLatestPreviewFrame(bool recording)
     }
 
     m_lastPreviewFrame = frame;
+    if (m_previewLabel->setNativeFrame(*frame, recording)) {
+        m_previewLabel->setToolTip(QString());
+        syncPreviewDrawingGeometry();
+        return;
+    }
     m_previewJobRevision = m_previewRevision;
     m_previewJobShowsRecording = recording;
     m_previewJobSourceSize = QSize(frame->format().width, frame->format().height);
@@ -7363,6 +8265,7 @@ HydrocapRecordingSettings HydrocapMainWindow::collectSettings() const
     settings.fullLockedSources = m_lockedSources;
     settings.fullScreenPlacement = m_screenPlacement;
     settings.previewSnapping = m_previewSnapping;
+    settings.previewBackend = m_previewBackend;
     for (const auto& layer : m_sourceLayers) {
         const QString type = sourceKindKey(layer.kind);
         settings.fullSourceLayers << type
@@ -7459,6 +8362,35 @@ HydrocapRecordingSettings HydrocapMainWindow::effectiveRecordingSettings() const
     return settings;
 }
 
+void HydrocapMainWindow::appendExtraClickHighlights(config::HydrocapVideoTrackConfig& video) const
+{
+    for (const auto& layer : m_sourceLayers) {
+        if (layer.kind != SourceKind::Click || layer.hidden) {
+            continue;
+        }
+        const QJsonObject extra = sourceLayerConfig(layer);
+        config::HydrocapClickHighlightConfig highlight;
+        highlight.enabled = true;
+        highlight.radius = static_cast<std::uint32_t>(
+            std::clamp(extra.value(QStringLiteral("radius")).toInt(36), 1, 200));
+        highlight.width = static_cast<std::uint32_t>(
+            std::clamp(extra.value(QStringLiteral("width")).toInt(0), 0, 60));
+        highlight.durationMs = static_cast<std::uint32_t>(
+            std::clamp(extra.value(QStringLiteral("durationMs")).toInt(500), 50, 5000));
+        QColor color(extra.value(QStringLiteral("color")).toString());
+        if (!color.isValid()) color = QColor(Qt::white);
+        QColor shadow(extra.value(QStringLiteral("shadow")).toString());
+        if (!shadow.isValid()) shadow = QColor(Qt::black);
+        highlight.red = static_cast<std::uint8_t>(color.red());
+        highlight.green = static_cast<std::uint8_t>(color.green());
+        highlight.blue = static_cast<std::uint8_t>(color.blue());
+        highlight.shadowRed = static_cast<std::uint8_t>(shadow.red());
+        highlight.shadowGreen = static_cast<std::uint8_t>(shadow.green());
+        highlight.shadowBlue = static_cast<std::uint8_t>(shadow.blue());
+        video.extraClickHighlights.push_back(highlight);
+    }
+}
+
 config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
 {
     const bool hotkeySimple = m_hotkeyOverrideActive
@@ -7466,6 +8398,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
     const bool fullSources = !hotkeySimple && (m_advancedMode || m_inheritFullSources);
     config::HydrocapRecordingConfig config = effectiveRecordingSettings().toConfig();
     if (fullSources) {
+        appendExtraClickHighlights(config.video);
         for (const auto& layer : m_sourceLayers) {
             if ((layer.kind == SourceKind::Microphone || layer.kind == SourceKind::SystemAudio)
                 && !layer.hidden) {
@@ -7481,27 +8414,6 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                 } else {
                     config.extraAudioTracks.push_back(std::move(track));
                 }
-            } else if (layer.kind == SourceKind::Click && !layer.hidden) {
-                const QJsonObject extra = sourceLayerConfig(layer);
-                config::HydrocapClickHighlightConfig highlight;
-                highlight.enabled = true;
-                highlight.radius = static_cast<std::uint32_t>(
-                    std::clamp(extra.value(QStringLiteral("radius")).toInt(36), 1, 200));
-                highlight.width = static_cast<std::uint32_t>(
-                    std::clamp(extra.value(QStringLiteral("width")).toInt(0), 0, 60));
-                highlight.durationMs = static_cast<std::uint32_t>(
-                    std::clamp(extra.value(QStringLiteral("durationMs")).toInt(500), 50, 5000));
-                QColor color(extra.value(QStringLiteral("color")).toString());
-                if (!color.isValid()) color = QColor(Qt::white);
-                QColor shadow(extra.value(QStringLiteral("shadow")).toString());
-                if (!shadow.isValid()) shadow = QColor(Qt::black);
-                highlight.red = static_cast<std::uint8_t>(color.red());
-                highlight.green = static_cast<std::uint8_t>(color.green());
-                highlight.blue = static_cast<std::uint8_t>(color.blue());
-                highlight.shadowRed = static_cast<std::uint8_t>(shadow.red());
-                highlight.shadowGreen = static_cast<std::uint8_t>(shadow.green());
-                highlight.shadowBlue = static_cast<std::uint8_t>(shadow.blue());
-                config.video.extraClickHighlights.push_back(highlight);
             }
         }
     }

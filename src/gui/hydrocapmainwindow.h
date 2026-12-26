@@ -240,7 +240,7 @@ private:
 
     /** @brief 预览显示节拍，从采集源读取最新可用帧。 */
     void refreshPreview();
-    void presentLatestPreviewFrame(bool recording);
+    void presentLatestPreviewFrame(bool recording, bool animateClicks = false);
     void stopPreviewCapture();
     bool previewIsVisible() const;
     void setPreviewInterval(int milliseconds);
@@ -493,6 +493,7 @@ private:
     void removeSource(SourceKind kind, qsizetype layer);
     void updateSourceActions();
     HydrocapRecordingSettings effectiveRecordingSettings() const;
+    void appendExtraClickHighlights(config::HydrocapVideoTrackConfig& video) const;
     void refreshSourceList();
     void addSource(SourceKind kind, qsizetype layerIndex = -1);
     void editSelectedSource();
@@ -611,6 +612,7 @@ private:
     std::optional<GroupDrag> m_groupDrag;
     QRectF m_screenPlacement{0, 0, 1, 1};
     bool m_previewSnapping{true};
+    HydrocapPreviewBackend m_previewBackend{HydrocapPreviewBackend::Gpu};
     std::optional<media::HydrocapVideoFrame> m_lastPreviewFrame;
     QElapsedTimer m_previewVisibilityClock;
     bool m_previewVisible{false};
@@ -750,6 +752,7 @@ private:
      *       钩子在这里挂/卸——回调必须有消息循环，UI 线程是唯一合适的地方。
      */
     capture::HydrocapClickHotspot& m_clickHotspot;
+    std::unique_ptr<capture::HydrocapMouseHook> m_previewClickHook;
     std::unique_ptr<capture::HydrocapMouseHook> m_clickHook;
     std::unique_ptr<HydrocapClickOverlay> m_clickOverlay;
     bool m_showClickHighlightOnScreen{false};

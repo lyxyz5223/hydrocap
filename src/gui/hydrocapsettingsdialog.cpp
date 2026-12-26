@@ -500,6 +500,28 @@ void HydrocapSettingsDialog::buildUi()
     m_previewSnappingCheck->setToolTip(tr("移动和缩放时贴合录制边界或中心线，旋转时贴合 15° 的倍数。"));
     advancedForm->addRow(m_previewSnappingCheck);
     tabs->addTab(advancedPage, tr("高级"));
+
+    auto* softwarePage = new QWidget(tabs);
+    auto* softwareForm = new QFormLayout(softwarePage);
+    softwareForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_previewBackendCombo = new HydrocapComboBox(softwarePage);
+    m_previewBackendCombo->setObjectName(QStringLiteral("settingsPreviewBackendCombo"));
+    m_previewBackendCombo->addItem(tr("GPU（D3D11；失败回退 CPU、QPainter）"),
+                                   static_cast<int>(HydrocapPreviewBackend::Gpu));
+    m_previewBackendCombo->addItem(tr("CPU（失败回退 QPainter）"),
+                                   static_cast<int>(HydrocapPreviewBackend::Cpu));
+    m_previewBackendCombo->addItem(tr("QPainter（兼容模式）"),
+                                   static_cast<int>(HydrocapPreviewBackend::QPainter));
+    selectByData(m_previewBackendCombo, static_cast<int>(m_initial.previewBackend), 0);
+    m_previewBackendCombo->setToolTip(tr("只影响主界面预览，不改变录制画面。后端不可用时会自动尝试下一个。"));
+    auto* previewBackendNote = new QLabel(
+        tr("选择主界面预览使用的渲染后端。GPU 后端优先使用 D3D11；初始化或渲染失败时自动回退，"
+           "仍能显示预览。"),
+        softwarePage);
+    previewBackendNote->setWordWrap(true);
+    softwareForm->addRow(tr("主界面预览后端"), m_previewBackendCombo);
+    softwareForm->addRow(previewBackendNote);
+    tabs->addTab(softwarePage, tr("软件"));
     tabs->addTab(shortcutsPage, tr("快捷键"));
 
     root->addWidget(tabs, 1);
@@ -762,6 +784,8 @@ HydrocapRecordingSettings HydrocapSettingsDialog::collect() const
 
     settings.floatingBarHighBand = m_highBandCheck->isEnabled() && m_highBandCheck->isChecked();
     settings.previewSnapping = m_previewSnappingCheck->isChecked();
+    settings.previewBackend =
+        static_cast<HydrocapPreviewBackend>(m_previewBackendCombo->currentData().toInt());
 
     settings.directory = m_directoryEdit->text();
     settings.screenshotShortcut = m_screenshotShortcut->keySequence().toString(QKeySequence::PortableText);

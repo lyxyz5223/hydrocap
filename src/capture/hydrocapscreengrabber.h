@@ -24,6 +24,11 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+struct ID3D11Device;
+struct ID3D11ShaderResourceView;
+#endif
+
 namespace hydrocap::capture {
 
 /**
@@ -146,6 +151,10 @@ struct HydrocapGrabResult {
      *       W/2，NV12 是 W）。所以这里显式给一个字段，而不是在调用方写特例。
      */
     std::ptrdiff_t stride2{0};
+#ifdef _WIN32
+    // Optional output for an explicitly attached GPU preview consumer.
+    std::shared_ptr<ID3D11ShaderResourceView> previewView;
+#endif
 };
 
 /**
@@ -154,6 +163,9 @@ struct HydrocapGrabResult {
 class HydrocapScreenGrabber {
 public:
     virtual ~HydrocapScreenGrabber() = default;
+#ifdef _WIN32
+    virtual bool setPreviewDevice(ID3D11Device*) { return false; }
+#endif
 
     HydrocapScreenGrabber(const HydrocapScreenGrabber&) = delete;
     HydrocapScreenGrabber& operator=(const HydrocapScreenGrabber&) = delete;

@@ -124,6 +124,12 @@ HydrocapRecordingSettings sanitizeSettings(HydrocapRecordingSettings settings)
         settings.encoderPreference = port::HydrocapEncoderPreference::Auto;
     }
 
+    const int previewBackend = static_cast<int>(settings.previewBackend);
+    if (previewBackend < static_cast<int>(HydrocapPreviewBackend::Gpu)
+        || previewBackend > static_cast<int>(HydrocapPreviewBackend::QPainter)) {
+        settings.previewBackend = HydrocapPreviewBackend::Gpu;
+    }
+
     // 分辨率：要么原始（0,0），要么两个正偶数。单边为 0 / 奇数 / 越界一律退回原始，
     // 不替用户猜一个"最接近的合法值"——那会录出一个他没选过的尺寸。
     const bool resolutionValid = settings.resolutionWidth == 0 && settings.resolutionHeight == 0;
@@ -355,6 +361,12 @@ HydrocapRecordingSettings HydrocapSettingsStore::load()
         settings.fullScreenPlacement = placement;
     }
     settings.previewSnapping = file.value(QStringLiteral("previewSnapping"), true).toBool();
+    const int previewBackend =
+        file.value(QStringLiteral("previewBackend"), static_cast<int>(settings.previewBackend)).toInt();
+    if (previewBackend >= static_cast<int>(HydrocapPreviewBackend::Gpu)
+        && previewBackend <= static_cast<int>(HydrocapPreviewBackend::QPainter)) {
+        settings.previewBackend = static_cast<HydrocapPreviewBackend>(previewBackend);
+    }
     settings.fullDrawingEnabled = file.value(QStringLiteral("fullDrawingEnabled"), false).toBool();
     settings.fullDrawingStrokes = file.value(QStringLiteral("fullDrawingStrokes")).toStringList();
     settings.fullScreenEnabled = file.value(QStringLiteral("fullScreenEnabled"), true).toBool();
@@ -422,6 +434,7 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("captureBackend"), static_cast<int>(normalized.captureBackend));
     file.setValue(QStringLiteral("encoderPreference"),
                   static_cast<int>(normalized.encoderPreference));
+    file.setValue(QStringLiteral("previewBackend"), static_cast<int>(normalized.previewBackend));
     file.setValue(QStringLiteral("recordInputActivity"), normalized.recordInputActivity);
     file.setValue(QStringLiteral("clickHighlight"), normalized.clickHighlight);
     file.setValue(QStringLiteral("showClickHighlightOnScreen"), normalized.showClickHighlightOnScreen);

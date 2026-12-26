@@ -174,7 +174,7 @@ set_target_properties(hydrocap_gui PROPERTIES AUTOMOC ON)
 target_link_libraries(hydrocap_gui
     PRIVATE hydrocap::logging
     PUBLIC hydrocap::runtime hydrocap::ipc hydrocap::codec Qt6::Widgets Qt6::Multimedia
-           Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent hydrocap::media)
+           Qt6::MultimediaWidgets Qt6::Svg Qt6::Concurrent hydrocap::media hydrocap::preview)
 
 if (WIN32)
 # SHAppBarMessage 在 shell32 里。崩溃报告只在独立线程里调用 Win32（VirtualQuery /

@@ -98,6 +98,17 @@ enum class HydrocapMinimizeMode : int {
     Tray,      /**< 隐藏到托盘（默认，和旧行为一致）。 */
 };
 
+/**
+ * @brief 主界面预览的渲染后端偏好。
+ * @note GPU = D3D11，失败时依次回退 CPU、QPainter；CPU 失败时回退 QPainter；
+ *       QPainter 直接使用旧的逐图层绘制路径。
+ */
+enum class HydrocapPreviewBackend : int {
+    Gpu = 0,  /**< 优先 D3D11（GPU），默认。 */
+    Cpu,      /**< 优先 CPU 软件渲染。 */
+    QPainter, /**< 兼容模式：只用 QPainter。 */
+};
+
 /** @brief 最小化方式的名字（存盘/日志用）。 */
 [[nodiscard]] constexpr const char* minimizeModeName(HydrocapMinimizeMode mode) noexcept
 {
@@ -289,6 +300,8 @@ struct HydrocapRecordingSettings {
     quint32 fullLockedSources{0};
     QRectF fullScreenPlacement{0, 0, 1, 1};
     bool previewSnapping{true};
+    /** 主界面预览的渲染后端偏好；不可用时自动回退。 */
+    HydrocapPreviewBackend previewBackend{HydrocapPreviewBackend::Gpu};
     bool fullDrawingEnabled{false};
     QStringList fullDrawingStrokes;
     /** 屏幕采集基础源是否启用（移除后为 false，仍保留副本图层）。 */

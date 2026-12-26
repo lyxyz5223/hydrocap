@@ -19,6 +19,8 @@
 #include "hydrocap/port/ihydrocapfactories.h"
 
 #include <windows.h>
+#include <d3d11_4.h>
+#include <wrl/client.h>
 
 #include <gtest/gtest.h>
 
@@ -189,6 +191,56 @@ TEST(WgcGrabber, PrepareReportsADeadWindow)
     region.height = 60;
     EXPECT_EQ(grabber->prepare(region).code(), HydrocapErrorCode::DeviceUnavailable)
         << "要录的窗口没了，含义是设备不可用，不是参数写错";
+}
+
+TEST(WgcGrabber, ClickHighlightPreviewCanReturnATextureOnTheConsumerDevice)
+{
+    auto region = primaryMonitorRegion();
+    region.clickHighlight.enabled = true;
+    if (!region.valid() || !capture::isWgcAvailable()) {
+        GTEST_SKIP() << "No WGC desktop";
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                &device, nullptr, &context))) {
+        GTEST_SKIP() << "No D3D11 hardware device";
+    }
+    Microsoft::WRL::ComPtr<ID3D11Multithread> threading;
+    ASSERT_TRUE(SUCCEEDED(context.As(&threading)));
+    threading->SetMultithreadProtected(TRUE);
+
+    capture::HydrocapWgcTarget target;
+    target.monitor = capture::monitorForWgcRegion(region);
+    auto grabber = capture::createWgcScreenGrabber(target);
+    ASSERT_NE(grabber, nullptr);
+    ASSERT_TRUE(grabber->setPreviewDevice(device.Get()));
+    const auto prepared = grabber->prepare(region);
+    if (!prepared.ok()) {
+        GTEST_SKIP() << prepared.message();
+    }
+    capture::HydrocapGrabResult frame;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        const auto status = grabber->grab(region, frame);
+        ASSERT_TRUE(status.ok()) << status.message();
+        if (frame.previewView || countNonZeroBytes(frame) > 0) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (!frame.previewView && countNonZeroBytes(frame) == 0) {
+        GTEST_SKIP() << "WGC did not deliver a desktop frame";
+    }
+    ASSERT_NE(frame.previewView, nullptr);
+    EXPECT_EQ(frame.buffer, nullptr);
+    Microsoft::WRL::ComPtr<ID3D11Device> owner;
+    frame.previewView->GetDevice(&owner);
+    EXPECT_EQ(owner.Get(), device.Get());
+    grabber->release();
+    Microsoft::WRL::ComPtr<ID3D11Resource> retained;
+    frame.previewView->GetResource(&retained);
+    EXPECT_NE(retained.Get(), nullptr);
 }
 
 TEST(WgcGrabber, GrabReturnsRealDesktopPixels)
