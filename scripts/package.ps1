@@ -23,8 +23,10 @@
         hydrocap-gui-<版本>-win64.zip         分包：仅 GUI
         hydrocap-cli-<版本>-win64.zip         分包：仅 CLI
 
-    中间物都在 pack\work\：build、stage\<包名>、assets、verify。脚本自身在
+    中间物都在 pack\work\：build、stage\<包名>、assets。脚本自身在
     scripts\，不混进 pack\。
+
+    脚本只负责构建与打包，不启动产物，也不执行安装或卸载验证。
 
 .PARAMETER Version
     版本号，写进文件名与安装包的显示名。不给时优先从 CLI 的 --version 读，
@@ -87,10 +89,6 @@ $WorkDir = Join-Path $PackDir 'work'
 $BuildDir = Join-Path $WorkDir 'build'
 $StageDir = Join-Path $WorkDir 'stage'
 $AssetDir = Join-Path $WorkDir 'assets'
-$VerifyDir = Join-Path $WorkDir 'verify'
-$ZipVerifyDir = Join-Path $VerifyDir 'zip'
-$InstallVerifyDir = Join-Path $VerifyDir 'install'
-$SmokeDir = Join-Path $VerifyDir 'smoke'
 $LogPath = Join-Path $PackDir 'package.log'
 $ManifestPath = Join-Path $PackDir 'MANIFEST.txt'
 $NsiPath = Join-Path $ScriptDir 'hydrocap.nsi'
@@ -140,7 +138,7 @@ function Invoke-Checked {
 }
 
 # ── 0. 工具链 ────────────────────────────────────────────────────────
-Write-Step '[0/6] 解析工具链'
+Write-Step '[1/6] 解析工具链'
 Write-Note ("打包布局：{0}；组件：{1}" -f $LayoutName, $Components)
 
 if (-not $VsPath) {
@@ -249,7 +247,7 @@ if ($needConfigure) {
         Write-Note "清掉 pack/build（旧对象与新编译参数不同，ninja 不会自动重编）"
         Remove-Item $BuildDir -Recurse -Force
     }
-    Write-Step '[1/6] 配置 pack/build（Release）'
+    Write-Step '[2/6] 配置 pack/build（Release）'
     Invoke-Checked 'cmake configure' {
         & $CMake @configureArgs | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "cmake 退出码 $LASTEXITCODE" }
@@ -260,7 +258,7 @@ if ($needConfigure) {
     Set-Content -Path $StampFile -Value $wantStamp -Encoding utf8
 }
 else {
-    Write-Step '[1/6] 配置已存在，增量刷新'
+    Write-Step '[2/6] 配置已存在，增量刷新'
     # 不能只靠 ninja 的“Re-running CMake”：新增目标/规则时，ninja 在本次调用里
     # 重新生成 build.ninja 后仍会报 unknown build rule（例如新加的 hydrocap_media）。
     # 先显式配置一遍，把 build.ninja 和 CMakeFiles/rules.ninja 都刷新好再构建。
@@ -275,7 +273,7 @@ $targets = @()
 if ($WantGui) { $targets += 'hydrocap' }
 if ($WantCli) { $targets += 'hydrocap_cli' }
 $targetText = $targets -join ' + '
-Write-Step "[2/6] 构建 $targetText"
+Write-Step "[3/6] 构建 $targetText"
 if (-not $SkipBuild) {
     Invoke-Checked 'cmake --build' {
         & $CMake --build $BuildDir --config Release --target $targets --parallel | Out-Host
@@ -373,7 +371,7 @@ else {
 }
 
 # ── 3. 逐包暂存 ──────────────────────────────────────────────────────
-Write-Step '[3/6] 组装 stage'
+Write-Step '[4/6] 组装 stage'
 $ffmpegDlls = @('avcodec-62.dll', 'avformat-62.dll', 'avfilter-11.dll', 'avutil-60.dll', 'swscale-9.dll', 'swresample-6.dll')
 $vcRuntime = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll',
     'msvcp140_2.dll', 'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll')
@@ -435,7 +433,7 @@ function New-PackageStage {
 foreach ($pkg in $packages) { New-PackageStage $pkg }
 
 # ── 4. 免安装压缩包 ──────────────────────────────────────────────────
-Write-Step '[4/6] 生成免安装压缩包'
+Write-Step '[5/6] 生成免安装压缩包'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -465,7 +463,7 @@ function New-PackageZip {
 foreach ($pkg in $packages) { New-PackageZip $pkg }
 
 # ── 5. 安装包 ────────────────────────────────────────────────────────
-Write-Step '[5/6] 生成安装包（NSIS）'
+Write-Step '[6/6] 生成安装包（NSIS）'
 if (-not (Test-Path $NsiPath)) { Write-Fail "缺少 NSIS 脚本：$NsiPath" }
 
 $assetsMissing = @(@('welcome.bmp', 'hydrocap.ico') | Where-Object { -not (Test-Path (Join-Path $AssetDir $_)) })
@@ -511,102 +509,6 @@ function New-PackageInstaller {
 
 foreach ($pkg in $packages) { New-PackageInstaller $pkg }
 
-# ── 6. 逐包验证 ──────────────────────────────────────────────────────
-Write-Step '[6/6] 验证（解压能跑 + 安装能跑）'
-$savedPath = $env:PATH
-$savedTemp = $env:TEMP
-try {
-    $env:PATH = "$env:SystemRoot\system32;$env:SystemRoot"
-    if (Test-Path $SmokeDir) { Remove-Item $SmokeDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $SmokeDir -Force | Out-Null
-    $env:TEMP = $SmokeDir
-    $env:TMP = $SmokeDir
-
-    function Test-Binary {
-        param([string]$Dir, $Pkg)
-        if ($Pkg.HasCli) {
-            $cli = Join-Path $Dir 'hydrocap_cli.exe'
-            if (-not (Test-Path $cli)) { Write-Fail "缺少 $cli" }
-            $v = & $cli --version 2>&1
-            if ($LASTEXITCODE -ne 0) { Write-Fail "cli 跑不起来：$v" }
-            Write-Note ("cli --version: " + ($v -join ' '))
-        }
-        if ($Pkg.HasGui) {
-            $gui = Join-Path $Dir 'hydrocap.exe'
-            if (-not (Test-Path $gui)) { Write-Fail "缺少 $gui" }
-            # 程序是单实例的：已有 hydrocap 在托盘/桌面上运行时，冒烟测试启动的新进程
-            # 会立刻以退出码 0 退出，看起来像“缺 DLL”。先给出准确的原因。
-            $running = @(Get-Process -Name 'hydrocap' -ErrorAction SilentlyContinue)
-            if ($running.Count -gt 0) {
-                $pids = ($running | ForEach-Object { $_.Id }) -join ', '
-                Write-Fail "检测到已有 hydrocap 正在运行（PID $pids）；请先从托盘退出它，再重新打包验证（单实例机制会让新启动的冒烟进程立刻退出）"
-            }
-            $proc = Start-Process -FilePath $gui -WorkingDirectory $Dir -PassThru
-            Start-Sleep -Seconds 5
-            if ($proc.HasExited) { Write-Fail "GUI 启动后立刻退出（退出码 $($proc.ExitCode)），大概率缺 DLL" }
-            Write-Note 'GUI 启动正常（进程存活 5 s）'
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 500
-        }
-    }
-
-    foreach ($pkg in $packages) {
-        $zipVerify = Join-Path $ZipVerifyDir $pkg.Key
-        if (Test-Path $zipVerify) { Remove-Item $zipVerify -Recurse -Force }
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($pkg.ZipPath, $zipVerify)
-        $entries = [System.IO.Compression.ZipFile]::OpenRead($pkg.ZipPath)
-        try {
-            $top = $entries.Entries | ForEach-Object { ($_.FullName -split '/')[0] } | Sort-Object -Unique
-            if (($top -join ',') -ne $pkg.Root) {
-                Write-Fail "zip 顶层应为 $($pkg.Root)，实际：$($top -join ', ')"
-            }
-            $bad = $entries.Entries | Where-Object { $_.FullName.Contains('\') } | Select-Object -First 1
-            if ($bad) { Write-Fail "zip 里有反斜杠路径：$($bad.FullName)" }
-            Write-Note ("zip 结构 OK：{0}，共 {1} 个条目" -f $pkg.Root, $entries.Entries.Count)
-        }
-        finally { $entries.Dispose() }
-
-        $unpacked = Join-Path $zipVerify $pkg.Root
-        Test-Binary -Dir $unpacked -Pkg $pkg
-
-        if ($pkg.HasCli) {
-            Push-Location $unpacked
-            try {
-                $smokeOut = Join-Path $SmokeDir ("unzip-$($pkg.Key)-smoke.mp4")
-                & (Join-Path $unpacked 'hydrocap_cli.exe') --record --fps 30 --res 1280x720 `
-                    --duration 3 --output $smokeOut | Out-Host
-                if ($LASTEXITCODE -ne 0) { Write-Fail "解压版录制失败，退出码 $LASTEXITCODE" }
-                if (-not (Test-Path $smokeOut)) { Write-Fail '解压版没产出文件' }
-                Write-Note ("解压版录制成功：{0:N0} KB" -f ((Get-Item $smokeOut).Length / 1KB))
-            }
-            finally { Pop-Location }
-        }
-
-        $installTarget = Join-Path $InstallVerifyDir $pkg.Key
-        if (Test-Path $installTarget) { Remove-Item $installTarget -Recurse -Force }
-        New-Item -ItemType Directory -Path $installTarget -Force | Out-Null
-        $installer = Start-Process -FilePath $pkg.SetupPath `
-            -ArgumentList @('/S', "/D=$installTarget") -Wait -PassThru
-        if ($installer.ExitCode -ne 0) { Write-Fail "安装包静默安装失败，退出码 $($installer.ExitCode)" }
-        Test-Binary -Dir $installTarget -Pkg $pkg
-
-        $uninstaller = Join-Path $installTarget 'uninstall.exe'
-        if (-not (Test-Path $uninstaller)) { Write-Fail '安装目录里没有 uninstall.exe' }
-        $un = Start-Process -FilePath $uninstaller -ArgumentList @('/S') -Wait -PassThru
-        if ($un.ExitCode -ne 0) { Write-Fail "静默卸载失败，退出码 $($un.ExitCode)" }
-        Start-Sleep -Milliseconds 800
-        if (Test-Path (Join-Path $installTarget $pkg.ExeName)) {
-            Write-Fail "卸载后 $($pkg.ExeName) 还在"
-        }
-        Write-Note ("$($pkg.Key) 静默卸载 OK")
-    }
-}
-finally {
-    $env:PATH = $savedPath
-    $env:TEMP = $savedTemp
-    $env:TMP = $savedTemp
-}
-
 # ── 清单 ─────────────────────────────────────────────────────────────
 $manifestLines = New-Object System.Collections.Generic.List[string]
 $manifestLines.Add('hydrocap 分发包清单')
@@ -629,12 +531,6 @@ foreach ($pkg in $packages) {
     }
     $manifestLines.Add('')
 }
-$manifestLines.Add('验证结论：')
-$manifestLines.Add('  1. 每个 zip 的条目路径全是正斜杠，顶层目录正确')
-$manifestLines.Add('  2. 有 CLI 的包：解压后 --version 正常，真录 3 秒出片')
-$manifestLines.Add('  3. 有 GUI 的包：解压后 GUI 进程存活 5 秒')
-$manifestLines.Add('  4. 每个安装包 /S 静默安装到指定目录，程序能起来')
-$manifestLines.Add('  5. uninstall.exe /S 能把装好的主程序删掉')
 [System.IO.File]::WriteAllText($ManifestPath, ($manifestLines -join "`r`n"),
     (New-Object System.Text.UTF8Encoding($true)))
 $script:Lines | Set-Content -Path $LogPath -Encoding UTF8

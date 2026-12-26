@@ -138,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Layout separate -Components gui
 ```
 
-默认生成同时包含图形界面和命令行程序的压缩包与安装包。`-Layout separate` 将两者分开打包，`-Components gui` 或 `-Components cli` 只打包其中一个组件。产物位于 `pack\` 目录。
+默认生成同时包含图形界面和命令行程序的压缩包与安装包。`-Layout separate` 将两者分开打包，`-Components gui` 或 `-Components cli` 只打包其中一个组件。产物位于 `pack\` 目录。脚本只生成产物，不启动程序，也不执行安装或卸载验证。
 
 ### 文档
 
