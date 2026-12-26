@@ -272,6 +272,9 @@ private:
     /** @brief 把主窗口保存的画笔设置同步到覆盖层与工具条。 */
     void syncAnnotationToolbar();
 
+    /** @brief 按设置同步所有可见截图/录屏浮层的 window band。 */
+    void syncCaptureWindowBand();
+
     void startRecording();
     void stopRecording();
     void togglePause();
@@ -682,7 +685,7 @@ private:
     bool m_excludedFromCapture{false};       /**< "不最小化"模式下给窗口加了 WDA，保存要清掉。 */
     HydrocapMinimizeMode m_minimizeMode{HydrocapMinimizeMode::Tray}; /**< 开始时窗口去向。 */
     bool m_advancedMode{false};              /**< 当前是否高级模式；默认简洁。 */
-    bool m_floatingBarHighBand{false};       /**< 实验：悬浮条使用更高的 window band。 */
+    bool m_floatingBarHighBand{false};       /**< 截图/录屏浮层使用更高的 window band；字段名沿用旧设置键。 */
 
     /**
      * @brief 摄像头画中画合成器，第一次启用时创建。

@@ -4476,9 +4476,7 @@ void HydrocapMainWindow::applySettings(const HydrocapRecordingSettings& settings
     m_minimizeMode = settings.minimizeMode;
     m_closeToTray = settings.closeToTray;
     m_floatingBarHighBand = settings.floatingBarHighBand && isWindowBandSupported();
-    if (m_floatingBar != nullptr) {
-        applyWindowBand(m_floatingBar, m_floatingBarHighBand);
-    }
+    syncCaptureWindowBand();
     setAdvancedMode(settings.advancedMode);
 
     // 画中画参数没有出现在主窗口面板里，但必须在这里接住：设置对话框改的是同一份
@@ -6491,6 +6489,7 @@ void HydrocapMainWindow::toggleAnnotation(bool enabled)
         m_annotation->raise();
         m_annotation->activateWindow();
         m_annotationToolbar->show();
+        applyWindowBand(m_annotationToolbar, m_floatingBarHighBand);
         m_annotationToolbar->raise();
         if (m_floatingBar != nullptr) {
             m_floatingBar->raise();
@@ -6597,6 +6596,23 @@ void HydrocapMainWindow::syncAnnotationToolbar()
     m_annotationToolbar->setWidthPixels(m_annotationWidth);
     m_annotationToolbar->setCanUndo(m_annotation->strokeCount() > 0);
     m_annotationToolbar->setCanClear(m_annotation->hasStrokes());
+}
+
+void HydrocapMainWindow::syncCaptureWindowBand()
+{
+    // window band 属于各自的原生顶层窗口：截图编辑器的工具栏虽是其子控件，但会随
+    // 整个顶层窗口一起显示在任务栏上方。这里只处理当前承载这些界面的顶层窗口。
+    for (QWidget* widget : {static_cast<QWidget*>(m_floatingBar),
+                            static_cast<QWidget*>(m_quickCaptureBar.get()),
+                            static_cast<QWidget*>(m_independentScreenshot.get()),
+                            static_cast<QWidget*>(m_annotationToolbar)}) {
+        if (widget != nullptr && widget->isVisible()) {
+            applyWindowBand(widget, m_floatingBarHighBand);
+        }
+    }
+    if (m_regionFrameOverlay != nullptr) {
+        m_regionFrameOverlay->setHighBandEnabled(m_floatingBarHighBand);
+    }
 }
 
 void HydrocapMainWindow::onPrimaryButtonClicked()
@@ -6784,6 +6800,7 @@ void HydrocapMainWindow::showQuickCaptureBar(bool recording)
         bar->move(area.center().x() - bar->width() / 2, area.top() + 24);
     }
     bar->show();
+    applyWindowBand(bar, m_floatingBarHighBand);
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
         SetWindowDisplayAffinity(reinterpret_cast<HWND>(bar->winId()), WDA_EXCLUDEFROMCAPTURE);
     }
@@ -6794,6 +6811,7 @@ void HydrocapMainWindow::showQuickCaptureBar(bool recording)
 void HydrocapMainWindow::showIndependentScreenshot()
 {
     if (m_independentScreenshot && m_independentScreenshot->isVisible()) {
+        applyWindowBand(m_independentScreenshot.get(), m_floatingBarHighBand);
         m_independentScreenshot->raise();
         m_independentScreenshot->activateWindow();
         syncRegionFrame();
@@ -6881,6 +6899,7 @@ void HydrocapMainWindow::showIndependentScreenshot()
     connect(m_independentScreenshot.get(), &QDialog::finished, this,
             [this] { syncRegionFrame(); });
     m_independentScreenshot->show();
+    applyWindowBand(m_independentScreenshot.get(), m_floatingBarHighBand);
     m_independentScreenshot->activateWindow();
     syncRegionFrame();
 }

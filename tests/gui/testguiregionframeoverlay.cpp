@@ -55,3 +55,35 @@ TEST(RegionFrameOverlay, HidesForEmptyTargetAndClearsTheRememberedTarget)
     EXPECT_FALSE(overlay.isVisible());
     EXPECT_TRUE(overlay.targetRect().isEmpty());
 }
+
+TEST(RegionFrameOverlay, HighBandOptionKeepsAllFourEdgesTogether)
+{
+    HydrocapRegionFrameOverlay overlay;
+    const QRect target(80, 90, 520, 340);
+    overlay.setHighBandEnabled(true);
+    overlay.showFor(target);
+    QCoreApplication::processEvents();
+
+    EXPECT_TRUE(overlay.isVisible());
+    EXPECT_EQ(overlay.frameBounds(), target);
+    const auto edgeNames = {QStringLiteral("regionFrameOverlayBottom"),
+                            QStringLiteral("regionFrameOverlayLeft"),
+                            QStringLiteral("regionFrameOverlayRight")};
+    for (const QString& name : edgeNames) {
+        auto* edge = overlay.findChild<QWidget*>(name);
+        ASSERT_NE(edge, nullptr);
+        EXPECT_TRUE(edge->isVisible());
+    }
+
+    overlay.setHighBandEnabled(false);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(overlay.isVisible());
+    EXPECT_EQ(overlay.frameBounds(), target);
+
+    overlay.hideFrame();
+    overlay.setHighBandEnabled(true);
+    overlay.showFor(target);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(overlay.isVisible());
+    EXPECT_EQ(overlay.frameBounds(), target);
+}

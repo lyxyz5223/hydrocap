@@ -159,14 +159,14 @@ void HydrocapSettingsDialog::buildUi()
 
     const bool highBandSupported = isWindowBandSupported();
     m_highBandCheck = new QCheckBox(
-        tr("允许录制工具条覆盖任务栏"),
+        tr("允许浮动工具条与录制边框覆盖任务栏"),
         recordPage);
     m_highBandCheck->setObjectName(QStringLiteral("settingsHighBandCheck"));
     m_highBandCheck->setChecked(highBandSupported && m_initial.floatingBarHighBand);
     m_highBandCheck->setEnabled(highBandSupported);
     m_highBandCheck->setToolTip(
         highBandSupported
-            ? tr("能否覆盖任务栏取决于 Windows 版本。")
+            ? tr("录制工具条、快捷键截图/录屏工具及其编辑工具条、标注工具条和录制范围提示框都可显示在任务栏之上。能否覆盖取决于 Windows 版本。")
             : tr("当前 Windows 版本不支持此选项。"));
 
     recordForm->addRow(tr("分辨率"), m_resolution);

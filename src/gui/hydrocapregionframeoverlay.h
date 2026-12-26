@@ -44,6 +44,9 @@ public:
     /** @brief 隐藏提示框并清空目标。 */
     void hideFrame();
 
+    /** @brief 让四条边框与录制工具条使用同一 window band 设置。 */
+    void setHighBandEnabled(bool enabled);
+
     /** @brief 最近一次 showFor() 的目标区域（逻辑坐标）；隐藏时为空。 */
     [[nodiscard]] QRect targetRect() const noexcept { return m_targetRect; }
 
@@ -61,8 +64,12 @@ private:
     /** @brief 把自己排除出屏幕捕获；不支持时静默保留现状。 */
     void excludeFromCapture();
 
+    /** @brief 把当前高 band 设置同步到四条独立的原生边框窗口。 */
+    void applyHighBand();
+
     QRect m_targetRect; /**< 目标区域（逻辑坐标）。 */
     QWidget* m_edges[3]{nullptr, nullptr, nullptr}; /**< 下、左、右三条边；本对象自己就是上边。 */
+    bool m_highBandEnabled{false}; /**< 是否允许边框显示在任务栏之上。 */
 };
 
 } // namespace hydrocap::gui

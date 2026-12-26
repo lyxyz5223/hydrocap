@@ -1,6 +1,7 @@
 #include "gui/hydrocapregionframeoverlay.h"
 
 #include "gui/hydrocaptargetframe.h"
+#include "gui/hydrocapwindowband.h"
 
 #include <QPainter>
 #include <QShowEvent>
@@ -153,6 +154,7 @@ void HydrocapRegionFrameOverlay::showFor(const QRect& targetRect)
             widget->show();
         }
     }
+    applyHighBand();
 }
 
 void HydrocapRegionFrameOverlay::hideFrame()
@@ -164,6 +166,24 @@ void HydrocapRegionFrameOverlay::hideFrame()
     for (QWidget* edge : m_edges) {
         if (edge != nullptr && edge->isVisible()) {
             edge->hide();
+        }
+    }
+}
+
+void HydrocapRegionFrameOverlay::setHighBandEnabled(bool enabled)
+{
+    m_highBandEnabled = enabled;
+    if (isVisible()) {
+        applyHighBand();
+    }
+}
+
+void HydrocapRegionFrameOverlay::applyHighBand()
+{
+    QWidget* const widgets[4] = {this, m_edges[0], m_edges[1], m_edges[2]};
+    for (QWidget* widget : widgets) {
+        if (widget != nullptr && widget->isVisible()) {
+            applyWindowBand(widget, m_highBandEnabled);
         }
     }
 }

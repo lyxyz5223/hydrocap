@@ -305,5 +305,22 @@ TEST(HydrocapSettingsDialogTest, HighBandOptionIsDisabledWhenTheSystemLacksSuppo
     }
 }
 
+TEST(HydrocapSettingsDialogTest, HighBandOptionCoversCaptureToolbarsAndRegionFrame)
+{
+    runtime::HydrocapRuntime runtime;
+    HydrocapRecordingSettings initial;
+    HydrocapSettingsDialog dialog(runtime, initial);
+    auto* check = dialog.findChild<QCheckBox*>(QStringLiteral("settingsHighBandCheck"));
+    ASSERT_NE(check, nullptr);
+
+    EXPECT_EQ(check->text(), QStringLiteral("允许浮动工具条与录制边框覆盖任务栏"));
+    const QString tip = check->toolTip();
+    EXPECT_TRUE(tip.contains(QStringLiteral("录制工具条")));
+    EXPECT_TRUE(tip.contains(QStringLiteral("快捷键截图/录屏工具")));
+    EXPECT_TRUE(tip.contains(QStringLiteral("编辑工具条")));
+    EXPECT_TRUE(tip.contains(QStringLiteral("标注工具条")));
+    EXPECT_TRUE(tip.contains(QStringLiteral("录制范围提示框")));
+}
+
 } // namespace
 } // namespace hydrocap::gui

@@ -309,7 +309,7 @@ struct HydrocapRecordingSettings {
     /** 高级模式来源列表的顺序（越靠前图层越靠底），元素格式 "base:<kind>" 或 "layer:<kind>:<序号>"。 */
     QStringList fullSourceOrder;
 
-    /// 实验功能：尝试用 Windows window band 把悬浮条放到任务栏之上。
+    /// 实验功能：尝试用 Windows window band 把截图/录屏相关工具条和录制范围框放到任务栏之上。
     bool floatingBarHighBand{false};
 
     /** 是否把摄像头画面叠进录制画面（FR-A2）。 */
