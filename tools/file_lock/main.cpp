@@ -76,8 +76,6 @@ bool waitForRelease()
 
 int wmain(int argc, wchar_t** argv)
 {
-    ::SetConsoleOutputCP(CP_UTF8);
-
     if (argc != 2) {
         std::fprintf(stderr, "usage: hydrocap_file_lock <file>\n");
         return 2;
