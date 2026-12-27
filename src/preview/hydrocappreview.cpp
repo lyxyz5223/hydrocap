@@ -113,7 +113,8 @@ public:
                 const float v = (ly - destination.y) / destination.height;
                 if (u < 0.0f || u >= 1.0f || v < 0.0f || v >= 1.0f)
                     continue;
-                const float sourceX = (geometry.source.x + u * geometry.source.width)
+                const float sourceX = (geometry.source.x
+                    + (geometry.mirrorX ? 1.0f - u : u) * geometry.source.width)
                     * static_cast<float>(source.width);
                 const float sourceY = (geometry.source.y + v * geometry.source.height)
                     * static_cast<float>(source.height);

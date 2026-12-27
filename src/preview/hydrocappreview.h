@@ -109,6 +109,7 @@ struct Geometry {
     double rotationDegrees{0.0};   // 绕目标框中心，屏幕坐标系（顺时针为正）
     float opacity{1.0f};
     Filter filter{Filter::Bilinear};
+    bool mirrorX{false};
 };
 
 struct RendererKey {

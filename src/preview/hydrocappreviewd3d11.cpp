@@ -346,9 +346,11 @@ Error D3D11DrawContext::drawQuad(ID3D11ShaderResourceView* texture, const Geomet
         return Vertex{centerX + cosine * localX - sine * localY,
                       centerY + sine * localX + cosine * localY, u, v};
     };
-    const float u0 = geometry.source.x;
+    const float left = geometry.source.x;
     const float v0 = geometry.source.y;
-    const float u1 = u0 + geometry.source.width;
+    const float right = left + geometry.source.width;
+    const float u0 = geometry.mirrorX ? right : left;
+    const float u1 = geometry.mirrorX ? left : right;
     const float v1 = v0 + geometry.source.height;
     const Vertex topLeft = point(-halfW, -halfH, u0, v0);
     const Vertex topRight = point(halfW, -halfH, u1, v0);
@@ -455,15 +457,17 @@ public:
         }
         if (!video || !video->pixels || video->size.empty()
             || video->stride / 4U < static_cast<unsigned>(video->size.width)) {
-            return invalidImage("video item has no valid BGRA pixels");
+            return invalidImage("video item has no valid packed pixels");
         }
-        if (!m_view || m_size != video->size) {
+        auto& stream = m_streams[video->stream];
+        stream.used = true;
+        if (!stream.view || stream.size != video->size || stream.rgba != video->rgba) {
             D3D11_TEXTURE2D_DESC desc{};
             desc.Width = static_cast<UINT>(video->size.width);
             desc.Height = static_cast<UINT>(video->size.height);
             desc.MipLevels = 1;
             desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.Format = video->rgba ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_DYNAMIC;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -478,15 +482,16 @@ public:
                 FAILED(hr)) {
                 return deviceError(hrMessage("CreateShaderResourceView(video)", hr));
             }
-            m_texture = std::move(texture);
-            m_view = std::move(view);
-            m_size = video->size;
-            m_pixels.reset();
+            stream.texture = std::move(texture);
+            stream.view = std::move(view);
+            stream.size = video->size;
+            stream.rgba = video->rgba;
+            stream.pixels.reset();
         }
-        if (m_pixels != video->pixels) {
+        if (stream.pixels != video->pixels) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             auto* gpu = context.context();
-            if (const HRESULT hr = gpu->Map(m_texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            if (const HRESULT hr = gpu->Map(stream.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
                 FAILED(hr)) {
                 return deviceError(hrMessage("Map(video)", hr));
             }
@@ -497,17 +502,30 @@ public:
                 std::memcpy(destination + index * mapped.RowPitch,
                             video->pixels.get() + index * video->stride, rowBytes);
             }
-            gpu->Unmap(m_texture.Get(), 0);
-            m_pixels = video->pixels;
+            gpu->Unmap(stream.texture.Get(), 0);
+            stream.pixels = video->pixels;
         }
-        return context.drawTexturedQuad(m_view.Get(), video->geometry(), true);
+        return context.drawTexturedQuad(stream.view.Get(), video->geometry(), true);
+    }
+
+    void endFrame(D3D11DrawContext&) override
+    {
+        std::erase_if(m_streams, [](const auto& entry) { return !entry.second.used; });
+        for (auto& [id, stream] : m_streams) {
+            stream.used = false;
+        }
     }
 
 private:
-    Size m_size;
-    std::shared_ptr<const std::uint8_t> m_pixels;
-    ComPtr<ID3D11Texture2D> m_texture;
-    ComPtr<ID3D11ShaderResourceView> m_view;
+    struct Stream {
+        Size size;
+        bool rgba{false};
+        bool used{false};
+        std::shared_ptr<const std::uint8_t> pixels;
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+    };
+    std::unordered_map<std::uint64_t, Stream> m_streams;
 };
 
 } // namespace

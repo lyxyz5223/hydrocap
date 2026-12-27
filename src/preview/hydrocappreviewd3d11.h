@@ -76,8 +76,9 @@ public:
     inline static constexpr std::string_view kTypeId = "hydrocap.preview.d3d11.video";
 
     D3D11VideoItem(std::shared_ptr<const std::uint8_t> pixels, Size size, unsigned stride,
-                   Geometry geometry)
-        : pixels(std::move(pixels)), size(size), stride(stride), placement(geometry) {}
+                   Geometry geometry, std::uint64_t stream = 0, bool rgba = false)
+        : pixels(std::move(pixels)), size(size), stride(stride), placement(geometry),
+          stream(stream), rgba(rgba) {}
 
     D3D11VideoItem(std::shared_ptr<ID3D11ShaderResourceView> view, Geometry geometry)
         : size{}, stride(0), placement(geometry), view(std::move(view)) {}
@@ -90,6 +91,8 @@ public:
     const unsigned stride;
     const Geometry placement;
     const std::shared_ptr<ID3D11ShaderResourceView> view;
+    const std::uint64_t stream{0};
+    const bool rgba{false};
 };
 
 class D3D11ClickRingItem final : public RenderItem {

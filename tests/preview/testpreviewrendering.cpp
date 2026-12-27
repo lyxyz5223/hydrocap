@@ -233,6 +233,38 @@ TEST(PreviewRendering, D3D11UpdatesBgraVideoWithPaddedRows)
     EXPECT_EQ(second->image.pixels[26], 90);
 }
 
+TEST(PreviewRendering, D3D11UpdatesIndependentVideoStreamsAndMirrorsAtDrawTime)
+{
+    auto [backend, initError] = makeD3D();
+    ASSERT_NE(backend, nullptr) << initError.message;
+    Scene scene;
+    scene.canvas = {4, 1};
+    const auto item = [](std::array<std::uint8_t, 8> bytes, Geometry geometry,
+                         std::uint64_t stream, bool rgba) {
+        const auto data = std::make_shared<const std::array<std::uint8_t, 8>>(bytes);
+        return std::make_shared<D3D11VideoItem>(
+            std::shared_ptr<const std::uint8_t>(data, data->data()), Size{2, 1}, 8,
+            geometry, stream, rgba);
+    };
+    const Geometry left{{0, 0, 2, 1}};
+    Geometry right{{2, 0, 2, 1}};
+    right.mirrorX = true;
+    scene.items = {
+        item({0, 0, 255, 255, 0, 255, 0, 255}, left, 1, false),
+        item({255, 255, 0, 255, 0, 0, 255, 255}, right, 2, true),
+    };
+    const auto first = backend->render(scene);
+    ASSERT_TRUE(first.ok()) << first.error.message;
+    EXPECT_EQ(first->image.pixels, (std::vector<std::uint8_t>{
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255}));
+
+    scene.items[0] = item({255, 0, 0, 255, 255, 255, 255, 255}, left, 1, false);
+    const auto second = backend->render(scene);
+    ASSERT_TRUE(second.ok()) << second.error.message;
+    EXPECT_EQ(second->image.pixels, (std::vector<std::uint8_t>{
+        0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 255}));
+}
+
 TEST(PreviewRendering, D3D11SamplesATextureFromTheCaptureDevice)
 {
     D3D11RenderBackend backend;
