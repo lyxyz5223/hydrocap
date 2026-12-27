@@ -3673,9 +3673,26 @@ TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
     harness.setAdvancedMode(true);
     auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
     auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
     ASSERT_NE(sources, nullptr);
     ASSERT_NE(edit, nullptr);
+    ASSERT_NE(preview, nullptr);
+    harness.window->show();
+    const auto renderFrame = [&](const QSize& size, const QColor& color) {
+        QPixmap frame(size);
+        frame.fill(color);
+        preview->setPixmap(frame);
+        (void)preview->grab();
+        return preview->property("previewTextRasterCount").toULongLong();
+    };
+    const QSize initialSize(320, 180);
+    const auto initialRasters = renderFrame(initialSize, Qt::black);
+    ASSERT_GT(initialRasters, 0u);
+    EXPECT_EQ(renderFrame(initialSize, Qt::blue), initialRasters);
+    EXPECT_GT(renderFrame(QSize(480, 270), Qt::black), initialRasters);
+    const auto beforeEdit = renderFrame(initialSize, Qt::black);
     sources->setCurrentRow(sources->count() - 1);
+    EXPECT_EQ(renderFrame(initialSize, Qt::blue), beforeEdit);
     QTimer::singleShot(0, harness.window.get(), [] {
         auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         ASSERT_NE(dialog, nullptr);
@@ -3697,6 +3714,11 @@ TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
     const auto properties = QJsonDocument::fromJson(
         edited.fullSourceProperties.value(0).toUtf8()).object();
     EXPECT_TRUE(properties.value(QStringLiteral("bold")).toBool());
+    const auto afterEdit = renderFrame(initialSize, Qt::black);
+    EXPECT_GT(afterEdit, beforeEdit);
+    EXPECT_EQ(renderFrame(initialSize, Qt::blue), afterEdit);
+    preview->setProperty("_hydrocapForceLegacyPreview", true);
+    EXPECT_EQ(renderFrame(initialSize, Qt::black), afterEdit);
 }
 
 TEST(HydrocapGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)

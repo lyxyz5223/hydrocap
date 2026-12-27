@@ -1158,6 +1158,10 @@ public:
     {
         m_layers = std::move(layers);
         m_layerIds = std::move(layerIds);
+        m_textImages.removeIf([this](auto it) {
+            const auto visual = visualIndex(it.key());
+            return visual < 0 || m_layers[visual].text.isEmpty();
+        });
         for (auto it = m_liveScreens.cbegin(); it != m_liveScreens.cend(); ++it) {
             const auto index = visualIndex(it.key());
             if (index >= 0) {
@@ -1718,7 +1722,12 @@ protected:
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
                 painter.setWorldTransform(
                     sourceLayerTransform(QRectF(rect), m_layers[visual].rotation), true);
-                paintSourceLayer(painter, QRectF(rect), m_layers[visual]);
+                if (m_layers[visual].text.isEmpty()) {
+                    paintSourceLayer(painter, QRectF(rect), m_layers[visual]);
+                } else {
+                    const auto& cached = previewText(visual, rect.size(), painter.device()->devicePixelRatioF());
+                    painter.drawImage(rect, cached.raster);
+                }
                 painter.restore();
             };
             const auto paintCamera = [&] {
@@ -1901,6 +1910,38 @@ private:
         painter.restore();
     }
 
+    struct PreviewTextKey {
+        QString text;
+        QString fontFamily;
+        QColor color;
+        bool bold;
+        bool background;
+        QSize layoutSize;
+        QSize pixelSize;
+        bool operator==(const PreviewTextKey&) const = default;
+    };
+
+    struct PreviewTextImage {
+        PreviewTextKey key;
+        QImage raster;
+        std::shared_ptr<const hydrocap::preview::Image> image;
+    };
+
+    PreviewTextImage& previewText(qsizetype visual, const QSize& size, qreal ratio)
+    {
+        const auto& layer = m_layers[visual];
+        const QSize pixels(std::max(1, static_cast<int>(std::ceil(size.width() * ratio))),
+                           std::max(1, static_cast<int>(std::ceil(size.height() * ratio))));
+        PreviewTextKey key{layer.text, layer.fontFamily, layer.textColor, layer.bold,
+                           layer.textBackground, layer.image.size(), pixels};
+        auto& cached = m_textImages[m_layerIds[visual]];
+        if (cached.raster.isNull() || cached.key != key) {
+            cached = {std::move(key), rasterizePreviewText(layer, pixels), {}};
+            setProperty("previewTextRasterCount", property("previewTextRasterCount").toULongLong() + 1);
+        }
+        return cached;
+    }
+
     [[nodiscard]] std::shared_ptr<const hydrocap::preview::Image> previewImage(const QImage& source)
     {
         if (source.isNull()) {
@@ -2019,13 +2060,15 @@ private:
             }
             const bool textLayer = !m_layers[visual].text.isEmpty()
                 && m_layers[visual].image.width() > 0 && m_layers[visual].image.height() > 0;
-            auto image = textLayer
-                ? toPreviewImage(rasterizePreviewText(
-                      m_layers[visual],
-                      QSize(std::max(1, static_cast<int>(std::ceil(rect.width() * ratio))),
-                            std::max(1, static_cast<int>(std::ceil(rect.height() * ratio))))))
-                : previewImage(m_layers[visual].image);
-            return append(image, geometry(QRectF(rect), m_layers[visual].rotation));
+            const auto placement = geometry(QRectF(rect), m_layers[visual].rotation);
+            if (!textLayer) {
+                return append(previewImage(m_layers[visual].image), placement);
+            }
+            auto& cached = previewText(visual, rect.size(), ratio);
+            if (!cached.image) {
+                cached.image = toPreviewImage(cached.raster);
+            }
+            return append(cached.image, placement);
         };
         const auto addScreen = [&] {
             if (!m_screenVisible) {
@@ -2331,6 +2374,7 @@ private:
     bool m_d3d11PreviewUnavailable{false};
     QString m_d3d11PreviewError;
     QHash<qint64, std::shared_ptr<const hydrocap::preview::Image>> m_previewImages;
+    QHash<qsizetype, PreviewTextImage> m_textImages;
     std::shared_ptr<const hydrocap::preview::Image> m_immutableFrame;
     struct PreviewClickRing {
         QRect bounds;
