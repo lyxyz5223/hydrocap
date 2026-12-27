@@ -541,6 +541,14 @@ std::vector<QRect> sourceLayerRects(const QSize& size,
             rects.emplace_back();
             continue;
         }
+        if (layer.canvasPlacement) {
+            const auto& box = *layer.canvasPlacement;
+            const auto origin = layer.position.value_or(box.topLeft());
+            rects.push_back(QRectF(origin.x() * size.width(), origin.y() * size.height(),
+                                  layer.scale * box.width() * size.width(),
+                                  layer.scale * box.height() * size.height()).toRect());
+            continue;
+        }
         const QSize base = (layer.sharedCapture ? size : layer.image.size())
                                .scaled(bounds, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
         const qreal maximum = std::min(qreal(size.width()) / base.width(),
@@ -857,8 +865,10 @@ private:
 
 class SourceLayers final : public port::IHydrocapVideoProcessor {
 public:
-    SourceLayers(QList<HydrocapSourceLayerVisual> layers, bool opaqueBackground)
-        : m_layers(std::move(layers)), m_opaqueBackground(opaqueBackground) {}
+    SourceLayers(QList<HydrocapSourceLayerVisual> layers, bool opaqueBackground,
+                 std::function<QImage()> latest = {})
+        : m_layers(std::move(layers)), m_opaqueBackground(opaqueBackground),
+          m_latest(std::move(latest)) {}
     std::string_view name() const noexcept override { return "source-layers"; }
     media::HydrocapVideoFormat outputFormat(const media::HydrocapVideoFormat& in) const override
     {
@@ -871,8 +881,19 @@ public:
             return out.onVideoFrame(in);
         }
         const QSize size(in.format().width, in.format().height);
-        if (m_overlay.size() != size) {
-            m_overlay = QImage(size, QImage::Format_ARGB32);
+        bool imageChanged = false;
+        if (m_latest) {
+            auto image = m_latest();
+            if (image.isNull()) {
+                return out.onVideoFrame(in);
+            }
+            imageChanged = m_layers.front().image.cacheKey() != image.cacheKey();
+            m_layers.front().image = std::move(image);
+        }
+        if (m_overlay.size() != size || imageChanged) {
+            if (m_overlay.size() != size) {
+                m_overlay = QImage(size, QImage::Format_ARGB32);
+            }
             m_overlay.fill(m_opaqueBackground ? Qt::black : Qt::transparent);
             QPainter painter(&m_overlay);
             paintSourceLayers(painter, m_overlay.rect(), m_layers);
@@ -912,6 +933,7 @@ public:
 private:
     QList<HydrocapSourceLayerVisual> m_layers;
     bool m_opaqueBackground;
+    std::function<QImage()> m_latest;
     std::vector<QRect> m_rects;
     QImage m_overlay;
     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_buffer;
@@ -974,6 +996,13 @@ std::shared_ptr<port::IHydrocapVideoProcessor> makeSourceLayers(QList<HydrocapSo
                                                              bool opaqueBackground)
 {
     return std::make_shared<SourceLayers>(std::move(layers), opaqueBackground);
+}
+
+std::shared_ptr<port::IHydrocapVideoProcessor> makeLiveScreenLayer(
+    HydrocapSourceLayerVisual layer, std::function<QImage()> latest)
+{
+    return std::make_shared<SourceLayers>(QList<HydrocapSourceLayerVisual>{std::move(layer)},
+                                          false, std::move(latest));
 }
 
 std::shared_ptr<port::IHydrocapVideoProcessor> makeScreenPlacement(const QRectF& placement)

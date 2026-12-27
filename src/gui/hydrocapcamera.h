@@ -16,6 +16,7 @@
 
 #include <QImage>
 #include <QObject>
+#include <QPointer>
 #include <QRectF>
 #include <QString>
 
@@ -123,9 +124,14 @@ public:
 
     /** @brief 关闭摄像头并丢弃最后一帧，幂等。 */
     void stop();
+    void shareCapture(HydrocapCameraOverlay& camera);
 
     /** @brief 摄像头是否处于打开状态。 */
     [[nodiscard]] bool running() const noexcept;
+    [[nodiscard]] const HydrocapCameraOverlay* captureSource() const noexcept
+    {
+        return m_captureSource.data();
+    }
 
     /** @brief 最近一次摄像头错误（没有则为空）。 */
     [[nodiscard]] QString lastError() const;
@@ -148,6 +154,7 @@ public:
      * 影响录制那条路径，所以这里是持锁拷贝一份，而不是把内部的 `m_latest` 引用出去。
      */
     [[nodiscard]] QImage latestImage() const;
+    [[nodiscard]] QImage latestPreviewImage() const;
 
     /**
      * @brief 画中画区域的预换算结果。
@@ -196,14 +203,20 @@ public:
 signals:
     /** @brief 摄像头运行期出错，参数是给用户看的短句。 */
     void errorOccurred(const QString& message);
+    void cameraFrameReady(const QImage& image);
 
 private:
+    QMetaObject::Connection m_sharedFrame;
+    QMetaObject::Connection m_sharedError;
+    QPointer<HydrocapCameraOverlay> m_captureSource;
     QThread* m_thread{nullptr};
     HydrocapCameraDevice* m_device{nullptr};
     std::atomic<bool> m_running{false};
 
     mutable std::mutex m_mutex;
-    QImage m_latest;        /**< 最近一帧摄像头画面，RGBA8888（镜像已在这一步做过）。 */
+    QImage m_latest;        /**< 最近一帧摄像头画面，保留原始方向和像素格式。 */
+    mutable QImage m_mirroredImage;
+    mutable qint64 m_mirroredKey{0};
     HydrocapCameraOptions m_options{};
     QString m_lastError;
     std::uint64_t m_serial{0}; /**< 摄像头每来一帧 +1，用来判断缓存是否还新鲜。 */

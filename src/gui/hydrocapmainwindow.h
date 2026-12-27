@@ -33,6 +33,7 @@
 #include <QRect>
 #include <QString>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QStringList>
 #include <QTimer>
@@ -143,6 +144,8 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    friend class HydrocapCameraPreviewTestAccess;
+
     /** @brief 录制模式：整屏（某台显示器）/ 区域 / 窗口。 */
     enum class CaptureMode {
         Monitor, /**< 整屏：当前下拉选中的那台显示器。 */
@@ -481,6 +484,7 @@ private:
     bool m_quitAfterPrepare{false};
     QVBoxLayout* m_workspaceLayout{nullptr};
     QDockWidget* m_sourcesDock{nullptr};
+    struct SourceLayer;
     enum class SourceKind { Screen, Microphone, SystemAudio, Camera, Cursor, Click, Text, Image, Drawing };
     bool sourceHidden(SourceKind kind, qsizetype layer = -1) const;
     bool sourceLocked(SourceKind kind, qsizetype layer = -1) const;
@@ -515,6 +519,12 @@ private:
     void moveSourceRow(int from, int to);
     [[nodiscard]] bool sourceBaseEnabled(SourceKind kind) const;
     QList<HydrocapSourceLayerVisual> sourceLayerVisuals() const;
+    HydrocapSourceLayerVisual sourceVisual(const SourceLayer& layer) const;
+    static QJsonObject screenTarget(const config::HydrocapVideoTrackConfig& video);
+    static void applyScreenTarget(config::HydrocapVideoTrackConfig& video, const QJsonObject& target);
+    bool screenSourceMatchesInput(const SourceLayer& layer) const;
+    const SourceLayer* screenInputLayer() const;
+    void migrateScreenSource();
     void syncPreviewLayers();
     void selectPreviewLayer(qsizetype index);
     void selectPreviewSource(SourceKind kind);
@@ -529,8 +539,22 @@ private:
     void setPreviewDrawingEditing(bool editing);
     void syncPreviewDrawingGeometry();
     void syncPreviewDrawingToolbar();
+    void migrateCameraSource();
+    void migrateLegacySourceRows();
+    bool recordingClickEnabled() const;
+    void syncCameraSources(bool fullSources) const;
+    HydrocapCameraOptions cameraSourceOptions(const SourceLayer& layer) const;
+    bool applyCameraLayerPlacement(qsizetype index, const QRectF& bounds, const QRectF& canvas);
+    class ScreenSourceFeed;
+    void editScreenLayer(qsizetype index);
+    void refreshScreenSources(bool enabled);
+    void stopScreenSources();
+    std::vector<std::pair<qsizetype, std::shared_ptr<ScreenSourceFeed>>> m_screenSources;
+    bool m_screenSourcesDirty{true};
+    bool startCameraSources(bool primary);
     void refreshPreviewCamera();
     void stopPreviewCamera();
+    void stopExtraCameraSources();
     bool handlePreviewPointer(QEvent* event);
     QListWidget* m_sourcesList{nullptr};
     QPushButton* m_editSourceButton{nullptr};
@@ -595,6 +619,7 @@ private:
         int corner{-1};
         bool changed{false};
         std::vector<HydrocapAnnotationStroke> strokes;
+        qsizetype layer{-1};
     };
     std::optional<PreviewBoxDrag> m_previewBoxDrag;
     struct GroupDragItem {
@@ -700,6 +725,9 @@ private:
         HydrocapCameraOptions options{};
     };
     mutable std::vector<ExtraCamera> m_extraCameras;
+    QHash<QString, std::shared_ptr<HydrocapCameraOverlay>> m_cameraCaptures;
+    bool m_previewCameraSourcesDirty{true};
+    bool m_editingSources{false};
     bool m_cameraEnabled{false};          /**< 是否启用画中画。 */
     QString m_cameraDeviceId;             /**< 摄像头设备 id；空为默认。 */
     HydrocapCameraOptions m_cameraOptions{}; /**< 位置/大小/镜像。 */

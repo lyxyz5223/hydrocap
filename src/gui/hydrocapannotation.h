@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <functional>
 #include <vector>
 
 class QLabel;
@@ -50,6 +51,7 @@ struct HydrocapSourceLayerVisual {
     QColor textColor{Qt::white};
     bool bold{false};
     bool textBackground{true};
+    std::optional<QRectF> canvasPlacement;
 };
 
 QImage renderSourceTextImage(const QString& text, const QString& family, const QColor& color,
@@ -63,6 +65,8 @@ void paintSourceLayers(QPainter& painter, const QRect& canvas,
                        const QList<HydrocapSourceLayerVisual>& layers, bool clipToCanvas = true);
 std::shared_ptr<port::IHydrocapVideoProcessor> makeSourceLayers(QList<HydrocapSourceLayerVisual> layers,
                                                              bool opaqueBackground = false);
+std::shared_ptr<port::IHydrocapVideoProcessor> makeLiveScreenLayer(
+    HydrocapSourceLayerVisual layer, std::function<QImage()> latest);
 std::shared_ptr<port::IHydrocapVideoProcessor> makeScreenPlacement(const QRectF& placement);
 std::shared_ptr<port::IHydrocapVideoProcessor> makeSharedScreenLayers(
     const QRectF& primary, QList<HydrocapSourceLayerVisual> layers);

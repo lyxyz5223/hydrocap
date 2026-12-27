@@ -367,6 +367,32 @@ TEST(CameraGeometry, PortraitCameraKeepsItsOwnAspectRatio)
     EXPECT_LE(rect.y + rect.height, 1080);
 }
 
+TEST(CameraOverlay, SharedCaptureKeepsEachInstancesMirrorSetting)
+{
+    HydrocapCameraOverlay producer;
+    HydrocapCameraOverlay first;
+    HydrocapCameraOverlay second;
+    HydrocapCameraOptions options;
+    options.mirror = false;
+    first.setOptions(options);
+    options.mirror = true;
+    second.setOptions(options);
+    first.shareCapture(producer);
+    second.shareCapture(producer);
+
+    QImage image(2, 1, QImage::Format_RGBA8888);
+    image.setPixelColor(0, 0, Qt::red);
+    image.setPixelColor(1, 0, Qt::blue);
+    producer.cameraFrameReady(image);
+    EXPECT_EQ(first.latestImage().pixelColor(0, 0), QColor(Qt::red));
+    EXPECT_EQ(second.latestImage().pixelColor(0, 0), QColor(Qt::blue));
+
+    first.stop();
+    producer.cameraFrameReady(image);
+    EXPECT_TRUE(first.latestImage().isNull());
+    EXPECT_EQ(second.latestImage().pixelColor(0, 0), QColor(Qt::blue));
+}
+
 TEST(CameraOverlay, PassesTheInputThroughBeforeTheFirstCameraFrame)
 {
     HydrocapCameraOverlay overlay;

@@ -356,6 +356,7 @@ private:
  */
 bool buildScaled(HydrocapCameraOverlay::PipCache& cache, const Box& box,
                  const media::HydrocapVideoFormat& format, const QImage& image,
+                 media::HydrocapPixelFormat sourcePixels,
                  std::unique_ptr<codec::HydrocapLibavScaler>& scaler,
                  media::HydrocapVideoFormat& scalerFormat,
                  std::shared_ptr<media::HydrocapFrameBuffer>& imageBuffer,
@@ -392,8 +393,7 @@ bool buildScaled(HydrocapCameraOverlay::PipCache& cache, const Box& box,
     }
     std::memcpy(imageBuffer->data(), image.constBits(), needed);
 
-    const media::HydrocapVideoFormat source{image.width(), image.height(),
-                                          media::HydrocapPixelFormat::Rgba, format.frameRate};
+    const media::HydrocapVideoFormat source{image.width(), image.height(), sourcePixels, format.frameRate};
     std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
     planes[0] = media::HydrocapPlaneView{imageBuffer->data(), image.bytesPerLine()};
     const media::HydrocapVideoFrame input{source, media::HydrocapMediaTime{0}, imageBuffer, planes, 1};
@@ -564,10 +564,9 @@ public:
 
     ~HydrocapCameraDevice() override { stop(); }
 
-    void start(const QString& deviceId, const HydrocapCameraOptions& options)
+    void start(const QString& deviceId, const HydrocapCameraOptions&)
     {
         stop();
-        m_mirror.store(options.mirror, std::memory_order_relaxed);
 
         const QList<QCameraDevice> devices = QMediaDevices::videoInputs();
         if (devices.isEmpty()) {
@@ -636,11 +635,6 @@ public:
         m_camera->start();
     }
 
-    void setMirror(bool mirror) noexcept
-    {
-        m_mirror.store(mirror, std::memory_order_relaxed);
-    }
-
     void stop()
     {
         if (m_camera != nullptr) {
@@ -684,22 +678,12 @@ private:
         if (image.isNull()) {
             return;
         }
-        if (image.format() != QImage::Format_RGBA8888) {
-            image = image.convertToFormat(QImage::Format_RGBA8888);
-        }
-        if (image.isNull()) {
-            return;
-        }
-        if (m_mirror.load(std::memory_order_relaxed)) {
-            image = image.mirrored(true, false);
-        }
         emit frameReady(std::move(image));
     }
 
     QCamera* m_camera{nullptr};
     QMediaCaptureSession* m_captureSession{nullptr};
     QVideoSink* m_sink{nullptr};
-    std::atomic<bool> m_mirror{true};
     QElapsedTimer m_convertClock;
     qint64 m_lastConvertMs{-1000};
 };
@@ -786,10 +770,9 @@ HydrocapStatus HydrocapCameraOverlay::start(const std::string& deviceId,
     m_device->moveToThread(m_thread);
     connect(m_thread, &QThread::finished, m_device, &QObject::deleteLater);
     connect(m_device, &HydrocapCameraDevice::frameReady, this,
-            [this](QImage image) {
-                std::lock_guard lock(m_mutex);
-                m_latest = std::move(image);
-                ++m_serial;
+            [this](const QImage& image) {
+                submitFrame(image);
+                emit cameraFrameReady(image);
             },
             // 直连：在采集线程里只更新"最新一帧"，不往 GUI 事件队列里塞 QImage。
             // 队列连接会在界面线程忙（比如正在重绘标注）时把整帧堆在事件队列里，
@@ -814,7 +797,6 @@ HydrocapStatus HydrocapCameraOverlay::start(const std::string& deviceId,
         m_device,
         [guard, id, options] {
             if (guard != nullptr) {
-                guard->setMirror(options.mirror);
                 guard->start(id, options);
             }
         },
@@ -825,6 +807,11 @@ HydrocapStatus HydrocapCameraOverlay::start(const std::string& deviceId,
 void HydrocapCameraOverlay::stop()
 {
     m_running.store(false, std::memory_order_release);
+    disconnect(m_sharedFrame);
+    disconnect(m_sharedError);
+    m_sharedFrame = {};
+    m_sharedError = {};
+    m_captureSource.clear();
     if (m_thread != nullptr) {
         if (m_device != nullptr && m_thread->isRunning()) {
             QMetaObject::invokeMethod(m_device, &HydrocapCameraDevice::stop,
@@ -838,9 +825,37 @@ void HydrocapCameraOverlay::stop()
     }
     std::lock_guard lock(m_mutex);
     m_latest = QImage{};
+    m_mirroredImage = QImage{};
+    m_mirroredKey = 0;
     m_cache = PipCache{};
     m_scratch.clear();
     m_serial = 0;
+}
+
+void HydrocapCameraOverlay::shareCapture(HydrocapCameraOverlay& camera)
+{
+    stop();
+    m_captureSource = &camera;
+    {
+        std::lock_guard lock(m_mutex);
+        m_lastError.clear();
+    }
+    m_running.store(true, std::memory_order_release);
+    m_sharedFrame = connect(&camera, &HydrocapCameraOverlay::cameraFrameReady, this,
+        [this](const QImage& image) {
+            if (running()) {
+                submitFrame(image);
+            }
+        }, Qt::DirectConnection);
+    m_sharedError = connect(&camera, &HydrocapCameraOverlay::errorOccurred, this,
+        [this](const QString& message) {
+            m_running.store(false, std::memory_order_release);
+            {
+                std::lock_guard lock(m_mutex);
+                m_lastError = message;
+            }
+            emit errorOccurred(message);
+        });
 }
 
 bool HydrocapCameraOverlay::running() const noexcept
@@ -857,25 +872,31 @@ QString HydrocapCameraOverlay::lastError() const
 void HydrocapCameraOverlay::setOptions(const HydrocapCameraOptions& options)
 {
     std::lock_guard lock(m_mutex);
+    if (m_options.mirror != options.mirror) {
+        m_cache.valid = false;
+    }
     m_options = options;
     m_options.scale = std::clamp(m_options.scale, 0.05, 0.8);
     m_options.margin = std::clamp(m_options.margin, 0.0, 0.2);
     m_options.rectX = std::clamp(m_options.rectX, -8.0, 8.0);
     m_options.rectY = std::clamp(m_options.rectY, -8.0, 8.0);
     m_options.rectWidth = std::clamp(m_options.rectWidth, 0.05, 0.8);
-    const bool mirror = m_options.mirror;
-    if (m_device != nullptr) {
-        const QPointer<HydrocapCameraDevice> guard(m_device);
-        QMetaObject::invokeMethod(
-            m_device, [guard, mirror] {
-                if (guard != nullptr) {
-                    guard->setMirror(mirror);
-                }
-            }, Qt::QueuedConnection);
-    }
 }
 
 QImage HydrocapCameraOverlay::latestImage() const
+{
+    std::lock_guard lock(m_mutex);
+    if (!m_options.mirror || m_latest.isNull()) {
+        return m_latest;
+    }
+    if (m_mirroredKey != m_latest.cacheKey()) {
+        m_mirroredImage = m_latest.mirrored(true, false);
+        m_mirroredKey = m_latest.cacheKey();
+    }
+    return m_mirroredImage;
+}
+
+QImage HydrocapCameraOverlay::latestPreviewImage() const
 {
     std::lock_guard lock(m_mutex);
     return m_latest;
@@ -886,18 +907,8 @@ void HydrocapCameraOverlay::submitFrame(const QImage& image)
     if (image.isNull()) {
         return;
     }
-    QImage copy = image;
-    if (copy.format() != QImage::Format_RGBA8888) {
-        copy = copy.convertToFormat(QImage::Format_RGBA8888);
-    }
-    if (copy.isNull()) {
-        return;
-    }
     std::lock_guard lock(m_mutex);
-    if (m_options.mirror) {
-        copy = copy.mirrored(true, false);
-    }
-    m_latest = std::move(copy);
+    m_latest = image;
     ++m_serial;
 }
 
@@ -961,7 +972,7 @@ HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& i
         && m_cache.y == box.y && m_cache.width == box.width && m_cache.height == box.height
         && m_cache.format == format.pixelFormat;
     if (!cacheMatches) {
-        // 版式只依赖框与画面尺寸（镜像在 onVideoFrame() 里已经做过），变了才重算。
+        // 版式只依赖框与画面尺寸，变了才重算。
         if (!m_cache.hasLayout() || m_cache.x != box.x || m_cache.y != box.y
             || m_cache.width != box.width || m_cache.height != box.height
             || m_cache.imageWidth != image.width() || m_cache.imageHeight != image.height()) {
@@ -970,7 +981,15 @@ HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& i
                 return out.onVideoFrame(in);
             }
         }
-        if (!buildScaled(m_cache, box, format, image, m_scaler, m_scalerFormat, m_imageBuffer,
+        const bool bgra = image.format() == QImage::Format_RGB32 || image.format() == QImage::Format_ARGB32;
+        const bool rgba = image.format() == QImage::Format_RGBA8888 || image.format() == QImage::Format_RGBX8888;
+        auto packed = bgra || rgba ? image : image.convertToFormat(QImage::Format_RGBA8888);
+        if (m_options.mirror) {
+            packed = packed.mirrored(true, false);
+        }
+        const auto sourcePixels = bgra ? media::HydrocapPixelFormat::Bgra : media::HydrocapPixelFormat::Rgba;
+        if (packed.isNull()
+            || !buildScaled(m_cache, box, format, packed, sourcePixels, m_scaler, m_scalerFormat, m_imageBuffer,
                          m_imageBytes, m_serial)) {
             lock.unlock();
             return out.onVideoFrame(in);

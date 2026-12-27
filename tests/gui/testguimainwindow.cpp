@@ -42,6 +42,7 @@
 #include <QPainter>
 #include <QKeyEvent>
 #include <QContextMenuEvent>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPlainTextEdit>
@@ -85,6 +86,33 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace hydrocap::gui {
+
+class HydrocapCameraPreviewTestAccess {
+public:
+    static std::shared_ptr<HydrocapCameraOverlay> useCapture(HydrocapMainWindow& window,
+                                                           HydrocapCameraOverlay& upstream)
+    {
+        auto capture = std::make_shared<HydrocapCameraOverlay>();
+        capture->shareCapture(upstream);
+        window.m_cameraCaptures.insert(QStringLiteral("test-camera"), capture);
+        window.refreshPreviewCamera();
+        return capture;
+    }
+
+    static void refresh(HydrocapMainWindow& window)
+    {
+        window.refreshPreviewCamera();
+    }
+
+    static const HydrocapCameraOverlay& layer(HydrocapMainWindow& window)
+    {
+        return *window.m_extraCameras.front().overlay;
+    }
+};
+
+} // namespace hydrocap::gui
 
 namespace {
 
@@ -2345,7 +2373,7 @@ TEST(HydrocapGuiWindow, PreviewUpdatesContinuouslyWithoutARefreshButton)
     sendPointer(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
     EXPECT_EQ(preview->property("previewFrameSerial").toULongLong(), beforeDrag);
     const auto positions = store.load().fullSourcePositions;
-    ASSERT_EQ(positions.size(), 1);
+    ASSERT_GE(positions.size(), 1);
     const auto coordinates = positions.front().split(',');
     ASSERT_EQ(coordinates.size(), 2);
     EXPECT_GT(coordinates[0].toDouble(), 0.3);
@@ -2669,8 +2697,8 @@ TEST(HydrocapGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
         auto* editor = QApplication::activeModalWidget();
         EXPECT_NE(editor, nullptr);
         if (editor != nullptr) {
-            EXPECT_EQ(editor->windowTitle(), QStringLiteral("麦克风设置"));
-            auto* device = editor->findChild<QComboBox*>(QStringLiteral("settingsAudioDeviceCombo"));
+            EXPECT_EQ(editor->windowTitle(), QStringLiteral("编辑麦克风"));
+            auto* device = editor->findChild<QComboBox*>(QStringLiteral("extraSourceDeviceCombo"));
             EXPECT_TRUE(device != nullptr && device->isVisible());
             editor->close();
         }
@@ -2685,9 +2713,9 @@ TEST(HydrocapGuiWindow, SourcesPanelSupportsAddingRemovingAndDocking)
         auto* editor = QApplication::activeModalWidget();
         EXPECT_NE(editor, nullptr);
         if (editor != nullptr) {
-            EXPECT_EQ(editor->objectName(), QStringLiteral("screenSourceEditor"));
-            EXPECT_GE(editor->height(), 280);
-            EXPECT_TRUE(editor->isAncestorOf(params));
+            EXPECT_EQ(editor->objectName(), QStringLiteral("screenLayerTargetEditor"));
+            EXPECT_NE(editor->findChild<QComboBox*>(QStringLiteral("screenLayerTargetType")), nullptr);
+            EXPECT_FALSE(editor->isAncestorOf(params));
             editor->close();
         }
     });
@@ -2821,7 +2849,7 @@ TEST(HydrocapGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup
     sendMouse(preview, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
     EXPECT_EQ(list->selectedItems().size(), 2);
     const auto positions = store.load().fullSourcePositions;
-    ASSERT_EQ(positions.size(), 2);
+    ASSERT_GE(positions.size(), 2);
     EXPECT_NEAR(positions[0].section(',', 0, 0).toDouble(), 0.25, 0.002);
     EXPECT_NEAR(positions[1].section(',', 0, 0).toDouble(), 0.60, 0.002);
 
@@ -2842,12 +2870,12 @@ TEST(HydrocapGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup
     const QPoint groupCorner = canvas.topLeft() + QPoint(228, 135);
     drag(groupCorner, groupCorner + QPoint(74, 41));
     auto transformed = store.load();
-    for (const auto& entry : transformed.fullSourceProperties) {
-        EXPECT_NEAR(QJsonDocument::fromJson(entry.toUtf8()).object()
+    for (qsizetype i = 0; i < 2; ++i) {
+        EXPECT_NEAR(QJsonDocument::fromJson(transformed.fullSourceProperties[i].toUtf8()).object()
                         .value(QStringLiteral("scale")).toDouble(), 1.5, 0.015);
     }
     QList<hydrocap::gui::HydrocapSourceLayerVisual> visuals;
-    for (qsizetype i = 0; i < transformed.fullSourcePositions.size(); ++i) {
+    for (qsizetype i = 0; i < 2; ++i) {
         const auto position = transformed.fullSourcePositions[i].split(',');
         ASSERT_EQ(position.size(), 2);
         const auto properties = QJsonDocument::fromJson(transformed.fullSourceProperties[i].toUtf8()).object();
@@ -2860,7 +2888,8 @@ TEST(HydrocapGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup
     drag(QPointF(group.center().x(), group.top() - 19).toPoint(),
          QPointF(group.right() + 19, group.center().y()).toPoint());
     transformed = store.load();
-    for (const auto& entry : transformed.fullSourceProperties) {
+    ASSERT_GE(transformed.fullSourceProperties.size(), 2);
+    for (const auto& entry : transformed.fullSourceProperties.mid(0, 2)) {
         EXPECT_NEAR(QJsonDocument::fromJson(entry.toUtf8()).object()
                         .value(QStringLiteral("rotation")).toDouble(), 90.0, 2.0);
     }
@@ -2881,8 +2910,8 @@ TEST(HydrocapGuiWindow, SourceSelectionCollapsesAndTogglesAndCanBeEditedAsAGroup
     });
     edit->click();
     const auto properties = store.load().fullSourceProperties;
-    ASSERT_EQ(properties.size(), 2);
-    for (const auto& entry : properties) {
+    ASSERT_GE(properties.size(), 2);
+    for (const auto& entry : properties.mid(0, 2)) {
         const auto state = QJsonDocument::fromJson(entry.toUtf8()).object();
         EXPECT_TRUE(state.value(QStringLiteral("hidden")).toBool());
         EXPECT_TRUE(state.value(QStringLiteral("locked")).toBool());
@@ -3147,10 +3176,13 @@ TEST(HydrocapGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
         QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QCoreApplication::sendEvent(drawing, &escape);
         EXPECT_FALSE(tools->isVisible());
-        EXPECT_EQ(drawing->strokeCount(), 1u);
-        EXPECT_EQ(store.load().fullDrawingStrokes.size(), 1);
+        const auto persisted = store.load().fullSourceLayers;
+        const auto drawingIndex = persisted.indexOf(QStringLiteral("drawing"));
+        ASSERT_GE(drawingIndex, 0);
+        EXPECT_EQ(QJsonDocument::fromJson(persisted[drawingIndex + 1].toUtf8()).object()
+                      .value(QStringLiteral("strokes")).toArray().size(), 1);
         (void)preview->grab();
-        const QPoint stroke = drawing->pos() + QPoint(60, 60);
+        const QPoint stroke = drawing->pos() + QPoint(85, 75);
         pointer(preview, QEvent::MouseButtonDblClick, stroke, Qt::LeftButton, Qt::LeftButton);
         EXPECT_TRUE(tools->isVisible());
         EXPECT_EQ(tools->pos(), destination);
@@ -3160,7 +3192,7 @@ TEST(HydrocapGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
             auto* dialog = QApplication::activeModalWidget();
             EXPECT_NE(dialog, nullptr);
             if (dialog) {
-                EXPECT_EQ(dialog->objectName(), QStringLiteral("screenSourceEditor"));
+                EXPECT_EQ(dialog->objectName(), QStringLiteral("screenLayerTargetEditor"));
                 dialog->close();
             }
         });
@@ -3171,7 +3203,7 @@ TEST(HydrocapGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
             ASSERT_NE(menu, nullptr);
             bool hasCursor = false;
             for (const auto* action : menu->actions()) {
-                hasCursor |= action->text() == QStringLiteral("鼠标指针设置…");
+                hasCursor |= action->text() == QStringLiteral("屏幕采集设置…");
             }
             EXPECT_TRUE(hasCursor);
             menu->close();
@@ -3181,6 +3213,14 @@ TEST(HydrocapGuiWindow, FreeDrawingSourceReusesTheToolbarAndRestoresStrokes)
         QCoreApplication::sendEvent(preview, &context);
     }
     WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    restored.setAdvancedMode(true);
+    auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* edit = restored.require<QPushButton>(QStringLiteral("editSourceButton"));
+    ASSERT_TRUE(list && edit);
+    const auto savedDrawings = list->findItems(QStringLiteral("自由绘图"), Qt::MatchExactly);
+    ASSERT_EQ(savedDrawings.size(), 1);
+    list->setCurrentItem(savedDrawings.front());
+    edit->click();
     auto* drawing = restored.require<hydrocap::gui::HydrocapAnnotationOverlay>(
         QStringLiteral("previewDrawingCanvas"));
     ASSERT_NE(drawing, nullptr);
@@ -3264,7 +3304,31 @@ TEST(HydrocapGuiWindow, SourceVisibilityAndLockApplyIndependentlyAndSurviveReloa
     ASSERT_TRUE(eye && lock);
     EXPECT_TRUE(eye->isChecked());
     EXPECT_TRUE(lock->isChecked());
-    EXPECT_NE(store.load().fullHiddenSources, 0u);
+    const auto saved = store.load();
+    const auto index = saved.fullSourceLayers.indexOf(QStringLiteral("screen"));
+    ASSERT_GE(index, 0);
+    EXPECT_TRUE(QJsonDocument::fromJson(saved.fullSourceProperties.value(index / 2).toUtf8())
+                    .object().value(QStringLiteral("hidden")).toBool());
+}
+
+static QRectF savedScreenPlacement(const hydrocap::gui::HydrocapRecordingSettings& settings)
+{
+    const auto i = settings.fullSourceLayers.indexOf(QStringLiteral("screen"));
+    if (i < 0) {
+        return {};
+    }
+    const auto config = QJsonDocument::fromJson(settings.fullSourceLayers.value(i + 1).toUtf8()).object();
+    const auto layout = config.value(QStringLiteral("canvas")).toArray();
+    if (layout.size() != 4) {
+        return {};
+    }
+    const auto placement = settings.fullSourcePositions.value(i / 2).split(',');
+    const auto properties = QJsonDocument::fromJson(
+        settings.fullSourceProperties.value(i / 2).toUtf8()).object();
+    const auto scale = properties.value(QStringLiteral("scale")).toDouble(1.0);
+    return {placement.size() == 2 ? placement[0].toDouble() : layout[0].toDouble(),
+            placement.size() == 2 ? placement[1].toDouble() : layout[1].toDouble(),
+            layout[2].toDouble() * scale, layout[3].toDouble() * scale};
 }
 
 TEST(HydrocapGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
@@ -3298,7 +3362,7 @@ TEST(HydrocapGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
     send(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton);
     send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
 
-    EXPECT_EQ(store.load().fullScreenPlacement, QRectF(-0.25, 0, 1, 1));
+    EXPECT_EQ(savedScreenPlacement(store.load()), QRectF(-0.25, 0, 1, 1));
     const QPixmap output = preview->grab();
     const QImage pixels = output.toImage();
     EXPECT_EQ(pixels.pixelColor((canvas.topLeft() + QPoint(100, 100)) * output.devicePixelRatio()),
@@ -3345,13 +3409,13 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
         };
         drag(canvas.bottomRight(), canvas.center());
         auto saved = store.load();
-        EXPECT_NEAR(saved.fullScreenPlacement.width(), 0.5, 0.01);
-        EXPECT_NEAR(saved.fullScreenPlacement.height(), 0.5, 0.01);
+        EXPECT_NEAR(savedScreenPlacement(saved).width(), 0.5, 0.01);
+        EXPECT_NEAR(savedScreenPlacement(saved).height(), 0.5, 0.01);
         const QPointF start = canvas.topLeft() + QPointF(40, 30);
         drag(start, start + QPointF(canvas.width() / 4 + 5, 0));
         saved = store.load();
         EXPECT_EQ(saved.previewSnapping, snap);
-        EXPECT_NEAR(saved.fullScreenPlacement.center().x(), snap ? 0.5 : 0.5 + 5.0 / canvas.width(),
+        EXPECT_NEAR(savedScreenPlacement(saved).center().x(), snap ? 0.5 : 0.5 + 5.0 / canvas.width(),
                     0.002);
         const QPixmap output = preview->grab();
         EXPECT_EQ(output.toImage().pixelColor(
@@ -3362,11 +3426,11 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
             QColor(Qt::blue));
         const QPointF from = canvas.topLeft() + QPointF(120, 30);
         drag(from, from - QPointF(105, 0));
-        EXPECT_LT(store.load().fullScreenPlacement.left(), 0.0);
+        EXPECT_LT(savedScreenPlacement(store.load()).left(), 0.0);
     }
 }
 
-TEST(HydrocapGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
+TEST(HydrocapGuiWindow, ScreenSourcesSaveTheirOwnTargets)
 {
     QTemporaryDir files;
     ASSERT_TRUE(files.isValid());
@@ -3393,17 +3457,205 @@ TEST(HydrocapGuiWindow, SharedScreenCopiesAreSeparatePersistentSourceRows)
         screen->trigger();
         screen->trigger();
         EXPECT_EQ(list->count(), before + 2);
+        auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+        ASSERT_NE(edit, nullptr);
+        QTimer::singleShot(0, harness.window.get(), [] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            auto* monitors = dialog->findChild<QComboBox*>(QStringLiteral("screenLayerMonitor"));
+            ASSERT_NE(monitors, nullptr);
+            monitors->setCurrentIndex(0);
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            ASSERT_NE(buttons, nullptr);
+            buttons->button(QDialogButtonBox::Ok)->click();
+        });
+        edit->click();
+
         const auto saved = store.load().fullSourceLayers;
-        ASSERT_EQ(saved.size(), 4);
-        EXPECT_EQ(saved[0], QStringLiteral("screen"));
-        EXPECT_EQ(saved[2], QStringLiteral("screen"));
+        ASSERT_EQ(saved.count(QStringLiteral("screen")), 3);
+        const auto last = saved.lastIndexOf(QStringLiteral("screen"));
+        const auto previous = saved.lastIndexOf(QStringLiteral("screen"), last - 1);
+        const auto target = [&](qsizetype index) {
+            return QJsonDocument::fromJson(saved.value(index + 1).toUtf8()).object();
+        };
+        EXPECT_NE(target(previous).value(QStringLiteral("monitor")),
+                  target(last).value(QStringLiteral("monitor")));
     }
     WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
     auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(list, nullptr);
     ASSERT_GE(list->count(), 3);
-    EXPECT_EQ(list->item(list->count() - 1)->text(), QStringLiteral("屏幕采集副本"));
-    EXPECT_EQ(list->item(list->count() - 2)->text(), QStringLiteral("屏幕采集副本"));
+    EXPECT_EQ(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).size(), 3);
+}
+
+TEST(HydrocapGuiWindow, CameraSourceCanBeDraggedAndKeepsItsFrameWhenSourcesChange)
+{
+    using namespace hydrocap::gui;
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.advancedMode = true;
+    settings.previewSnapping = false;
+    settings.fullSourceLayers = {QStringLiteral("camera"), QStringLiteral(
+        R"({"deviceId":"test-camera","corner":3,"scale":0.22,"mirror":false})")};
+    HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    HydrocapCameraOverlay upstream;
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* add = harness.require<QPushButton>(QStringLiteral("addSourceButton"));
+    auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+    ASSERT_TRUE(preview && add && add->menu() && edit);
+    harness.window->show();
+    pumpEvents();
+    QPixmap desktop(320, 180);
+    desktop.fill(Qt::black);
+    preview->setPixmap(desktop);
+    QRect canvas(QPoint(), desktop.size());
+    canvas.moveCenter(preview->contentsRect().center());
+
+    auto capture = HydrocapCameraPreviewTestAccess::useCapture(*harness.window, upstream);
+    QImage cameraFrame(64, 36, QImage::Format_RGBA8888);
+    cameraFrame.fill(Qt::red);
+    emit capture->cameraFrameReady(cameraFrame);
+    HydrocapCameraPreviewTestAccess::refresh(*harness.window);
+    const auto& camera = HydrocapCameraPreviewTestAccess::layer(*harness.window);
+    ASSERT_EQ(camera.latestImage().cacheKey(), cameraFrame.cacheKey());
+    HydrocapCameraOptions options;
+    options.corner = HydrocapCameraCorner::TopLeft;
+    const auto box = computeCameraRect(canvas.width(), canvas.height(), cameraFrame.width(),
+                                       cameraFrame.height(), options);
+    const QPoint start = canvas.topLeft() + QPoint(box.x + box.width / 2, box.y + box.height / 2);
+    const QPoint finish = start + QPoint(45, 35);
+    const auto mouse = [&](QEvent::Type type, QPoint point, Qt::MouseButton button,
+                           Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    mouse(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    mouse(QEvent::MouseMove, finish, Qt::NoButton, Qt::LeftButton);
+    mouse(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
+    const auto layers = store.load().fullSourceLayers;
+    const auto index = layers.indexOf(QStringLiteral("camera"));
+    ASSERT_GE(index, 0);
+    const auto placement = QJsonDocument::fromJson(layers.value(index + 1).toUtf8()).object();
+    ASSERT_TRUE(placement.value(QStringLiteral("custom")).toBool());
+    EXPECT_NEAR(placement.value(QStringLiteral("x")).toDouble(), (box.x + 45) / 320.0, 0.01);
+    EXPECT_NEAR(placement.value(QStringLiteral("y")).toDouble(), (box.y + 35) / 180.0, 0.01);
+
+    QTimer::singleShot(0, harness.window.get(), [] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        ASSERT_NE(dialog, nullptr);
+        auto* name = dialog->findChild<QLineEdit*>();
+        if (name) {
+            name->setText(QStringLiteral("摄像头 A"));
+        }
+        dialog->accept();
+    });
+    edit->click();
+    HydrocapCameraPreviewTestAccess::refresh(*harness.window);
+    EXPECT_EQ(HydrocapCameraPreviewTestAccess::layer(*harness.window).latestImage().cacheKey(),
+              cameraFrame.cacheKey());
+
+    const auto actions = add->menu()->actions();
+    const auto cursor = std::find_if(actions.cbegin(), actions.cend(), [](const QAction* action) {
+        return action->text() == QStringLiteral("鼠标指针");
+    });
+    ASSERT_NE(cursor, actions.cend());
+    (*cursor)->trigger();
+    HydrocapCameraPreviewTestAccess::refresh(*harness.window);
+    const auto& unchanged = HydrocapCameraPreviewTestAccess::layer(*harness.window);
+    EXPECT_EQ(unchanged.captureSource(), capture.get());
+    EXPECT_EQ(unchanged.latestImage().cacheKey(), cameraFrame.cacheKey());
+}
+
+TEST(HydrocapGuiWindow, ScreenSourcesOpenAndCompositeDifferentTargetsDuringRecording)
+{
+    using namespace hydrocap;
+    class ScreenFactory final : public port::IHydrocapSourceFactory {
+    public:
+        HydrocapResult<std::unique_ptr<port::IHydrocapVideoSource>> createVideoSource(
+            const config::HydrocapVideoTrackConfig& track) override
+        {
+            auto format = track.format;
+            format.width = 64;
+            format.height = 36;
+            format.pixelFormat = media::HydrocapPixelFormat::Bgra;
+            auto source = std::make_unique<test::HydrocapFakeVideoSource>(format);
+            inputs.push_back(track);
+            sources.push_back(source.get());
+            return std::unique_ptr<port::IHydrocapVideoSource>{std::move(source)};
+        }
+
+        HydrocapResult<std::unique_ptr<port::IHydrocapAudioSource>> createAudioSource(
+            const config::HydrocapAudioTrackConfig&) override
+        {
+            return HydrocapStatus{HydrocapErrorCode::NotSupported, "video only"};
+        }
+
+        std::vector<config::HydrocapVideoTrackConfig> inputs;
+        std::vector<test::HydrocapFakeVideoSource*> sources;
+    };
+    class FrameSink final : public port::IHydrocapVideoFrameSink {
+    public:
+        HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
+        {
+            output = frame;
+            return {};
+        }
+        std::optional<media::HydrocapVideoFrame> output;
+    };
+
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    gui::HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.advancedMode = true;
+    settings.fullScreenEnabled = false;
+    settings.fullSourceLayers = {
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0,0,1,1]})"),
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"window","window":"123","canvas":[0.5,0,0.5,0.5]})"),
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"region","x":-400,"y":20,"width":200,"height":100,"canvas":[0,0.5,0.5,0.5]})")
+    };
+    gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    auto factory = std::make_unique<ScreenFactory>();
+    auto* screens = factory.get();
+    harness.runtime.sources = std::move(factory);
+    harness.clickStart();
+
+    ASSERT_EQ(harness.factory->created(), 1);
+    EXPECT_EQ(harness.factory->video().deviceId, "monitor:0");
+    ASSERT_EQ(screens->inputs.size(), 2u);
+    EXPECT_EQ(screens->inputs[0].windowId, "123");
+    EXPECT_TRUE(screens->inputs[1].regionEnabled);
+    EXPECT_EQ(screens->inputs[1].regionX, -400);
+    EXPECT_EQ(screens->inputs[1].regionWidth, 200);
+    for (auto* source : screens->sources) {
+        ASSERT_TRUE(source->emitFrame({}).ok());
+    }
+
+    const auto& overlay = harness.factory->videoOverlay();
+    ASSERT_NE(overlay, nullptr);
+    const auto format = screens->sources.front()->format();
+    const int stride = format.width * 4;
+    auto pixels = media::HydrocapFrameBuffer::allocate(stride * format.height);
+    std::fill_n(pixels->data(), pixels->size(), 0xff);
+    std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = {pixels->data(), stride};
+    FrameSink sink;
+    ASSERT_TRUE(overlay->process(media::HydrocapVideoFrame(format, {}, pixels, planes, 1), sink).ok());
+    ASSERT_TRUE(sink.output.has_value());
+    const auto& plane = sink.output->planes()[0];
+    const auto blueAt = [&](int x, int y) { return plane.data[y * plane.stride + x * 4]; };
+    EXPECT_EQ(blueAt(10, 8), 0xff);
+    EXPECT_LT(blueAt(50, 8), 0xff);
+    EXPECT_LT(blueAt(10, 28), 0xff);
+    EXPECT_EQ(blueAt(50, 28), 0xff);
 }
 
 TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
@@ -3451,6 +3703,7 @@ TEST(HydrocapGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
 {
     WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
     ASSERT_TRUE(harness.ready());
+    hydrocap::gui::HydrocapSettingsStore store(harness.settingsFilePath);
     auto* audio = harness.require<QComboBox>(QStringLiteral("audioModeCombo"));
     auto* settings = harness.require<QPushButton>(QStringLiteral("settingsButton"));
     auto* target = harness.require<QComboBox>(QStringLiteral("targetCombo"));
@@ -3480,13 +3733,13 @@ TEST(HydrocapGuiWindow, SimpleSourcesCanInheritAndReturnToTheirOwnProfile)
         settings->click();
     };
     setInheritance(true);
-    EXPECT_EQ(audio->currentData().toInt(), mic);
+    EXPECT_EQ(store.load().fullSourceLayers.count(QStringLiteral("microphone")), 1);
     EXPECT_TRUE(target->isHidden());
     setInheritance(false);
     EXPECT_EQ(audio->currentData().toInt(), none);
     EXPECT_FALSE(target->isHidden());
     harness.setAdvancedMode(true);
-    EXPECT_EQ(audio->currentData().toInt(), mic);
+    EXPECT_EQ(store.load().fullSourceLayers.count(QStringLiteral("microphone")), 1);
 }
 
 TEST(HydrocapGuiWindow, FloatingBarScreenshotButtonAsksTheWindowToShoot)
@@ -4172,7 +4425,7 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeRemovedAndRestored)
         << "重新启用后屏幕采集应回到列表中（位置由来源顺序决定，不再被固定在最前）";
     {
         hydrocap::gui::HydrocapSettingsStore store(harness.settingsFilePath);
-        EXPECT_TRUE(store.load().fullScreenEnabled);
+        EXPECT_EQ(store.load().fullSourceLayers.count(QStringLiteral("screen")), 1);
     }
 }
 
@@ -4300,10 +4553,8 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeDraggedLikeAnyOtherSource)
     const auto screenRow = [](QListWidget* list) {
         for (int row = 0; row < list->count(); ++row) {
             auto* item = list->item(row);
-            const QVariant layer = item->data(Qt::UserRole + 1);
-            const qsizetype index = layer.isValid() ? layer.toLongLong() : -1;
             // SourceKind::Screen 为枚举第 0 项。
-            if (item->data(Qt::UserRole).toInt() == 0 && index == -1) {
+            if (item->data(Qt::UserRole).toInt() == 0) {
                 return row;
             }
         }

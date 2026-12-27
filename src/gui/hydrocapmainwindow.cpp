@@ -93,6 +93,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSignalBlocker>
@@ -529,6 +530,42 @@ void CALLBACK onCountdownWindowEvent(HWINEVENTHOOK hook, DWORD event, HWND windo
 }
 
 } // namespace
+
+class HydrocapMainWindow::ScreenSourceFeed final : public port::IHydrocapVideoFrameSink {
+public:
+    explicit ScreenSourceFeed(QString configuration) : configuration(std::move(configuration)) {}
+    ~ScreenSourceFeed() override
+    {
+        if (source) {
+            (void)source->stop();
+        }
+    }
+
+    HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
+    {
+        if (m_buffer != frame.buffer()) {
+            auto image = frameToImage(frame).image;
+            const QMutexLocker lock(&m_mutex);
+            m_image = std::move(image);
+            m_buffer = frame.buffer();
+        }
+        return {};
+    }
+
+    QImage latest()
+    {
+        const QMutexLocker lock(&m_mutex);
+        return m_image;
+    }
+
+    const QString configuration;
+    std::unique_ptr<port::IHydrocapVideoSource> source;
+
+private:
+    QMutex m_mutex;
+    QImage m_image;
+    std::shared_ptr<const media::HydrocapFrameBuffer> m_buffer;
+};
 
 class HydrocapMainWindow::PreviewFrameSink final : public QObject, public port::IHydrocapVideoFrameSink {
 public:
@@ -1121,6 +1158,12 @@ public:
     {
         m_layers = std::move(layers);
         m_layerIds = std::move(layerIds);
+        for (auto it = m_liveScreens.cbegin(); it != m_liveScreens.cend(); ++it) {
+            const auto index = visualIndex(it.key());
+            if (index >= 0) {
+                m_layers[index].image = it.value();
+            }
+        }
         m_zOrder = std::move(zOrder);
         m_selected = selected;
         m_selectedSource = source;
@@ -1128,6 +1171,86 @@ public:
         m_groupSelection = std::move(group);
         invalidateComposition();
         update();
+    }
+
+    struct CameraFrame {
+        QImage image;
+        HydrocapCameraOptions options;
+    };
+
+    void setScreenFrames(QHash<qsizetype, QImage> frames)
+    {
+        bool changed = false;
+        bool sizeChanged = false;
+        for (auto id : m_layerIds) {
+            const auto next = frames.value(id);
+            const auto old = m_liveScreens.value(id);
+            if (old.cacheKey() == next.cacheKey()) {
+                continue;
+            }
+            m_layers[visualIndex(id)].image = next;
+            changed = true;
+            sizeChanged |= old.size() != next.size();
+        }
+        m_liveScreens = std::move(frames);
+        if (changed) {
+            invalidateComposition(sizeChanged);
+            update();
+        }
+    }
+
+    void setCameraFrames(QHash<qsizetype, CameraFrame> frames)
+    {
+        bool changed = frames.size() != m_cameraFrames.size();
+        bool geometryChanged = changed;
+        for (auto it = frames.cbegin(); it != frames.cend(); ++it) {
+            const auto previous = m_cameraFrames.constFind(it.key());
+            if (previous == m_cameraFrames.cend()) {
+                changed = geometryChanged = true;
+                continue;
+            }
+            geometryChanged |= previous->image.size() != it->image.size()
+                || previous->options != it->options;
+            changed |= previous->image.cacheKey() != it->image.cacheKey();
+        }
+        if (changed || geometryChanged) {
+            m_cameraFrames = std::move(frames);
+            invalidateComposition(geometryChanged);
+            update();
+        }
+    }
+
+    void setCameraLayerOptions(qsizetype index, const HydrocapCameraOptions& options)
+    {
+        auto camera = m_cameraFrames.find(index);
+        if (camera != m_cameraFrames.end() && camera->options != options) {
+            camera->options = options;
+            invalidateComposition();
+            update();
+        }
+    }
+
+    static QRect cameraPlacement(const QRect& frame, const CameraFrame& camera)
+    {
+        if (camera.image.isNull() || frame.isEmpty()) {
+            return {};
+        }
+        const auto box = computeCameraRect(frame.width(), frame.height(), camera.image.width(),
+                                           camera.image.height(), camera.options);
+        return {frame.x() + box.x, frame.y() + box.y, box.width, box.height};
+    }
+
+    static void paintCameraImage(QPainter& painter, const QRect& rect, const QImage& image, bool mirror)
+    {
+        if (mirror) {
+            painter.save();
+            painter.translate(qreal(rect.x()) * 2 + rect.width(), 0);
+            painter.scale(-1, 1);
+        }
+        painter.drawImage(rect, image);
+        if (mirror) {
+            painter.restore();
+        }
     }
 
     void setCameraFrame(const QImage& image, const HydrocapCameraOptions& options)
@@ -1219,7 +1342,7 @@ public:
                                                m_cameraOptions);
             const QRect camera(box.x, box.y, box.width, box.height);
             if (!camera.isEmpty()) {
-                painter.drawImage(camera, m_cameraImage);
+                paintCameraImage(painter, camera, m_cameraImage, m_cameraOptions.mirror);
             }
         };
         const auto paintDrawing = [&] {
@@ -1247,7 +1370,13 @@ public:
         if (!m_zOrder.isEmpty()) {
             for (const qsizetype token : m_zOrder) {
                 if (token >= 0) {
-                    drawLayer(visualIndex(token));
+                    const auto camera = m_cameraFrames.constFind(token);
+                    if (camera != m_cameraFrames.cend()) {
+                        paintCameraImage(painter, cameraPlacement(frame, camera.value()),
+                                         camera->image, camera->options.mirror);
+                    } else {
+                        drawLayer(visualIndex(token));
+                    }
                 } else if (token == -1) {
                     paintCamera();
                 } else if (token == -2) {
@@ -1377,9 +1506,15 @@ public:
     QRect layerRect(qsizetype index) const
     {
         const QRect frame = frameRect();
+        if (frame.isEmpty() || m_alreadyComposited) {
+            return {};
+        }
+        const auto camera = m_cameraFrames.constFind(index);
+        if (camera != m_cameraFrames.cend() && m_zOrder.contains(index)) {
+            return cameraPlacement(frame, camera.value());
+        }
         const qsizetype visual = visualIndex(index);
-        if (frame.isEmpty() || m_alreadyComposited || visual < 0
-            || !m_layers[visual].visible) {
+        if (visual < 0 || !m_layers[visual].visible) {
             return {};
         }
         const auto rects = sourceLayerRects(frame.size(), m_layers);
@@ -1489,6 +1624,10 @@ public:
                 if (id < 0) {
                     continue;
                 }
+                const auto camera = m_cameraFrames.constFind(id);
+                if (camera != m_cameraFrames.cend() && cameraPlacement(frame, camera.value()).contains(point)) {
+                    return id;
+                }
                 const qsizetype visual = visualIndex(id);
                 if (visual < 0 || !m_layers[visual].visible
                     || (!includeSharedCaptures && m_layers[visual].sharedCapture)) {
@@ -1585,7 +1724,7 @@ protected:
             const auto paintCamera = [&] {
                 const QRect camera = cameraRect();
                 if (!camera.isEmpty()) {
-                    painter.drawImage(camera, m_cameraImage);
+                    paintCameraImage(painter, camera, m_cameraImage, m_cameraOptions.mirror);
                 }
             };
             const auto paintDrawing = [&] {
@@ -1623,7 +1762,13 @@ protected:
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
                 for (const qsizetype token : m_zOrder) {
                     if (token >= 0) {
-                        drawLayer(visualIndex(token));
+                        const auto camera = m_cameraFrames.constFind(token);
+                        if (camera != m_cameraFrames.cend()) {
+                            paintCameraImage(painter, cameraPlacement(frame, camera.value()),
+                                             camera->image, camera->options.mirror);
+                        } else {
+                            drawLayer(visualIndex(token));
+                        }
                     } else if (token == -1) {
                         paintCamera();
                     } else if (token == -2) {
@@ -1889,12 +2034,37 @@ private:
             const QRectF screen = screenRect();
             return screen.isEmpty() || appendFrame(geometry(screen));
         };
+        const auto addCameraFrame = [&](const QRect& rect, const QImage& image, bool mirror,
+                                        std::uint64_t stream) {
+            if (rect.isEmpty()) {
+                return true;
+            }
+            auto placement = geometry(QRectF(rect));
+            placement.mirrorX = mirror;
+            if (!directDisplay) {
+                return append(previewImage(image), placement);
+            }
+            const auto format = image.format();
+            const bool rgba = format == QImage::Format_RGBA8888
+                || format == QImage::Format_RGBA8888_Premultiplied || format == QImage::Format_RGBX8888;
+            const bool bgra = format == QImage::Format_RGB32
+                || format == QImage::Format_ARGB32 || format == QImage::Format_ARGB32_Premultiplied;
+            if (!rgba && !bgra) {
+                return append(previewImage(image), placement);
+            }
+            auto retained = std::make_shared<const QImage>(image);
+            auto pixels = std::shared_ptr<const std::uint8_t>(retained, retained->constBits());
+            scene.items.push_back(std::make_shared<hydrocap::preview::D3D11VideoItem>(
+                std::move(pixels), hydrocap::preview::Size{image.width(), image.height()},
+                static_cast<unsigned>(image.bytesPerLine()), placement, stream, rgba));
+            return true;
+        };
         const auto addCamera = [&] {
             if (m_cameraImage.isNull()) {
                 return true;
             }
             const QRect camera = cameraRect();
-            return camera.isEmpty() || append(previewImage(m_cameraImage), geometry(QRectF(camera)));
+            return addCameraFrame(camera, m_cameraImage, m_cameraOptions.mirror, 1);
         };
         const auto addDrawing = [&] {
             if (!m_drawing || m_drawing->isVisible()) {
@@ -1936,7 +2106,14 @@ private:
                     break;
                 }
                 if (token >= 0) {
-                    complete = addLayer(visualIndex(token));
+                    const auto camera = m_cameraFrames.constFind(token);
+                    if (camera != m_cameraFrames.cend()) {
+                        const QRect placement = cameraPlacement(frame, camera.value());
+                        complete = addCameraFrame(placement, camera->image, camera->options.mirror,
+                                                  static_cast<std::uint64_t>(token) + 2);
+                    } else {
+                        complete = addLayer(visualIndex(token));
+                    }
                 } else if (token == -1) {
                     complete = addCamera();
                 } else if (token == -2) {
@@ -2140,6 +2317,8 @@ private:
     QSize m_sourceSize;
     QString m_status;
     QImage m_cameraImage;
+    QHash<qsizetype, CameraFrame> m_cameraFrames;
+    QHash<qsizetype, QImage> m_liveScreens;
     HydrocapCameraOptions m_cameraOptions;
     HydrocapAnnotationOverlay* m_drawing{nullptr};
     QImage m_drawingImage;
@@ -2282,7 +2461,7 @@ HydrocapMainWindow::HydrocapMainWindow(runtime::HydrocapRuntime& runtime, Hydroc
             layer.name = QFileInfo(value).fileName();
             layer.image = loadSourceImage(value);
         } else if (kind == SourceKind::Screen) {
-            layer.name = tr("屏幕采集副本");
+            layer.name = layer.value.isEmpty() ? tr("屏幕采集副本") : tr("屏幕采集");
             layer.rotation = 0;
         } else {
             layer.name = properties.value(QStringLiteral("name")).toString();
@@ -2313,6 +2492,8 @@ HydrocapMainWindow::HydrocapMainWindow(runtime::HydrocapRuntime& runtime, Hydroc
     });
     refreshDevices();
     restoreDeviceSelection(loaded.settings);
+    migrateScreenSource();
+    refreshSourceList();
     applyState(port::HydrocapSessionState::Idle);
 
     // 居中并夹到当前屏可用区：窗口位置不落盘，默认由 Qt/系统摆放时可能落在屏幕右下、
@@ -2341,7 +2522,7 @@ HydrocapMainWindow::~HydrocapMainWindow()
         UnregisterHotKey(window, kRecordingHotkey);
     }
     m_previewRefreshTimer->stop();
-    stopPreviewCamera();
+    stopCameraOverlay();
     stopPreviewCapture();
     m_previewWatcher->waitForFinished();
     // 预览窗口没有父对象（见 syncPipWindow 的注释），这里显式释放，免得关掉主窗口后
@@ -2971,6 +3152,43 @@ void HydrocapMainWindow::buildUi()
     m_regionFrameOverlay = new HydrocapRegionFrameOverlay(nullptr);
 }
 
+HydrocapSourceLayerVisual HydrocapMainWindow::sourceVisual(const SourceLayer& layer) const
+{
+    HydrocapSourceLayerVisual visual{layer.image, layer.position, layer.scale, layer.rotation,
+        !layer.hidden, false, layer.kind == SourceKind::Text ? layer.value : QString(),
+        layer.fontFamily, layer.textColor, layer.bold, layer.textBackground};
+    if (layer.kind == SourceKind::Drawing) {
+        const auto index = &layer - m_sourceLayers.constData();
+        if (!layer.hidden && index != m_drawingEditLayer) {
+            QStringList serialized;
+            for (const auto& entry : sourceLayerConfig(layer).value(QStringLiteral("strokes")).toArray()) {
+                serialized.append(entry.toString());
+            }
+            const auto strokes = decodeDrawing(serialized);
+            const QSize canvas = m_previewLabel->frameRect().size().expandedTo(QSize(640, 360));
+            const QRect bounds = annotationDirtyRect(strokes, canvas);
+            if (!bounds.isEmpty()) {
+                visual.image = QImage(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+                visual.image.fill(Qt::transparent);
+                QPainter painter(&visual.image);
+                painter.translate(-bounds.topLeft());
+                paintAnnotationStrokes(painter, canvas, strokes);
+                visual.canvasPlacement = QRectF(qreal(bounds.x()) / canvas.width(),
+                    qreal(bounds.y()) / canvas.height(), qreal(bounds.width()) / canvas.width(),
+                    qreal(bounds.height()) / canvas.height());
+            }
+        }
+    } else if (layer.kind == SourceKind::Screen) {
+        visual.sharedCapture = screenSourceMatchesInput(layer);
+        const auto layout = sourceLayerConfig(layer).value(QStringLiteral("canvas")).toArray();
+        if (layout.size() == 4) {
+            visual.canvasPlacement = QRectF(layout[0].toDouble(), layout[1].toDouble(),
+                                            layout[2].toDouble(), layout[3].toDouble());
+        }
+    }
+    return visual;
+}
+
 QList<HydrocapSourceLayerVisual> HydrocapMainWindow::sourceLayerVisuals() const
 {
     QList<HydrocapSourceLayerVisual> layers;
@@ -2979,13 +3197,9 @@ QList<HydrocapSourceLayerVisual> HydrocapMainWindow::sourceLayerVisuals() const
             continue;
         }
         const auto& layer = m_sourceLayers[spec.layer];
-        if (!sourceIsLayerKind(layer.kind)) {
-            continue;
+        if (sourceIsLayerKind(layer.kind) || layer.kind == SourceKind::Drawing) {
+            layers.append(sourceVisual(layer));
         }
-        layers.append({layer.image, layer.position, layer.scale, layer.rotation, !layer.hidden,
-                       layer.kind == SourceKind::Screen,
-                       layer.kind == SourceKind::Text ? layer.value : QString(),
-                       layer.fontFamily, layer.textColor, layer.bold, layer.textBackground});
     }
     return layers;
 }
@@ -2993,8 +3207,8 @@ QList<HydrocapSourceLayerVisual> HydrocapMainWindow::sourceLayerVisuals() const
 void HydrocapMainWindow::syncPreviewLayers()
 {
     const auto* item = selectedSourceItem();
-    const QVariant layer = item ? item->data(Qt::UserRole + 1) : QVariant();
-    const qsizetype index = layer.isValid() ? layer.toLongLong() : -1;
+    const QVariant layerId = item ? item->data(Qt::UserRole + 1) : QVariant();
+    const qsizetype index = layerId.isValid() ? layerId.toLongLong() : -1;
     const auto source = selectedPreviewSource();
     const bool locked = !item || sourceLocked(source, index);
     auto group = selectedSources();
@@ -3011,8 +3225,10 @@ void HydrocapMainWindow::syncPreviewLayers()
                 continue;
             }
             const auto& layer = m_sourceLayers[spec.layer];
-            if (sourceIsLayerKind(layer.kind)) {
+            if (sourceIsLayerKind(layer.kind) || layer.kind == SourceKind::Drawing) {
                 ids.append(spec.layer);
+                zOrder.append(spec.layer);
+            } else if (layer.kind == SourceKind::Camera && !layer.hidden) {
                 zOrder.append(spec.layer);
             }
         } else if (spec.kind == SourceKind::Camera) {
@@ -3219,6 +3435,160 @@ void HydrocapMainWindow::loadSourceOrder(const QStringList& tokens)
     }
 }
 
+QJsonObject HydrocapMainWindow::screenTarget(const config::HydrocapVideoTrackConfig& video)
+{
+    return {{QStringLiteral("mode"), video.regionEnabled ? QStringLiteral("region")
+                : video.windowId.empty() ? QStringLiteral("monitor") : QStringLiteral("window")},
+            {QStringLiteral("monitor"), QString::fromStdString(video.deviceId)},
+            {QStringLiteral("window"), QString::fromStdString(video.windowId)},
+            {QStringLiteral("x"), video.regionX}, {QStringLiteral("y"), video.regionY},
+            {QStringLiteral("width"), video.regionWidth}, {QStringLiteral("height"), video.regionHeight}};
+}
+
+void HydrocapMainWindow::applyScreenTarget(config::HydrocapVideoTrackConfig& video,
+                                            const QJsonObject& target)
+{
+    const auto mode = target.value(QStringLiteral("mode")).toString();
+    video.deviceId.clear();
+    video.windowId.clear();
+    video.regionEnabled = mode == QStringLiteral("region");
+    video.regionX = target.value(QStringLiteral("x")).toInt();
+    video.regionY = target.value(QStringLiteral("y")).toInt();
+    video.regionWidth = target.value(QStringLiteral("width")).toInt();
+    video.regionHeight = target.value(QStringLiteral("height")).toInt();
+    if (mode == QStringLiteral("window")) {
+        video.windowId = target.value(QStringLiteral("window")).toString().toStdString();
+    } else if (!video.regionEnabled) {
+        video.deviceId = target.value(QStringLiteral("monitor")).toString().toStdString();
+    }
+}
+
+bool HydrocapMainWindow::screenSourceMatchesInput(const SourceLayer& layer) const
+{
+    if (layer.value.isEmpty()) {
+        return true;
+    }
+    auto target = sourceLayerConfig(layer);
+    const auto current = screenTarget(currentVideoTrack());
+    const auto mode = target.value(QStringLiteral("mode"));
+    if (mode != current.value(QStringLiteral("mode"))) {
+        return false;
+    }
+    if (mode == QStringLiteral("region")) {
+        for (const auto& key : {"x", "y", "width", "height"}) {
+            const auto name = QString::fromLatin1(key);
+            if (target.value(name) != current.value(name)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const auto key = mode == QStringLiteral("window") ? QStringLiteral("window") : QStringLiteral("monitor");
+    return target.value(key) == current.value(key);
+}
+
+void HydrocapMainWindow::migrateScreenSource()
+{
+    if (!(m_advancedMode || m_inheritFullSources)) {
+        return;
+    }
+    auto target = screenTarget(effectiveRecordingSettings().toConfig().video);
+    for (auto& layer : m_sourceLayers) {
+        if (layer.kind == SourceKind::Screen && layer.value.isEmpty()) {
+            layer.value = QString::fromUtf8(QJsonDocument(target).toJson(QJsonDocument::Compact));
+            layer.name = tr("屏幕采集");
+        }
+    }
+    if (!m_screenSourceEnabled) {
+        return;
+    }
+    target.insert(QStringLiteral("canvas"), QJsonArray{m_screenPlacement.x(), m_screenPlacement.y(),
+        m_screenPlacement.width(), m_screenPlacement.height()});
+    SourceLayer layer{};
+    layer.kind = SourceKind::Screen;
+    layer.name = tr("屏幕采集");
+    layer.value = QString::fromUtf8(QJsonDocument(target).toJson(QJsonDocument::Compact));
+    layer.hidden = sourceHidden(SourceKind::Screen);
+    layer.locked = sourceLocked(SourceKind::Screen);
+    auto specs = sourceSpecs();
+    const auto index = m_sourceLayers.size();
+    m_sourceLayers.append(std::move(layer));
+    auto old = std::find_if(specs.begin(), specs.end(), [](const SourceSpec& spec) {
+        return spec.kind == SourceKind::Screen && spec.layer < 0;
+    });
+    if (old != specs.end()) {
+        old->layer = index;
+    } else {
+        specs.prepend({SourceKind::Screen, index});
+    }
+    m_sourceOrder = std::move(specs);
+    m_screenSourceEnabled = false;
+    m_previewLabel->setScreenVisible(false);
+}
+
+void HydrocapMainWindow::refreshScreenSources(bool enabled)
+{
+    if (!enabled) {
+        stopScreenSources();
+        return;
+    }
+    if (m_screenSourcesDirty && m_runtime.sources) {
+        auto old = std::exchange(m_screenSources, {});
+        for (qsizetype i = 0; i < m_sourceLayers.size(); ++i) {
+            const auto& layer = m_sourceLayers[i];
+            if (layer.kind != SourceKind::Screen || layer.hidden || screenSourceMatchesInput(layer)) {
+                continue;
+            }
+            const auto existing = std::find_if(old.begin(), old.end(), [&](const auto& entry) {
+                return entry.first == i && entry.second && entry.second->configuration == layer.value;
+            });
+            if (existing != old.end()) {
+                m_screenSources.emplace_back(i, std::move(existing->second));
+                continue;
+            }
+            const auto target = sourceLayerConfig(layer);
+            auto config = currentVideoTrack();
+            config.format.width = config.format.height = 0;
+            config.format.frameRate = {kPreviewFrameRate, 1};
+            applyScreenTarget(config, target);
+            auto feed = std::make_shared<ScreenSourceFeed>(layer.value);
+            auto source = m_runtime.sources->createVideoSource(config);
+            if (source.ok()) {
+                feed->source = std::move(source).value();
+            }
+            if (!feed->source || !feed->source->start(*feed).ok()) {
+                setHint(tr("无法打开屏幕采集来源：%1").arg(layer.name));
+            }
+            m_screenSources.emplace_back(i, std::move(feed));
+        }
+        for (const auto& [index, feed] : old) {
+            if (feed && feed->source) {
+                (void)feed->source->stop();
+            }
+        }
+        m_screenSourcesDirty = false;
+    }
+    QHash<qsizetype, QImage> images;
+    for (const auto& [index, feed] : m_screenSources) {
+        images.insert(index, feed->latest());
+    }
+    m_previewLabel->setScreenFrames(std::move(images));
+}
+
+void HydrocapMainWindow::stopScreenSources()
+{
+    for (const auto& [index, feed] : m_screenSources) {
+        if (feed->source) {
+            (void)feed->source->stop();
+        }
+    }
+    m_screenSources.clear();
+    m_screenSourcesDirty = true;
+    if (m_previewLabel) {
+        m_previewLabel->setScreenFrames({});
+    }
+}
+
 void HydrocapMainWindow::reconcileSourceOrder()
 {
     const auto contains = [](const QList<SourceSpec>& specs, SourceSpec spec) {
@@ -3338,39 +3708,44 @@ HydrocapMainWindow::SourceLayer HydrocapMainWindow::makeExtraSource(SourceKind k
 {
     SourceLayer layer{};
     layer.kind = kind;
-    qsizetype count = 1;
+    qsizetype count = 0;
     for (const auto& entry : m_sourceLayers) {
         if (entry.kind == kind) {
             ++count;
         }
     }
-    layer.name = tr("%1 %2").arg(sourceDefaultName(kind)).arg(count + 1);
+    layer.name = count == 0 ? sourceDefaultName(kind)
+        : tr("%1 %2").arg(sourceDefaultName(kind)).arg(count + 1);
     QJsonObject config;
     switch (kind) {
     case SourceKind::Microphone:
     case SourceKind::SystemAudio: {
         const auto audio = static_cast<HydrocapAudioMode>(m_audioModeCombo->currentData().toInt());
-        QString deviceId = m_audioDeviceCombo->currentData().toString();
-        if (kind == SourceKind::SystemAudio
-            || (kind == SourceKind::Microphone && audio == HydrocapAudioMode::Mix)) {
-            deviceId = kind == SourceKind::SystemAudio
-                ? m_audioDevice2Combo->currentData().toString()
-                : m_audioDeviceCombo->currentData().toString();
-        }
+        QString deviceId;
         if (kind == SourceKind::SystemAudio) {
-            deviceId = m_audioDevice2Combo->currentData().toString();
+            if (audio == HydrocapAudioMode::System) {
+                deviceId = m_audioDeviceCombo->currentData().toString();
+            } else if (audio == HydrocapAudioMode::Mix) {
+                deviceId = m_audioDevice2Combo->currentData().toString();
+            }
+        } else if (audio == HydrocapAudioMode::Microphone || audio == HydrocapAudioMode::Mix) {
+            deviceId = m_audioDeviceCombo->currentData().toString();
         }
         config.insert(QStringLiteral("deviceId"), deviceId);
         config.insert(QStringLiteral("volume"), 1.0);
         break;
     }
-    case SourceKind::Camera:
+    case SourceKind::Camera: {
         config.insert(QStringLiteral("deviceId"), m_cameraDeviceId);
-        config.insert(QStringLiteral("corner"), static_cast<int>(m_cameraOptions.corner));
+        const auto cameraCount = std::count_if(m_sourceLayers.cbegin(), m_sourceLayers.cend(),
+            [](const SourceLayer& layer) { return layer.kind == SourceKind::Camera; });
+        const auto corner = (static_cast<int>(m_cameraOptions.corner) + cameraCount) % 4;
+        config.insert(QStringLiteral("corner"), static_cast<int>(corner));
         config.insert(QStringLiteral("scale"), m_cameraOptions.scale);
         config.insert(QStringLiteral("margin"), m_cameraOptions.margin);
         config.insert(QStringLiteral("mirror"), m_cameraOptions.mirror);
         break;
+    }
     case SourceKind::Click:
         config.insert(QStringLiteral("radius"), m_clickRadiusSpin->value());
         config.insert(QStringLiteral("width"), 0);
@@ -3417,6 +3792,7 @@ void HydrocapMainWindow::editExtraSource(qsizetype layerIndex)
         }
         m_previewDrawing->replaceStrokes(decodeDrawing(strokes));
         m_drawingEditLayer = layerIndex;
+        syncPreviewLayers();
         m_previewDrawingEditing = false;
         setPreviewDrawingEditing(true);
         return;
@@ -3497,11 +3873,26 @@ void HydrocapMainWindow::editExtraSource(qsizetype layerIndex)
         scaleSpin->setRange(0.05, 0.8);
         scaleSpin->setSingleStep(0.02);
         scaleSpin->setDecimals(2);
-        scaleSpin->setValue(config.value(QStringLiteral("scale")).toDouble(0.22));
+        const auto options = cameraSourceOptions(layer);
+        scaleSpin->setValue(options.hasCustomRect ? options.rectWidth : options.scale);
+        const auto initialScale = scaleSpin->value();
         form->addRow(tr("大小"), scaleSpin);
         mirrorCheck = new QCheckBox(tr("左右镜像"), &dialog);
         mirrorCheck->setChecked(config.value(QStringLiteral("mirror")).toBool(true));
         form->addRow(mirrorCheck);
+        connect(&dialog, &QDialog::accepted, &dialog, [&, corner, scaleSpin, mirrorCheck, initialScale] {
+            if (config.value(QStringLiteral("corner")).toInt() != corner->currentData().toInt()) {
+                config.remove(QStringLiteral("custom"));
+            } else if (options.hasCustomRect && scaleSpin->value() != initialScale) {
+                config.insert(QStringLiteral("width"), scaleSpin->value());
+            }
+            if (!options.hasCustomRect || scaleSpin->value() != initialScale
+                || !config.value(QStringLiteral("custom")).toBool()) {
+                config.insert(QStringLiteral("scale"), scaleSpin->value());
+            }
+            config.insert(QStringLiteral("corner"), corner->currentData().toInt());
+            config.insert(QStringLiteral("mirror"), mirrorCheck->isChecked());
+        });
         break;
     }
     case SourceKind::Click: {
@@ -3639,6 +4030,12 @@ void HydrocapMainWindow::setSourceState(SourceKind kind, qsizetype layer, bool l
             }
         }
     }
+    if (!lock && kind == SourceKind::Camera) {
+        m_previewCameraSourcesDirty = true;
+    }
+    if (!lock && kind == SourceKind::Screen) {
+        schedulePreviewRefresh();
+    }
     if (!lock && (kind == SourceKind::Cursor || kind == SourceKind::Click)) {
         schedulePreviewRefresh();
     }
@@ -3656,6 +4053,9 @@ void HydrocapMainWindow::setSourceState(SourceKind kind, qsizetype layer, bool l
 
 void HydrocapMainWindow::refreshSourceList()
 {
+    m_previewCameraSourcesDirty = true;
+    m_screenSourcesDirty = true;
+    m_previewLabel->setScreenFrames({});
     const auto selected = selectedSources();
     const QSignalBlocker blocker(m_sourcesList);
     reconcileSourceOrder();
@@ -3740,6 +4140,7 @@ void HydrocapMainWindow::refreshSourceList()
 
 void HydrocapMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
 {
+    const QScopedValueRollback editingSources(m_editingSources, true);
     const bool editing = layerIndex >= 0;
     const qsizetype layersBefore = m_sourceLayers.size();
     const auto storeLayer = [this, layerIndex, editing](SourceLayer layer) {
@@ -3754,10 +4155,6 @@ void HydrocapMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
             m_sourceLayers.append(std::move(layer));
         }
     };
-    const auto audio = static_cast<HydrocapAudioMode>(m_audioModeCombo->currentData().toInt());
-    const auto setAudio = [this](HydrocapAudioMode mode) {
-        m_audioModeCombo->setCurrentIndex(m_audioModeCombo->findData(static_cast<int>(mode)));
-    };
     qsizetype extraLayer = -1;
     const auto addExtra = [&] {
         m_sourceLayers.append(makeExtraSource(kind));
@@ -3765,61 +4162,26 @@ void HydrocapMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
     };
     switch (kind) {
     case SourceKind::Microphone:
-        if (audio == HydrocapAudioMode::Microphone || audio == HydrocapAudioMode::Mix) {
-            addExtra();
-        } else {
-            setAudio(audio == HydrocapAudioMode::System ? HydrocapAudioMode::Mix
-                                                      : HydrocapAudioMode::Microphone);
-        }
-        break;
     case SourceKind::SystemAudio:
-        if (audio == HydrocapAudioMode::System || audio == HydrocapAudioMode::Mix) {
-            addExtra();
-        } else {
-            setAudio(audio == HydrocapAudioMode::Microphone ? HydrocapAudioMode::Mix
-                                                          : HydrocapAudioMode::System);
-        }
-        break;
     case SourceKind::Camera:
-        if (m_cameraEnabled) {
-            addExtra();
-        } else {
-            m_cameraEnabled = true;
-            m_previewCameraAttempted = false;
-        }
-        break;
-    case SourceKind::Drawing:
-        if (m_previewDrawingEnabled) {
-            addExtra();
-        } else {
-            m_previewDrawingEnabled = true;
-            setPreviewDrawingEditing(true);
-        }
-        break;
-    case SourceKind::Cursor:
-        if (m_cursorCheck->isChecked()) {
-            // 鼠标指针只有一路（录制画面里只能绘制一个指针），多实例没有意义。
-            setHint(tr("鼠标指针只有一路，录制画面里只能绘制一个指针。"));
-        } else {
-            m_cursorCheck->setChecked(true);
-        }
-        break;
     case SourceKind::Click:
-        if (m_clickHighlightCheck->isChecked()) {
-            addExtra();
-        } else {
-            m_clickHighlightCheck->setChecked(true);
-        }
+    case SourceKind::Cursor:
+    case SourceKind::Drawing:
+        addExtra();
         break;
     case SourceKind::Screen: {
-        if (!editing && !m_screenSourceEnabled) {
-            m_screenSourceEnabled = true;
-            m_previewLabel->setScreenVisible(!sourceHidden(SourceKind::Screen));
-            break;
-        }
         SourceLayer layer{};
         layer.kind = SourceKind::Screen;
-        layer.name = tr("屏幕采集副本");
+        layer.name = tr("屏幕采集");
+        auto target = screenTarget(currentVideoTrack());
+        const auto count = std::count_if(m_sourceLayers.cbegin(), m_sourceLayers.cend(),
+            [](const SourceLayer& source) { return source.kind == SourceKind::Screen; });
+        if (count == 0) {
+            target.insert(QStringLiteral("canvas"), QJsonArray{0, 0, 1, 1});
+        } else {
+            layer.position = QPointF(0.04, std::min(0.8, 0.04 + 0.22 * count));
+        }
+        layer.value = QString::fromUtf8(QJsonDocument(target).toJson(QJsonDocument::Compact));
         storeLayer(std::move(layer));
         break;
     }
@@ -3909,7 +4271,7 @@ void HydrocapMainWindow::addSource(SourceKind kind, qsizetype layerIndex)
         }
         if (kind == SourceKind::Drawing) {
             editExtraSource(extraLayer);
-        } else if (kind == SourceKind::Click) {
+        } else if (kind == SourceKind::Click || kind == SourceKind::Cursor) {
             schedulePreviewRefresh();
         }
         savePreviewLayers();
@@ -3954,14 +4316,23 @@ void HydrocapMainWindow::removeSource(SourceKind kind, qsizetype layer)
 {
     if (layer >= 0) {
         if (layer < m_sourceLayers.size()) {
+            if (m_previewBoxDrag && m_previewBoxDrag->layer >= 0) {
+                m_previewBoxDrag.reset();
+            }
             if (m_drawingEditLayer == layer) {
                 setPreviewDrawingEditing(false);
             }
             m_sourceLayers.removeAt(layer);
+            m_sourceOrder.removeIf([layer](const SourceSpec& source) { return source.layer == layer; });
+            for (auto& source : m_sourceOrder) {
+                if (source.layer > layer) {
+                    --source.layer;
+                }
+            }
             if (m_drawingEditLayer > layer) {
                 --m_drawingEditLayer;
             }
-            if (kind == SourceKind::Click) {
+            if (kind == SourceKind::Click || kind == SourceKind::Cursor || kind == SourceKind::Screen) {
                 schedulePreviewRefresh();
             }
         }
@@ -4002,6 +4373,7 @@ void HydrocapMainWindow::removeSource(SourceKind kind, qsizetype layer)
 
 void HydrocapMainWindow::editSelectedSource()
 {
+    const QScopedValueRollback editingSources(m_editingSources, true);
     const auto selected = selectedSources();
     if (selected.size() > 1) {
         QDialog dialog(this);
@@ -4064,7 +4436,11 @@ void HydrocapMainWindow::editSelectedSource()
         setPreviewDrawingEditing(true);
         break;
     case SourceKind::Screen:
-        editScreenSource();
+        if (layerIndex >= 0) {
+            editScreenLayer(layerIndex);
+        } else {
+            editScreenSource();
+        }
         break;
     case SourceKind::Text:
     case SourceKind::Image:
@@ -4073,6 +4449,110 @@ void HydrocapMainWindow::editSelectedSource()
     default:
         openSettingsPage(kind);
         break;
+    }
+}
+
+void HydrocapMainWindow::editScreenLayer(qsizetype index)
+{
+    auto& layer = m_sourceLayers[index];
+    auto target = sourceLayerConfig(layer);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("屏幕采集来源"));
+    dialog.setObjectName(QStringLiteral("screenLayerTargetEditor"));
+    auto* form = new QFormLayout(&dialog);
+    auto* type = new HydrocapComboBox(&dialog);
+    type->setObjectName(QStringLiteral("screenLayerTargetType"));
+    type->addItem(tr("显示器"), QStringLiteral("monitor"));
+    type->addItem(tr("窗口"), QStringLiteral("window"));
+    type->addItem(tr("区域"), QStringLiteral("region"));
+    type->setCurrentIndex(std::max(0, type->findData(target.value(QStringLiteral("mode")).toString())));
+    auto* monitors = new HydrocapComboBox(&dialog);
+    monitors->setObjectName(QStringLiteral("screenLayerMonitor"));
+    monitors->addItem(tr("默认显示器"), QString());
+    for (const auto& device : m_videoDevices) {
+        monitors->addItem(QString::fromStdString(device.displayName), QString::fromStdString(device.id));
+    }
+    monitors->setCurrentIndex(std::max(0, monitors->findData(target.value(QStringLiteral("monitor")).toString())));
+    auto* choose = new QPushButton(tr("选择目标…"), &dialog);
+    choose->setObjectName(QStringLiteral("screenLayerChooseTarget"));
+    auto* selected = new QLabel(&dialog);
+    const auto selectedWindow = [&] {
+        return reinterpret_cast<HWND>(static_cast<std::uintptr_t>(
+            target.value(QStringLiteral("window")).toString().toULongLong()));
+    };
+    const auto updateTarget = [&] {
+        const auto mode = type->currentData().toString();
+        monitors->setVisible(mode == QStringLiteral("monitor"));
+        choose->setVisible(mode != QStringLiteral("monitor"));
+        selected->setVisible(mode != QStringLiteral("monitor"));
+        if (mode == QStringLiteral("region")) {
+            const int width = target.value(QStringLiteral("width")).toInt();
+            const int height = target.value(QStringLiteral("height")).toInt();
+            selected->setText(width > 0 && height > 0
+                ? tr("%1 × %2").arg(width).arg(height) : tr("请选择区域"));
+        } else if (mode == QStringLiteral("window")) {
+            const HWND window = selectedWindow();
+            const QString title = QString::fromStdString(windowTitleOf(window));
+            selected->setText(!IsWindow(window) ? tr("请选择窗口")
+                : title.isEmpty() ? tr("无标题窗口") : title);
+        }
+    };
+    connect(type, &QComboBox::currentIndexChanged, &dialog, updateTarget);
+    connect(choose, &QPushButton::clicked, &dialog, [&] {
+        if (type->currentData().toString() == QStringLiteral("window")) {
+            dialog.hide();
+            const auto window = pickCaptureWindow();
+            dialog.show();
+            if (window != 0) {
+                target.insert(QStringLiteral("window"), QString::number(window));
+            }
+        } else {
+            dialog.hide();
+            const bool wasVisible = isVisible();
+            if (wasVisible) {
+                hide();
+            }
+            const QRect region = selectCaptureRegion(this);
+            if (wasVisible) {
+                show();
+            }
+            dialog.show();
+            if (!region.isEmpty()) {
+                target.insert(QStringLiteral("x"), region.x());
+                target.insert(QStringLiteral("y"), region.y());
+                target.insert(QStringLiteral("width"), region.width());
+                target.insert(QStringLiteral("height"), region.height());
+            }
+        }
+        updateTarget();
+    });
+    form->addRow(tr("采集类型"), type);
+    form->addRow(monitors);
+    form->addRow(choose, selected);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const auto mode = type->currentData().toString();
+        if ((mode == QStringLiteral("window") && !IsWindow(selectedWindow()))
+            || (mode == QStringLiteral("region")
+                && (target.value(QStringLiteral("width")).toInt() <= 0
+                    || target.value(QStringLiteral("height")).toInt() <= 0))) {
+            selected->setText(tr("请先选择目标"));
+            return;
+        }
+        target.insert(QStringLiteral("mode"), mode);
+        target.insert(QStringLiteral("monitor"), monitors->currentData().toString());
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    updateTarget();
+    if (dialog.exec() == QDialog::Accepted) {
+        layer.value = QString::fromUtf8(QJsonDocument(target).toJson(QJsonDocument::Compact));
+        layer.name = tr("屏幕采集");
+        refreshSourceList();
+        schedulePreviewRefresh();
+        syncRegionFrame();
+        savePreviewLayers();
     }
 }
 
@@ -4485,7 +4965,6 @@ void HydrocapMainWindow::applySettings(const HydrocapRecordingSettings& settings
         stopPreviewCamera();
     }
     m_cameraEnabled = settings.cameraEnabled;
-    refreshSourceList();
     m_cameraDeviceId = settings.cameraDeviceId;
     m_cameraMargin = settings.cameraMargin;
     m_cameraOptions.corner = settings.cameraCorner;
@@ -4498,6 +4977,8 @@ void HydrocapMainWindow::applySettings(const HydrocapRecordingSettings& settings
     m_cameraOptions.rectWidth = settings.cameraRectWidth;
     m_cameraPreview = settings.cameraPreview;
     m_cameraClickThrough = settings.cameraClickThrough;
+    migrateLegacySourceRows();
+    refreshSourceList();
     if (m_camera != nullptr) {
         m_camera->setOptions(m_cameraOptions);
     }
@@ -4564,6 +5045,8 @@ void HydrocapMainWindow::applySourceProfile(const HydrocapRecordingSettings& set
     m_region = {};
     applySettings(settings);
     restoreDeviceSelection(settings);
+    migrateScreenSource();
+    refreshSourceList();
     schedulePreviewRefresh();
 }
 
@@ -4572,6 +5055,9 @@ void HydrocapMainWindow::switchProfile(bool advanced)
     auto active = collectSettings();
     if (m_inheritFullSources) {
         setAdvancedMode(advanced);
+        migrateLegacySourceRows();
+        migrateScreenSource();
+        refreshSourceList();
         return;
     }
     auto next = withSharedRecordingSettings(m_inactiveSources, active);
@@ -4728,6 +5214,13 @@ quintptr HydrocapMainWindow::activeTargetWindowHandle() const
             return 0;
         }
         return static_cast<quintptr>(m_hotkeyWindowId.toULongLong());
+    }
+    if (const auto* layer = screenInputLayer()) {
+        const auto target = sourceLayerConfig(*layer);
+        if (target.value(QStringLiteral("mode")).toString() == QStringLiteral("window")) {
+            return static_cast<quintptr>(target.value(QStringLiteral("window")).toString().toULongLong());
+        }
+        return 0;
     }
     if (m_captureMode != CaptureMode::Window || m_windowId.isEmpty()) {
         return 0;
@@ -5043,7 +5536,7 @@ bool HydrocapMainWindow::previewIsVisible() const
     if (!hasVisibleWindowArea(static_cast<quintptr>(effectiveWinId()))) {
         return false;
     }
-    if (m_captureMode == CaptureMode::Window && !m_windowId.isEmpty()) {
+    if (screenInputLayer() == nullptr && m_captureMode == CaptureMode::Window && !m_windowId.isEmpty()) {
         return hasVisibleWindowArea(static_cast<quintptr>(m_windowId.toULongLong()));
     }
     return true;
@@ -5075,6 +5568,9 @@ void HydrocapMainWindow::refreshPreview()
     if (!m_advancedMode || !isVisible()) {
         m_previewRefreshTimer->stop();
         stopPreviewCamera();
+        if (!m_controller->isBusy() && !m_prepareInFlight && !m_countdownTimer.isActive()) {
+            stopScreenSources();
+        }
         stopPreviewCapture();
         return;
     }
@@ -5083,8 +5579,18 @@ void HydrocapMainWindow::refreshPreview()
         m_previewVisible = previewIsVisible();
         m_previewVisibilityClock.start();
     }
-    if (!m_previewVisible || m_loadingTargets) {
-        stopPreviewCamera();
+    if (m_loadingTargets) {
+        return;
+    }
+    if (!m_previewVisible) {
+        if (m_editingSources && !isMinimized()) {
+            m_previewVisibilityClock.invalidate();
+        } else {
+            stopPreviewCamera();
+        }
+        if (!m_controller->isBusy() && !m_prepareInFlight && !m_countdownTimer.isActive()) {
+            stopScreenSources();
+        }
         stopPreviewCapture();
         m_lastPreviewFrame.reset();
         m_previewLabel->showFrameStatus(tr("预览已暂停"));
@@ -5094,17 +5600,12 @@ void HydrocapMainWindow::refreshPreview()
     const bool busy = m_controller->isBusy() || m_teardownPending || m_countdownTimer.isActive();
     if (!busy && m_startButton->isEnabled()) {
         refreshPreviewCamera();
+        refreshScreenSources(true);
     }
     if (m_previewInFlight) {
         return;
     }
     if (!busy && m_screenshotInFlight) {
-        return;
-    }
-    if (!busy && ((m_captureMode == CaptureMode::Region && m_region.isEmpty())
-                  || (m_captureMode == CaptureMode::Window && m_windowId.isEmpty()))) {
-        m_previewLabel->showFrameStatus(tr("请选择要预览的区域或窗口"));
-        setPreviewInterval(kPreviewVisibilityIntervalMs);
         return;
     }
     if (m_previewTap && m_previewTap->gpuEnabled && !m_previewLabel->canPresentNativeFrame()) {
@@ -5123,6 +5624,13 @@ void HydrocapMainWindow::refreshPreview()
     if (busy) {
         stopPreviewCapture();
     } else if (m_startButton->isEnabled() && m_previewSource == nullptr) {
+        if (screenInputLayer() == nullptr
+            && ((m_captureMode == CaptureMode::Region && m_region.isEmpty())
+                || (m_captureMode == CaptureMode::Window && m_windowId.isEmpty()))) {
+            m_previewLabel->showFrameStatus(tr("请选择要预览的区域或窗口"));
+            setPreviewInterval(kPreviewVisibilityIntervalMs);
+            return;
+        }
         if (!m_runtime.sources) {
             m_previewLabel->showFrameStatus(tr("采集预览暂不可用"));
             setPreviewInterval(1000);
@@ -5151,8 +5659,8 @@ void HydrocapMainWindow::refreshPreview()
                 if (hook->attach(hotspot).ok()) {
                     hotspot.clear();
                     m_previewClickHook = std::move(hook);
-                    const auto window = video.windowId.empty()
-                        ? nullptr : reinterpret_cast<HWND>(m_windowId.toULongLong());
+                    const auto window = reinterpret_cast<HWND>(
+                        QString::fromStdString(video.windowId).toULongLong());
                     m_previewLabel->setPreviewClicks(desktop->previewRegion(), window, hotspot);
                 } else {
                     setHint(tr("预览无法监听鼠标点击。"));
@@ -5232,6 +5740,8 @@ void HydrocapMainWindow::schedulePreviewRefresh()
         return;
     }
     stopPreviewCapture();
+    m_screenSourcesDirty = true;
+    syncPreviewLayers();
     ++m_previewRevision;
     m_lastPreviewFrame.reset();
     m_previewVisibilityClock.invalidate();
@@ -5349,6 +5859,7 @@ void HydrocapMainWindow::setPreviewDrawingEditing(bool editing)
             m_previewDrawing->replaceStrokes(decodeDrawing(m_savedPrimaryDrawing));
             m_savedPrimaryDrawing.clear();
             m_drawingEditLayer = -1;
+            syncPreviewLayers();
             m_previewLabel->setDrawing(m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)
                                            ? m_previewDrawing : nullptr);
             m_previewLabel->update();
@@ -5411,14 +5922,18 @@ void HydrocapMainWindow::showPreviewLayerMenu(qsizetype index, const QPoint& glo
     QMenu menu(this);
     const auto kind = m_sourceLayers[index].kind;
     auto* edit = menu.addAction(kind == SourceKind::Text ? tr("编辑文字与样式…")
-        : kind == SourceKind::Screen ? tr("共享采集设置…") : tr("更换图片…"));
+        : kind == SourceKind::Screen ? tr("屏幕采集设置…")
+        : kind == SourceKind::Camera ? tr("摄像头设置…")
+        : kind == SourceKind::Drawing ? tr("继续绘图") : tr("更换图片…"));
     menu.addSeparator();
     auto* forward = menu.addAction(tr("上移一层"));
     auto* back = menu.addAction(tr("下移一层"));
-    forward->setEnabled(index + 1 < m_sourceLayers.size());
-    back->setEnabled(index > 0);
+    const int row = m_sourcesList->currentRow();
+    forward->setEnabled(kind == SourceKind::Camera ? row + 1 < m_sourcesList->count()
+                                                  : index + 1 < m_sourceLayers.size());
+    back->setEnabled(kind == SourceKind::Camera ? row > 0 : index > 0);
     auto* rotate = menu.addAction(tr("顺时针旋转 90°"));
-    rotate->setEnabled(kind != SourceKind::Screen);
+    rotate->setEnabled(kind != SourceKind::Screen && kind != SourceKind::Camera);
     auto* reset = menu.addAction(tr("重置位置、大小与角度"));
     menu.addSeparator();
     auto* remove = menu.addAction(tr("移除"));
@@ -5430,13 +5945,24 @@ void HydrocapMainWindow::showPreviewLayerMenu(qsizetype index, const QPoint& glo
         editSelectedSource();
     } else if (action == remove) {
         removeSelectedSource();
+    } else if (kind == SourceKind::Camera && (action == forward || action == back)) {
+        moveSourceRow(row, row + (action == forward ? 2 : -1));
+    } else if (action == reset && kind == SourceKind::Camera) {
+        auto& layer = m_sourceLayers[index];
+        auto config = sourceLayerConfig(layer);
+        config.remove(QStringLiteral("custom"));
+        layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+        m_previewLabel->setCameraLayerOptions(index, cameraSourceOptions(layer));
+        m_previewCameraSourcesDirty = true;
+        savePreviewLayers();
     } else if (action == forward || action == back) {
         // 保留自动排列图层的位置，调层级时只改变绘制先后。
         const QRect canvas = m_previewLabel->frameRect();
         if (!canvas.isEmpty()) {
             for (qsizetype layer = 0; layer < m_sourceLayers.size(); ++layer) {
                 const auto bounds = m_previewLabel->layerRect(layer);
-                if (!m_sourceLayers[layer].position && !bounds.isEmpty()) {
+                if (m_sourceLayers[layer].kind != SourceKind::Camera
+                    && !m_sourceLayers[layer].position && !bounds.isEmpty()) {
                     const auto offset = bounds.topLeft() - canvas.topLeft();
                     m_sourceLayers[layer].position =
                         QPointF(qreal(offset.x()) / canvas.width(), qreal(offset.y()) / canvas.height());
@@ -5535,7 +6061,7 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
     auto& drag = *m_previewBoxDrag;
     if (event.type() == QEvent::MouseButtonRelease && event.button() == Qt::LeftButton) {
         const bool changed = drag.changed;
-        if (changed && drag.source == SourceKind::Camera && m_camera) {
+        if (changed && drag.source == SourceKind::Camera && drag.layer < 0 && m_camera) {
             m_camera->setOptions(m_cameraOptions);
         }
         m_previewBoxDrag.reset();
@@ -5576,8 +6102,12 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
         bounds.moveCenter(center);
     }
     if (drag.source == SourceKind::Camera) {
-        drag.changed = applyCameraPlacement(m_cameraOptions, bounds, canvas) || drag.changed;
-        m_previewLabel->setCameraPlacement(m_cameraOptions);
+        if (drag.layer >= 0) {
+            drag.changed |= applyCameraLayerPlacement(drag.layer, bounds, canvas);
+        } else {
+            drag.changed |= applyCameraPlacement(m_cameraOptions, bounds, canvas);
+            m_previewLabel->setCameraPlacement(m_cameraOptions);
+        }
     } else if (drag.source == SourceKind::Screen) {
         const QRectF placement = relativeRect(bounds, canvas);
         drag.changed |= placement != m_screenPlacement;
@@ -5673,14 +6203,16 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
             qreal widthLimit = canvas.width();
             qreal heightLimit = canvas.height();
             if (item.kind == SourceKind::Camera) {
+                const auto options = item.layer >= 0 ? cameraSourceOptions(m_sourceLayers[item.layer])
+                                                      : m_cameraOptions;
                 const int margin = std::max(2, qRound(std::min(widthLimit, heightLimit)
-                                                   * m_cameraOptions.margin));
+                                                   * options.margin));
                 widthLimit = std::min(0.8 * widthLimit, std::max(1.0, widthLimit - 2 * margin));
                 heightLimit = std::max(1.0, heightLimit - 2 * margin);
             }
             maximum = std::min({maximum, widthLimit / item.bounds.width(),
                                 heightLimit / item.bounds.height()});
-            if (item.layer >= 0) {
+            if (item.layer >= 0 && item.kind != SourceKind::Camera) {
                 minimum = std::max(minimum, 0.15 / item.scale);
                 maximum = std::min(maximum, 6.0 / item.scale);
             } else {
@@ -5715,7 +6247,9 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
     for (const auto& item : drag.items) {
         QRectF bounds(QPointF(), item.bounds.size() * factor);
         bounds.moveCenter(transform.map(item.bounds.center()));
-        if (item.layer >= 0) {
+        if (item.kind == SourceKind::Camera && item.layer >= 0) {
+            (void)applyCameraLayerPlacement(item.layer, bounds, canvas);
+        } else if (item.layer >= 0) {
             auto& layer = m_sourceLayers[item.layer];
             layer.position = relativeRect(bounds, canvas).topLeft();
             layer.scale = item.scale * factor;
@@ -5870,7 +6404,7 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
     const QRectF camera(m_previewLabel->cameraRect());
     const QRectF screen = m_previewLabel->screenRect();
     const auto boxSource = selectedPreviewSource();
-    const QRectF selectedBox = boxSource == SourceKind::Camera ? camera
+    const QRectF selectedBox = boxSource == SourceKind::Camera && selected < 0 ? camera
         : boxSource == SourceKind::Screen && selected < 0 ? screen : QRectF();
     int boxCorner = -1;
     if (selectedSourceItem() && !selectedBox.isEmpty() && !sourceLocked(boxSource)) {
@@ -5964,9 +6498,19 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
     if (m_sourceLayers[hit].locked) {
         return true;
     }
-    if (type == QEvent::MouseButtonDblClick && !overRotation && corner < 0) {
+    if (type == QEvent::MouseButtonDblClick && !overRotation
+        && (corner < 0 || clickedSource == SourceKind::Drawing)) {
         m_dragLayer = -1;
         editSelectedSource();
+        return true;
+    }
+
+    if (clickedSource == SourceKind::Camera) {
+        m_previewBoxDrag = PreviewBoxDrag{clickedSource, m_previewLabel->layerRect(hit), point,
+                                         corner, false, {}, hit};
+        if (corner < 0) {
+            m_previewLabel->setCursor(Qt::ClosedHandCursor);
+        }
         return true;
     }
 
@@ -6049,7 +6593,9 @@ void HydrocapMainWindow::hideEvent(QHideEvent* event)
     if (m_previewDrawingToolbar) {
         m_previewDrawingToolbar->hide();
     }
-    stopPreviewCamera();
+    if (!m_editingSources) {
+        stopPreviewCamera();
+    }
     stopPreviewCapture();
     if (m_quickCaptureBar != nullptr) {
         m_quickCaptureBar->hide();
@@ -6077,12 +6623,132 @@ void HydrocapMainWindow::changeEvent(QEvent* event)
     }
 }
 
+HydrocapCameraOptions HydrocapMainWindow::cameraSourceOptions(const SourceLayer& layer) const
+{
+    const auto config = sourceLayerConfig(layer);
+    HydrocapCameraOptions options;
+    options.corner = static_cast<HydrocapCameraCorner>(
+        std::clamp(config.value(QStringLiteral("corner")).toInt(), 0, 3));
+    options.scale = std::clamp(config.value(QStringLiteral("scale")).toDouble(0.22), 0.05, 0.8);
+    options.margin = std::clamp(config.value(QStringLiteral("margin")).toDouble(0.02), 0.0, 0.2);
+    options.mirror = config.value(QStringLiteral("mirror")).toBool(true);
+    options.hasCustomRect = config.value(QStringLiteral("custom")).toBool();
+    options.rectX = config.value(QStringLiteral("x")).toDouble();
+    options.rectY = config.value(QStringLiteral("y")).toDouble();
+    options.rectWidth = config.value(QStringLiteral("width")).toDouble(0.3);
+    return options;
+}
+
+bool HydrocapMainWindow::applyCameraLayerPlacement(qsizetype index, const QRectF& bounds,
+                                                   const QRectF& canvas)
+{
+    auto& layer = m_sourceLayers[index];
+    auto options = cameraSourceOptions(layer);
+    if (!applyCameraPlacement(options, bounds, canvas)) {
+        return false;
+    }
+    auto config = sourceLayerConfig(layer);
+    config.insert(QStringLiteral("custom"), true);
+    config.insert(QStringLiteral("x"), options.rectX);
+    config.insert(QStringLiteral("y"), options.rectY);
+    config.insert(QStringLiteral("width"), options.rectWidth);
+    layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+    for (auto& camera : m_extraCameras) {
+        if (camera.layer == index) {
+            camera.options = options;
+            camera.overlay->setOptions(options);
+            break;
+        }
+    }
+    m_previewLabel->setCameraLayerOptions(index, options);
+    return true;
+}
+
+void HydrocapMainWindow::syncCameraSources(bool fullSources) const
+{
+    std::vector<ExtraCamera> previousExtras = std::move(m_extraCameras);
+    m_extraCameras.clear();
+    if (fullSources) {
+        for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
+            const auto& layer = m_sourceLayers[index];
+            if (layer.kind != SourceKind::Camera || layer.hidden) {
+                continue;
+            }
+            const QJsonObject extra = sourceLayerConfig(layer);
+            ExtraCamera camera;
+            camera.layer = index;
+            camera.deviceId = extra.value(QStringLiteral("deviceId")).toString();
+            camera.options = cameraSourceOptions(layer);
+            for (ExtraCamera& old : previousExtras) {
+                if (old.layer == index && old.deviceId == camera.deviceId
+                    && old.overlay != nullptr) {
+                    // 处理器链可能因为开始录制/参数变化重建，已经跑起来的摄像头要沿用，
+                    // 否则重建后新对象没人 start，画面就黑了。
+                    camera.overlay = std::move(old.overlay);
+                    camera.overlay->setOptions(camera.options);
+                    break;
+                }
+            }
+            if (camera.overlay == nullptr) {
+                camera.overlay = std::make_shared<HydrocapCameraOverlay>();
+                camera.overlay->setOptions(camera.options);
+            }
+            m_extraCameras.push_back(std::move(camera));
+        }
+    }
+    for (ExtraCamera& old : previousExtras) {
+        if (old.overlay != nullptr) {
+            old.overlay->stop();
+        }
+    }
+}
+
+bool HydrocapMainWindow::startCameraSources(bool primary)
+{
+    const auto deviceKey = [](const QString& id) {
+        return id.isEmpty() ? QString::fromUtf8(QMediaDevices::defaultVideoInput().id()) : id;
+    };
+    auto previous = std::exchange(m_cameraCaptures, {});
+    const bool primaryRunning = primary && m_camera && m_camera->running();
+    const auto primaryKey = primaryRunning ? deviceKey(m_cameraDeviceId) : QString();
+    bool allStarted = true;
+    for (const auto& camera : m_extraCameras) {
+        const QString key = deviceKey(camera.deviceId);
+        auto* capture = primaryRunning && key == primaryKey ? m_camera.get() : nullptr;
+        if (!capture) {
+            auto existing = m_cameraCaptures.find(key);
+            if (existing == m_cameraCaptures.end()) {
+                auto owner = previous.take(key);
+                if (!owner) {
+                    owner = std::make_shared<HydrocapCameraOverlay>();
+                }
+                if (!owner->running()) {
+                    HydrocapCameraOptions options;
+                    options.mirror = false;
+                    (void)owner->start(camera.deviceId.toStdString(), options);
+                }
+                existing = m_cameraCaptures.insert(key, std::move(owner));
+            }
+            capture = existing.value().get();
+        }
+        if (!capture->running()) {
+            allStarted = false;
+            continue;
+        }
+        if (!camera.overlay->running() || camera.overlay->captureSource() != capture) {
+            camera.overlay->shareCapture(*capture);
+        }
+    }
+    for (const auto& capture : previous) {
+        capture->stop();
+    }
+    return allStarted;
+}
+
 void HydrocapMainWindow::refreshPreviewCamera()
 {
-    if (!m_cameraEnabled || sourceHidden(SourceKind::Camera)) {
-        return;
-    }
-    if (!m_previewCameraAttempted) {
+    const bool primaryVisible = m_cameraEnabled && !sourceHidden(SourceKind::Camera);
+    if (primaryVisible && !m_previewCameraAttempted) {
         m_previewCameraAttempted = true;
         ensureCameraOverlay();
         const auto opened = m_camera->start(m_cameraDeviceId.toStdString(), m_cameraOptions);
@@ -6091,23 +6757,126 @@ void HydrocapMainWindow::refreshPreviewCamera()
             setHint(tr("摄像头预览不可用，请检查摄像头连接和访问权限。"));
         }
     }
-    if (m_previewCameraActive && !m_camera->running()) {
+    if (m_previewCameraActive && (!primaryVisible || !m_camera->running())) {
         m_camera->stop();
         m_previewCameraActive = false;
         m_previewLabel->setCameraFrame({}, m_cameraOptions);
     } else if (m_previewCameraActive) {
-        m_previewLabel->setCameraFrame(m_camera->latestImage(), m_cameraOptions);
+        m_previewLabel->setCameraFrame(m_camera->latestPreviewImage(), m_cameraOptions);
     }
+
+    if (m_previewCameraSourcesDirty) {
+        syncCameraSources(true);
+        if (!startCameraSources(primaryVisible && m_previewCameraActive)) {
+            setHint(tr("部分摄像头预览不可用，请检查设备连接和访问权限。"));
+        }
+        m_previewCameraSourcesDirty = false;
+    }
+    QHash<qsizetype, PreviewCanvas::CameraFrame> frames;
+    for (const auto& camera : m_extraCameras) {
+        if (camera.overlay->running()) {
+            const auto image = camera.overlay->latestPreviewImage();
+            if (!image.isNull()) {
+                frames.insert(camera.layer, {image, camera.options});
+            }
+        }
+    }
+    m_previewLabel->setCameraFrames(std::move(frames));
 }
 
 void HydrocapMainWindow::stopPreviewCamera()
 {
+    if (m_prepareInFlight || m_countdownTimer.isActive()
+        || m_controller->isBusy() || m_recordingWindowStateEntered) {
+        return;
+    }
     if (m_previewCameraActive) {
         m_camera->stop();
         m_previewLabel->setCameraFrame({}, m_cameraOptions);
     }
     m_previewCameraActive = false;
     m_previewCameraAttempted = false;
+    stopExtraCameraSources();
+}
+
+void HydrocapMainWindow::stopExtraCameraSources()
+{
+    for (const auto& camera : m_extraCameras) {
+        camera.overlay->stop();
+    }
+    for (const auto& capture : m_cameraCaptures) {
+        capture->stop();
+    }
+    m_cameraCaptures.clear();
+    m_previewLabel->setCameraFrames({});
+    m_previewCameraSourcesDirty = true;
+}
+
+void HydrocapMainWindow::migrateLegacySourceRows()
+{
+    if (!(m_advancedMode || m_inheritFullSources)) {
+        return;
+    }
+    migrateCameraSource();
+    // Keep the existing order token of each legacy row when converting its saved settings.
+    for (const auto kind : {SourceKind::Microphone, SourceKind::SystemAudio,
+                            SourceKind::Cursor, SourceKind::Click}) {
+        if (!sourceBaseEnabled(kind)) {
+            continue;
+        }
+        auto layer = makeExtraSource(kind);
+        layer.name = sourceDefaultName(kind);
+        layer.hidden = sourceHidden(kind);
+        layer.locked = sourceLocked(kind);
+        const auto index = m_sourceLayers.size();
+        auto specs = sourceSpecs();
+        m_sourceLayers.append(std::move(layer));
+        const auto current = std::find_if(specs.begin(), specs.end(), [kind](const SourceSpec& item) {
+            return item.kind == kind && item.layer < 0;
+        });
+        if (current != specs.end()) {
+            current->layer = index;
+        } else {
+            specs.append({kind, index});
+        }
+        m_sourceOrder = std::move(specs);
+    }
+    const QSignalBlocker audio(m_audioModeCombo);
+    const QSignalBlocker cursor(m_cursorCheck);
+    const QSignalBlocker click(m_clickHighlightCheck);
+    m_audioModeCombo->setCurrentIndex(m_audioModeCombo->findData(static_cast<int>(HydrocapAudioMode::None)));
+    m_cursorCheck->setChecked(false);
+    m_clickHighlightCheck->setChecked(false);
+}
+
+void HydrocapMainWindow::migrateCameraSource()
+{
+    if (!(m_advancedMode || m_inheritFullSources) || !m_cameraEnabled) {
+        return;
+    }
+    auto layer = makeExtraSource(SourceKind::Camera);
+    auto config = sourceLayerConfig(layer);
+    config.insert(QStringLiteral("corner"), static_cast<int>(m_cameraOptions.corner));
+    config.insert(QStringLiteral("custom"), m_cameraOptions.hasCustomRect);
+    config.insert(QStringLiteral("x"), m_cameraOptions.rectX);
+    config.insert(QStringLiteral("y"), m_cameraOptions.rectY);
+    config.insert(QStringLiteral("width"), m_cameraOptions.rectWidth);
+    layer.value = QString::fromUtf8(QJsonDocument(config).toJson(QJsonDocument::Compact));
+    layer.hidden = sourceHidden(SourceKind::Camera);
+    layer.locked = sourceLocked(SourceKind::Camera);
+    const auto index = m_sourceLayers.size();
+    const auto specs = sourceSpecs();
+    m_sourceLayers.append(std::move(layer));
+    if (m_sourceOrder.isEmpty()) {
+        m_sourceOrder = specs;
+    }
+    for (auto& spec : m_sourceOrder) {
+        if (spec.kind == SourceKind::Camera && spec.layer < 0) {
+            spec.layer = index;
+        }
+    }
+    m_cameraEnabled = false;
+    m_previewCameraSourcesDirty = true;
 }
 
 void HydrocapMainWindow::ensureCameraOverlay()
@@ -6137,7 +6906,7 @@ void HydrocapMainWindow::ensureCameraOverlay()
 
 bool HydrocapMainWindow::startCameraOverlay()
 {
-    const bool fullSources = m_advancedMode || m_inheritFullSources;
+    const bool fullSources = !m_hotkeyOverrideActive && (m_advancedMode || m_inheritFullSources);
     const bool primary = m_cameraEnabled && (!fullSources || !sourceHidden(SourceKind::Camera));
     if (!primary && !fullSources) {
         stopCameraOverlay();
@@ -6146,15 +6915,17 @@ bool HydrocapMainWindow::startCameraOverlay()
     if (primary) {
         ensureCameraOverlay();
     }
+    refreshScreenSources(fullSources && !m_hotkeyOverrideActive);
     // 额外的摄像头覆盖层由 makeConfig() 按图层创建并挂进处理器链；
     // 这里先调用一次，保证录制开始前它们已经存在。
     (void)makeConfig();
     if (!primary && m_extraCameras.empty()) {
-        stopCameraOverlay();
+        stopPreviewCamera();
         return true;
     }
     m_previewCameraActive = false;
     m_previewCameraAttempted = false;
+    m_previewLabel->setCameraFrames({});
     if (primary) {
         m_previewLabel->setCameraFrame({}, m_cameraOptions);
         // 摄像头已经在跑（设置页的预览开过）时下面会直接返回，所以预览窗口必须在这之前同步：
@@ -6182,7 +6953,7 @@ bool HydrocapMainWindow::startCameraOverlay()
                 syncPipWindow();
                 return false;
             }
-            if (!m_camera->latestImage().isNull()) {
+            if (!m_camera->latestPreviewImage().isNull()) {
                 syncPipWindow();
                 ready = true;
                 break;
@@ -6197,14 +6968,9 @@ bool HydrocapMainWindow::startCameraOverlay()
     }
 
     // 额外摄像头同样必须等到第一帧，否则录制里就是一块黑画面。
-    for (const ExtraCamera& extra : m_extraCameras) {
-        if (extra.overlay == nullptr || extra.overlay->running()) {
-            continue;
-        }
-        if (failed(extra.overlay->start(extra.deviceId.toStdString(), extra.options))) {
-            stopCameraOverlay();
-            return false;
-        }
+    if (!startCameraSources(primary)) {
+        stopCameraOverlay();
+        return false;
     }
     for (const ExtraCamera& extra : m_extraCameras) {
         if (extra.overlay == nullptr) {
@@ -6221,7 +6987,7 @@ bool HydrocapMainWindow::startCameraOverlay()
                 stopCameraOverlay();
                 return false;
             }
-            if (!extra.overlay->latestImage().isNull()) {
+            if (!extra.overlay->latestPreviewImage().isNull()) {
                 ready = true;
                 break;
             }
@@ -6238,17 +7004,14 @@ bool HydrocapMainWindow::startCameraOverlay()
 
 void HydrocapMainWindow::stopCameraOverlay()
 {
+    stopScreenSources();
     m_previewCameraActive = false;
     m_previewCameraAttempted = false;
     m_previewLabel->setCameraFrame({}, m_cameraOptions);
     if (m_camera != nullptr) {
         m_camera->stop();
     }
-    for (const ExtraCamera& extra : m_extraCameras) {
-        if (extra.overlay != nullptr) {
-            extra.overlay->stop();
-        }
-    }
+    stopExtraCameraSources();
     // 预览只是"录制时看一眼"，录制结束就收起来，免得留在屏幕上挡东西。
     if (m_pipWindow != nullptr) {
         m_pipWindow->hide();
@@ -6296,7 +7059,7 @@ void HydrocapMainWindow::syncPipWindow()
             frame, QRectF(m_cameraOptions.rectX, m_cameraOptions.rectY, m_cameraOptions.rectWidth,
                           0.0));
     } else {
-        const QImage image = m_camera->latestImage();
+        const QImage image = m_camera->latestPreviewImage();
         const HydrocapCameraRect box = computeCameraRect(
             std::max(1, frame.width()), std::max(1, frame.height()),
             image.isNull() ? 16 : image.width(), image.isNull() ? 9 : image.height(),
@@ -7097,7 +7860,7 @@ void HydrocapMainWindow::startRecording()
             setHint(tr("请先框选录制区域或选择仍处于打开状态的窗口"));
             return;
         }
-    } else {
+    } else if (screenInputLayer() == nullptr) {
         // 模式选了区域/窗口但还没选：不弹选择器（那是"选择"按钮的事），也不偷偷按整屏录。
         if (m_captureMode == CaptureMode::Region && m_region.isEmpty()) {
             setHint(tr("请先点击「选择」框选录制区域"));
@@ -7174,7 +7937,7 @@ void HydrocapMainWindow::startRecording()
     //
     // 挂不上就**不开始**：配置里 clickHighlight 是开着的，照常录下去而画面里一个光圈
     // 都没有，比明确报错更糟。先 detach（attach 失败可能已经挂了一半），再复位。
-    if (effectiveRecordingSettings().clickHighlight) {
+    if (recordingClickEnabled()) {
         if (m_clickHook == nullptr) {
             m_clickHook = std::make_unique<capture::HydrocapMouseHook>();
         }
@@ -7333,7 +8096,7 @@ void HydrocapMainWindow::beginRecording()
 
     // 钩子已经在 startRecording() 里挂好了（倒计时之前，见那里的说明）。这里只负责
     // 在 start() 失败时把它摘掉：这次没开始，留着它只会一路往热点表里写。
-    const bool wantHighlight = effectiveRecordingSettings().clickHighlight;
+    const bool wantHighlight = recordingClickEnabled();
 
     // 在 start() **之前**就把窗口收掉/最小化：start() 一返回采集线程就已经在出帧了，
     // 等 Recording 状态事件再收，前几帧会把主窗口录进去。失败时下面会恢复。
@@ -7812,12 +8575,25 @@ void HydrocapMainWindow::bringWindowBackForSaving()
 QRect HydrocapMainWindow::mainTargetRect() const
 {
     const QVector<HydrocapScreenMap> maps = screenMaps();
-    if (m_captureMode == CaptureMode::Window) {
-        if (m_windowId.isEmpty()) {
+    auto mode = m_captureMode;
+    auto windowId = m_windowId;
+    auto region = m_region;
+    auto monitor = m_targetCombo->currentData().toString();
+    if (const auto* layer = screenInputLayer()) {
+        config::HydrocapVideoTrackConfig target;
+        applyScreenTarget(target, sourceLayerConfig(*layer));
+        mode = target.regionEnabled ? CaptureMode::Region
+             : !target.windowId.empty() ? CaptureMode::Window : CaptureMode::Monitor;
+        windowId = QString::fromStdString(target.windowId);
+        region = QRect(target.regionX, target.regionY, target.regionWidth, target.regionHeight);
+        monitor = QString::fromStdString(target.deviceId);
+    }
+    if (mode == CaptureMode::Window) {
+        if (windowId.isEmpty()) {
             return {};
         }
         const HWND window = reinterpret_cast<HWND>(
-            static_cast<std::uintptr_t>(m_windowId.toULongLong()));
+            static_cast<std::uintptr_t>(windowId.toULongLong()));
         RECT client{};
         POINT origin{};
         if (window != nullptr && GetClientRect(window, &client) != FALSE
@@ -7840,20 +8616,19 @@ QRect HydrocapMainWindow::mainTargetRect() const
                 return logical;
             }
         }
-    } else if (m_captureMode == CaptureMode::Region) {
-        if (m_region.isEmpty()) {
+    } else if (mode == CaptureMode::Region) {
+        if (region.isEmpty()) {
             return {};
         }
-        const QRect logical = physicalToLogical(m_region, maps);
+        const QRect logical = physicalToLogical(region, maps);
         if (!logical.isEmpty()) {
             return logical;
         }
     } else {
-        const QString target = m_targetCombo->currentData().toString();
         const QString prefix = QStringLiteral("monitor:");
-        if (target.startsWith(prefix)) {
+        if (monitor.startsWith(prefix)) {
             bool ok = false;
-            const int index = target.mid(prefix.size()).toInt(&ok);
+            const int index = monitor.mid(prefix.size()).toInt(&ok);
             const QList<QScreen*> screens = QGuiApplication::screens();
             if (ok && index >= 0 && index < screens.size()) {
                 return screens[index]->geometry();
@@ -8361,7 +9136,10 @@ HydrocapRecordingSettings HydrocapMainWindow::effectiveRecordingSettings() const
     if (!m_advancedMode && !m_inheritFullSources) {
         return settings;
     }
-    settings.drawCursor &= !sourceKindHidden(SourceKind::Cursor);
+    settings.drawCursor = (settings.drawCursor && !sourceKindHidden(SourceKind::Cursor))
+        || std::any_of(m_sourceLayers.cbegin(), m_sourceLayers.cend(), [](const SourceLayer& layer) {
+            return layer.kind == SourceKind::Cursor && !layer.hidden;
+        });
     settings.clickHighlight &= !sourceKindHidden(SourceKind::Click);
     const bool microphone = !sourceKindHidden(SourceKind::Microphone);
     const bool systemAudio = !sourceKindHidden(SourceKind::SystemAudio);
@@ -8379,6 +9157,15 @@ HydrocapRecordingSettings HydrocapMainWindow::effectiveRecordingSettings() const
         settings.audioMode = HydrocapAudioMode::None;
     }
     return settings;
+}
+
+bool HydrocapMainWindow::recordingClickEnabled() const
+{
+    auto video = currentVideoTrack();
+    if (!m_hotkeyOverrideActive && (m_advancedMode || m_inheritFullSources)) {
+        appendExtraClickHighlights(video);
+    }
+    return video.clickHighlight || !video.extraClickHighlights.empty();
 }
 
 void HydrocapMainWindow::appendExtraClickHighlights(config::HydrocapVideoTrackConfig& video) const
@@ -8417,6 +9204,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
     const bool fullSources = !hotkeySimple && (m_advancedMode || m_inheritFullSources);
     config::HydrocapRecordingConfig config = effectiveRecordingSettings().toConfig();
     if (fullSources) {
+        config.video = currentVideoTrack();
         appendExtraClickHighlights(config.video);
         for (const auto& layer : m_sourceLayers) {
             if ((layer.kind == SourceKind::Microphone || layer.kind == SourceKind::SystemAudio)
@@ -8442,11 +9230,23 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
         std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> processors;
         const bool screenVisible = !sourceHidden(SourceKind::Screen);
         const QList<SourceSpec> specs = fullSources ? sourceSpecs() : QList<SourceSpec>{};
-        const bool screenFillsBase = screenVisible && !specs.isEmpty()
-            && specs.first().kind == SourceKind::Screen && specs.first().layer < 0
-            && m_screenPlacement == QRectF(0, 0, 1, 1);
-        const bool hasScreenCopies = std::any_of(specs.cbegin(), specs.cend(), [this](const SourceSpec& spec) {
-            return spec.kind == SourceKind::Screen && spec.layer >= 0 && !m_sourceLayers[spec.layer].hidden;
+        qsizetype directScreen = -2;
+        if (!specs.isEmpty() && specs.front().kind == SourceKind::Screen) {
+            const auto index = specs.front().layer;
+            if (index < 0 && screenVisible && m_screenPlacement == QRectF(0, 0, 1, 1)) {
+                directScreen = -1;
+            } else if (index >= 0) {
+                const auto visual = sourceVisual(m_sourceLayers[index]);
+                if (visual.visible && visual.sharedCapture && !visual.position && visual.scale == 1
+                    && visual.canvasPlacement == QRectF(0, 0, 1, 1)) {
+                    directScreen = index;
+                }
+            }
+        }
+        const bool screenFillsBase = directScreen != -2;
+        const bool hasScreenCopies = std::any_of(specs.cbegin(), specs.cend(), [&](const SourceSpec& spec) {
+            return spec.kind == SourceKind::Screen && spec.layer >= 0 && spec.layer != directScreen
+                && !m_sourceLayers[spec.layer].hidden && screenSourceMatchesInput(m_sourceLayers[spec.layer]);
         });
         std::shared_ptr<HydrocapScreenSnapshot> screenSnapshot;
         if (fullSources && (!screenFillsBase || hasScreenCopies)) {
@@ -8458,47 +9258,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
         if (fullSources && !screenFillsBase) {
             processors.push_back(makeSourceLayers({}, true));
         }
-        std::vector<ExtraCamera> previousExtras = std::move(m_extraCameras);
-        m_extraCameras.clear();
-        if (fullSources) {
-            for (qsizetype index = 0; index < m_sourceLayers.size(); ++index) {
-                const auto& layer = m_sourceLayers[index];
-                if (layer.kind != SourceKind::Camera || layer.hidden) {
-                    continue;
-                }
-                const QJsonObject extra = sourceLayerConfig(layer);
-                ExtraCamera camera;
-                camera.layer = index;
-                camera.deviceId = extra.value(QStringLiteral("deviceId")).toString();
-                camera.options.corner = static_cast<HydrocapCameraCorner>(
-                    std::clamp(extra.value(QStringLiteral("corner")).toInt(0), 0, 3));
-                camera.options.scale = std::clamp(
-                    extra.value(QStringLiteral("scale")).toDouble(0.22), 0.05, 0.8);
-                camera.options.margin = std::clamp(
-                    extra.value(QStringLiteral("margin")).toDouble(0.02), 0.0, 0.4);
-                camera.options.mirror = extra.value(QStringLiteral("mirror")).toBool(true);
-                for (ExtraCamera& old : previousExtras) {
-                    if (old.layer == index && old.deviceId == camera.deviceId
-                        && old.overlay != nullptr) {
-                        // 处理器链可能因为开始录制/参数变化重建，已经跑起来的摄像头要沿用，
-                        // 否则重建后新对象没人 start，画面就黑了。
-                        camera.overlay = std::move(old.overlay);
-                        camera.overlay->setOptions(camera.options);
-                        break;
-                    }
-                }
-                if (camera.overlay == nullptr) {
-                    camera.overlay = std::make_shared<HydrocapCameraOverlay>();
-                    camera.overlay->setOptions(camera.options);
-                }
-                m_extraCameras.push_back(std::move(camera));
-            }
-        }
-        for (ExtraCamera& old : previousExtras) {
-            if (old.overlay != nullptr) {
-                old.overlay->stop();
-            }
-        }
+        syncCameraSources(fullSources);
         // 按来源列表顺序叠放：越靠前的来源越先绘制（在底部），预览与录制保持一致。
         QList<HydrocapSourceLayerVisual> pendingVisuals;
         const auto flushVisuals = [&processors, &pendingVisuals] {
@@ -8541,11 +9301,21 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                         continue;
                     }
                     if (layer.kind == SourceKind::Screen) {
-                        if (screenSnapshot != nullptr) {
+                        if (spec.layer == directScreen) {
+                            continue;
+                        }
+                        auto visual = sourceVisual(layer);
+                        if (visual.sharedCapture && screenSnapshot) {
                             flushVisuals();
-                            HydrocapSourceLayerVisual visual{QImage(), layer.position, layer.scale,
-                                                           layer.rotation, true, true};
                             processors.push_back(makeScreenLayerBlit(screenSnapshot, visual));
+                        } else {
+                            const auto feed = std::find_if(m_screenSources.cbegin(), m_screenSources.cend(),
+                                [&](const auto& entry) { return entry.first == spec.layer; });
+                            if (feed != m_screenSources.cend()) {
+                                flushVisuals();
+                                processors.push_back(makeLiveScreenLayer(visual,
+                                    [source = feed->second] { return source->latest(); }));
+                            }
                         }
                         continue;
                     }
@@ -8615,7 +9385,23 @@ config::HydrocapVideoTrackConfig HydrocapMainWindow::currentVideoTrack() const
 {
     // 复用同一张映射表：预览/截图与录制看到的必须是同一个目标，否则"预览里是对的、
     // 录出来是另一块屏"这种问题根本查不出来。
-    return effectiveRecordingSettings().toConfig().video;
+    auto video = effectiveRecordingSettings().toConfig().video;
+    if (const auto* source = screenInputLayer()) {
+        applyScreenTarget(video, sourceLayerConfig(*source));
+    }
+    return video;
+}
+
+const HydrocapMainWindow::SourceLayer* HydrocapMainWindow::screenInputLayer() const
+{
+    if (m_hotkeyOverrideActive || (!m_advancedMode && !m_inheritFullSources)) {
+        return nullptr;
+    }
+    const auto source = std::find_if(m_sourceLayers.cbegin(), m_sourceLayers.cend(),
+        [](const SourceLayer& layer) {
+            return layer.kind == SourceKind::Screen && !layer.hidden && !layer.value.isEmpty();
+        });
+    return source == m_sourceLayers.cend() ? nullptr : &*source;
 }
 
 void HydrocapMainWindow::closeEvent(QCloseEvent* event)
