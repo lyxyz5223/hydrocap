@@ -10,6 +10,7 @@
 #include <QCameraDevice>
 #include <QCameraFormat>
 #include <QByteArray>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
@@ -17,6 +18,7 @@
 #include <QPointer>
 #include <QSize>
 #include <QThread>
+#include <QTimer>
 #include <QVideoFrame>
 #include <QVideoSink>
 
@@ -632,11 +634,34 @@ public:
         m_captureSession->setCamera(m_camera);
         m_convertClock.start();
         m_lastConvertMs = -1000;
+        if (qEnvironmentVariableIntValue("HYDROCAP_PROFILE_CAMERA") == 1) {
+            m_frameCounts = {};
+            auto* timer = new QTimer(this);
+            timer->setInterval(5000);
+            m_frameStatsTimer = timer;
+            connect(timer, &QTimer::timeout, this, [this, name = device.description()] {
+                const auto elapsedMs = m_frameStatsClock.restart();
+                const auto counts = std::exchange(m_frameCounts, {});
+                const auto fps = [elapsedMs](int frames) {
+                    return QString::number(1000.0 * frames / elapsedMs, 'f', 1);
+                };
+                qInfo().nospace() << "camera-frame-stats device=" << name
+                    << " interval_ms=" << elapsedMs
+                    << " received=" << counts.received << " received_fps=" << fps(counts.received)
+                    << " invalid=" << counts.invalid << " throttled=" << counts.throttled
+                    << " converted=" << counts.converted << " converted_fps=" << fps(counts.converted)
+                    << " failed=" << counts.received - counts.invalid - counts.throttled - counts.converted;
+            });
+            m_frameStatsClock.start();
+            timer->start();
+        }
         m_camera->start();
     }
 
     void stop()
     {
+        delete m_frameStatsTimer;
+        m_frameStatsTimer = nullptr;
         if (m_camera != nullptr) {
             m_camera->stop();
         }
@@ -658,7 +683,14 @@ signals:
 private:
     void onVideoFrame(const QVideoFrame& frame)
     {
+        const bool measure = m_frameStatsTimer != nullptr;
+        if (measure) {
+            ++m_frameCounts.received;
+        }
         if (!frame.isValid()) {
+            if (measure) {
+                ++m_frameCounts.invalid;
+            }
             return;
         }
         // 摄像头可能以 60 fps 出帧，但画中画/预览每秒 30 帧已经足够。这里在
@@ -666,6 +698,9 @@ private:
         // 都是按帧计费的，减半能明显降低录制时对桌面合成和鼠标跟手感的干扰。
         const qint64 now = m_convertClock.isValid() ? m_convertClock.elapsed() : 0;
         if (now - m_lastConvertMs < 30) {
+            if (measure) {
+                ++m_frameCounts.throttled;
+            }
             return;
         }
         m_lastConvertMs = now;
@@ -678,6 +713,9 @@ private:
         if (image.isNull()) {
             return;
         }
+        if (measure) {
+            ++m_frameCounts.converted;
+        }
         emit frameReady(std::move(image));
     }
 
@@ -686,6 +724,14 @@ private:
     QVideoSink* m_sink{nullptr};
     QElapsedTimer m_convertClock;
     qint64 m_lastConvertMs{-1000};
+    QTimer* m_frameStatsTimer{nullptr};
+    QElapsedTimer m_frameStatsClock;
+    struct FrameCounts {
+        int received{0};
+        int invalid{0};
+        int throttled{0};
+        int converted{0};
+    } m_frameCounts;
 };
 
 HydrocapCameraRect computeCameraRect(int frameWidth, int frameHeight, int imageWidth,
