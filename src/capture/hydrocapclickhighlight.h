@@ -39,6 +39,7 @@ struct HydrocapClickMark {
     std::int32_t x{0};        /**< 光标位置 X（虚拟桌面坐标，可为负）。 */
     std::int32_t y{0};        /**< 光标位置 Y。 */
     std::int64_t timeMs{0};   /**< 落在同一个单调时间轴上的毫秒时刻。 */
+    std::uint8_t button{1};
 };
 
 /**
@@ -56,6 +57,18 @@ struct HydrocapClickHighlightStyle {
     std::uint8_t shadowGreen{0}; /**< 阴影色。 */
     std::uint8_t shadowBlue{0};  /**< 阴影色。 */
     std::uint32_t ringWidthPx{0}; /**< 环宽（像素）；0 表示自动。 */
+    std::uint8_t buttonMask{7};
+    std::uint32_t rightColor{0xffffffff};
+    std::uint32_t middleColor{0xffffffff};
+    std::int32_t offsetX{0};
+    std::int32_t offsetY{0};
+
+    [[nodiscard]] std::uint32_t colorFor(std::uint8_t button) const noexcept
+    {
+        const auto custom = button == 2 ? rightColor : button == 4 ? middleColor : 0xffffffffu;
+        return custom == 0xffffffffu ? (std::uint32_t(red) << 16) | (std::uint32_t(green) << 8) | blue
+                                     : custom;
+    }
 
     /**
      * @brief 判断样式是否可用。

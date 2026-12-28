@@ -120,6 +120,23 @@ TEST(HydrocapClickHighlight, RingIsPaintedInBgraOrder)
     EXPECT_EQ(ring[3], Frame::kBackground);
 }
 
+TEST(HydrocapClickHighlight, ButtonFilterColorAndOffsetApplyTogether)
+{
+    Frame frame;
+    auto style = styleForTest();
+    style.buttonMask = 2;
+    style.rightColor = 0x0000ff;
+    style.offsetX = 6;
+    style.offsetY = 2;
+    style.ringWidthPx = 2;
+    const std::vector<HydrocapClickMark> marks{{10, 10, 0, 1}, {30, 24, 0, 2}};
+    ASSERT_TRUE(HydrocapClickHighlightRenderer::draw(style, marks, 0, regionFor(frame),
+        frame.pixels.data(), Frame::kWidth * 4, Frame::kWidth, Frame::kHeight).ok());
+    EXPECT_EQ(frame.at(22, 12)[0], Frame::kBackground);
+    EXPECT_EQ(frame.at(42, 26)[0], 255);
+    EXPECT_EQ(frame.at(42, 26)[2], 0);
+}
+
 TEST(HydrocapClickHighlight, ConfiguredWidthChangesTheRecordedRing)
 {
     Frame thin;

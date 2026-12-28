@@ -12,6 +12,7 @@
 #include "capture/hydrocapscreengrabber.h"
 
 #include <memory>
+#include <windows.h>
 
 namespace hydrocap::capture {
 
@@ -28,5 +29,6 @@ namespace hydrocap::capture {
  *       GetSystemMetrics 与 BitBlt 拿到的是被系统虚拟化过的尺寸，录出来的画面会糊一圈。
  */
 [[nodiscard]] bool enablePerMonitorDpiAwareness() noexcept;
+void drawGdiCursor(HDC target, int originX, int originY, const HydrocapGrabRegion& region);
 
 } // namespace hydrocap::capture

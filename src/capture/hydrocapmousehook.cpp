@@ -54,6 +54,7 @@ LRESULT CALLBACK onMouseEvent(int code, WPARAM wParam, LPARAM lParam)
             HydrocapClickMark mark;
             mark.x = static_cast<std::int32_t>(info->pt.x);
             mark.y = static_cast<std::int32_t>(info->pt.y);
+            mark.button = wParam == WM_RBUTTONDOWN ? 2 : wParam == WM_MBUTTONDOWN ? 4 : 1;
             mark.timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now().time_since_epoch())
                               .count();

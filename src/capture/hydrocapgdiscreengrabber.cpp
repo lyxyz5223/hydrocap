@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <utility>
@@ -132,7 +133,7 @@ public:
                     "BitBlt 抓屏失败（会话已锁定或桌面不可访问）"};
         }
         if (region.drawCursor) {
-            drawCursor(region);
+            drawGdiCursor(m_res.memoryDc, region.x, region.y, region);
         }
 
         // GDI 写入的是同一块内存，读之前冲刷一次，保证看到完整像素
@@ -183,17 +184,6 @@ private:
      * @note 用 DrawIconEx(DI_NORMAL) 而不是手写 AND/XOR 蒙版：光标带阴影与半透明边缘时
      *       只有系统那套合成规则能画对，也是 gdigrab 的做法。
      */
-    void drawCursor(const HydrocapGrabRegion& region) const
-    {
-        CURSORINFO cursor{};
-        cursor.cbSize = sizeof(cursor);
-        if (GetCursorInfo(&cursor) == FALSE || (cursor.flags & CURSOR_SHOWING) == 0) {
-            return;
-        }
-        const int x = static_cast<int>(cursor.ptScreenPos.x) - region.x;
-        const int y = static_cast<int>(cursor.ptScreenPos.y) - region.y;
-        DrawIconEx(m_res.memoryDc, x, y, cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-    }
 
     HydrocapGdiResources m_res; /**< GDI 资源。 */
 };
@@ -225,6 +215,48 @@ bool applyPerMonitorDpiAwareness() noexcept
 }
 
 } // namespace
+
+void drawGdiCursor(HDC target, int originX, int originY, const HydrocapGrabRegion& region)
+{
+    CURSORINFO cursor{sizeof(CURSORINFO)};
+    if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING)) {
+        return;
+    }
+    const int x = cursor.ptScreenPos.x - originX;
+    const int y = cursor.ptScreenPos.y - originY;
+    if (region.cursorEffects.empty()) {
+        DrawIconEx(target, x, y, cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        return;
+    }
+    for (const auto& effect : region.cursorEffects) {
+        const int centerX = x + effect.offsetX, centerY = y + effect.offsetY;
+        if (effect.style == 1) {
+            const int radius = std::max(2, static_cast<int>(std::lround(6 * effect.scale)));
+            const auto brush = SelectObject(target, GetStockObject(WHITE_BRUSH));
+            const auto pen = SelectObject(target, GetStockObject(BLACK_PEN));
+            Ellipse(target, centerX - radius, centerY - radius, centerX + radius, centerY + radius);
+            SelectObject(target, pen);
+            SelectObject(target, brush);
+            continue;
+        }
+        const auto handle = effect.style == 2 ? LoadCursorW(nullptr, MAKEINTRESOURCEW(32515)) : cursor.hCursor;
+        ICONINFO info{};
+        int width = GetSystemMetrics(SM_CXCURSOR), height = GetSystemMetrics(SM_CYCURSOR);
+        if (GetIconInfo(handle, &info)) {
+            BITMAP bitmap{};
+            if (GetObjectW(info.hbmColor ? info.hbmColor : info.hbmMask, sizeof(bitmap), &bitmap)) {
+                width = bitmap.bmWidth;
+                height = info.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
+            }
+            if (info.hbmColor) DeleteObject(info.hbmColor);
+            if (info.hbmMask) DeleteObject(info.hbmMask);
+        }
+        DrawIconEx(target, centerX - static_cast<int>(std::lround(info.xHotspot * effect.scale)),
+            centerY - static_cast<int>(std::lround(info.yHotspot * effect.scale)), handle,
+            std::max(1, static_cast<int>(std::lround(width * effect.scale))),
+            std::max(1, static_cast<int>(std::lround(height * effect.scale))), 0, nullptr, DI_NORMAL);
+    }
+}
 
 std::unique_ptr<HydrocapScreenGrabber> createGdiScreenGrabber()
 {

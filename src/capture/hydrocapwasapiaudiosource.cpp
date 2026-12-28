@@ -6,8 +6,10 @@
 #include <windows.h>
 
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
+#include <wrl.h>
 
 #include <chrono>
 #include <cstring>
@@ -16,6 +18,69 @@
 
 namespace hydrocap::capture {
 namespace {
+
+class ProcessAudioActivation final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IActivateAudioInterfaceCompletionHandler, Microsoft::WRL::FtmBase> {
+public:
+    ~ProcessAudioActivation() override { if (ready) CloseHandle(ready); }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* operation) override
+    {
+        Microsoft::WRL::ComPtr<IUnknown> object;
+        HRESULT activated = E_FAIL;
+        result = operation->GetActivateResult(&activated, &object);
+        if (SUCCEEDED(result)) {
+            result = FAILED(activated) ? activated : object ? object.As(&client) : E_POINTER;
+        }
+        SetEvent(ready);
+        return S_OK;
+    }
+
+    HANDLE ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    PROPVARIANT activation{};
+    HRESULT result{E_FAIL};
+    Microsoft::WRL::ComPtr<IAudioClient> client;
+};
+
+HRESULT activateProcessAudio(DWORD pid, const std::wstring& expectedPath, IAudioClient** client)
+{
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    std::wstring path(32768, L'\0');
+    DWORD length = static_cast<DWORD>(path.size());
+    const bool identified = QueryFullProcessImageNameW(process, 0, path.data(), &length) != FALSE;
+    CloseHandle(process);
+    path.resize(length);
+    if (!identified || expectedPath.empty() || _wcsicmp(expectedPath.c_str(), path.c_str()) != 0) {
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
+    auto completion = Microsoft::WRL::Make<ProcessAudioActivation>();
+    if (!completion || !completion->ready) {
+        return E_OUTOFMEMORY;
+    }
+    completion->params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    completion->params.ProcessLoopbackParams = {pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE};
+    completion->activation.vt = VT_BLOB;
+    completion->activation.blob.cbSize = sizeof(completion->params);
+    completion->activation.blob.pBlobData = reinterpret_cast<BYTE*>(&completion->params);
+    Microsoft::WRL::ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+    const auto status = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        __uuidof(IAudioClient), &completion->activation, completion.Get(), &operation);
+    if (FAILED(status)) {
+        return status;
+    }
+    if (WaitForSingleObject(completion->ready, 5000) != WAIT_OBJECT_0) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    if (SUCCEEDED(completion->result)) {
+        *client = completion->client.Detach();
+    }
+    return completion->result;
+}
 
 /**
  * @brief 由通道数推声道布局。
@@ -132,6 +197,7 @@ std::wstring toWide(const std::string& text)
  *       采集与 prepare() 的试开各用各的实例，不会并发共享。
  */
 struct HydrocapWasapiAudioSource::Impl {
+    HANDLE packetReady{nullptr};
     IMMDeviceEnumerator* enumerator{nullptr}; /**< 设备枚举器。 */
     IMMDevice* device{nullptr};               /**< 打开的设备。 */
     IAudioClient* client{nullptr};            /**< 音频客户端。 */
@@ -321,67 +387,90 @@ HydrocapStatus HydrocapWasapiAudioSource::openDeviceCore(Impl& impl, bool startC
                             "CoInitializeEx failed: " + formatHresult(comResult)};
     }
 
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                  __uuidof(IMMDeviceEnumerator),
-                                  reinterpret_cast<void**>(&impl.enumerator));
-    if (FAILED(hr)) {
-        return HydrocapStatus{mapHresult(hr),
-                            "cannot create the audio device enumerator: " + formatHresult(hr)};
-    }
-
-    // 回环录的是渲染设备的输出，所以选设备的方向与"是不是回环"相反。
-    const EDataFlow flow = m_options.loopback ? eRender : eCapture;
-    if (m_options.deviceId.empty()) {
-        hr = impl.enumerator->GetDefaultAudioEndpoint(flow, eConsole, &impl.device);
+    HRESULT hr = S_OK;
+    WAVEFORMATEX processFormat{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+    const bool processLoopback = m_options.loopback && m_options.loopbackProcessId != 0;
+    if (processLoopback) {
+        hr = activateProcessAudio(m_options.loopbackProcessId, toWide(m_options.loopbackProcessPath),
+                                  &impl.client);
+        if (FAILED(hr)) {
+            return HydrocapStatus{mapHresult(hr),
+                "cannot open application audio; reselect the running application: " + formatHresult(hr)};
+        }
     } else {
-        const std::wstring id = toWide(m_options.deviceId);
-        hr = id.empty() ? E_INVALIDARG : impl.enumerator->GetDevice(id.c_str(), &impl.device);
-    }
-    if (FAILED(hr)) {
-        return HydrocapStatus{mapHresult(hr),
-                            "no usable audio device for this direction: " + formatHresult(hr)};
-    }
+        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),
+                                      reinterpret_cast<void**>(&impl.enumerator));
+        if (FAILED(hr)) {
+            return HydrocapStatus{mapHresult(hr),
+                                "cannot create the audio device enumerator: " + formatHresult(hr)};
+        }
 
-    hr = impl.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                               reinterpret_cast<void**>(&impl.client));
-    if (FAILED(hr)) {
-        return HydrocapStatus{mapHresult(hr),
-                            "cannot activate the audio client: " + formatHresult(hr)};
-    }
+        // 回环录的是渲染设备的输出，所以选设备的方向与"是不是回环"相反。
+        const EDataFlow flow = m_options.loopback ? eRender : eCapture;
+        if (m_options.deviceId.empty()) {
+            hr = impl.enumerator->GetDefaultAudioEndpoint(flow, eConsole, &impl.device);
+        } else {
+            const std::wstring id = toWide(m_options.deviceId);
+            hr = id.empty() ? E_INVALIDARG : impl.enumerator->GetDevice(id.c_str(), &impl.device);
+        }
+        if (FAILED(hr)) {
+            return HydrocapStatus{mapHresult(hr),
+                                "no usable audio device for this direction: " + formatHresult(hr)};
+        }
 
-    hr = impl.client->GetMixFormat(&impl.mixFormat);
-    if (FAILED(hr) || impl.mixFormat == nullptr) {
-        return HydrocapStatus{mapHresult(hr),
-                            "cannot read the device mix format: " + formatHresult(hr)};
+        hr = impl.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                   reinterpret_cast<void**>(&impl.client));
+        if (FAILED(hr)) {
+            return HydrocapStatus{mapHresult(hr),
+                                "cannot activate the audio client: " + formatHresult(hr)};
+        }
+
+        hr = impl.client->GetMixFormat(&impl.mixFormat);
+        if (FAILED(hr) || impl.mixFormat == nullptr) {
+            return HydrocapStatus{mapHresult(hr),
+                                "cannot read the device mix format: " + formatHresult(hr)};
+        }
     }
+    const auto* mixFormat = processLoopback ? &processFormat : impl.mixFormat;
 
     media::HydrocapAudioFormat format{};
-    if (!readFormat(*impl.mixFormat, format)) {
+    if (!readFormat(*mixFormat, format)) {
         return HydrocapStatus{HydrocapErrorCode::NotSupported,
-                            "unsupported device mix format: " + std::to_string(impl.mixFormat->nSamplesPerSec)
-                                + " Hz / " + std::to_string(impl.mixFormat->nChannels) + " ch / "
-                                + std::to_string(impl.mixFormat->wBitsPerSample) + " bit"};
+                            "unsupported device mix format: " + std::to_string(mixFormat->nSamplesPerSec)
+                                + " Hz / " + std::to_string(mixFormat->nChannels) + " ch / "
+                                + std::to_string(mixFormat->wBitsPerSample) + " bit"};
     }
 
     // 每次拷贝的字节数一律按 nBlockAlign 走，所以先确认它与"位深 × 通道"推出来的一致。
     // 24 位装在 32 位容器里这类格式，wBitsPerSample 报 24 而 nBlockAlign 按 4 字节算；
     // 继续按推算值拷贝，少的会错位、多的会越界读设备缓冲。对不上就明确拒绝。
     const std::size_t expectedBlockAlign = format.bytesPerFrame();
-    if (static_cast<std::size_t>(impl.mixFormat->nBlockAlign) != expectedBlockAlign) {
+    if (static_cast<std::size_t>(mixFormat->nBlockAlign) != expectedBlockAlign) {
         return HydrocapStatus{HydrocapErrorCode::NotSupported,
                             "device block align does not match its sample format: nBlockAlign="
-                                + std::to_string(impl.mixFormat->nBlockAlign) + ", expected="
+                                + std::to_string(mixFormat->nBlockAlign) + ", expected="
                                 + std::to_string(expectedBlockAlign)};
     }
     impl.bytesPerFrame = expectedBlockAlign;
 
-    const DWORD flags = m_options.loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+    DWORD flags = m_options.loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+    if (processLoopback) {
+        flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+    }
     // 共享模式下 hnsBufferDuration 传 0 表示用设备默认周期；回环也走共享模式，
     // 独占模式会抢走其它程序的音频输出，录屏工具不该这么做。
-    hr = impl.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, impl.mixFormat, nullptr);
+    hr = impl.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, mixFormat, nullptr);
     if (FAILED(hr)) {
         return HydrocapStatus{mapHresult(hr),
                             "cannot initialize the audio client: " + formatHresult(hr)};
+    }
+    if (processLoopback) {
+        impl.packetReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        hr = impl.packetReady ? impl.client->SetEventHandle(impl.packetReady) : HRESULT_FROM_WIN32(GetLastError());
+        if (FAILED(hr)) {
+            return HydrocapStatus{mapHresult(hr), "cannot set the application audio event: " + formatHresult(hr)};
+        }
     }
 
     hr = impl.client->GetService(__uuidof(IAudioCaptureClient),
@@ -421,6 +510,10 @@ void HydrocapWasapiAudioSource::closeImpl(Impl& impl) noexcept
     if (impl.client != nullptr) {
         impl.client->Release();
         impl.client = nullptr;
+    }
+    if (impl.packetReady) {
+        CloseHandle(impl.packetReady);
+        impl.packetReady = nullptr;
     }
     if (impl.device != nullptr) {
         impl.device->Release();
@@ -490,7 +583,11 @@ void HydrocapWasapiAudioSource::captureLoop()
         if (pending == 0) {
             // 轮询而不是事件驱动：回环流在部分驱动上不支持事件回调，
             // 5 ms 一次的空转开销远小于"某些机器上完全收不到数据"的代价。
-            std::this_thread::sleep_for(pause);
+            if (m_impl->packetReady) {
+                (void)WaitForSingleObject(m_impl->packetReady, static_cast<DWORD>(pause.count()));
+            } else {
+                std::this_thread::sleep_for(pause);
+            }
             continue;
         }
 

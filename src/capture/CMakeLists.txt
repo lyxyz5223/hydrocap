@@ -24,7 +24,7 @@ target_link_libraries(hydrocap_capture PUBLIC hydrocap::api PRIVATE hydrocap::lo
 # 内部头按 src/ 为根，写成 "capture/xxx.h"，与公共头的 "hydrocap/xxx.h" 区分开
 target_include_directories(hydrocap_capture PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
-target_link_libraries(hydrocap_capture PRIVATE user32 gdi32 dwmapi shcore ole32 uuid)
+target_link_libraries(hydrocap_capture PRIVATE user32 gdi32 dwmapi shcore ole32 uuid mmdevapi)
 # DDA 后端要 D3D11 与 DXGI（都是 Windows 自带系统库，无需分发）。
 target_link_libraries(hydrocap_capture PRIVATE d3d11 dxgi)
 # WGC 后端要 C++/WinRT：头文件随 Windows SDK 分发（Include/<ver>/cppwinrt），

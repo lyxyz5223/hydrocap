@@ -268,7 +268,7 @@ private:
                       const HydrocapGrabRegion& region) const
     {
         if (region.drawCursor) {
-            drawCursor(target.dc, clientOrigin);
+            drawGdiCursor(target.dc, clientOrigin.x, clientOrigin.y, region);
         }
         if (region.hasClickHighlight() && region.clickHotspot != nullptr) {
             const std::int64_t nowMs =
@@ -312,19 +312,6 @@ private:
         SetBrushOrgEx(m_output.dc, 0, 0, nullptr);
         StretchBlt(m_output.dc, targetX, targetY, targetWidth, targetHeight, client.dc, 0, 0,
                    client.width, client.height, SRCCOPY);
-    }
-
-    /** @brief 把鼠标指针画进客户区画布。 */
-    void drawCursor(HDC dc, const POINT& clientOrigin) const
-    {
-        CURSORINFO cursor{};
-        cursor.cbSize = sizeof(cursor);
-        if (GetCursorInfo(&cursor) == FALSE || (cursor.flags & CURSOR_SHOWING) == 0) {
-            return;
-        }
-        const int x = static_cast<int>(cursor.ptScreenPos.x) - clientOrigin.x;
-        const int y = static_cast<int>(cursor.ptScreenPos.y) - clientOrigin.y;
-        DrawIconEx(dc, x, y, cursor.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
     }
 
     /** @brief 把固定输出拷进 result，返回成功。 */

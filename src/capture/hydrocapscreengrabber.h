@@ -14,6 +14,7 @@
  */
 
 #include "capture/hydrocapclickhighlight.h"
+#include "hydrocap/config/hydrocaprecordingconfig.h"
 #include "hydrocap/core/hydrocapstatus.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
 #include "hydrocap/media/hydrocapvideoformat.h"
@@ -52,6 +53,7 @@ struct HydrocapGrabRegion {
 
     /** @brief 额外点击高亮样式（多实例点击高亮），逐个叠加，不合并热点表。 */
     std::vector<HydrocapClickHighlightStyle> extraClickHighlights;
+    std::vector<config::HydrocapCursorConfig> cursorEffects;
 
     /**
      * @brief 点击热点表，可为空。

@@ -106,9 +106,6 @@ HydrocapStatus HydrocapClickHighlightRenderer::drawOnNv12(
     const double scaleX = region.width > 0 ? double(width) / region.width : 1.0;
     const double scaleY = region.height > 0 ? double(height) / region.height : 1.0;
     const double scale = (scaleX + scaleY) * 0.5;
-    const auto ringY = toByte(0.299 * style.red + 0.587 * style.green + 0.114 * style.blue);
-    const auto ringU = toByte(-0.169 * style.red - 0.331 * style.green + 0.500 * style.blue + 128.0);
-    const auto ringV = toByte(0.500 * style.red - 0.419 * style.green - 0.081 * style.blue + 128.0);
     const auto shadowY = toByte(0.299 * style.shadowRed + 0.587 * style.shadowGreen
                                 + 0.114 * style.shadowBlue);
     const auto shadowU = toByte(-0.169 * style.shadowRed - 0.331 * style.shadowGreen
@@ -117,6 +114,14 @@ HydrocapStatus HydrocapClickHighlightRenderer::drawOnNv12(
                                 - 0.081 * style.shadowBlue + 128.0);
 
     for (const auto& mark : marks) {
+        if ((style.buttonMask & mark.button) == 0) {
+            continue;
+        }
+        const auto color = style.colorFor(mark.button);
+        const double r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+        const auto ringY = toByte(0.299 * r + 0.587 * g + 0.114 * b);
+        const auto ringU = toByte(-0.169 * r - 0.331 * g + 0.500 * b + 128.0);
+        const auto ringV = toByte(0.500 * r - 0.419 * g - 0.081 * b + 128.0);
         const auto age = nowMs - mark.timeMs;
         const double alpha = alphaAt(age, style.durationMs);
         if (alpha <= 0.0) {
@@ -124,8 +129,8 @@ HydrocapStatus HydrocapClickHighlightRenderer::drawOnNv12(
         }
         const double radius = std::max(1.0, radiusAt(age, style.durationMs, style.radiusPx) * scale);
         const double thickness = thicknessAt(radius, style.ringWidthPx, scale);
-        const int centerX = static_cast<int>(std::lround((double(mark.x) - region.x) * scaleX));
-        const int centerY = static_cast<int>(std::lround((double(mark.y) - region.y) * scaleY));
+        const int centerX = static_cast<int>(std::lround((double(mark.x) - region.x + style.offsetX) * scaleX));
+        const int centerY = static_cast<int>(std::lround((double(mark.y) - region.y + style.offsetY) * scaleY));
         const int extent = static_cast<int>(std::ceil(radius + edgePadding));
         const int left = std::max(0, centerX - extent) & ~1;
         const int right = std::min(width - 1, centerX + extent);
@@ -192,6 +197,10 @@ HydrocapStatus HydrocapClickHighlightRenderer::draw(const HydrocapClickHighlight
     const double scale = (scaleX + scaleY) * 0.5;
 
     for (const HydrocapClickMark& mark : marks) {
+        if ((style.buttonMask & mark.button) == 0) {
+            continue;
+        }
+        const auto color = style.colorFor(mark.button);
         const std::int64_t age = nowMs - mark.timeMs;
         const double radius = radiusAt(age, style.durationMs, style.radiusPx);
         if (radius <= 0) {
@@ -200,13 +209,13 @@ HydrocapStatus HydrocapClickHighlightRenderer::draw(const HydrocapClickHighlight
         // 虚拟桌面坐标 → 帧内坐标。区域本身有原点，点在这块之外时画出来只会是自己
         // 造的一个不存在于画面的圆圈，所以先判一次，省掉整圈无用功。
         const std::int32_t centerX = static_cast<std::int32_t>(
-            std::lround(static_cast<double>(mark.x - region.x) * scaleX));
+            std::lround(static_cast<double>(mark.x - region.x + style.offsetX) * scaleX));
         const std::int32_t centerY = static_cast<std::int32_t>(
-            std::lround(static_cast<double>(mark.y - region.y) * scaleY));
+            std::lround(static_cast<double>(mark.y - region.y + style.offsetY) * scaleY));
         const double scaledRadius = std::max(1.0, radius * scale);
         (void)drawRing(buffer, stride, width, height, centerX, centerY, scaledRadius,
-                       thicknessAt(scaledRadius, style.ringWidthPx, scale), style.red,
-                       style.green, style.blue, style.shadowRed, style.shadowGreen,
+                       thicknessAt(scaledRadius, style.ringWidthPx, scale), (color >> 16) & 255,
+                       (color >> 8) & 255, color & 255, style.shadowRed, style.shadowGreen,
                        style.shadowBlue, alphaAt(age, style.durationMs));
     }
     return {};

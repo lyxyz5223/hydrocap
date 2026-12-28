@@ -108,6 +108,20 @@ struct HydrocapClickHighlightConfig {
     std::uint8_t shadowRed{0};
     std::uint8_t shadowGreen{0};
     std::uint8_t shadowBlue{0};
+    std::uint8_t buttonMask{7};
+    std::uint32_t rightColor{0xffffffff};
+    std::uint32_t middleColor{0xffffffff};
+    std::int32_t offsetX{0};
+    std::int32_t offsetY{0};
+    bool operator==(const HydrocapClickHighlightConfig&) const = default;
+};
+
+struct HydrocapCursorConfig {
+    unsigned style{0};
+    double scale{1.0};
+    int offsetX{0};
+    int offsetY{0};
+    bool operator==(const HydrocapCursorConfig&) const = default;
 };
 
 /**
@@ -145,6 +159,7 @@ struct HydrocapVideoTrackConfig {
      */
     HydrocapCaptureBackend captureBackend{HydrocapCaptureBackend::Auto};
     bool drawCursor{true};               /**< 画面里是否包含鼠标指针。 */
+    std::vector<HydrocapCursorConfig> cursorEffects;
     /**
      * @brief 只录这个窗口（`HWND` 的十进制字符串，如 `"196717"`）；空表示不按窗口录。
      * @note 解析接受十进制与 `0x` 前缀的十六进制两种写法；**不要写前导 0**——那一位会被
@@ -200,6 +215,8 @@ struct HydrocapAudioTrackConfig {
      */
     std::string codecId;
     double volume{1.0};                  /**< 软件增益，范围 0.0 ~ 2.0。 */
+    std::uint32_t loopbackProcessId{0};
+    std::string loopbackProcessPath;
 };
 
 /**

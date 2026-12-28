@@ -70,6 +70,7 @@ HydrocapMakeStopFn makeStopForwarder(std::function<void()> onStop)
  */
 void applyClickHighlight(const config::HydrocapVideoTrackConfig& track, HydrocapGrabRegion& region)
 {
+    region.cursorEffects = track.cursorEffects;
     region.clickHighlight.enabled = track.clickHighlight;
     region.clickHighlight.radiusPx = track.clickHighlightRadius;
     region.clickHighlight.ringWidthPx = track.clickHighlightWidth;
@@ -96,6 +97,11 @@ void applyClickHighlight(const config::HydrocapVideoTrackConfig& track, Hydrocap
         style.shadowRed = extra.shadowRed;
         style.shadowGreen = extra.shadowGreen;
         style.shadowBlue = extra.shadowBlue;
+        style.buttonMask = extra.buttonMask;
+        style.rightColor = extra.rightColor;
+        style.middleColor = extra.middleColor;
+        style.offsetX = extra.offsetX;
+        style.offsetY = extra.offsetY;
         region.extraClickHighlights.push_back(style);
     }
 }
@@ -363,8 +369,9 @@ public:
             // WGC 的捕获项是**整扇窗口**（含标题栏与边框），而这里要的是客户区：区域
             // 从客户区原点起算，后端按"窗口矩形原点 → 区域"裁剪，裁出来的正好是客户区。
             // 窗口被移动时采集源按帧重取区域，后端的 grab() 也会重算局部坐标。
-            const bool wgcWanted = config.captureBackend == config::HydrocapCaptureBackend::Auto
-                || config.captureBackend == config::HydrocapCaptureBackend::Wgc;
+            const bool wgcWanted = config.cursorEffects.empty()
+                && (config.captureBackend == config::HydrocapCaptureBackend::Auto
+                    || config.captureBackend == config::HydrocapCaptureBackend::Wgc);
             if (wgcWanted && isWgcAvailable()
                 && (config.drawCursor || isWgcCursorExclusionSupported())) {
                 HydrocapWgcTarget target;
@@ -381,7 +388,7 @@ public:
                                         "创建 Windows Graphics Capture 后端失败"};
                 }
             }
-            if (config.captureBackend == config::HydrocapCaptureBackend::Wgc) {
+            if (config.cursorEffects.empty() && config.captureBackend == config::HydrocapCaptureBackend::Wgc) {
                 // 强制 WGC 却用不了：说清楚是哪一条没满足。
                 if (!isWgcAvailable()) {
                     return HydrocapStatus{HydrocapErrorCode::NotSupported,
@@ -446,7 +453,7 @@ public:
         //   * 本实现在 DXGI 上一条相对优势都没用上（脏矩形、指针形状、同屏 GPU 拷贝都
         //     没走），而 WGC 拿的就是 DWM 合成好的画面，成本更低、覆盖面更广。
         // 反过来 DDA 在 WGC 不可用时仍有价值：Win10 1809 没有非 picker 的捕获入口。
-        const config::HydrocapCaptureBackend backend = config.captureBackend;
+        const auto backend = config.cursorEffects.empty() ? config.captureBackend : config::HydrocapCaptureBackend::Gdi;
         std::unique_ptr<HydrocapScreenGrabber> grabber;
         std::string prefix = "gdi";
 
@@ -522,10 +529,15 @@ public:
         HydrocapWasapiSourceOptions options;
         options.deviceId = config.deviceId;
         options.loopback = config.loopback;
+        options.loopbackProcessId = config.loopbackProcessId;
+        options.loopbackProcessPath = config.loopbackProcessPath;
         const char* direction = config.loopback ? "loopback" : "capture";
         options.sourceId = config.deviceId.empty()
                                ? std::string{"wasapi:"} + direction + ":default"
                                : std::string{"wasapi:"} + direction + ":" + config.deviceId;
+        if (options.loopbackProcessId) {
+            options.sourceId = "wasapi:process:" + std::to_string(options.loopbackProcessId);
+        }
 
         return std::unique_ptr<port::IHydrocapAudioSource>(
             new HydrocapWasapiAudioSource(std::move(options)));

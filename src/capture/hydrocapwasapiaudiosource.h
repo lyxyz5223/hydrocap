@@ -43,6 +43,8 @@ struct HydrocapWasapiSourceOptions {
     std::string sourceId{"wasapi:default"}; /**< 稳定标识，写进日志与配置回填。 */
     std::string deviceId;                   /**< 设备 id；空表示该方向的默认设备。 */
     bool loopback{false};                   /**< true 录系统回放（扬声器），false 录麦克风。 */
+    std::uint32_t loopbackProcessId{0};
+    std::string loopbackProcessPath;
 };
 
 /**
