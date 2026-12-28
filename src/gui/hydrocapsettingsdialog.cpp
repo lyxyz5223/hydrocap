@@ -180,7 +180,7 @@ void HydrocapSettingsDialog::buildUi()
     m_closeToTrayCheck->setObjectName(QStringLiteral("settingsCloseToTrayCheck"));
     m_closeToTrayCheck->setChecked(m_initial.closeToTray);
     recordForm->addRow(m_closeToTrayCheck);
-    m_inputActivityCheck = new QCheckBox(tr("记录鼠标点击和键盘活动（Ctrl+Shift+F12 暂停或恢复）"), recordPage);
+    m_inputActivityCheck = new QCheckBox(tr("记录鼠标点击和键盘活动"), recordPage);
     m_inputActivityCheck->setObjectName(QStringLiteral("settingsInputActivityCheck"));
     m_inputActivityCheck->setChecked(m_initial.recordInputActivity);
     m_inputActivityCheck->setToolTip(tr("键盘轨仅记录活动时间。隐私快捷键仅控制输入事件轨，屏幕和音频继续录制。"));
@@ -192,7 +192,7 @@ void HydrocapSettingsDialog::buildUi()
         auto* edit = new QKeySequenceEdit(QKeySequence::fromString(value, QKeySequence::PortableText),
                                          shortcutsPage);
         edit->setObjectName(name);
-        edit->setToolTip(tr("按下修饰键加字母、数字或功能键。清空可禁用；Ctrl+Shift+F12 为隐私快捷键，不能占用。"));
+        edit->setToolTip(tr("按下修饰键加字母、数字或功能键。清空可禁用。"));
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
         edit->setClearButtonEnabled(true);
         edit->setMaximumSequenceLength(1);
@@ -201,15 +201,17 @@ void HydrocapSettingsDialog::buildUi()
     };
     m_screenshotShortcut = shortcutEdit(m_initial.screenshotShortcut, QStringLiteral("screenshotShortcutEdit"));
     m_recordingShortcut = shortcutEdit(m_initial.recordingShortcut, QStringLiteral("recordingShortcutEdit"));
+    m_inputActivityShortcut = shortcutEdit(m_initial.inputActivityShortcut, QStringLiteral("inputActivityShortcutEdit"));
     shortcutsForm->addRow(tr("截图并编辑"), m_screenshotShortcut);
     shortcutsForm->addRow(tr("录屏快捷栏"), m_recordingShortcut);
+    shortcutsForm->addRow(tr("暂停或恢复输入活动记录"), m_inputActivityShortcut);
 
-    // ── 音视频 ────────────────────────────────────────────────────────
-    auto* avPage = new QWidget(tabs);
-    auto* avForm = new QFormLayout(avPage);
-    avForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    // 声音
+    auto* audioPage = new QWidget(tabs);
+    auto* audioForm = new QFormLayout(audioPage);
+    audioForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
-    m_audioModeCombo = new HydrocapComboBox(avPage);
+    m_audioModeCombo = new HydrocapComboBox(audioPage);
     m_audioModeCombo->setObjectName(QStringLiteral("settingsAudioModeCombo"));
     m_audioModeCombo->addItem(tr("不录制声音"), kAudioNone);
     m_audioModeCombo->addItem(tr("麦克风"), kAudioMic);
@@ -217,7 +219,7 @@ void HydrocapSettingsDialog::buildUi()
     m_audioModeCombo->addItem(tr("麦克风 + 系统声音"), kAudioMix);
     selectByData(m_audioModeCombo, static_cast<int>(m_initial.audioMode), 0);
 
-    m_audioDeviceCombo = new HydrocapComboBox(avPage);
+    m_audioDeviceCombo = new HydrocapComboBox(audioPage);
     m_audioDeviceCombo->setObjectName(QStringLiteral("settingsAudioDeviceCombo"));
     m_audioDevices.clear();
     if (m_runtime.devices != nullptr) {
@@ -229,42 +231,46 @@ void HydrocapSettingsDialog::buildUi()
     }
 
     // 混音第二路（系统回环）的设备：只有选了混音才显示。填充放到 addRow 之后
-    // （见 avForm->addRow 那几行），因为 setRowVisible 要求控件已经在表单里。
-    m_audioDevice2Combo = new HydrocapComboBox(avPage);
+    // （见 audioForm->addRow 那几行），因为 setRowVisible 要求控件已经在表单里。
+    m_audioDevice2Combo = new HydrocapComboBox(audioPage);
     m_audioDevice2Combo->setObjectName(QStringLiteral("settingsAudioDevice2Combo"));
 
-    m_volumeSlider = new QSlider(Qt::Horizontal, avPage);
+    m_volumeSlider = new QSlider(Qt::Horizontal, audioPage);
     m_volumeSlider->setObjectName(QStringLiteral("settingsVolumeSlider"));
     m_volumeSlider->setRange(0, 200);
     m_volumeSlider->setValue(qRound(m_initial.volume * 100.0));
-    m_volumeLabel = new QLabel(QStringLiteral("%1%").arg(m_volumeSlider->value()), avPage);
+    m_volumeLabel = new QLabel(QStringLiteral("%1%").arg(m_volumeSlider->value()), audioPage);
     m_volumeLabel->setObjectName(QStringLiteral("settingsVolumeLabel"));
     auto* volumeRow = new QHBoxLayout();
     volumeRow->setObjectName(QStringLiteral("volumeRow"));
     volumeRow->addWidget(m_volumeSlider, 1);
     volumeRow->addWidget(m_volumeLabel);
 
-    m_cursorCheck = new QCheckBox(tr("画面中显示鼠标指针"), avPage);
+    // 鼠标指针和点击光圈
+    auto* mousePage = new QWidget(tabs);
+    auto* mouseForm = new QFormLayout(mousePage);
+    mouseForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_cursorCheck = new QCheckBox(tr("画面中显示鼠标指针"), mousePage);
     m_cursorCheck->setObjectName(QStringLiteral("settingsCursorCheck"));
     m_cursorCheck->setChecked(m_initial.drawCursor);
 
-    m_clickHighlightCheck = new QCheckBox(tr("将点击光圈录入视频"), avPage);
+    m_clickHighlightCheck = new QCheckBox(tr("将点击光圈录入视频"), mousePage);
     m_clickHighlightCheck->setObjectName(QStringLiteral("settingsClickHighlightCheck"));
     m_clickHighlightCheck->setChecked(m_initial.clickHighlight);
-    m_clickRadiusSpin = new QSpinBox(avPage);
+    m_clickRadiusSpin = new QSpinBox(mousePage);
     m_clickRadiusSpin->setObjectName(QStringLiteral("settingsClickRadiusSpin"));
     m_clickRadiusSpin->setRange(2, 400);
     m_clickRadiusSpin->setValue(m_initial.clickHighlightRadius);
     m_clickRadiusSpin->setSuffix(tr(" px"));
     m_clickRadiusSpin->setMinimumWidth(100);
     m_clickRadiusSpin->setToolTip(tr("光圈外圈半径（像素）"));
-    m_clickWidthSpin = new QSpinBox(avPage);
+    m_clickWidthSpin = new QSpinBox(mousePage);
     m_clickWidthSpin->setObjectName(QStringLiteral("settingsClickWidthSpin"));
     m_clickWidthSpin->setRange(0, m_clickRadiusSpin->value() - 1);
     m_clickWidthSpin->setSpecialValueText(tr("自动"));
     m_clickWidthSpin->setSuffix(tr(" px"));
     m_clickWidthSpin->setValue(m_initial.clickHighlightWidth);
-    m_clickDurationSpin = new QSpinBox(avPage);
+    m_clickDurationSpin = new QSpinBox(mousePage);
     m_clickDurationSpin->setObjectName(QStringLiteral("settingsClickDurationSpin"));
     m_clickDurationSpin->setRange(50, 5000);
     m_clickDurationSpin->setSingleStep(50);
@@ -272,7 +278,7 @@ void HydrocapSettingsDialog::buildUi()
     m_clickDurationSpin->setSuffix(tr(" ms"));
     m_clickDurationSpin->setMinimumWidth(110);
     m_clickColor = m_initial.clickHighlightColor;
-    m_clickColorButton = new HydrocapFlatButton(avPage);
+    m_clickColorButton = new HydrocapFlatButton(mousePage);
     m_clickColorButton->setObjectName(QStringLiteral("settingsClickColorButton"));
     m_clickColorButton->setFixedSize(52, 24);
     m_clickColorButton->setCursor(Qt::PointingHandCursor);
@@ -280,14 +286,14 @@ void HydrocapSettingsDialog::buildUi()
     connect(m_clickColorButton, &QPushButton::clicked, this,
             &HydrocapSettingsDialog::chooseClickColor);
     m_clickShadowColor = m_initial.clickHighlightShadowColor;
-    m_clickShadowColorButton = new HydrocapFlatButton(avPage);
+    m_clickShadowColorButton = new HydrocapFlatButton(mousePage);
     m_clickShadowColorButton->setObjectName(QStringLiteral("settingsClickShadowColorButton"));
     m_clickShadowColorButton->setFixedSize(52, 24);
     m_clickShadowColorButton->setCursor(Qt::PointingHandCursor);
     applyColorSwatch(m_clickShadowColorButton, tr("光圈柔边颜色"), m_clickShadowColor);
     connect(m_clickShadowColorButton, &QPushButton::clicked, this,
             &HydrocapSettingsDialog::chooseClickShadowColor);
-    m_clickOptions = new QWidget(avPage);
+    m_clickOptions = new QWidget(mousePage);
     auto* clickLayout = new QHBoxLayout(m_clickOptions);
     clickLayout->setContentsMargins(0, 0, 0, 0);
     auto* appearance = new QFormLayout();
@@ -338,7 +344,7 @@ void HydrocapSettingsDialog::buildUi()
     connect(m_clickHighlightCheck, &QCheckBox::toggled, this, syncClick);
     syncClick();
 
-    m_backendCombo = new HydrocapComboBox(avPage);
+    m_backendCombo = new HydrocapComboBox(tabs);
     m_backendCombo->setObjectName(QStringLiteral("settingsBackendCombo"));
     m_backendCombo->addItem(tr("自动（优先系统捕获）"),
                             static_cast<int>(config::HydrocapCaptureBackend::Auto));
@@ -350,7 +356,7 @@ void HydrocapSettingsDialog::buildUi()
                             static_cast<int>(config::HydrocapCaptureBackend::Gdi));
     selectByData(m_backendCombo, static_cast<int>(m_initial.captureBackend), 0);
 
-    m_encoderCombo = new HydrocapComboBox(avPage);
+    m_encoderCombo = new HydrocapComboBox(tabs);
     m_encoderCombo->setObjectName(QStringLiteral("settingsEncoderCombo"));
     m_encoderCombo->addItem(tr("自动（30fps 软件优先，60fps 硬件优先）"),
                             static_cast<int>(port::HydrocapEncoderPreference::Auto));
@@ -360,13 +366,14 @@ void HydrocapSettingsDialog::buildUi()
                             static_cast<int>(port::HydrocapEncoderPreference::Hardware));
     selectByData(m_encoderCombo, static_cast<int>(m_initial.encoderPreference), 0);
 
+    auto* cameraPage = new QWidget(tabs);
     // 摄像头画中画（FR-A2）：采集用 Qt Multimedia，会话侧只看到合成器接口，所以
     // 这里的设备枚举也走 Qt，和上面的音频设备不是同一套 id。
-    m_cameraCheck = new QCheckBox(tr("启用摄像头画中画"), avPage);
+    m_cameraCheck = new QCheckBox(tr("启用摄像头画中画"), cameraPage);
     m_cameraCheck->setObjectName(QStringLiteral("settingsCameraCheck"));
     m_cameraCheck->setChecked(m_initial.cameraEnabled);
 
-    m_cameraDeviceCombo = new HydrocapComboBox(avPage);
+    m_cameraDeviceCombo = new HydrocapComboBox(tabs);
     m_cameraDeviceCombo->setObjectName(QStringLiteral("settingsCameraDeviceCombo"));
     m_cameraDeviceCombo->addItem(tr("系统默认摄像头"), QString());
     for (const QCameraDevice& camera : QMediaDevices::videoInputs()) {
@@ -381,7 +388,7 @@ void HydrocapSettingsDialog::buildUi()
     }
     selectByData(m_cameraDeviceCombo, m_initial.cameraDeviceId, 0);
 
-    m_cameraCornerCombo = new HydrocapComboBox(avPage);
+    m_cameraCornerCombo = new HydrocapComboBox(tabs);
     m_cameraCornerCombo->setObjectName(QStringLiteral("settingsCameraCornerCombo"));
     m_cameraCornerCombo->addItem(tr("右下角"),
                                  static_cast<int>(HydrocapCameraCorner::BottomRight));
@@ -393,7 +400,7 @@ void HydrocapSettingsDialog::buildUi()
                                  static_cast<int>(HydrocapCameraCorner::TopLeft));
     selectByData(m_cameraCornerCombo, static_cast<int>(m_initial.cameraCorner), 0);
 
-    m_cameraScaleSpin = new QSpinBox(avPage);
+    m_cameraScaleSpin = new QSpinBox(cameraPage);
     m_cameraScaleSpin->setObjectName(QStringLiteral("settingsCameraScaleSpin"));
     m_cameraScaleSpin->setRange(5, 80);
     m_cameraScaleSpin->setSuffix(tr(" %"));
@@ -401,18 +408,18 @@ void HydrocapSettingsDialog::buildUi()
         std::clamp(static_cast<int>(std::lround(m_initial.cameraScale * 100.0)), 5, 80));
     m_cameraScaleSpin->setToolTip(tr("画中画宽度占录制画面的比例；高度按摄像头画面宽高比计算。"));
 
-    m_cameraMirrorCheck = new QCheckBox(tr("左右镜像"), avPage);
+    m_cameraMirrorCheck = new QCheckBox(tr("左右镜像"), cameraPage);
     m_cameraMirrorCheck->setObjectName(QStringLiteral("settingsCameraMirrorCheck"));
     m_cameraMirrorCheck->setChecked(m_initial.cameraMirror);
 
-    m_cameraPreviewCheck = new QCheckBox(tr("录制时在屏幕上显示画中画"), avPage);
+    m_cameraPreviewCheck = new QCheckBox(tr("录制时在屏幕上显示画中画"), cameraPage);
     m_cameraPreviewCheck->setObjectName(QStringLiteral("settingsCameraPreviewCheck"));
     m_cameraPreviewCheck->setChecked(m_initial.cameraPreview);
     m_cameraPreviewCheck->setToolTip(
         tr("拖动画中画预览可调整视频中的位置，拖动边缘可调整大小。"));
     m_cameraPreviewCheck->setEnabled(m_initial.cameraEnabled);
 
-    m_cameraClickThroughCheck = new QCheckBox(tr("允许点击画中画下方的窗口"), avPage);
+    m_cameraClickThroughCheck = new QCheckBox(tr("允许点击画中画下方的窗口"), cameraPage);
     m_cameraClickThroughCheck->setObjectName(QStringLiteral("settingsCameraClickThroughCheck"));
     m_cameraClickThroughCheck->setChecked(m_initial.cameraClickThrough);
     m_cameraClickThroughCheck->setToolTip(
@@ -433,16 +440,17 @@ void HydrocapSettingsDialog::buildUi()
     connect(m_cameraPreviewCheck, &QCheckBox::toggled, this, syncCamera);
     syncCamera();
 
-    avForm->addRow(tr("音源"), m_audioModeCombo);
-    avForm->addRow(tr("设备"), m_audioDeviceCombo);
-    avForm->addRow(tr("系统声音设备"), m_audioDevice2Combo);
-    avForm->addRow(tr("增益"), volumeRow);
-    avForm->addRow(QString(), m_cursorCheck);
-    avForm->addRow(QString(), m_clickHighlightCheck);
-    avForm->addRow(m_clickOptions);
-    tabs->addTab(avPage, tr("声音与鼠标"));
+    audioForm->addRow(tr("音源"), m_audioModeCombo);
+    audioForm->addRow(tr("设备"), m_audioDeviceCombo);
+    audioForm->addRow(tr("系统声音设备"), m_audioDevice2Combo);
+    audioForm->addRow(tr("增益"), volumeRow);
+    tabs->addTab(audioPage, tr("声音"));
 
-    auto* cameraPage = new QWidget(tabs);
+    mouseForm->addRow(m_cursorCheck);
+    mouseForm->addRow(m_clickHighlightCheck);
+    mouseForm->addRow(m_clickOptions);
+    tabs->addTab(mousePage, tr("鼠标"));
+
     auto* cameraForm = new QFormLayout(cameraPage);
     cameraForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     cameraForm->addRow(m_cameraCheck);
@@ -558,8 +566,10 @@ void HydrocapSettingsDialog::showGlobalSettings()
     auto* backendForm = qobject_cast<QFormLayout*>(m_backendCombo->parentWidget()->layout());
     const auto update = [tabs, backendForm, this](bool inherited) {
         const bool independent = !m_initial.advancedMode && !inherited;
-        tabs->setTabVisible(1, independent);
-        tabs->setTabVisible(2, independent);
+        for (auto* page : {m_audioModeCombo->parentWidget(), m_cursorCheck->parentWidget(),
+                           m_cameraCheck->parentWidget()}) {
+            tabs->setTabVisible(tabs->indexOf(page), independent);
+        }
         backendForm->setRowVisible(m_backendCombo, independent);
     };
     if (!m_initial.advancedMode) {
@@ -575,7 +585,10 @@ void HydrocapSettingsDialog::showGlobalSettings()
 void HydrocapSettingsDialog::showModule(Module module)
 {
     auto* tabs = findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
-    const int pageIndex = module == Module::Camera ? 2 : 1;
+    const bool audio = module == Module::Microphone || module == Module::SystemAudio;
+    auto* modulePage = module == Module::Camera ? m_cameraCheck->parentWidget()
+        : audio ? m_audioModeCombo->parentWidget() : m_cursorCheck->parentWidget();
+    const int pageIndex = tabs->indexOf(modulePage);
     tabs->setCurrentIndex(pageIndex);
     for (int page = 0; page < tabs->count(); ++page) {
         tabs->setTabVisible(page, page == pageIndex);
@@ -590,16 +603,15 @@ void HydrocapSettingsDialog::showModule(Module module)
     case Module::Cursor: setWindowTitle(tr("鼠标指针设置")); break;
     case Module::Click: setWindowTitle(tr("点击光圈设置")); break;
     }
-    if (module != Module::Camera) {
-        auto* page = tabs->currentWidget();
-        auto* form = qobject_cast<QFormLayout*>(page->layout());
+    if (audio) {
+        auto* form = qobject_cast<QFormLayout*>(modulePage->layout());
         const bool mixing = m_initial.audioMode == HydrocapAudioMode::Mix;
         const bool second = module == Module::SystemAudio && mixing;
-        const bool audio = module == Module::Microphone || module == Module::SystemAudio;
         form->setRowVisible(m_audioModeCombo, false);
-        form->setRowVisible(m_audioDeviceCombo, audio && !second);
+        form->setRowVisible(m_audioDeviceCombo, !second);
         form->setRowVisible(m_audioDevice2Combo, second);
-        form->setRowVisible(page->findChild<QHBoxLayout*>(QStringLiteral("volumeRow")), audio);
+    } else if (module != Module::Camera) {
+        auto* form = qobject_cast<QFormLayout*>(modulePage->layout());
         form->setRowVisible(m_cursorCheck, module == Module::Cursor);
         form->setRowVisible(m_clickHighlightCheck, module == Module::Click);
         form->setRowVisible(m_clickOptions, module == Module::Click);
@@ -790,6 +802,7 @@ HydrocapRecordingSettings HydrocapSettingsDialog::collect() const
     settings.directory = m_directoryEdit->text();
     settings.screenshotShortcut = m_screenshotShortcut->keySequence().toString(QKeySequence::PortableText);
     settings.recordingShortcut = m_recordingShortcut->keySequence().toString(QKeySequence::PortableText);
+    settings.inputActivityShortcut = m_inputActivityShortcut->keySequence().toString(QKeySequence::PortableText);
     settings.nameTemplate = m_templateEdit->text();
     return settings;
 }

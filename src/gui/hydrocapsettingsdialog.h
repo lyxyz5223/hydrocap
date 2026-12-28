@@ -87,6 +87,7 @@ private:
     HydrocapRecordingSettings m_initial; /**< 构造时的取值；保留不在这里编辑的字段。 */
     QKeySequenceEdit* m_screenshotShortcut{nullptr};
     QKeySequenceEdit* m_recordingShortcut{nullptr};
+    QKeySequenceEdit* m_inputActivityShortcut{nullptr};
     QVector<port::HydrocapDeviceInfo> m_audioDevices; /**< 枚举到的音频设备。 */
 
     HydrocapResolutionRow* m_resolution{nullptr};

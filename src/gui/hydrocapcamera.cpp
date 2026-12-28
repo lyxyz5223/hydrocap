@@ -106,6 +106,12 @@ Box computeBox(int frameWidth, int frameHeight, int imageWidth, int imageHeight,
     if (frameWidth <= 0 || frameHeight <= 0 || imageWidth <= 0 || imageHeight <= 0) {
         return box;
     }
+    const auto cropped = cameraCropRect(QSize(imageWidth, imageHeight), options.crop);
+    if (cropped.isEmpty()) {
+        return box;
+    }
+    imageWidth = cropped.width();
+    imageHeight = cropped.height();
 
     const double scale = std::clamp(options.scale, 0.05, 0.8);
     const double marginRatio = std::clamp(options.margin, 0.0, 0.2);
@@ -121,15 +127,15 @@ Box computeBox(int frameWidth, int frameHeight, int imageWidth, int imageHeight,
         // 宽高仍按摄像头画面比例算（只认宽），否则人像会被拉扁；越界时贴边而不是报错，
         // 免得录到一半因为窗口被拖出画面就整帧没有画中画。
         int width = std::clamp(
-            static_cast<int>(std::lround(frameWidth * std::clamp(options.rectWidth, 0.05, 0.8))),
-            minimumWidth, maxWidth);
+            static_cast<int>(std::lround(frameWidth * std::clamp(options.rectWidth, 0.05, 1.0))),
+            minimumWidth, frameWidth);
         int height = static_cast<int>(std::lround(
             static_cast<double>(width) * static_cast<double>(imageHeight) / imageWidth));
-        if (height > maxHeight) {
-            height = maxHeight;
+        if (height > frameHeight) {
+            height = frameHeight;
             width = std::clamp(static_cast<int>(std::lround(
                                    static_cast<double>(height) * imageWidth / imageHeight)),
-                               minimumWidth, maxWidth);
+                               minimumWidth, frameWidth);
         }
         if (width < 4 || height < 4) {
             return box;
@@ -566,7 +572,7 @@ public:
 
     ~HydrocapCameraDevice() override { stop(); }
 
-    void start(const QString& deviceId, const HydrocapCameraOptions&)
+    void start(const QString& deviceId, const HydrocapCameraOptions& options)
     {
         stop();
 
@@ -600,6 +606,13 @@ public:
         QCameraFormat chosen;
         for (const QCameraFormat& format : device.videoFormats()) {
             const QSize size = format.resolution();
+            const QString key = QStringLiteral("%1:%2:%3:%4")
+                .arg(size.width()).arg(size.height()).arg(format.maxFrameRate(), 0, 'f', 3)
+                .arg(static_cast<int>(format.pixelFormat()));
+            if (key == options.captureFormat) {
+                chosen = format;
+                break;
+            }
             if (size.width() > 1920 || size.height() > 1080) {
                 continue;
             }
@@ -619,7 +632,7 @@ public:
                 chosen = format;
             }
         }
-        if (best != nullptr) {
+        if (!chosen.isNull()) {
             m_camera->setCameraFormat(chosen);
         }
 
@@ -634,6 +647,8 @@ public:
         m_captureSession->setCamera(m_camera);
         m_convertClock.start();
         m_lastConvertMs = -1000;
+        m_rateStart = 0;
+        m_rateFrames = 0;
         if (qEnvironmentVariableIntValue("HYDROCAP_PROFILE_CAMERA") == 1) {
             m_frameCounts = {};
             auto* timer = new QTimer(this);
@@ -679,6 +694,7 @@ public:
 signals:
     void frameReady(QImage image);
     void failed(QString message);
+    void frameRateMeasured(double fps);
 
 private:
     void onVideoFrame(const QVideoFrame& frame)
@@ -697,6 +713,12 @@ private:
         // QVideoFrame::toImage() 之前丢弃多余帧：全尺寸 RGB 转换、格式转换和镜像
         // 都是按帧计费的，减半能明显降低录制时对桌面合成和鼠标跟手感的干扰。
         const qint64 now = m_convertClock.isValid() ? m_convertClock.elapsed() : 0;
+        ++m_rateFrames;
+        if (now - m_rateStart >= 1000) {
+            emit frameRateMeasured(1000.0 * m_rateFrames / (now - m_rateStart));
+            m_rateStart = now;
+            m_rateFrames = 0;
+        }
         if (now - m_lastConvertMs < 30) {
             if (measure) {
                 ++m_frameCounts.throttled;
@@ -724,6 +746,8 @@ private:
     QVideoSink* m_sink{nullptr};
     QElapsedTimer m_convertClock;
     qint64 m_lastConvertMs{-1000};
+    qint64 m_rateStart{0};
+    int m_rateFrames{0};
     QTimer* m_frameStatsTimer{nullptr};
     QElapsedTimer m_frameStatsClock;
     struct FrameCounts {
@@ -733,6 +757,13 @@ private:
         int converted{0};
     } m_frameCounts;
 };
+
+QRect cameraCropRect(const QSize& imageSize, const QRectF& crop)
+{
+    return QRectF(crop.x() * imageSize.width(), crop.y() * imageSize.height(),
+                  crop.width() * imageSize.width(), crop.height() * imageSize.height())
+        .toAlignedRect().intersected(QRect(QPoint(), imageSize));
+}
 
 HydrocapCameraRect computeCameraRect(int frameWidth, int frameHeight, int imageWidth,
                                    int imageHeight, const HydrocapCameraOptions& options) noexcept
@@ -752,7 +783,8 @@ void paintCameraPreview(QPainter& painter, const QRect& canvas, const QImage& im
     painter.save();
     painter.setClipRect(canvas, Qt::IntersectClip);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    painter.drawImage(QRect(canvas.x() + pip.x, canvas.y() + pip.y, pip.width, pip.height), image);
+    painter.drawImage(QRect(canvas.x() + pip.x, canvas.y() + pip.y, pip.width, pip.height),
+                      image, cameraCropRect(image.size(), options.crop));
     painter.restore();
 }
 
@@ -766,7 +798,7 @@ bool applyCameraPlacement(HydrocapCameraOptions& options, const QRectF& bounds,
     options.hasCustomRect = true;
     options.rectX = std::clamp(relative.x() / canvas.width(), -8.0, 8.0);
     options.rectY = std::clamp(relative.y() / canvas.height(), -8.0, 8.0);
-    options.rectWidth = std::clamp(bounds.width() / canvas.width(), 0.05, 0.8);
+    options.rectWidth = std::clamp(bounds.width() / canvas.width(), 0.05, 1.0);
     return true;
 }
 
@@ -814,6 +846,10 @@ HydrocapStatus HydrocapCameraOverlay::start(const std::string& deviceId,
     m_thread = new QThread(this);
     m_device = new HydrocapCameraDevice();
     m_device->moveToThread(m_thread);
+    m_requestedCaptureFormat = options.captureFormat;
+    connect(m_device, &HydrocapCameraDevice::frameRateMeasured, this, [this](double fps) {
+        m_captureRate.store(fps, std::memory_order_relaxed);
+    }, Qt::DirectConnection);
     connect(m_thread, &QThread::finished, m_device, &QObject::deleteLater);
     connect(m_device, &HydrocapCameraDevice::frameReady, this,
             [this](const QImage& image) {
@@ -870,6 +906,7 @@ void HydrocapCameraOverlay::stop()
         m_device = nullptr;
     }
     std::lock_guard lock(m_mutex);
+    m_captureRate.store(0, std::memory_order_relaxed);
     m_latest = QImage{};
     m_mirroredImage = QImage{};
     m_mirroredKey = 0;
@@ -918,7 +955,7 @@ QString HydrocapCameraOverlay::lastError() const
 void HydrocapCameraOverlay::setOptions(const HydrocapCameraOptions& options)
 {
     std::lock_guard lock(m_mutex);
-    if (m_options.mirror != options.mirror) {
+    if (m_options.mirror != options.mirror || m_options.crop != options.crop) {
         m_cache.valid = false;
     }
     m_options = options;
@@ -926,7 +963,7 @@ void HydrocapCameraOverlay::setOptions(const HydrocapCameraOptions& options)
     m_options.margin = std::clamp(m_options.margin, 0.0, 0.2);
     m_options.rectX = std::clamp(m_options.rectX, -8.0, 8.0);
     m_options.rectY = std::clamp(m_options.rectY, -8.0, 8.0);
-    m_options.rectWidth = std::clamp(m_options.rectWidth, 0.05, 0.8);
+    m_options.rectWidth = std::clamp(m_options.rectWidth, 0.05, 1.0);
 }
 
 QImage HydrocapCameraOverlay::latestImage() const
@@ -1027,9 +1064,13 @@ HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& i
                 return out.onVideoFrame(in);
             }
         }
-        const bool bgra = image.format() == QImage::Format_RGB32 || image.format() == QImage::Format_ARGB32;
-        const bool rgba = image.format() == QImage::Format_RGBA8888 || image.format() == QImage::Format_RGBX8888;
-        auto packed = bgra || rgba ? image : image.convertToFormat(QImage::Format_RGBA8888);
+        const auto crop = cameraCropRect(image.size(), m_options.crop);
+        auto packed = crop == image.rect() ? image : image.copy(crop);
+        const bool bgra = packed.format() == QImage::Format_RGB32 || packed.format() == QImage::Format_ARGB32;
+        const bool rgba = packed.format() == QImage::Format_RGBA8888 || packed.format() == QImage::Format_RGBX8888;
+        if (!bgra && !rgba) {
+            packed = packed.convertToFormat(QImage::Format_RGBA8888);
+        }
         if (m_options.mirror) {
             packed = packed.mirrored(true, false);
         }

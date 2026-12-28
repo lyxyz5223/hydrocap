@@ -136,6 +136,32 @@ TEST(HydrocapSettingsDialogTest, EditsAreCollectedBack)
     EXPECT_FALSE(edited.previewSnapping);
 }
 
+TEST(HydrocapSettingsDialogTest, SimpleModeSeparatesSoundAndMousePages)
+{
+    runtime::HydrocapRuntime runtime;
+    HydrocapSettingsDialog dialog(runtime, HydrocapRecordingSettings{});
+    dialog.showGlobalSettings();
+    auto* tabs = dialog.findChild<QTabWidget*>(QStringLiteral("settingsTabs"));
+    auto* audio = dialog.findChild<QComboBox*>(QStringLiteral("settingsAudioModeCombo"));
+    auto* cursor = dialog.findChild<QCheckBox*>(QStringLiteral("settingsCursorCheck"));
+    auto* click = dialog.findChild<QCheckBox*>(QStringLiteral("settingsClickHighlightCheck"));
+    auto* inherit = dialog.findChild<QCheckBox*>(QStringLiteral("inheritFullSources"));
+    ASSERT_TRUE(tabs && audio && cursor && click && inherit);
+    const int audioTab = tabs->indexOf(audio->parentWidget());
+    const int mouseTab = tabs->indexOf(cursor->parentWidget());
+    ASSERT_GE(audioTab, 0);
+    ASSERT_GE(mouseTab, 0);
+    EXPECT_NE(audioTab, mouseTab);
+    EXPECT_EQ(tabs->tabText(audioTab), QStringLiteral("声音"));
+    EXPECT_EQ(tabs->tabText(mouseTab), QStringLiteral("鼠标"));
+    EXPECT_EQ(click->parentWidget(), cursor->parentWidget());
+    EXPECT_TRUE(tabs->isTabVisible(audioTab));
+    EXPECT_TRUE(tabs->isTabVisible(mouseTab));
+    inherit->setChecked(true);
+    EXPECT_FALSE(tabs->isTabVisible(audioTab));
+    EXPECT_FALSE(tabs->isTabVisible(mouseTab));
+}
+
 TEST(HydrocapSettingsDialogTest, SoftwarePageSelectsThePreviewBackend)
 {
     runtime::HydrocapRuntime runtime;

@@ -159,6 +159,7 @@ private:
     void buildMenu();
     void buildTray();
     bool registerCaptureShortcuts(const QString& screenshot, const QString& recording,
+                                  const QString& inputActivity,
                                   bool initial = false);
     void showQuickCaptureBar(bool recording);
     void showIndependentScreenshot();
@@ -431,6 +432,7 @@ private:
     std::unique_ptr<QDialog> m_independentScreenshot;
     QString m_screenshotShortcut;
     QString m_recordingShortcut;
+    QString m_inputActivityShortcut{QStringLiteral("Ctrl+Shift+F12")};
     HydrocapPlayerPage* m_playerPage{nullptr};        /**< 播放器窗口，第一次用时才建。 */
     QSystemTrayIcon* m_tray{nullptr};               /**< 托盘图标，系统没有托盘时为空。 */
     runtime::HydrocapRuntime& m_runtime;              /**< 组合根，不拥有；预览/截图与设备枚举都从它取。 */
@@ -500,7 +502,7 @@ private:
     void removeSource(SourceKind kind, qsizetype layer);
     void updateSourceActions();
     HydrocapRecordingSettings effectiveRecordingSettings() const;
-    void appendExtraClickHighlights(config::HydrocapVideoTrackConfig& video) const;
+    void applySourceInputEffects(config::HydrocapVideoTrackConfig& video, const SourceLayer* screen) const;
     void refreshSourceList();
     void addSource(SourceKind kind, qsizetype layerIndex = -1);
     void editSelectedSource();
@@ -525,6 +527,7 @@ private:
     bool screenSourceMatchesInput(const SourceLayer& layer) const;
     const SourceLayer* screenInputLayer() const;
     void migrateScreenSource();
+    void migrateInputEffectBindings();
     void syncPreviewLayers();
     void selectPreviewLayer(qsizetype index);
     void selectPreviewSource(SourceKind kind);
@@ -534,6 +537,7 @@ private:
     bool startGroupDrag(const QPointF& point, int handle = -1);
     bool handleGroupDrag(const QMouseEvent& event);
     void showPreviewLayerMenu(qsizetype index, const QPoint& globalPosition);
+    void editLayerPlacement(qsizetype index);
     void savePreviewLayers();
     void ensurePreviewDrawing();
     void setPreviewDrawingEditing(bool editing);
@@ -575,6 +579,9 @@ private:
         bool textBackground{true};
         bool hidden{false};
         bool locked{false};
+        HydrocapSourceAppearance appearance;
+        bool drawingLocked{false};
+        QString id;
     };
     QJsonObject sourceLayerConfig(const SourceLayer& layer) const;
     SourceLayer makeExtraSource(SourceKind kind) const;

@@ -571,7 +571,7 @@ TEST(HydrocapSettingsStoreTest, SanitizeClampsTheCameraOverlay)
     EXPECT_DOUBLE_EQ(normalized.cameraScale, 0.8);
     EXPECT_DOUBLE_EQ(normalized.cameraRectX, 8.0);
     EXPECT_DOUBLE_EQ(normalized.cameraRectY, -8.0);
-    EXPECT_DOUBLE_EQ(normalized.cameraRectWidth, 0.8);
+    EXPECT_DOUBLE_EQ(normalized.cameraRectWidth, 1.0);
     EXPECT_DOUBLE_EQ(normalized.cameraMargin, 0.0);
     EXPECT_EQ(normalized.cameraDeviceId, QStringLiteral("camera-1"));
 

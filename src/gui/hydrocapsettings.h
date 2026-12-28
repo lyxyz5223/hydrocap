@@ -268,6 +268,7 @@ struct HydrocapRecordingSettings {
     QString directory;
     QString screenshotShortcut{QStringLiteral("Ctrl+Shift+F9")};
     QString recordingShortcut{QStringLiteral("Ctrl+Shift+F10")};
+    QString inputActivityShortcut{QStringLiteral("Ctrl+Shift+F12")};
 
     /** 文件名模板，占位符 `{date}` / `{time}` 由会话层替换。 */
     QString nameTemplate;

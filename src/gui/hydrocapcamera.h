@@ -64,7 +64,9 @@ struct HydrocapCameraOptions {
     bool hasCustomRect{false};
     double rectX{0.0};     /**< 左边距 / 帧宽，0 ~ 1。 */
     double rectY{0.0};     /**< 上边距 / 帧高，0 ~ 1。 */
-    double rectWidth{0.3}; /**< 宽 / 帧宽，0.05 ~ 0.8；高度按摄像头画面比例算。 */
+    double rectWidth{0.3}; /**< 宽 / 帧宽，0.05 ~ 1.0；高度按摄像头画面比例算。 */
+    QRectF crop{0, 0, 1, 1};
+    QString captureFormat;
 
     bool operator==(const HydrocapCameraOptions&) const noexcept = default;
 };
@@ -76,6 +78,8 @@ struct HydrocapCameraRect {
     int width{0};
     int height{0};
 };
+
+QRect cameraCropRect(const QSize& imageSize, const QRectF& crop);
 
 /**
  * @brief 按最终帧尺寸与摄像头画面尺寸计算画中画矩形。
@@ -155,6 +159,8 @@ public:
      */
     [[nodiscard]] QImage latestImage() const;
     [[nodiscard]] QImage latestPreviewImage() const;
+    [[nodiscard]] QString requestedCaptureFormat() const { return m_requestedCaptureFormat; }
+    [[nodiscard]] double captureRate() const noexcept { return m_captureRate.load(std::memory_order_relaxed); }
 
     /**
      * @brief 画中画区域的预换算结果。
@@ -212,6 +218,8 @@ private:
     QThread* m_thread{nullptr};
     HydrocapCameraDevice* m_device{nullptr};
     std::atomic<bool> m_running{false};
+    std::atomic<double> m_captureRate{0};
+    QString m_requestedCaptureFormat;
 
     mutable std::mutex m_mutex;
     QImage m_latest;        /**< 最近一帧摄像头画面，保留原始方向和像素格式。 */

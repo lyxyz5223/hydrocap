@@ -126,8 +126,9 @@ QString keyName(const DWORD vkCode, const bool extended)
 class HydrocapSessionController::InputActivity final {
 public:
     InputActivity(HydrocapSessionController& owner, const config::HydrocapVideoTrackConfig& video,
-                  const QRectF& placement)
-        : m_owner(owner), m_placement(placement)
+                  const QRectF& placement, unsigned shortcutKey, unsigned shortcutModifiers)
+        : m_owner(owner), m_placement(placement), m_shortcutKey(shortcutKey),
+          m_shortcutModifiers(shortcutModifiers)
     {
         if (video.regionEnabled) {
             m_screen = QRect(video.regionX, video.regionY, video.regionWidth, video.regionHeight);
@@ -409,10 +410,13 @@ private:
             const auto& event = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
             if (!(event.flags & LLKHF_INJECTED)) {
                 const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-                if (event.vkCode == VK_F12) {
-                    const bool shortcut = (GetAsyncKeyState(VK_CONTROL) & 0x8000)
-                        && (GetAsyncKeyState(VK_SHIFT) & 0x8000)
-                        && !(GetAsyncKeyState(VK_MENU) & 0x8000);
+                if (activity->m_shortcutKey && event.vkCode == activity->m_shortcutKey) {
+                    unsigned modifiers = 0;
+                    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) modifiers |= MOD_CONTROL;
+                    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) modifiers |= MOD_SHIFT;
+                    if (GetAsyncKeyState(VK_MENU) & 0x8000) modifiers |= MOD_ALT;
+                    if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) modifiers |= MOD_WIN;
+                    const bool shortcut = modifiers == activity->m_shortcutModifiers;
                     if (down && shortcut && !activity->m_shortcutHeld) {
                         activity->m_shielded = !activity->m_shielded;
                         activity->m_shortcutHeld = true;
@@ -425,7 +429,9 @@ private:
                 }
                 if (down && activity->collecting()
                     && event.vkCode != VK_LCONTROL && event.vkCode != VK_RCONTROL
-                    && event.vkCode != VK_LSHIFT && event.vkCode != VK_RSHIFT) {
+                    && event.vkCode != VK_LSHIFT && event.vkCode != VK_RSHIFT
+                    && event.vkCode != VK_LMENU && event.vkCode != VK_RMENU
+                    && event.vkCode != VK_LWIN && event.vkCode != VK_RWIN) {
                     const bool extended = (event.flags & LLKHF_EXTENDED) != 0;
                     activity->append({{QStringLiteral("kind"), QStringLiteral("key")},
                                       {QStringLiteral("key"),
@@ -485,6 +491,8 @@ private:
     inline static std::atomic<InputActivity*> s_active{nullptr};
     HydrocapSessionController& m_owner;
     QRectF m_placement;
+    const unsigned m_shortcutKey;
+    const unsigned m_shortcutModifiers;
     QRect m_screen;
     HWND m_window{nullptr};
     HHOOK m_keyboard{nullptr};
@@ -507,13 +515,15 @@ private:
 };
 
 bool HydrocapSessionController::startInputActivity(const config::HydrocapVideoTrackConfig& video,
-                                                const QRectF& screenPlacement)
+                                                const QRectF& screenPlacement, unsigned shortcutKey,
+                                                unsigned shortcutModifiers)
 {
     if (m_inputActivity) {
         m_inputActivity->stop();
         m_inputActivity.reset();
     }
-    auto activity = std::make_unique<InputActivity>(*this, video, screenPlacement);
+    auto activity = std::make_unique<InputActivity>(*this, video, screenPlacement,
+                                                   shortcutKey, shortcutModifiers);
     if (!activity->start()) {
         m_inputCapture.store(false, std::memory_order_release);
         return false;

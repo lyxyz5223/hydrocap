@@ -52,6 +52,8 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDialog>
+#include <QDoubleSpinBox>
+#include <QKeySequenceEdit>
 #include <QFile>
 #include <QGuiApplication>
 #include <QLabel>
@@ -446,6 +448,30 @@ hydrocap::port::HydrocapSessionStats statsOf(long long elapsedMs, std::uint64_t 
 }
 
 // ── 1. 初始：就绪，只有"开始"能点 ──────────────────────────────────────
+TEST(HydrocapGuiWindow, FileMenuOpensSettingsAndSavesTheInputActivityShortcut)
+{
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    auto* action = harness.window->findChild<QAction*>(QStringLiteral("openSettingsAction"));
+    ASSERT_NE(action, nullptr);
+    QTimer::singleShot(0, harness.window.get(), [] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        ASSERT_NE(dialog, nullptr);
+        auto* shortcut = dialog->findChild<QKeySequenceEdit*>(QStringLiteral("inputActivityShortcutEdit"));
+        EXPECT_NE(shortcut, nullptr);
+        if (shortcut) {
+            EXPECT_EQ(shortcut->keySequence().toString(QKeySequence::PortableText),
+                      QStringLiteral("Ctrl+Shift+F12"));
+            shortcut->setKeySequence(QKeySequence::fromString(QStringLiteral("Ctrl+Alt+F8")));
+        }
+        dialog->accept();
+    });
+    action->trigger();
+    const auto saved = hydrocap::gui::HydrocapSettingsStore(harness.settingsFilePath).load();
+    EXPECT_EQ(saved.inputActivityShortcut, QStringLiteral("Ctrl+Alt+F8"));
+}
+
 TEST(HydrocapGuiWindow, FileMenuOpensTheEditor)
 {
     WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed);
@@ -3485,7 +3511,74 @@ TEST(HydrocapGuiWindow, ScreenSourcesSaveTheirOwnTargets)
     auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
     ASSERT_NE(list, nullptr);
     ASSERT_GE(list->count(), 3);
-    EXPECT_EQ(list->findItems(QStringLiteral("屏幕采集"), Qt::MatchExactly).size(), 3);
+    for (const auto& name : {QStringLiteral("屏幕采集"), QStringLiteral("屏幕采集 2"),
+                             QStringLiteral("屏幕采集 3")}) {
+        EXPECT_EQ(list->findItems(name, Qt::MatchExactly).size(), 1);
+    }
+}
+
+TEST(HydrocapGuiWindow, InputEffectBindingUsesTheSavedScreenNameAndStableId)
+{
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    hydrocap::gui::HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.advancedMode = true;
+    settings.fullScreenEnabled = false;
+    settings.drawCursor = false;
+    settings.fullSourceLayers = {
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0"})"),
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"region","x":0,"y":0,"width":320,"height":240})"),
+        QStringLiteral("cursor"), QStringLiteral(R"({"screenSource":""})")};
+    settings.fullSourceProperties = {
+        QStringLiteral(R"({"id":"desktop","name":"工作桌面"})"),
+        QStringLiteral(R"({"id":"region","name":"演示区域"})"),
+        QStringLiteral(R"({"name":"鼠标指针"})")};
+    hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    {
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+        auto* list = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+        auto* edit = harness.require<QPushButton>(QStringLiteral("editSourceButton"));
+        ASSERT_TRUE(list && edit);
+        const auto desktop = list->findItems(QStringLiteral("工作桌面"), Qt::MatchExactly);
+        ASSERT_EQ(desktop.size(), 1);
+        list->setCurrentItem(desktop.front());
+        QTimer::singleShot(0, harness.window.get(), [] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            auto* name = dialog->findChild<QLineEdit*>(QStringLiteral("screenLayerName"));
+            EXPECT_NE(name, nullptr);
+            if (name) name->setText(QStringLiteral("设计主屏"));
+            dialog->accept();
+        });
+        edit->click();
+        const auto cursor = list->findItems(QStringLiteral("鼠标指针"), Qt::MatchExactly);
+        ASSERT_EQ(cursor.size(), 1);
+        list->setCurrentItem(cursor.front());
+        QTimer::singleShot(0, harness.window.get(), [] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            auto* binding = dialog->findChild<QComboBox*>(QStringLiteral("effectScreenSourceCombo"));
+            EXPECT_NE(binding, nullptr);
+            if (binding) {
+                EXPECT_EQ(binding->currentText(), QStringLiteral("设计主屏"));
+                EXPECT_EQ(binding->currentData().toString(), QStringLiteral("desktop"));
+                EXPECT_EQ(binding->findText(QStringLiteral("跟随当前屏幕采集")), -1);
+                EXPECT_NE(binding->findText(QStringLiteral("演示区域")), -1);
+            }
+            dialog->accept();
+        });
+        edit->click();
+        const auto saved = store.load().fullSourceLayers;
+        const auto cursorSettings = QJsonDocument::fromJson(
+            saved.value(saved.indexOf(QStringLiteral("cursor")) + 1).toUtf8()).object();
+        EXPECT_EQ(cursorSettings.value(QStringLiteral("screenSource")).toString(), QStringLiteral("desktop"));
+    }
+    WindowHarness restored(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    auto* list = restored.require<QListWidget>(QStringLiteral("sourcesList"));
+    ASSERT_NE(list, nullptr);
+    EXPECT_EQ(list->findItems(QStringLiteral("设计主屏"), Qt::MatchExactly).size(), 1);
 }
 
 TEST(HydrocapGuiWindow, CameraSourceCanBeDraggedAndKeepsItsFrameWhenSourcesChange)
@@ -3552,10 +3645,19 @@ TEST(HydrocapGuiWindow, CameraSourceCanBeDraggedAndKeepsItsFrameWhenSourcesChang
         if (name) {
             name->setText(QStringLiteral("摄像头 A"));
         }
+        auto* x = dialog->findChild<QDoubleSpinBox*>(QStringLiteral("cameraLayerX"));
+        EXPECT_NE(x, nullptr);
+        if (x) {
+            x->setValue(25.0);
+        }
         dialog->accept();
     });
     edit->click();
     HydrocapCameraPreviewTestAccess::refresh(*harness.window);
+    const auto afterEdit = store.load().fullSourceLayers;
+    const auto cameraConfig = QJsonDocument::fromJson(
+        afterEdit.value(afterEdit.indexOf(QStringLiteral("camera")) + 1).toUtf8()).object();
+    EXPECT_DOUBLE_EQ(cameraConfig.value(QStringLiteral("x")).toDouble(), 0.25);
     EXPECT_EQ(HydrocapCameraPreviewTestAccess::layer(*harness.window).latestImage().cacheKey(),
               cameraFrame.cacheKey());
 
@@ -3617,8 +3719,12 @@ TEST(HydrocapGuiWindow, ScreenSourcesOpenAndCompositeDifferentTargetsDuringRecor
     settings.fullSourceLayers = {
         QStringLiteral("screen"), QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0,0,1,1]})"),
         QStringLiteral("screen"), QStringLiteral(R"({"mode":"window","window":"123","canvas":[0.5,0,0.5,0.5]})"),
-        QStringLiteral("screen"), QStringLiteral(R"({"mode":"region","x":-400,"y":20,"width":200,"height":100,"canvas":[0,0.5,0.5,0.5]})")
+        QStringLiteral("screen"), QStringLiteral(R"({"mode":"region","x":-400,"y":20,"width":200,"height":100,"canvas":[0,0.5,0.5,0.5]})"),
+        QStringLiteral("click"), QStringLiteral(R"({"screenSource":"window-source","buttonMask":2,"rightColor":"#123456","offsetX":18})"),
+        QStringLiteral("cursor"), QStringLiteral(R"({"screenSource":"region-source","style":2,"scale":1.5,"offsetY":10})")
     };
+    settings.fullSourceProperties = {QStringLiteral(R"({"id":"monitor-source"})"),
+        QStringLiteral(R"({"id":"window-source"})"), QStringLiteral(R"({"id":"region-source"})")};
     gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
     WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
@@ -3630,11 +3736,20 @@ TEST(HydrocapGuiWindow, ScreenSourcesOpenAndCompositeDifferentTargetsDuringRecor
 
     ASSERT_EQ(harness.factory->created(), 1);
     EXPECT_EQ(harness.factory->video().deviceId, "monitor:0");
+    EXPECT_TRUE(harness.factory->video().extraClickHighlights.empty());
+    EXPECT_TRUE(harness.factory->video().cursorEffects.empty());
     ASSERT_EQ(screens->inputs.size(), 2u);
     EXPECT_EQ(screens->inputs[0].windowId, "123");
+    ASSERT_EQ(screens->inputs[0].extraClickHighlights.size(), 1u);
+    EXPECT_EQ(screens->inputs[0].extraClickHighlights.front().buttonMask, 2);
+    EXPECT_EQ(screens->inputs[0].extraClickHighlights.front().rightColor, 0x123456u);
+    EXPECT_EQ(screens->inputs[0].extraClickHighlights.front().offsetX, 18);
     EXPECT_TRUE(screens->inputs[1].regionEnabled);
     EXPECT_EQ(screens->inputs[1].regionX, -400);
     EXPECT_EQ(screens->inputs[1].regionWidth, 200);
+    ASSERT_EQ(screens->inputs[1].cursorEffects.size(), 1u);
+    EXPECT_DOUBLE_EQ(screens->inputs[1].cursorEffects.front().scale, 1.5);
+    EXPECT_EQ(screens->inputs[1].cursorEffects.front().offsetY, 10);
     for (auto* source : screens->sources) {
         ASSERT_TRUE(source->emitFrame({}).ok());
     }
@@ -3698,12 +3813,17 @@ TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
         ASSERT_NE(dialog, nullptr);
         auto* text = dialog->findChild<QPlainTextEdit*>(QStringLiteral("sourceTextEdit"));
         auto* bold = dialog->findChild<QCheckBox*>(QStringLiteral("sourceTextBold"));
+        auto* fontSize = dialog->findChild<QSpinBox*>(QStringLiteral("sourceTextFontSize"));
         EXPECT_NE(text, nullptr);
         EXPECT_NE(bold, nullptr);
+        EXPECT_NE(fontSize, nullptr);
         if (text && bold) {
             EXPECT_EQ(text->toPlainText(), QStringLiteral("原文"));
             text->setPlainText(QStringLiteral("第一行\n第二行"));
             bold->setChecked(true);
+        }
+        if (fontSize) {
+            fontSize->setValue(64);
         }
         dialog->accept();
     });
@@ -3714,6 +3834,8 @@ TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)
     const auto properties = QJsonDocument::fromJson(
         edited.fullSourceProperties.value(0).toUtf8()).object();
     EXPECT_TRUE(properties.value(QStringLiteral("bold")).toBool());
+    EXPECT_EQ(properties.value(QStringLiteral("appearance")).toObject()
+                  .value(QStringLiteral("fontPixels")).toInt(), 64);
     const auto afterEdit = renderFrame(initialSize, Qt::black);
     EXPECT_GT(afterEdit, beforeEdit);
     EXPECT_EQ(renderFrame(initialSize, Qt::blue), afterEdit);

@@ -159,7 +159,7 @@ HydrocapRecordingSettings sanitizeSettings(HydrocapRecordingSettings settings)
     // 坏 ini 里可能是 NaN 或离谱值：夹到合法区间，别让画中画跑到画面外面或大到盖住整屏。
     settings.cameraRectX = std::clamp(settings.cameraRectX, -8.0, 8.0);
     settings.cameraRectY = std::clamp(settings.cameraRectY, -8.0, 8.0);
-    settings.cameraRectWidth = std::clamp(settings.cameraRectWidth, 0.05, 0.8);
+    settings.cameraRectWidth = std::clamp(settings.cameraRectWidth, 0.05, 1.0);
     settings.cameraMargin = std::clamp(settings.cameraMargin, 0.0, 0.2);
     settings.cameraDeviceId = settings.cameraDeviceId.trimmed();
 
@@ -327,6 +327,8 @@ HydrocapRecordingSettings HydrocapSettingsStore::load()
         file.value(QStringLiteral("screenshotShortcut"), settings.screenshotShortcut).toString();
     settings.recordingShortcut =
         file.value(QStringLiteral("recordingShortcut"), settings.recordingShortcut).toString();
+    settings.inputActivityShortcut =
+        file.value(QStringLiteral("inputActivityShortcut"), settings.inputActivityShortcut).toString();
     settings.nameTemplate = file.value(QStringLiteral("nameTemplate"), settings.nameTemplate).toString();
     settings.container = file.value(QStringLiteral("container"), settings.container).toString();
     settings.countdownSeconds =
@@ -452,6 +454,7 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("directory"), normalized.directory);
     file.setValue(QStringLiteral("screenshotShortcut"), normalized.screenshotShortcut);
     file.setValue(QStringLiteral("recordingShortcut"), normalized.recordingShortcut);
+    file.setValue(QStringLiteral("inputActivityShortcut"), normalized.inputActivityShortcut);
     file.setValue(QStringLiteral("nameTemplate"), normalized.nameTemplate);
     file.setValue(QStringLiteral("container"), normalized.container);
     file.setValue(QStringLiteral("countdownSeconds"), normalized.countdownSeconds);

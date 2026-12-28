@@ -29,6 +29,7 @@
 #include <QSignalBlocker>
 #include <QSizeF>
 #include <QSpinBox>
+#include <QTextLayout>
 #include <QToolButton>
 #include <QVariant>
 #include <QtMath>
@@ -507,14 +508,14 @@ QFont sourceTextFont(const QString& family, bool bold, int pixelSize)
 } // namespace
 
 QImage renderSourceTextImage(const QString& text, const QString& family, const QColor& color,
-                             bool bold, bool background)
+                             bool bold, bool background, int fontPixels, qreal lineHeight)
 {
-    const QFont font = sourceTextFont(family, bold, kSourceTextFontPixels);
+    const QFont font = sourceTextFont(family, bold, fontPixels);
     const QFontMetrics metrics(font);
     const QRect textBounds = metrics.boundingRect(
         QRect(0, 0, kSourceTextMaxWidth, kSourceTextMaxHeight), Qt::TextWordWrap, text);
     const QSize size(std::clamp(textBounds.width() + kSourceTextPaddingX * 2, 32, 1400),
-                     std::clamp(textBounds.height() + kSourceTextPaddingY * 2, 24, 1400));
+                     std::clamp(qRound(textBounds.height() * lineHeight) + kSourceTextPaddingY * 2, 24, 1400));
     QImage image(size, QImage::Format_ARGB32);
     image.fill(background ? QColor(20, 20, 20, 180) : QColor(Qt::transparent));
     QPainter painter(&image);
@@ -549,8 +550,16 @@ std::vector<QRect> sourceLayerRects(const QSize& size,
                                   layer.scale * box.height() * size.height()).toRect());
             continue;
         }
-        const QSize base = (layer.sharedCapture ? size : layer.image.size())
-                               .scaled(bounds, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+        QSize natural = layer.sharedCapture ? size : layer.image.size();
+        if (layer.appearance.frameAspect > 0) {
+            natural.setWidth(std::max(1, qRound(natural.height() * layer.appearance.frameAspect)));
+        }
+        QSize base = natural
+                         .scaled(bounds, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+        if (!layer.text.isEmpty() && layer.appearance.fontPixels != kSourceTextFontPixels) {
+            base = (base * (qreal(layer.appearance.fontPixels) / kSourceTextFontPixels))
+                .expandedTo(QSize(1, 1));
+        }
         const qreal maximum = std::min(qreal(size.width()) / base.width(),
                                        qreal(size.height()) / base.height());
         const QSize fitted = (base * std::min(layer.scale, maximum)).expandedTo(QSize(1, 1));
@@ -694,7 +703,8 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
                      const media::HydrocapVideoFrame& canvas,
                      const QRectF& placement,
                      std::optional<media::HydrocapVideoFrame>& output,
-                     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& buffers)
+                     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& buffers,
+                     const QRectF& crop = QRectF(0, 0, 1, 1))
 {
     if (!source.valid() || !canvas.valid() || placement.isEmpty()) {
         return false;
@@ -704,7 +714,7 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
         || source.format().pixelFormat != format.pixelFormat) {
         return false;
     }
-    if (placement == QRectF(0, 0, 1, 1)) {
+    if (placement == QRectF(0, 0, 1, 1) && crop == QRectF(0, 0, 1, 1)) {
         // 整屏覆盖：下层内容完全被盖住，直接输出缓存帧，省掉一次整帧拷贝。
         output = source;
         return true;
@@ -736,19 +746,25 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
         }
         const QImage image(srcPlane.data, size.width(), size.height(), srcPlane.stride, imageFormat);
         QImage canvasImage(data, size.width(), size.height(), destPlane.stride, imageFormat);
+        const QRect sample = QTransform::fromScale(size.width(), size.height()).mapRect(crop)
+            .toAlignedRect().intersected(image.rect());
+        if (sample.isEmpty()) {
+            continue;
+        }
         if (interleavedChroma) {
             // UV 是交错存储的，裁切和缩放时始终成对取样。
             for (int y = box.top(); y <= box.bottom(); ++y) {
                 auto* row = data + y * destPlane.stride;
-                const int sampleY = (y - target.top()) * size.height() / target.height();
+                const int sampleY = sample.y() + (y - target.top()) * sample.height() / target.height();
                 const auto* src = srcPlane.data + sampleY * srcPlane.stride;
                 for (int x = box.left(); x <= box.right(); ++x) {
-                    const int sampleX = (x - target.left()) * size.width() / target.width();
+                    const int sampleX = sample.x() + (x - target.left()) * sample.width() / target.width();
                     std::memcpy(row + 2 * x, src + 2 * sampleX, 2);
                 }
             }
         } else if (imageFormat == QImage::Format_Grayscale8) {
-            const QImage scaled = image.scaled(target.size(), Qt::IgnoreAspectRatio,
+            const auto cropped = sample == image.rect() ? image : image.copy(sample);
+            const QImage scaled = cropped.scaled(target.size(), Qt::IgnoreAspectRatio,
                                                Qt::SmoothTransformation);
             if (!scaled.isNull()) {
                 for (int y = box.top(); y <= box.bottom(); ++y) {
@@ -760,7 +776,7 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
         } else {
             QPainter painter(&canvasImage);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
-            painter.drawImage(target, image);
+            painter.drawImage(target, image, sample);
         }
     }
     return true;
@@ -846,12 +862,11 @@ public:
         if (rects.empty() || rects.front().isEmpty()) {
             return out.onVideoFrame(in);
         }
-        const QRectF placement(QPointF(rects.front().topLeft().x() / qreal(frameSize.width()),
-                                       rects.front().topLeft().y() / qreal(frameSize.height())),
-                               QSizeF(rects.front().width() / qreal(frameSize.width()),
-                                      rects.front().height() / qreal(frameSize.height())));
+        const auto image = sourceImagePlacement(rects.front(), frameSize, m_layer.appearance);
+        const auto placement = QTransform::fromScale(1.0 / frameSize.width(), 1.0 / frameSize.height())
+            .mapRect(image.destination);
         std::optional<media::HydrocapVideoFrame> result;
-        if (!blitScreenFrame(*source, in, placement, result, m_buffers) || !result) {
+        if (!blitScreenFrame(*source, in, placement, result, m_buffers, image.source) || !result) {
             return out.onVideoFrame(in);
         }
         return out.onVideoFrame(*result);
@@ -941,32 +956,87 @@ private:
 
 } // namespace
 
+HydrocapImagePlacement sourceImagePlacement(const QRectF& bounds, const QSize& size,
+                                            const HydrocapSourceAppearance& appearance)
+{
+    HydrocapImagePlacement result{bounds, appearance.crop};
+    if (bounds.isEmpty() || size.isEmpty() || appearance.fit == HydrocapImageFit::Stretch) {
+        return result;
+    }
+    const QSizeF cropped(appearance.crop.width() * size.width(), appearance.crop.height() * size.height());
+    const auto fitted = cropped.scaled(bounds.size(), appearance.fit == HydrocapImageFit::Contain
+        ? Qt::KeepAspectRatio : Qt::KeepAspectRatioByExpanding);
+    if (appearance.fit == HydrocapImageFit::Contain) {
+        result.destination.setSize(fitted);
+        result.destination.moveCenter(bounds.center());
+    } else if (!fitted.isEmpty()) {
+        result.source.setSize(QSizeF(result.source.width() * bounds.width() / fitted.width(),
+                                     result.source.height() * bounds.height() / fitted.height()));
+        result.source.moveCenter(appearance.crop.center());
+    }
+    return result;
+}
+
+void paintSourceImage(QPainter& painter, const QRectF& bounds, const QImage& image,
+                      const HydrocapSourceAppearance& appearance)
+{
+    const auto placement = sourceImagePlacement(bounds, image.size(), appearance);
+    painter.save();
+    painter.setOpacity(painter.opacity() * appearance.opacity);
+    painter.drawImage(placement.destination, image,
+        QTransform::fromScale(image.width(), image.height()).mapRect(placement.source));
+    painter.restore();
+}
+
 void paintSourceLayer(QPainter& painter, const QRectF& bounds,
                       const HydrocapSourceLayerVisual& layer)
 {
     const bool hasText = !layer.text.isEmpty() && layer.image.width() > 0
         && layer.image.height() > 0;
     if (!hasText || bounds.width() <= 0.0 || bounds.height() <= 0.0) {
-        painter.drawImage(bounds, layer.image);
+        paintSourceImage(painter, bounds, layer.image, layer.appearance);
         return;
     }
     // 文字层不放大 48px 位图，而是按目标矩形重新排版并光栅化，边界保持锐利。
     const qreal scaleX = bounds.width() / layer.image.width();
     const qreal scaleY = bounds.height() / layer.image.height();
     painter.save();
+    painter.setOpacity(painter.opacity() * layer.appearance.opacity);
     painter.setClipRect(bounds, Qt::IntersectClip);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     if (layer.textBackground) {
-        painter.fillRect(bounds, QColor(20, 20, 20, 180));
+        painter.fillRect(bounds, layer.appearance.backgroundColor);
     }
-    const int pixelSize = std::max(1, qRound(kSourceTextFontPixels * scaleY));
-    painter.setFont(sourceTextFont(layer.fontFamily, layer.bold, pixelSize));
+    const int pixelSize = std::max(1, qRound(layer.appearance.fontPixels * scaleY));
+    const auto font = sourceTextFont(layer.fontFamily, layer.bold, pixelSize);
+    painter.setFont(font);
     painter.setPen(layer.textColor.isValid() ? layer.textColor : QColor(Qt::white));
     const QRectF textRect(bounds.left() + kSourceTextPaddingX * scaleX,
                           bounds.top() + kSourceTextPaddingY * scaleY,
                           std::max(1.0, bounds.width() - kSourceTextPaddingX * 2.0 * scaleX),
                           std::max(1.0, bounds.height() - kSourceTextPaddingY * 2.0 * scaleY));
-    painter.drawText(textRect, Qt::TextWordWrap, layer.text);
+    if (layer.appearance.lineHeight == 1) {
+        painter.drawText(textRect, int(layer.appearance.alignment) | Qt::TextWordWrap, layer.text);
+    } else {
+        QTextOption option(layer.appearance.alignment);
+        option.setWrapMode(QTextOption::WordWrap);
+        qreal y = 0;
+        for (const auto& paragraph : layer.text.split(u'\n')) {
+            QTextLayout layout(paragraph, font);
+            layout.setTextOption(option);
+            layout.beginLayout();
+            if (paragraph.isEmpty()) {
+                y += QFontMetricsF(font).height() * layer.appearance.lineHeight;
+            }
+            for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
+                line.setLineWidth(textRect.width());
+                line.setPosition(QPointF(0, y));
+                y += line.height() * layer.appearance.lineHeight;
+            }
+            layout.endLayout();
+            layout.draw(&painter, textRect.topLeft());
+        }
+    }
     painter.restore();
 }
 

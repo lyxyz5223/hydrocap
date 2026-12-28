@@ -134,7 +134,8 @@ public:
      */
     void shutdown();
     [[nodiscard]] bool startInputActivity(const config::HydrocapVideoTrackConfig& video,
-                                          const QRectF& screenPlacement);
+                                          const QRectF& screenPlacement, unsigned shortcutKey,
+                                          unsigned shortcutModifiers);
     /** @brief 停止并释放输入钩子；准备失败等尚未进入录制的路径也要调用。 */
     void stopInputActivity();
 

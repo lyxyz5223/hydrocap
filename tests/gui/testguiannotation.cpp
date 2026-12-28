@@ -739,6 +739,36 @@ TEST(AnnotationOverlay, RecordingOmitsHiddenLayersAndBlanksTheScreenIndependentl
     EXPECT_EQ(pixelAt(result.frames.front(), 65, 45), (std::array<std::uint8_t, 4>{0, 0, 255, 255}));
 }
 
+TEST(AnnotationOverlay, SourceImageUsesTheSameCropAndOpacityForPaintingAndRecording)
+{
+    HydrocapSourceLayerVisual layer;
+    layer.image = QImage(4, 2, QImage::Format_RGB32);
+    layer.image.fill(Qt::red);
+    for (int y = 0; y < 2; ++y) {
+        layer.image.setPixelColor(2, y, Qt::blue);
+        layer.image.setPixelColor(3, y, Qt::blue);
+    }
+    layer.canvasPlacement = QRectF(0, 0, 1, 1);
+    layer.appearance.crop = QRectF(0.5, 0, 0.5, 1);
+    layer.appearance.opacity = 0.5;
+    QImage preview(16, 16, QImage::Format_RGB32);
+    preview.fill(Qt::black);
+    QPainter painter(&preview);
+    paintSourceLayers(painter, preview.rect(), {layer});
+    painter.end();
+
+    CollectingSink sink;
+    const auto processor = makeSourceLayers({layer});
+    ASSERT_TRUE(processor->process(makeSolidBgra(16, 16, 0, 0, 0), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    const auto painted = preview.pixelColor(8, 8);
+    const auto output = pixelAt(sink.frames.front(), 8, 8);
+    EXPECT_EQ(painted.red(), 0);
+    EXPECT_NEAR(painted.blue(), 128, 2);
+    EXPECT_NEAR(output[0], painted.blue(), 2);
+    EXPECT_EQ(output[2], 0);
+}
+
 TEST(AnnotationOverlay, ScreenPlacementMovesTheCaptureWithinTheOriginalOutputSize)
 {
     CollectingSink sink;

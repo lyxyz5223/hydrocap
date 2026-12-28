@@ -37,6 +37,20 @@ class QSpinBox;
 
 namespace hydrocap::gui {
 
+enum class HydrocapImageFit { Stretch, Contain, Cover };
+
+struct HydrocapSourceAppearance {
+    qreal opacity{1.0};
+    QRectF crop{0, 0, 1, 1};
+    HydrocapImageFit fit{HydrocapImageFit::Stretch};
+    qreal frameAspect{0};
+    int fontPixels{48};
+    Qt::Alignment alignment{Qt::AlignLeft};
+    qreal lineHeight{1.0};
+    QColor backgroundColor{20, 20, 20, 180};
+    bool operator==(const HydrocapSourceAppearance&) const = default;
+};
+
 struct HydrocapSourceLayerVisual {
     QImage image;
     std::optional<QPointF> position;
@@ -52,10 +66,19 @@ struct HydrocapSourceLayerVisual {
     bool bold{false};
     bool textBackground{true};
     std::optional<QRectF> canvasPlacement;
+    HydrocapSourceAppearance appearance;
 };
 
 QImage renderSourceTextImage(const QString& text, const QString& family, const QColor& color,
-                             bool bold, bool background);
+                             bool bold, bool background, int fontPixels = 48, qreal lineHeight = 1);
+struct HydrocapImagePlacement {
+    QRectF destination;
+    QRectF source;
+};
+HydrocapImagePlacement sourceImagePlacement(const QRectF& bounds, const QSize& size,
+                                            const HydrocapSourceAppearance& appearance);
+void paintSourceImage(QPainter& painter, const QRectF& bounds, const QImage& image,
+                      const HydrocapSourceAppearance& appearance);
 std::vector<QRect> sourceLayerRects(const QSize& size,
                                     const QList<HydrocapSourceLayerVisual>& layers);
 QTransform sourceLayerTransform(const QRectF& bounds, qreal rotation);
