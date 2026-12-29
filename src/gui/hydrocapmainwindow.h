@@ -649,6 +649,7 @@ private:
     std::optional<GroupDrag> m_groupDrag;
     QRectF m_screenPlacement{0, 0, 1, 1};
     bool m_previewSnapping{true};
+    bool m_previewOverlapSnapping{false};
     HydrocapPreviewBackend m_previewBackend{HydrocapPreviewBackend::Gpu};
     std::optional<media::HydrocapVideoFrame> m_lastPreviewFrame;
     QElapsedTimer m_previewVisibilityClock;

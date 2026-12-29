@@ -386,6 +386,7 @@ HydrocapRecordingSettings withSharedRecordingSettings(HydrocapRecordingSettings 
     sources.fullLockedSources = shared.fullLockedSources;
     sources.fullScreenPlacement = shared.fullScreenPlacement;
     sources.previewSnapping = shared.previewSnapping;
+    sources.previewOverlapSnapping = shared.previewOverlapSnapping;
     sources.previewBackend = shared.previewBackend;
     sources.fullDrawingEnabled = shared.fullDrawingEnabled;
     sources.fullDrawingStrokes = shared.fullDrawingStrokes;
@@ -397,6 +398,37 @@ HydrocapRecordingSettings withSharedRecordingSettings(HydrocapRecordingSettings 
 constexpr qreal kSnapDistance = 8.0;
 constexpr qreal kRotationSnapStep = 15.0;
 constexpr qreal kRotationSnapTolerance = 3.0;
+
+struct PreviewSnapGuides {
+    QList<QLineF> lines;
+    std::optional<qreal> angle;
+    bool operator==(const PreviewSnapGuides&) const = default;
+};
+
+void appendSnapGuides(PreviewSnapGuides& guides, const QRectF& bounds, const QRectF& reference,
+                      const QRectF& canvas, bool horizontalAxis = true, bool verticalAxis = true)
+{
+    const auto matches = [](qreal guide, const std::array<qreal, 3>& coordinates) {
+        return std::any_of(coordinates.begin(), coordinates.end(),
+                           [guide](qreal value) { return std::abs(value - guide) < 0.001; });
+    };
+    if (horizontalAxis) {
+        for (const auto x : {reference.left(), reference.center().x(), reference.right()}) {
+            if (matches(x, {bounds.left(), bounds.center().x(), bounds.right()})) {
+                const QLineF line(x, canvas.top(), x, canvas.bottom());
+                if (!guides.lines.contains(line)) guides.lines.append(line);
+            }
+        }
+    }
+    if (verticalAxis) {
+        for (const auto y : {reference.top(), reference.center().y(), reference.bottom()}) {
+            if (matches(y, {bounds.top(), bounds.center().y(), bounds.bottom()})) {
+                const QLineF line(canvas.left(), y, canvas.right(), y);
+                if (!guides.lines.contains(line)) guides.lines.append(line);
+            }
+        }
+    }
+}
 
 qreal nearestSnap(std::array<qreal, 3> moving, std::array<qreal, 3> guides)
 {
@@ -419,8 +451,73 @@ QPointF snapOffset(const QRectF& bounds, const QRectF& canvas)
                         {canvas.top(), canvas.center().y(), canvas.bottom()})};
 }
 
+struct ModuleSnap {
+    QPointF offset;
+    QRectF target;
+};
+
+QList<ModuleSnap> moduleSnapOffsets(const QRectF& bounds, const QList<QRectF>& targets)
+{
+    QList<ModuleSnap> candidates;
+    for (const auto& target : targets) {
+        const auto offset = snapOffset(bounds, target);
+        if (!offset.isNull()) candidates.append({offset, target});
+        if (offset.x() != 0 && offset.y() != 0) {
+            candidates.append({{offset.x(), 0}, target});
+            candidates.append({{0, offset.y()}, target});
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const ModuleSnap& a, const ModuleSnap& b) {
+        const auto axes = [](const QPointF& p) { return int(p.x() != 0) + int(p.y() != 0); };
+        if (axes(a.offset) != axes(b.offset)) return axes(a.offset) > axes(b.offset);
+        return QPointF::dotProduct(a.offset, a.offset) < QPointF::dotProduct(b.offset, b.offset);
+    });
+    return candidates;
+}
+
+bool snapAllowed(const QRectF& before, const QRectF& after, const QRectF& reference,
+                 const QList<QRectF>& targets, bool allowOverlap)
+{
+    const auto overlaps = [](const QRectF& box, const QRectF& target) {
+        const auto intersection = box.intersected(target);
+        return intersection.width() > 0.001 && intersection.height() > 0.001;
+    };
+    return allowOverlap || (!overlaps(after, reference)
+        && (before == after || std::none_of(targets.cbegin(), targets.cend(), [&](const QRectF& target) {
+            return overlaps(after, target) && !overlaps(before, target);
+        })));
+}
+
+QPointF moveSnap(const QRectF& bounds, const QRectF& canvas, const QList<QRectF>& targets,
+                 bool allowOverlap, PreviewSnapGuides& guides)
+{
+    auto canvasOffset = snapOffset(bounds, canvas);
+    if (!snapAllowed(bounds, bounds.translated(canvasOffset), {}, targets, allowOverlap)) canvasOffset = {};
+    for (const auto& candidate : moduleSnapOffsets(bounds.translated(canvasOffset), targets)) {
+        const auto& offset = candidate.offset;
+        const QPointF combined(canvasOffset.x() != 0 ? canvasOffset.x() : offset.x(),
+                               canvasOffset.y() != 0 ? canvasOffset.y() : offset.y());
+        if (combined != canvasOffset && snapAllowed(bounds, bounds.translated(combined), candidate.target,
+                                                    targets, allowOverlap)) {
+            const auto aligned = bounds.translated(combined);
+            appendSnapGuides(guides, aligned, canvas, canvas);
+            appendSnapGuides(guides, aligned, candidate.target, canvas, canvasOffset.x() == 0, canvasOffset.y() == 0);
+            return combined;
+        }
+    }
+    const auto aligned = bounds.translated(canvasOffset);
+    appendSnapGuides(guides, aligned, canvas, canvas);
+    for (const auto& target : targets) {
+        if (snapAllowed(bounds, aligned, target, targets, allowOverlap)) {
+            appendSnapGuides(guides, aligned, target, canvas, canvasOffset.x() == 0, canvasOffset.y() == 0);
+        }
+    }
+    return canvasOffset;
+}
+
 qreal resizeFactor(const QPointF& anchor, const QPointF& diagonal, const QPointF& pointer,
-                   const QRectF& canvas, bool snap)
+                   const QRectF& canvas, bool snap, const QRectF& bounds,
+                   const QList<QRectF>& targets, bool allowOverlap, PreviewSnapGuides& guides)
 {
     const qreal lengthSquared = QPointF::dotProduct(diagonal, diagonal);
     if (lengthSquared <= 0.0) {
@@ -434,12 +531,47 @@ qreal resizeFactor(const QPointF& anchor, const QPointF& diagonal, const QPointF
     const auto offset = snapOffset(QRectF(corner, QSizeF(0, 0)), canvas);
     const qreal dx = !qFuzzyIsNull(diagonal.x()) ? offset.x() / diagonal.x() : 0.0;
     const qreal dy = !qFuzzyIsNull(diagonal.y()) ? offset.y() / diagonal.y() : 0.0;
-    if (dx != 0.0 && (dy == 0.0 || std::abs(dx) <= std::abs(dy))) {
-        factor += dx;
-    } else {
-        factor += dy;
+    const auto scaledBounds = [&](qreal scale) {
+        return QRectF(anchor + (bounds.topLeft() - anchor) * scale, bounds.size() * scale);
+    };
+    const auto before = scaledBounds(factor);
+    const auto mark = [&](qreal scale, const QRectF& reference) {
+        appendSnapGuides(guides, QRectF(anchor + diagonal * scale, QSizeF(0, 0)), reference, canvas);
+    };
+    const auto canvasFactor = factor + (dx != 0 && (dy == 0 || std::abs(dx) <= std::abs(dy)) ? dx : dy);
+    if (canvasFactor != factor && snapAllowed(before, scaledBounds(canvasFactor), {}, targets, allowOverlap)) {
+        mark(canvasFactor, canvas);
+        return canvasFactor;
+    }
+    for (const auto& candidate : moduleSnapOffsets(QRectF(corner, QSizeF(0, 0)), targets)) {
+        for (const auto delta : {diagonal.x() == 0 ? 0.0 : candidate.offset.x() / diagonal.x(),
+                                 diagonal.y() == 0 ? 0.0 : candidate.offset.y() / diagonal.y()}) {
+            const auto next = factor + delta;
+            if (delta != 0 && next > 0 && snapAllowed(before, scaledBounds(next), candidate.target,
+                                                       targets, allowOverlap)) {
+                mark(next, candidate.target);
+                return next;
+            }
+        }
+    }
+    mark(factor, canvas);
+    for (const auto& target : targets) {
+        if (snapAllowed(before, before, target, targets, allowOverlap)) mark(factor, target);
     }
     return factor;
+}
+
+bool snapsToFullCanvas(const QRectF& bounds, const QRectF& canvas, const QPointF& anchor)
+{
+    const bool anchoredX = std::abs(anchor.x() - canvas.left()) < 0.5
+        || std::abs(anchor.x() - canvas.right()) < 0.5;
+    const bool anchoredY = std::abs(anchor.y() - canvas.top()) < 0.5
+        || std::abs(anchor.y() - canvas.bottom()) < 0.5;
+    return anchoredX && anchoredY
+        && std::abs(bounds.left() - canvas.left()) < kSnapDistance
+        && std::abs(bounds.top() - canvas.top()) < kSnapDistance
+        && std::abs(bounds.right() - canvas.right()) < kSnapDistance
+        && std::abs(bounds.bottom() - canvas.bottom()) < kSnapDistance;
 }
 
 QRectF relativeRect(const QRectF& bounds, const QRectF& canvas)
@@ -1486,6 +1618,14 @@ public:
         }
     }
 
+    void setSnapGuides(PreviewSnapGuides guides)
+    {
+        if (m_snapGuides == guides) return;
+        m_snapGuides = std::move(guides);
+        m_overlayImage.reset();
+        update();
+    }
+
     const QList<bool>& visibleTokens(const QRect& frame, const std::vector<QRect>& rects) const
     {
         if (m_visibleTokens.size() == m_zOrder.size() && m_visibilityFrame == frame) return m_visibleTokens;
@@ -1515,6 +1655,34 @@ public:
         m_visibilityFrame = frame;
         m_visibleTokens = visibleCompositionLayers(frame, footprints);
         return m_visibleTokens;
+    }
+
+    QList<QRectF> snapTargets(const QList<qsizetype>& excluded) const
+    {
+        QList<QRectF> targets;
+        for (const auto token : m_zOrder) {
+            if (excluded.contains(token)) continue;
+            QRectF bounds;
+            if (token == -3) bounds = screenRect();
+            else if (token == -1) bounds = cameraRect();
+            else if (token == -2) bounds = drawingRect();
+            else if (const auto index = visualIndex(token); index >= 0 && m_layers[index].visible) {
+                const auto& visual = m_layers[index];
+                auto box = QRectF(layerRect(token));
+                if (box.isEmpty() && visual.canvasPlacement) {
+                    const auto& base = *visual.canvasPlacement;
+                    const QRect frame = frameRect();
+                    const QRectF normalized(visual.position.value_or(base.topLeft()), base.size() * visual.scale);
+                    box = QTransform::fromScale(frame.width(), frame.height()).mapRect(normalized)
+                        .translated(frame.topLeft());
+                }
+                bounds = sourceLayerTransform(box, visual.rotation).mapRect(box);
+            } else if (token >= 0 && m_cameraFrames.contains(token)) {
+                bounds = layerRect(token);
+            }
+            if (!bounds.isEmpty()) targets.append(bounds);
+        }
+        return targets;
     }
 
     void resizeEvent(QResizeEvent* event) override
@@ -2052,10 +2220,32 @@ private:
         painter.setFont(font());
         painter.setClipRect(rect());
         if (!m_alreadyComposited) {
+            const QColor selectedColor = palette().highlight().color();
+            if (!m_snapGuides.lines.isEmpty()) {
+                painter.save();
+                painter.setRenderHint(QPainter::Antialiasing, false);
+                QPen guide(selectedColor, 2, Qt::DashLine);
+                guide.setCosmetic(true);
+                guide.setCapStyle(Qt::FlatCap);
+                guide.setDashPattern({3, 2});
+                painter.setPen(guide);
+                painter.drawLines(m_snapGuides.lines);
+                if (m_snapGuides.angle) {
+                    const QString text = QStringLiteral("%1°").arg(*m_snapGuides.angle, 0, 'f', 0);
+                    QRectF label = painter.fontMetrics().boundingRect(text).adjusted(-5, -3, 5, 3);
+                    label.moveTopLeft(m_snapGuides.lines.back().p2() + QPointF(8, 4));
+                    label.moveLeft(std::clamp(label.x(), 0.0, std::max(0.0, width() - label.width())));
+                    label.moveTop(std::clamp(label.y(), 0.0, std::max(0.0, height() - label.height())));
+                    painter.fillRect(label, selectedColor);
+                    painter.setPen(palette().highlightedText().color());
+                    painter.drawText(label, Qt::AlignCenter, text);
+                }
+                painter.restore();
+            }
             const QRect selected = layerRect(m_selected);
             if (!selected.isEmpty()) {
                 painter.save();
-                painter.setPen(QPen(palette().highlight().color(), 2));
+                painter.setPen(QPen(selectedColor, 2));
                 const auto corners = layerCorners(m_selected);
                 painter.drawPolygon(corners);
                 painter.setBrush(palette().highlight());
@@ -2070,7 +2260,6 @@ private:
                 }
                 painter.restore();
             }
-            const QColor selectedColor = palette().highlight().color();
             const QRectF group = groupBounds();
             if (!group.isEmpty()) {
                 painter.save();
@@ -2619,6 +2808,7 @@ private:
     QList<HydrocapSourceLayerVisual> m_layers;
     QList<qsizetype> m_layerIds;
     QList<qsizetype> m_zOrder;
+    PreviewSnapGuides m_snapGuides;
     mutable QRect m_visibilityFrame;
     mutable QList<bool> m_visibleTokens;
     qsizetype m_selected{-1};
@@ -5640,6 +5830,7 @@ void HydrocapMainWindow::refreshAudioDeviceList(const QString& preferredId)
 void HydrocapMainWindow::applySettings(const HydrocapRecordingSettings& settings)
 {
     m_previewSnapping = settings.previewSnapping;
+    m_previewOverlapSnapping = settings.previewOverlapSnapping;
     const bool backendChanged = m_previewBackend != settings.previewBackend;
     m_previewBackend = settings.previewBackend;
     if (m_previewLabel) {
@@ -6899,6 +7090,7 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
         }
         m_previewBoxDrag.reset();
         m_previewLabel->unsetCursor();
+        m_previewLabel->setSnapGuides({});
         if (changed) {
             savePreviewLayers();
         }
@@ -6912,11 +7104,15 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
         return true;
     }
     QRectF bounds = drag.bounds;
+    PreviewSnapGuides guides;
+    const auto token = drag.layer >= 0 ? drag.layer : drag.source == SourceKind::Camera ? -1
+        : drag.source == SourceKind::Drawing ? -2 : -3;
+    const auto targets = m_previewSnapping ? m_previewLabel->snapTargets({token}) : QList<QRectF>{};
     const auto delta = event.position() - drag.press;
     if (drag.corner < 0) {
         bounds.translate(delta);
         if (m_previewSnapping) {
-            bounds.translate(snapOffset(bounds, canvas));
+            bounds.translate(moveSnap(bounds, canvas, targets, m_previewOverlapSnapping, guides));
         }
     } else {
         const std::array corners{bounds.topLeft(), bounds.topRight(),
@@ -6924,11 +7120,12 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
         const auto anchor = corners[(drag.corner + 2) % 4];
         const auto diagonal = corners[drag.corner] - anchor;
         const qreal fraction = resizeFactor(anchor, diagonal, corners[drag.corner] + delta,
-                                            canvas, m_previewSnapping);
+                                            canvas, m_previewSnapping, bounds, targets, m_previewOverlapSnapping, guides);
         const qreal maximum = std::min(canvas.width() / bounds.width(),
                                        canvas.height() / bounds.height());
         const qreal minimum = std::min(canvas.width() * 0.05 / bounds.width(), maximum);
         const qreal factor = std::clamp(fraction, minimum, maximum);
+        if (factor != fraction) guides = {};
         const auto center = anchor + (bounds.center() - anchor) * factor;
         bounds.setSize(bounds.size() * factor);
         bounds.moveCenter(center);
@@ -6941,6 +7138,16 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
             m_previewLabel->setCameraPlacement(m_cameraOptions);
         }
     } else if (drag.source == SourceKind::Screen) {
+        if (drag.corner >= 0 && m_previewSnapping) {
+            const QRectF& start = drag.bounds;
+            const std::array corners{start.topLeft(), start.topRight(), start.bottomRight(), start.bottomLeft()};
+            if (snapsToFullCanvas(bounds, canvas, corners[(drag.corner + 2) % 4])) {
+                bounds = canvas;
+                guides = {};
+                guides.lines = {{canvas.topLeft(), canvas.topRight()}, {canvas.topRight(), canvas.bottomRight()},
+                                {canvas.bottomRight(), canvas.bottomLeft()}, {canvas.bottomLeft(), canvas.topLeft()}};
+            }
+        }
         const QRectF placement = relativeRect(bounds, canvas);
         drag.changed |= placement != m_screenPlacement;
         m_screenPlacement = placement;
@@ -6957,6 +7164,7 @@ bool HydrocapMainWindow::handlePreviewBoxDrag(const QMouseEvent& event)
             drag.changed = true;
         }
     }
+    m_previewLabel->setSnapGuides(std::move(guides));
     return true;
 }
 
@@ -7002,6 +7210,7 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
         const bool changed = drag.changed;
         m_groupDrag.reset();
         m_previewLabel->unsetCursor();
+        m_previewLabel->setSnapGuides({});
         if (changed) {
             if (m_camera) {
                 m_camera->setOptions(m_cameraOptions);
@@ -7018,6 +7227,13 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
         return true;
     }
     const QPointF delta = event.position() - drag.press;
+    QList<qsizetype> moving;
+    for (const auto& item : drag.items) {
+        moving.append(item.layer >= 0 ? item.layer : item.kind == SourceKind::Camera ? -1
+            : item.kind == SourceKind::Drawing ? -2 : -3);
+    }
+    const auto targets = m_previewSnapping ? m_previewLabel->snapTargets(moving) : QList<QRectF>{};
+    PreviewSnapGuides guides;
     QTransform transform;
     qreal factor = 1.0;
     qreal degrees = 0.0;
@@ -7049,8 +7265,10 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
                 }
             }
         }
-        factor = std::clamp(resizeFactor(anchor, corner - anchor, corner + delta, canvas,
-                                        m_previewSnapping), std::min(minimum, maximum), maximum);
+        const auto fraction = resizeFactor(anchor, corner - anchor, corner + delta, canvas,
+                                          m_previewSnapping, group, targets, m_previewOverlapSnapping, guides);
+        factor = std::clamp(fraction, std::min(minimum, maximum), maximum);
+        if (factor != fraction) guides = {};
         transform.translate(anchor.x(), anchor.y()).scale(factor, factor).translate(-anchor.x(), -anchor.y());
     } else if (drag.handle == -2) {
         const QPointF center = drag.bounds.center();
@@ -7061,11 +7279,13 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
         const qreal snapped = std::round(degrees / kRotationSnapStep) * kRotationSnapStep;
         if (m_previewSnapping && std::abs(snapped - degrees) <= kRotationSnapTolerance) {
             degrees = snapped;
+            guides.angle = snapped;
+            guides.lines.append(QLineF(center, center + QTransform().rotate(snapped).map(from)));
         }
         transform.translate(center.x(), center.y()).rotate(degrees).translate(-center.x(), -center.y());
     } else {
-        const QPointF offset = m_previewSnapping ? snapOffset(drag.bounds.translated(delta), canvas)
-                                               : QPointF();
+        const QPointF offset = m_previewSnapping
+            ? moveSnap(drag.bounds.translated(delta), canvas, targets, m_previewOverlapSnapping, guides) : QPointF();
         transform = QTransform::fromTranslate(delta.x() + offset.x(), delta.y() + offset.y());
     }
     for (const auto& item : drag.items) {
@@ -7096,6 +7316,7 @@ bool HydrocapMainWindow::handleGroupDrag(const QMouseEvent& event)
         }
     }
     drag.changed = true;
+    m_previewLabel->setSnapGuides(std::move(guides));
     syncPreviewLayers();
     return true;
 }
@@ -7154,6 +7375,21 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
         }
     }
     if (type == QEvent::MouseButtonRelease && mouse->button() == Qt::LeftButton && m_dragLayer >= 0) {
+        m_previewLabel->setSnapGuides({});
+        if (m_layerDragChanged && m_previewSnapping && m_layerDragMode == LayerDragMode::Resize
+            && m_dragLayer < m_sourceLayers.size()) {
+            auto& layer = m_sourceLayers[m_dragLayer];
+            const QRectF canvas(m_previewLabel->frameRect());
+            if (layer.kind == SourceKind::Screen && layer.rotation == 0 && !canvas.isEmpty()
+                && snapsToFullCanvas(m_previewLabel->layerRect(m_dragLayer), canvas, m_layerDragAnchor)) {
+                auto settings = sourceLayerConfig(layer);
+                settings.insert(QStringLiteral("canvas"), QJsonArray{0, 0, 1, 1});
+                layer.value = QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact));
+                layer.position = QPointF();
+                layer.scale = 1.0;
+                syncPreviewLayers();
+            }
+        }
         m_dragLayer = -1;
         m_previewLabel->unsetCursor();
         if (m_layerDragChanged) {
@@ -7169,6 +7405,8 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
         }
         auto& layer = m_sourceLayers[m_dragLayer];
         auto bounds = m_layerDragStartBounds;
+        PreviewSnapGuides guides;
+        const auto targets = m_previewSnapping ? m_previewLabel->snapTargets({m_dragLayer}) : QList<QRectF>{};
         if (m_layerDragMode == LayerDragMode::Rotate) {
             const QPointF oldVector = m_layerDragStartPoint - bounds.center();
             const QPointF newVector = point - bounds.center();
@@ -7179,17 +7417,21 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
                 const qreal snapped = std::round(layer.rotation / kRotationSnapStep) * kRotationSnapStep;
                 if (std::abs(snapped - layer.rotation) <= kRotationSnapTolerance) {
                     layer.rotation = snapped;
+                    guides.angle = snapped;
+                    const auto turn = QTransform().rotate(snapped - m_layerDragStartRotation);
+                    guides.lines.append(QLineF(bounds.center(), bounds.center() + turn.map(oldVector)));
                 }
             }
         } else {
             if (m_layerDragMode == LayerDragMode::Resize) {
                 const QPointF diagonal = m_layerDragStartPoint - m_layerDragAnchor;
                 const qreal fraction = resizeFactor(m_layerDragAnchor, diagonal, point, frame,
-                                                    m_previewSnapping);
+                    m_previewSnapping, bounds, targets, m_previewOverlapSnapping, guides);
                 const qreal maximum = std::min({6.0 / m_layerDragStartScale,
                     frame.width() / bounds.width(), frame.height() / bounds.height()});
                 const qreal factor = std::clamp(fraction,
                     std::min(0.15 / m_layerDragStartScale, maximum), maximum);
+                if (factor != fraction) guides = {};
                 const QPointF center = m_layerDragAnchor + (bounds.center() - m_layerDragAnchor) * factor;
                 bounds.setSize(bounds.size() * factor);
                 bounds.moveCenter(center);
@@ -7197,8 +7439,8 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
             } else {
                 bounds.moveTopLeft(point - m_layerDragOffset);
                 if (m_previewSnapping) {
-                    bounds.translate(snapOffset(
-                        sourceLayerTransform(bounds, layer.rotation).mapRect(bounds), frame));
+                    bounds.translate(moveSnap(sourceLayerTransform(bounds, layer.rotation).mapRect(bounds),
+                                              frame, targets, m_previewOverlapSnapping, guides));
                 }
             }
             const auto relative = bounds.topLeft() - frame.topLeft();
@@ -7206,6 +7448,7 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
                                      std::clamp(relative.y() / frame.height(), -8.0, 8.0));
         }
         m_layerDragChanged = true;
+        m_previewLabel->setSnapGuides(std::move(guides));
         syncPreviewLayers();
         return true;
     }
@@ -7362,7 +7605,10 @@ bool HydrocapMainWindow::handlePreviewPointer(QEvent* event)
 bool HydrocapMainWindow::eventFilter(QObject* watched, QEvent* event)
 {
     if (watched == m_previewLabel) {
-        if (event->type() == QEvent::Resize) {
+        if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide) {
+            m_previewLabel->setSnapGuides({});
+        } else if (event->type() == QEvent::Resize) {
+            m_previewLabel->setSnapGuides({});
             m_lastPreviewFrame.reset();
             syncPreviewDrawingGeometry();
         } else if (event->type() == QEvent::ScreenChangeInternal
@@ -9911,6 +10157,7 @@ HydrocapRecordingSettings HydrocapMainWindow::collectSettings() const
     settings.fullLockedSources = m_lockedSources;
     settings.fullScreenPlacement = m_screenPlacement;
     settings.previewSnapping = m_previewSnapping;
+    settings.previewOverlapSnapping = m_previewOverlapSnapping;
     settings.previewBackend = m_previewBackend;
     for (const auto& layer : m_sourceLayers) {
         const QString type = sourceKindKey(layer.kind);

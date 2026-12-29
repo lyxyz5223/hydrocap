@@ -363,6 +363,7 @@ HydrocapRecordingSettings HydrocapSettingsStore::load()
         settings.fullScreenPlacement = placement;
     }
     settings.previewSnapping = file.value(QStringLiteral("previewSnapping"), true).toBool();
+    settings.previewOverlapSnapping = file.value(QStringLiteral("previewOverlapSnapping"), false).toBool();
     const int previewBackend =
         file.value(QStringLiteral("previewBackend"), static_cast<int>(settings.previewBackend)).toInt();
     if (previewBackend >= static_cast<int>(HydrocapPreviewBackend::Gpu)
@@ -471,6 +472,7 @@ static void writeSettings(QSettings& file, const QString& group,
     file.setValue(QStringLiteral("fullLockedSources"), normalized.fullLockedSources);
     file.setValue(QStringLiteral("fullScreenPlacement"), normalized.fullScreenPlacement);
     file.setValue(QStringLiteral("previewSnapping"), normalized.previewSnapping);
+    file.setValue(QStringLiteral("previewOverlapSnapping"), normalized.previewOverlapSnapping);
     file.setValue(QStringLiteral("fullDrawingEnabled"), normalized.fullDrawingEnabled);
     file.setValue(QStringLiteral("fullDrawingStrokes"), normalized.fullDrawingStrokes);
     file.setValue(QStringLiteral("fullScreenEnabled"), normalized.fullScreenEnabled);

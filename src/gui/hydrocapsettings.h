@@ -301,6 +301,7 @@ struct HydrocapRecordingSettings {
     quint32 fullLockedSources{0};
     QRectF fullScreenPlacement{0, 0, 1, 1};
     bool previewSnapping{true};
+    bool previewOverlapSnapping{false};
     /** 主界面预览的渲染后端偏好；不可用时自动回退。 */
     HydrocapPreviewBackend previewBackend{HydrocapPreviewBackend::Gpu};
     bool fullDrawingEnabled{false};

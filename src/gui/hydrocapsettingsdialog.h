@@ -136,6 +136,7 @@ private:
 
     QCheckBox* m_highBandCheck{nullptr}; /**< 实验：悬浮条压过任务栏。 */
     QCheckBox* m_previewSnappingCheck{nullptr};
+    QCheckBox* m_previewOverlapSnappingCheck{nullptr};
     QComboBox* m_previewBackendCombo{nullptr}; /**< 主界面预览后端偏好。 */
 
     QLineEdit* m_directoryEdit{nullptr};

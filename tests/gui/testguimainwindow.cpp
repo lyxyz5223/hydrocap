@@ -3047,6 +3047,68 @@ TEST(HydrocapGuiWindow, FreeDrawingCanRotateARectangleWithoutChangingItsShape)
     EXPECT_NE(store.load().fullDrawingStrokes, settings.fullDrawingStrokes);
 }
 
+TEST(HydrocapGuiWindow, RotationGuideAppearsOnlyWhileTheAngleIsSnapped)
+{
+    using namespace hydrocap::gui;
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.fullDrawingEnabled = true;
+    settings.fullDrawingStrokes = {QStringLiteral(
+        R"({"tool":2,"color":"#ffff5252","width":0.004,"points":[[0.25,0.30],[0.55,0.60]]})")};
+    HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.setAdvancedMode(true);
+    harness.window->show();
+    auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+    auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+    auto* drawing = harness.require<HydrocapAnnotationOverlay>(QStringLiteral("previewDrawingCanvas"));
+    ASSERT_TRUE(preview && sources && drawing);
+    QPixmap frame(320, 180);
+    frame.fill(Qt::black);
+    preview->setPixmap(frame);
+    QRect canvas(QPoint(), frame.size());
+    canvas.moveCenter(preview->contentsRect().center());
+    const auto items = sources->findItems(QStringLiteral("自由绘图"), Qt::MatchExactly);
+    ASSERT_EQ(items.size(), 1);
+    sources->setCurrentItem(items.front());
+    (void)preview->grab();
+    const QRectF bounds = annotationDirtyRect(drawing->snapshot(), frame.size(), false).translated(canvas.topLeft());
+    const QPointF handle(bounds.center().x(), bounds.top() - 19);
+    const QPointF snapped = bounds.center() + QPointF(45, -45);
+    const QColor accent(178, 69, 217);
+    auto theme = preview->palette();
+    theme.setColor(QPalette::Highlight, accent);
+    preview->setPalette(theme);
+    const auto send = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, preview->mapToGlobal(point.toPoint()), button, buttons, Qt::NoModifier);
+        QCoreApplication::sendEvent(preview, &event);
+    };
+    const auto hasGuide = [&] {
+        const auto rendered = preview->grab();
+        const auto image = rendered.toImage();
+        const qreal ratio = rendered.devicePixelRatio();
+        const QPoint center = bounds.center().toPoint();
+        // 采样旋转中心与手柄之间的内部区域，避开共用主题色的选框和手柄。
+        for (int dy = -15; dy <= -7; ++dy) {
+            for (int dx = 7; dx <= 15; ++dx) {
+                if (image.pixelColor((center + QPoint(dx, dy)) * ratio) == accent) return true;
+            }
+        }
+        return false;
+    };
+    send(QEvent::MouseButtonPress, handle, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseMove, bounds.center() + QPointF(45, -60), Qt::NoButton, Qt::LeftButton);
+    EXPECT_FALSE(hasGuide());
+    send(QEvent::MouseMove, snapped, Qt::NoButton, Qt::LeftButton);
+    EXPECT_TRUE(hasGuide());
+    send(QEvent::MouseButtonRelease, snapped, Qt::LeftButton, Qt::NoButton);
+    EXPECT_FALSE(hasGuide());
+}
+
 TEST(HydrocapGuiWindow, ScalingFreeDrawingWithItsHandlePreservesItsOriginalSamples)
 {
     QTemporaryDir files;
@@ -3446,6 +3508,11 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
         auto saved = store.load();
         EXPECT_NEAR(savedScreenPlacement(saved).width(), 0.5, 0.01);
         EXPECT_NEAR(savedScreenPlacement(saved).height(), 0.5, 0.01);
+        if (snap) {
+            drag(canvas.center(), canvas.bottomRight() - QPointF(4, 3));
+            EXPECT_EQ(savedScreenPlacement(store.load()), QRectF(0, 0, 1, 1));
+            drag(canvas.bottomRight(), canvas.center());
+        }
         const QPointF start = canvas.topLeft() + QPointF(40, 30);
         drag(start, start + QPointF(canvas.width() / 4 + 5, 0));
         saved = store.load();
@@ -3462,6 +3529,87 @@ TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)
         const QPointF from = canvas.topLeft() + QPointF(120, 30);
         drag(from, from - QPointF(105, 0));
         EXPECT_LT(savedScreenPlacement(store.load()).left(), 0.0);
+    }
+}
+
+TEST(HydrocapGuiWindow, SourcesSnapToEachOtherWithOptionalOverlap)
+{
+    using namespace hydrocap::gui;
+    for (const bool allowOverlap : {false, true}) {
+        for (const bool overlapTarget : {false, true}) {
+            SCOPED_TRACE(allowOverlap);
+            SCOPED_TRACE(overlapTarget);
+            QTemporaryDir files;
+            ASSERT_TRUE(files.isValid());
+            HydrocapRecordingSettings settings;
+            settings.directory = files.path();
+            settings.advancedMode = true;
+            settings.previewOverlapSnapping = allowOverlap;
+            settings.fullSourceLayers = {QStringLiteral("screen"),
+                QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0.1,0.1,0.25,0.25]})"),
+                QStringLiteral("screen"),
+                QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0.7,0.1,0.25,0.25]})")};
+            settings.fullSourceOrder = {QStringLiteral("layer:screen:0"), QStringLiteral("layer:screen:1")};
+            HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+            ASSERT_TRUE(store.save(settings));
+            WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+            ASSERT_TRUE(harness.ready());
+            harness.window->show();
+            auto* preview = harness.require<QLabel>(QStringLiteral("previewLabel"));
+            auto* sources = harness.require<QListWidget>(QStringLiteral("sourcesList"));
+            ASSERT_TRUE(preview && sources);
+            sources->setCurrentRow(0);
+            QPixmap frame(320, 180);
+            frame.fill(Qt::blue);
+            preview->setPixmap(frame);
+            pumpEvents();
+            QRect frameRect(QPoint(), frame.size());
+            frameRect.moveCenter(preview->contentsRect().center());
+            const QPointF start = frameRect.topLeft() + QPointF(65, 40);
+            const auto move = overlapTarget ? 187 : 107;
+            const QPointF finish = start + QPointF(move, 0);
+            auto theme = preview->palette();
+            const QColor accent(178, 69, 217);
+            const QColor labelText(40, 220, 90);
+            theme.setColor(QPalette::Highlight, accent);
+            theme.setColor(QPalette::HighlightedText, labelText);
+            preview->setPalette(theme);
+            const auto pointer = [&](QEvent::Type type, QPointF point, Qt::MouseButton button, Qt::MouseButtons buttons) {
+                QMouseEvent event(type, point, preview->mapToGlobal(point.toPoint()), button, buttons, Qt::NoModifier);
+                QCoreApplication::sendEvent(preview, &event);
+            };
+            pointer(QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+            pointer(QEvent::MouseMove, finish, Qt::NoButton, Qt::LeftButton);
+            const auto guidePixels = [&] {
+                const QPixmap rendered = preview->grab();
+                const QImage pixels = rendered.toImage();
+                const qreal ratio = rendered.devicePixelRatio();
+                int hits = 0;
+                for (int y = 100; y < 165; ++y) {
+                    bool dash = false;
+                    for (int x = 222; x <= 226; ++x) {
+                        const QColor color = pixels.pixelColor((frameRect.topLeft() + QPoint(x, y)) * ratio);
+                        EXPECT_NE(color, labelText);
+                        dash |= color == accent;
+                    }
+                    hits += int(dash);
+                }
+                return hits;
+            };
+            const int dashed = guidePixels();
+            if (!overlapTarget || allowOverlap) {
+                EXPECT_GT(dashed, 10);
+                EXPECT_LT(dashed, 60);
+            } else {
+                EXPECT_EQ(dashed, 0);
+            }
+            pointer(QEvent::MouseButtonRelease, finish, Qt::LeftButton, Qt::NoButton);
+            EXPECT_EQ(guidePixels(), 0);
+            const auto saved = store.load();
+            EXPECT_EQ(saved.previewOverlapSnapping, allowOverlap);
+            EXPECT_NEAR(savedScreenPlacement(saved).x(),
+                        overlapTarget ? (allowOverlap ? 0.7 : 219.0 / 320) : 0.45, 0.002);
+        }
     }
 }
 

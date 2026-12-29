@@ -505,8 +505,14 @@ void HydrocapSettingsDialog::buildUi()
     m_previewSnappingCheck = new QCheckBox(tr("预览编辑时吸附到边界、中心线和常用角度"), advancedPage);
     m_previewSnappingCheck->setObjectName(QStringLiteral("settingsPreviewSnapping"));
     m_previewSnappingCheck->setChecked(m_initial.previewSnapping);
-    m_previewSnappingCheck->setToolTip(tr("移动和缩放时贴合录制边界或中心线，旋转时贴合 15° 的倍数。"));
+    m_previewSnappingCheck->setToolTip(tr("移动和缩放时对齐画布或其他来源，旋转时贴合 15° 的倍数。"));
     advancedForm->addRow(m_previewSnappingCheck);
+    m_previewOverlapSnappingCheck = new QCheckBox(tr("允许重叠吸附"), advancedPage);
+    m_previewOverlapSnappingCheck->setObjectName(QStringLiteral("settingsPreviewOverlapSnapping"));
+    m_previewOverlapSnappingCheck->setChecked(m_initial.previewOverlapSnapping);
+    m_previewOverlapSnappingCheck->setEnabled(m_initial.previewSnapping);
+    connect(m_previewSnappingCheck, &QCheckBox::toggled, m_previewOverlapSnappingCheck, &QCheckBox::setEnabled);
+    advancedForm->addRow(m_previewOverlapSnappingCheck);
     tabs->addTab(advancedPage, tr("高级"));
 
     auto* softwarePage = new QWidget(tabs);
@@ -796,6 +802,7 @@ HydrocapRecordingSettings HydrocapSettingsDialog::collect() const
 
     settings.floatingBarHighBand = m_highBandCheck->isEnabled() && m_highBandCheck->isChecked();
     settings.previewSnapping = m_previewSnappingCheck->isChecked();
+    settings.previewOverlapSnapping = m_previewOverlapSnappingCheck->isChecked();
     settings.previewBackend =
         static_cast<HydrocapPreviewBackend>(m_previewBackendCombo->currentData().toInt());
 
