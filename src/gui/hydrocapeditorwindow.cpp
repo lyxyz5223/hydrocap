@@ -2736,6 +2736,7 @@ protected:
         const QColor tickText = mixColor(text, base, 0.10);
         const QColor headerBase = mixColor(base, text, 0.06);
         const QColor headerActive = mixColor(base, highlight, 0.28);
+        const QColor videoBlock = mixColor(highlight, QColor(Qt::black), 0.36);
         const QColor labelBackground = mixColor(base, text, 0.90);
         const QColor labelText = mixColor(base, text, 0.04);
         const QColor previewOutline = mixColor(base, text, 0.78);
@@ -2775,8 +2776,8 @@ protected:
             if (hovered) {
                 color = color.lighter(selected ? 125 : 155);
             }
-            const QColor outline = selected ? (hovered ? QColor("#ffffff") : QColor("#cfe8ff"))
-                : hovered ? QColor("#e6f6ff") : color.lighter(135);
+            const QColor outline = selected ? highlight
+                : hovered ? mixColor(color, highlight, 0.65) : color.lighter(135);
             p.setPen(QPen(outline, selected || hovered ? 2 : 1));
             p.setBrush(color);
             p.drawRoundedRect(rect.adjusted(1, 2, -1, -2), 5, 5);
@@ -2789,8 +2790,8 @@ protected:
                     const int xPos = side < 0 ? rect.left() + 2
                                               : rect.right() - 2 - thickness + 1;
                     const QRectF grip(xPos, rect.top() + 6, thickness, rect.height() - 12);
-                    p.setPen(active ? QPen(QColor("#ffffff"), 1) : Qt::NoPen);
-                    p.setBrush(active ? QColor("#ffd166") : QColor(224, 240, 255, 190));
+                    p.setPen(active ? QPen(pal.highlightedText().color(), 1) : Qt::NoPen);
+                    p.setBrush(active ? highlight : mixColor(highlight, pal.highlightedText().color(), 0.65));
                     p.drawRoundedRect(grip, 2, 2);
                 }
                 if (hovered && edge != 0 && wide) {
@@ -2818,7 +2819,7 @@ protected:
             const bool hovered = hoverClip == i;
             const int clipRow = clip.track;
             block(blockRect(clip.start, clip.length(), clipRow),
-                  title, QColor("#245d80"), selectedClips.contains(i), hovered,
+                  title, videoBlock, selectedClips.contains(i), hovered,
                   hovered ? hoverEdge : 0);
             qint64 sliceStart = clip.start;
             for (const auto& slice : clip.slices) {
@@ -2902,7 +2903,7 @@ protected:
                     p.save();
                     p.setOpacity(0.62);
                     block(blockRect(dropPreview.start, dropPreview.length, row),
-                          dropPreview.title, QColor("#245d80"), false, false, 0);
+                          dropPreview.title, videoBlock, false, false, 0);
                     p.restore();
                     p.setBrush(Qt::NoBrush);
                     QPen previewPen(previewOutline, 2, Qt::DashLine);
@@ -2935,15 +2936,17 @@ protected:
         p.restore();
         if (tool == Tool::Scissors && cutPreview >= 0) {
             const int cutX = x(cutPreview);
-            const QPen glow(QColor(255, 202, 97, 55), 8);
+            QColor glowColor = highlight;
+            glowColor.setAlpha(55);
+            const QPen glow(glowColor, 8);
             p.setPen(glow);
             p.drawLine(cutX, top, cutX, contentBottom);
-            QPen cutPen(QColor("#ffca61"), 2, Qt::DashLine);
+            QPen cutPen(highlight, 2, Qt::DashLine);
             cutPen.setDashPattern({6, 4});
             p.setPen(cutPen);
             p.drawLine(cutX, top, cutX, contentBottom);
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor("#ffca61"));
+            p.setBrush(highlight);
             QPolygonF marker;
             marker << QPointF(cutX - 6, 0) << QPointF(cutX + 6, 0) << QPointF(cutX, 10);
             p.drawPolygon(marker);

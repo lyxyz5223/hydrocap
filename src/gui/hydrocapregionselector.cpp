@@ -69,7 +69,7 @@ protected:
             painter.fillRect(selected, Qt::transparent);
             painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
-            QPen pen(QColor(0x42, 0xa5, 0xf5), 2);
+            QPen pen(palette().highlight(), 2);
             painter.setPen(pen);
             painter.drawRect(selected.adjusted(0, 0, -1, -1));
 
@@ -81,8 +81,8 @@ protected:
                                      : tr("%1 × %2").arg(physical.width()).arg(physical.height());
             const QPoint textAnchor = selected.topLeft() + QPoint(6, -22);
             const QRect textRect(textAnchor, QSize(140, 20));
-            painter.fillRect(textRect.adjusted(-4, -2, 4, 2), QColor(0, 0, 0, 170));
-            painter.setPen(Qt::white);
+            painter.fillRect(textRect.adjusted(-4, -2, 4, 2), palette().highlight());
+            painter.setPen(palette().highlightedText().color());
             painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, text);
         }
 

@@ -25,6 +25,7 @@
 #include "hydrocaperrornotice.h"
 #include <QMessageBox>
 #include <QObject>
+#include <QPalette>
 
 #include <filesystem>
 #include <utility>
@@ -130,6 +131,20 @@ int main(int argc, char* argv[])
     // 与 exe 里的图标资源是同一张图（assets/hydrocapappicon.*，同一个脚本生成）。
     QApplication::setWindowIcon(hydrocap::gui::appIcon());
 
+    // 预览调整框一直使用系统样式的 Highlight。将同一个色值用于应用内的所有强调状态。
+    auto theme = QApplication::palette();
+    const QColor accent = theme.color(QPalette::Active, QPalette::Highlight);
+    const QColor accentText = theme.color(QPalette::Active, QPalette::HighlightedText);
+    for (const auto group : {QPalette::Active, QPalette::Inactive}) {
+        theme.setColor(group, QPalette::Highlight, accent);
+        theme.setColor(group, QPalette::HighlightedText, accentText);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        theme.setColor(group, QPalette::Accent, accent);
+#endif
+    }
+    QApplication::setPalette(theme);
+    const QString accentChannels = QStringLiteral("%1, %2, %3").arg(accent.red()).arg(accent.green()).arg(accent.blue());
+
     // 输入类控件统一给足高度与内边距：默认尺寸在高 DPI 下连一行中文都显示不全，
     // 用户根本没法确认自己填了什么。下拉弹层再单独放宽，长设备名/长容器名才能看全。
     app.setStyleSheet(QStringLiteral(
@@ -154,15 +169,14 @@ int main(int argc, char* argv[])
         "QPushButton:hover:enabled, QToolButton:hover:enabled {"
         " background: rgba(0, 0, 0, 18); }"
         "QPushButton:pressed, QToolButton:pressed { background: rgba(0, 0, 0, 36); }"
-        "QPushButton[hydrocapPrimary=\"true\"] { background: rgba(61, 126, 255, 40); }"
-        "QPushButton[hydrocapPrimary=\"true\"]:hover:enabled { background: rgba(61, 126, 255, 64); }"
-        "QPushButton[hydrocapPrimary=\"true\"]:pressed { background: rgba(61, 126, 255, 88); }"
-        "QPushButton[hydrocapPrimary=\"true\"]:disabled { background: rgba(61, 126, 255, 20); }"
+        "QPushButton[hydrocapPrimary=\"true\"] { background: rgba(%1, 40); }"
+        "QPushButton[hydrocapPrimary=\"true\"]:hover:enabled { background: rgba(%1, 64); }"
+        "QPushButton[hydrocapPrimary=\"true\"]:pressed { background: rgba(%1, 88); }"
+        "QPushButton[hydrocapPrimary=\"true\"]:disabled { background: rgba(%1, 20); }"
         // 浅色底上的选中状态用主色半透明填充，深色图标依然清楚；深色工具条另用实底。
-        // 选中和悬停必须能分清：选中是蓝色，悬停是灰色。
-        "QPushButton:checked, QToolButton:checked { background: rgba(61, 126, 255, 42); }"
-        "QPushButton:checked:hover:enabled, QToolButton:checked:hover:enabled { background: rgba(61, 126, 255, 66); }"
-        "QPushButton:checked:pressed, QToolButton:checked:pressed { background: rgba(61, 126, 255, 92); }"
+        "QPushButton:checked, QToolButton:checked { background: rgba(%1, 42); }"
+        "QPushButton:checked:hover:enabled, QToolButton:checked:hover:enabled { background: rgba(%1, 66); }"
+        "QPushButton:checked:pressed, QToolButton:checked:pressed { background: rgba(%1, 92); }"
         "QPushButton:disabled, QToolButton:disabled { background: transparent; color: rgba(0, 0, 0, 95); }"
         // 来源列表每一行的可见/锁定按钮是靠图标表达状态的开关，选中状态不能染成主色底。
         "QToolButton[hydrocapRowToggle=\"true\"]:checked { background: transparent; }"
@@ -175,13 +189,14 @@ int main(int argc, char* argv[])
         "QPushButton[hydrocapDark=\"true\"]:pressed, QToolButton[hydrocapDark=\"true\"]:pressed {"
         " background: rgba(255, 255, 255, 40); }"
         "QPushButton[hydrocapDark=\"true\"]:checked, QToolButton[hydrocapDark=\"true\"]:checked {"
-        " background: #3d7eff; }"
+        " background: palette(highlight); color: palette(highlighted-text); }"
         "QPushButton[hydrocapDark=\"true\"]:checked:hover:enabled, QToolButton[hydrocapDark=\"true\"]:checked:hover:enabled {"
-        " background: #2f6be0; }"
+        " background: %2; }"
         "QPushButton[hydrocapDark=\"true\"]:checked:pressed, QToolButton[hydrocapDark=\"true\"]:checked:pressed {"
-        " background: #2759c7; }"
+        " background: %3; }"
         "QPushButton[hydrocapDark=\"true\"]:disabled, QToolButton[hydrocapDark=\"true\"]:disabled {"
-        " color: rgba(255, 255, 255, 110); }"));
+        " color: rgba(255, 255, 255, 110); }")
+        .arg(accentChannels, accent.darker(115).name(), accent.darker(130).name()));
 
     // 窗口单实例。它和"录制独占"是两件事：这里只回答"是不是已经开了一个窗口"。
     hydrocap::ipc::HydrocapSessionLock windowLock;

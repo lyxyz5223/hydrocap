@@ -1,13 +1,15 @@
 #include "gui/hydrocaptargetframe.h"
 
+#include <QApplication>
 #include <QPainter>
+#include <QPalette>
 #include <QPen>
 
 namespace hydrocap::gui {
 
 QColor targetFrameColor() noexcept
 {
-    return QColor(255, 196, 0);
+    return QApplication::palette().color(QPalette::Active, QPalette::Highlight);
 }
 
 void paintTargetFrame(QPainter& painter, const QRect& target)

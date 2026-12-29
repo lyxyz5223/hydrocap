@@ -5,13 +5,20 @@
 
 #include "gui/hydrocapregionframeoverlay.h"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QScopeGuard>
 #include <gtest/gtest.h>
 
 using hydrocap::gui::HydrocapRegionFrameOverlay;
 
 TEST(RegionFrameOverlay, CoversTheWholeTargetWithTheSharedPickerFrame)
 {
+    const auto original = QApplication::palette();
+    const auto restore = qScopeGuard([&] { QApplication::setPalette(original); });
+    auto palette = original;
+    const QColor accent(111, 59, 184);
+    palette.setColor(QPalette::Active, QPalette::Highlight, accent);
+    QApplication::setPalette(palette);
     HydrocapRegionFrameOverlay overlay;
     const QRect target(100, 120, 400, 300);
 
@@ -24,8 +31,7 @@ TEST(RegionFrameOverlay, CoversTheWholeTargetWithTheSharedPickerFrame)
         << "四条细边框窗口应正好围住录制范围";
     EXPECT_LT(overlay.geometry().height(), target.height())
         << "提示框拆成细边框条，不再移动整个目标大小的透明窗口";
-    EXPECT_EQ(overlay.frameColor(), QColor(255, 196, 0))
-        << "提示框应沿用窗口点选浮层的黄色";
+    EXPECT_EQ(overlay.frameColor(), accent);
     EXPECT_EQ(overlay.objectName(), QStringLiteral("regionFrameOverlay"));
     EXPECT_TRUE(overlay.testAttribute(Qt::WA_TransparentForMouseEvents));
     EXPECT_TRUE(overlay.testAttribute(Qt::WA_ShowWithoutActivating));

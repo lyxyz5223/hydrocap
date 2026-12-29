@@ -197,7 +197,9 @@ void HydrocapPipWindow::paintEvent(QPaintEvent* event)
         painter.drawText(rect(), Qt::AlignCenter, tr("等待摄像头画面…"));
     }
 
-    QPen border(QColor(255, 255, 255, m_clickThrough ? 120 : 220));
+    auto accent = palette().highlight().color();
+    accent.setAlpha(m_clickThrough ? 120 : 255);
+    QPen border(accent);
     border.setWidthF(2.0);
     painter.setPen(border);
     painter.setBrush(Qt::NoBrush);
@@ -205,7 +207,7 @@ void HydrocapPipWindow::paintEvent(QPaintEvent* event)
 
     if (!m_clickThrough) {
         // 右下角的缩放提示：不放这个抓手，没人知道这里能拖大小。
-        painter.setPen(QPen(QColor(255, 255, 255, 200), 2.0));
+        painter.setPen(QPen(accent, 2.0));
         const int cx = width() - 6;
         const int cy = height() - 6;
         for (int i = 0; i < 3; ++i) {

@@ -275,7 +275,8 @@ void HydrocapScreenshotEditor::paintEvent(QPaintEvent*)
     drawMarks(painter);
     painter.restore();
 
-    painter.setPen(QPen(QColor(78, 169, 255), 1));
+    const auto accent = palette().highlight();
+    painter.setPen(QPen(accent, 1));
     painter.drawRect(m_selection.adjusted(0, 0, -1, -1));
     if (!m_selecting) {
         const QPoint center = m_selection.center();
@@ -284,7 +285,7 @@ void HydrocapScreenshotEditor::paintEvent(QPaintEvent*)
             m_selection.bottomLeft(), {center.x(), m_selection.bottom()}, m_selection.bottomRight()};
         for (const auto& point : handles) {
             painter.fillRect(QRect(point - QPoint(handleSize / 2, handleSize / 2),
-                                   QSize(handleSize, handleSize)), QColor(78, 169, 255));
+                                   QSize(handleSize, handleSize)), accent);
         }
     }
 }
