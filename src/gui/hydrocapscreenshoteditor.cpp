@@ -34,6 +34,7 @@ QPushButton* tool(QWidget* parent, HydrocapIcon glyph, const QString& label)
     button->setIcon(icon(glyph, HydrocapFloatingSurface::iconColor()));
     button->setToolTip(label);
     button->setAccessibleName(label);
+    button->setAutoDefault(false);
     return button;
 }
 
@@ -127,7 +128,14 @@ void HydrocapScreenshotEditor::showEvent(QShowEvent* event)
 
 void HydrocapScreenshotEditor::copySelection()
 {
-    QApplication::clipboard()->setImage(editedImage());
+    if (m_selecting || m_selection.width() < minimumSelection || m_selection.height() < minimumSelection) {
+        return;
+    }
+    const QImage image = editedImage();
+    if (image.isNull()) {
+        return;
+    }
+    QApplication::clipboard()->setImage(image);
     accept();
 }
 
@@ -413,7 +421,10 @@ void HydrocapScreenshotEditor::mouseReleaseEvent(QMouseEvent* event)
 
 void HydrocapScreenshotEditor::keyPressEvent(QKeyEvent* event)
 {
-    if (event->matches(QKeySequence::Copy)) {
+    const bool enter = (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+        && (event->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier;
+    if (enter || event->matches(QKeySequence::Copy)) {
+        event->accept();
         copySelection();
         return;
     }

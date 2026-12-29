@@ -952,6 +952,53 @@ TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnota
     EXPECT_EQ(saved.pixelColor(140, 30), QColor(Qt::white));
 }
 
+TEST(HydrocapGuiWindow, ScreenshotEditorEnterCopiesAndClosesEvenWhenSaveHasFocus)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto* screen = QGuiApplication::primaryScreen();
+    ASSERT_NE(screen, nullptr);
+    for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        QImage desktop(screen->size(), QImage::Format_RGB32);
+        desktop.fill(Qt::white);
+        hydrocap::gui::HydrocapScreenshotEditor editor(
+            *screen, desktop, directory.path(), [] { return hydrocap::gui::HydrocapGrabbedFrame{}; });
+        editor.show();
+        const auto pressEnter = [key](QWidget& widget) {
+            QKeyEvent enter(QEvent::KeyPress, key, key == Qt::Key_Enter ? Qt::KeypadModifier : Qt::NoModifier);
+            QApplication::sendEvent(&widget, &enter);
+        };
+        pressEnter(editor);
+        EXPECT_TRUE(editor.isVisible());
+
+        auto* full = editor.findChild<QPushButton*>(QStringLiteral("screenshotFullMode"));
+        auto* pen = editor.findChild<QPushButton*>(QStringLiteral("screenshotPen"));
+        auto* save = editor.findChild<QPushButton*>(QStringLiteral("screenshotSave"));
+        ASSERT_TRUE(full && pen && save);
+        full->click();
+        pen->click();
+        const QPoint from(60, 100), to(100, 100);
+        QMouseEvent press(QEvent::MouseButtonPress, from, editor.mapToGlobal(from),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, to, editor.mapToGlobal(to),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, to, editor.mapToGlobal(to),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&editor, &press);
+        QApplication::sendEvent(&editor, &move);
+        QApplication::sendEvent(&editor, &release);
+        save->setFocus(Qt::TabFocusReason);
+        pressEnter(*save);
+
+        EXPECT_TRUE(editor.isHidden());
+        EXPECT_EQ(editor.result(), QDialog::Accepted);
+        const auto copied = QApplication::clipboard()->image();
+        ASSERT_EQ(copied.size(), desktop.size());
+        EXPECT_EQ(copied.pixelColor(80, 100), QColor(225, 45, 59));
+        EXPECT_TRUE(QDir(directory.path()).entryList({QStringLiteral("*.png")}, QDir::Files).isEmpty());
+    }
+}
+
 TEST(HydrocapGuiWindow, ScreenshotEditorCurrentConfigModeSelectsMainTarget)
 {
     QTemporaryDir directory;
