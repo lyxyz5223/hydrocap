@@ -608,7 +608,7 @@ void HydrocapDesktopVideoSource::encodeLoop()
             planes[0] = media::HydrocapPlaneView{pending.buffer->data(), pending.stride};
         }
         const media::HydrocapVideoFrame frame(m_format, pending.pts, pending.buffer, planes,
-                                            planeCount, m_interval);
+                                            planeCount, m_interval, pending.captureCanvasPlaced);
         const bool profiling = profileEnabled();
         const auto encodeStart = std::chrono::steady_clock::now();
         const HydrocapStatus status = m_sink->onVideoFrame(frame);
@@ -718,7 +718,8 @@ HydrocapStatus HydrocapDesktopVideoSource::emitOneFrame(media::HydrocapMediaTime
             }
         }
         m_queue.push_back(
-            PendingFrame{result.buffer, pts, result.stride, result.stride2, result.pixelFormat});
+            PendingFrame{result.buffer, pts, result.stride, result.stride2, result.pixelFormat,
+                         result.captureCanvasPlaced});
         m_queueBytes += frameBytes;
     }
     m_queueCv.notify_one();

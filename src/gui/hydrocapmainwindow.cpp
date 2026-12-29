@@ -30,6 +30,7 @@
 
 #include "capture/hydrocapmousehook.h"
 #include "capture/hydrocapwindowgrabber.h"
+#include "logging/hydrocaplog.h"
 
 #include <windows.h>
 
@@ -456,6 +457,15 @@ QImage loadSourceImage(const QString& path)
     QImage image(path);
     if (image.width() > 1600 || image.height() > 1600) {
         image = image.scaled(1600, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (image.hasAlphaChannel()) {
+        const QImage rgba = image.convertToFormat(QImage::Format_ARGB32);
+        bool opaque = !rgba.isNull();
+        for (int y = 0; opaque && y < rgba.height(); ++y) {
+            const auto* row = reinterpret_cast<const QRgb*>(rgba.constScanLine(y));
+            opaque = std::all_of(row, row + rgba.width(), [](QRgb pixel) { return qAlpha(pixel) == 255; });
+        }
+        if (opaque) image = rgba.convertToFormat(QImage::Format_RGB32);
     }
     return image;
 }
@@ -1389,6 +1399,7 @@ public:
                 continue;
             }
             geometryChanged |= previous->image.size() != it->image.size()
+                || previous->image.hasAlphaChannel() != it->image.hasAlphaChannel()
                 || previous->options != it->options;
             changed |= previous->image.cacheKey() != it->image.cacheKey();
         }
@@ -1436,7 +1447,8 @@ public:
     void setCameraFrame(const QImage& image, const HydrocapCameraOptions& options)
     {
         const bool changed = image.cacheKey() != m_cameraImage.cacheKey();
-        const bool geometryChanged = image.size() != m_cameraImage.size();
+        const bool geometryChanged = image.size() != m_cameraImage.size()
+            || image.hasAlphaChannel() != m_cameraImage.hasAlphaChannel();
         m_cameraImage = image;
         const bool optionsChanged = m_cameraOptions != options;
         m_cameraOptions = options;
@@ -1469,8 +1481,40 @@ public:
         ++m_compositionRevision;
         m_compositionCacheValid = false;
         if (overlayChanged) {
+            m_visibleTokens.clear();
             m_overlayImage.reset();
         }
+    }
+
+    const QList<bool>& visibleTokens(const QRect& frame, const std::vector<QRect>& rects) const
+    {
+        if (m_visibleTokens.size() == m_zOrder.size() && m_visibilityFrame == frame) return m_visibleTokens;
+        QList<HydrocapLayerFootprint> footprints;
+        for (const auto token : m_zOrder) {
+            if (token == -3) {
+                const auto box = QTransform::fromScale(frame.width(), frame.height()).mapRect(m_screenPlacement)
+                    .translated(frame.topLeft());
+                HydrocapSourceLayerVisual screen;
+                screen.visible = m_screenVisible;
+                screen.sharedCapture = true;
+                footprints.append(sourceLayerFootprint(screen, box, frame.size()));
+            } else if (token == -1 || m_cameraFrames.contains(token)) {
+                const CameraFrame camera = token == -1 ? CameraFrame{m_cameraImage, m_cameraOptions}
+                    : m_cameraFrames.value(token);
+                const QRect box = cameraPlacement(frame, camera);
+                footprints.append({box, !camera.image.hasAlphaChannel() ? QRegion(box) : QRegion()});
+            } else if (const auto visual = visualIndex(token); visual >= 0) {
+                auto footprint = sourceLayerFootprint(m_layers[visual], rects[visual].translated(frame.topLeft()),
+                    m_layers[visual].sharedCapture ? (m_sourceSize.isEmpty() ? frame.size() : m_sourceSize) : QSize());
+                if (m_liveScreens.contains(token)) footprint.opaque = QRegion();
+                footprints.append(footprint);
+            } else {
+                footprints.append({{}, {}, false});
+            }
+        }
+        m_visibilityFrame = frame;
+        m_visibleTokens = visibleCompositionLayers(frame, footprints);
+        return m_visibleTokens;
     }
 
     void resizeEvent(QResizeEvent* event) override
@@ -1503,7 +1547,10 @@ public:
                 return;
             }
             if (m_layers[visual].sharedCapture) {
+                painter.save();
+                painter.setWorldTransform(sourceLayerTransform(rect, m_layers[visual].rotation), true);
                 paintSourceImage(painter, rect, current.toImage(), m_layers[visual].appearance);
+                painter.restore();
                 return;
             }
             painter.save();
@@ -1548,7 +1595,10 @@ public:
             }
         };
         if (!m_zOrder.isEmpty()) {
-            for (const qsizetype token : m_zOrder) {
+            const auto& visible = visibleTokens(frame, rects);
+            for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
+                if (!visible[i]) continue;
+                const auto token = m_zOrder[i];
                 if (token >= 0) {
                     const auto camera = m_cameraFrames.constFind(token);
                     if (camera != m_cameraFrames.cend()) {
@@ -1891,7 +1941,10 @@ protected:
                     return;
                 }
                 if (m_layers[visual].sharedCapture) {
+                    painter.save();
+                    painter.setWorldTransform(sourceLayerTransform(rect, m_layers[visual].rotation), true);
                     paintSourceImage(painter, rect, current, m_layers[visual].appearance);
+                    painter.restore();
                     return;
                 }
                 painter.save();
@@ -1943,9 +1996,14 @@ protected:
                 }
             };
             if (!m_zOrder.isEmpty()) {
+                painter.save();
+                painter.setClipRect(frame, Qt::IntersectClip);
                 painter.fillRect(frame, Qt::black);
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
-                for (const qsizetype token : m_zOrder) {
+                const auto& visible = visibleTokens(frame, rects);
+                for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
+                    if (!visible[i]) continue;
+                    const auto token = m_zOrder[i];
                     if (token >= 0) {
                         const auto camera = m_cameraFrames.constFind(token);
                         if (camera != m_cameraFrames.cend()) {
@@ -1962,6 +2020,7 @@ protected:
                         paintScreen();
                     }
                 }
+                painter.restore();
             } else {
                 const QRectF screen = screenRect();
                 if (screen != QRectF(frame)) {
@@ -2161,8 +2220,11 @@ private:
         hydrocap::preview::Scene scene;
         scene.revision = ++m_previewRevision;
         scene.canvas = {pixelWidth, pixelHeight};
-        // 背景由 QPainter 在帧框内铺黑；其余区域保持透明，允许图层按旧行为伸出帧框。
         scene.background = {0, 0, 0, 0};
+        if (!m_zOrder.isEmpty()) {
+            scene.clip = hydrocap::preview::Rect{float(frame.x() * ratio), float(frame.y() * ratio),
+                                                  float(frame.width() * ratio), float(frame.height() * ratio)};
+        }
 
         const auto geometry = [ratio](const QRectF& logical, qreal rotation = 0.0) {
             hydrocap::preview::Geometry result;
@@ -2249,6 +2311,7 @@ private:
                 const auto image = sourceImagePlacement(rect, m_sourceSize.isEmpty() ? frame.size() : m_sourceSize,
                                                          layer.appearance);
                 auto placement = geometry(image.destination, layer.rotation);
+                placement.opacity = float(layer.appearance.opacity);
                 placement.source = {float(image.source.x()), float(image.source.y()),
                                     float(image.source.width()), float(image.source.height())};
                 return appendFrame(placement);
@@ -2347,10 +2410,13 @@ private:
         if (m_alreadyComposited) {
             complete = appendFrame(geometry(frameLogical));
         } else if (!m_zOrder.isEmpty()) {
-            for (const qsizetype token : m_zOrder) {
+            const auto& visible = visibleTokens(frame, rects);
+            for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
                 if (!complete) {
                     break;
                 }
+                if (!visible[i]) continue;
+                const auto token = m_zOrder[i];
                 if (token >= 0) {
                     const auto camera = m_cameraFrames.constFind(token);
                     if (camera != m_cameraFrames.cend()) {
@@ -2553,6 +2619,8 @@ private:
     QList<HydrocapSourceLayerVisual> m_layers;
     QList<qsizetype> m_layerIds;
     QList<qsizetype> m_zOrder;
+    mutable QRect m_visibilityFrame;
+    mutable QList<bool> m_visibleTokens;
     qsizetype m_selected{-1};
     SourceKind m_selectedSource{SourceKind::Screen};
     bool m_selectedLocked{false};
@@ -9535,6 +9603,9 @@ void HydrocapMainWindow::onFinished(const QString& outputPath)
     // 走到这里说明控制器已经 join 了保存线程、放掉了录制锁，下一次录制真的能开始了。
     m_teardownPending = false;
     m_paused = false;
+    if (m_processorChain != nullptr) {
+        m_processorChain->reportProfile();
+    }
     if (m_frameTap != nullptr) {
         m_frameTap->clear();
     }
@@ -9577,6 +9648,9 @@ void HydrocapMainWindow::onFailed(const QString& message)
     // 失败之后控制器也已保存完毕（可能没有保存线程），按钮同样要放开。
     m_teardownPending = false;
     m_paused = false;
+    if (m_processorChain != nullptr) {
+        m_processorChain->reportProfile();
+    }
     if (m_frameTap != nullptr) {
         m_frameTap->clear();
     }
@@ -10054,28 +10128,93 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
         // 处理器链在 prepare 之前建一次：倒计时期间用户就能打开标注，等 start 再建
         // 就晚了——会话在 prepare 时已经把 overlay 收下了。
         std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> processors;
+        struct RecordingLayerStage {
+            std::size_t index;
+            QList<HydrocapSourceLayerVisual> layers;
+            std::shared_ptr<QList<bool>> mask;
+            std::shared_ptr<QRegion> opaqueAbove;
+            bool uncertain;
+        };
+        std::vector<RecordingLayerStage> composition;
+        const auto addComposition = [&](std::shared_ptr<port::IHydrocapVideoProcessor> processor,
+                                        QList<HydrocapSourceLayerVisual> layers = {}, bool uncertain = false,
+                                        std::shared_ptr<QList<bool>> mask = {},
+                                        std::shared_ptr<QRegion> opaqueAbove = {}) {
+            composition.push_back({processors.size(), std::move(layers), std::move(mask), std::move(opaqueAbove), uncertain});
+            processors.push_back(std::move(processor));
+        };
+        const auto addCameraComposition = [&](const std::shared_ptr<HydrocapCameraOverlay>& camera) {
+            const auto opaqueAbove = std::make_shared<QRegion>();
+            addComposition(makeCameraComposition(camera, opaqueAbove), {}, true, {}, opaqueAbove);
+        };
         const bool screenVisible = !sourceHidden(SourceKind::Screen);
         const QList<SourceSpec> specs = fullSources ? sourceSpecs() : QList<SourceSpec>{};
         qsizetype directScreen = -2;
+        qsizetype capturePlacementScreen = -2;
+        const char* directReason = !fullSources ? "simple-mode" : specs.isEmpty()
+            ? "no-sources" : "bottom-layer-is-not-screen";
+        QRectF bottomScreenRect;
         if (!specs.isEmpty() && specs.front().kind == SourceKind::Screen) {
             const auto index = specs.front().layer;
-            if (index < 0 && screenVisible && m_screenPlacement == QRectF(0, 0, 1, 1)) {
-                directScreen = -1;
-            } else if (index >= 0) {
+            if (index < 0) {
+                bottomScreenRect = m_screenPlacement;
+                if (!screenVisible) {
+                    directReason = "screen-hidden";
+                } else if (bottomScreenRect != QRectF(0, 0, 1, 1)) {
+                    directReason = "placement-does-not-fill-canvas";
+                    capturePlacementScreen = -1;
+                } else {
+                    directScreen = -1;
+                    directReason = "full-canvas-bottom-screen";
+                }
+            } else {
                 const auto visual = sourceVisual(m_sourceLayers[index]);
-                if (visual.visible && visual.sharedCapture && !visual.position && visual.scale == 1
-                    && visual.canvasPlacement == QRectF(0, 0, 1, 1)
-                    && visual.appearance.crop == QRectF(0, 0, 1, 1)
-                    && visual.appearance.fit == HydrocapImageFit::Stretch) {
+                const auto base = visual.canvasPlacement.value_or(QRectF());
+                bottomScreenRect = QRectF(visual.position.value_or(base.topLeft()), base.size() * visual.scale);
+                if (!visual.visible) {
+                    directReason = "screen-hidden";
+                } else if (!visual.sharedCapture) {
+                    directReason = "separate-screen-capture";
+                } else if (visual.rotation != 0) {
+                    directReason = "screen-rotation";
+                } else if (visual.appearance.opacity != 1) {
+                    directReason = "screen-opacity";
+                } else if (bottomScreenRect != QRectF(0, 0, 1, 1)) {
+                    directReason = "placement-does-not-fill-canvas";
+                    if (visual.appearance.crop == QRectF(0, 0, 1, 1)
+                        && visual.appearance.fit == HydrocapImageFit::Stretch) {
+                        capturePlacementScreen = index;
+                    }
+                } else if (visual.appearance.crop != QRectF(0, 0, 1, 1)) {
+                    directReason = "screen-crop";
+                } else if (visual.appearance.fit != HydrocapImageFit::Stretch) {
+                    directReason = "screen-fit-mode";
+                } else {
                     directScreen = index;
+                    directReason = "full-canvas-bottom-screen";
                 }
             }
         }
         const bool screenFillsBase = directScreen != -2;
+        if (qEnvironmentVariableIsSet("HYDROCAP_PROFILE")) {
+            logging::log(logging::Level::Info, "profile.recording-chain",
+                         "direct_screen={} reason={} bottom_screen_rect=({:.17g},{:.17g},{:.17g},{:.17g})",
+                         screenFillsBase, directReason, bottomScreenRect.x(), bottomScreenRect.y(),
+                         bottomScreenRect.width(), bottomScreenRect.height());
+        }
         const bool hasScreenCopies = std::any_of(specs.cbegin(), specs.cend(), [&](const SourceSpec& spec) {
-            return spec.kind == SourceKind::Screen && spec.layer >= 0 && spec.layer != directScreen
+            return spec.kind == SourceKind::Screen && spec.layer >= 0
+                && spec.layer != directScreen && spec.layer != capturePlacementScreen
                 && !m_sourceLayers[spec.layer].hidden && screenSourceMatchesInput(m_sourceLayers[spec.layer]);
         });
+        m_recordingCapturePlacement.reset();
+        m_recordingCaptureVisible = {};
+        std::optional<std::size_t> capturePlacementStage;
+        if (capturePlacementScreen != -2 && !hasScreenCopies && config.video.windowId.empty()
+            && !bottomScreenRect.isEmpty()) {
+            m_recordingCapturePlacement = config::HydrocapCanvasPlacement{
+                bottomScreenRect.x(), bottomScreenRect.y(), bottomScreenRect.width(), bottomScreenRect.height()};
+        }
         std::shared_ptr<HydrocapScreenSnapshot> screenSnapshot;
         if (fullSources && (!screenFillsBase || hasScreenCopies)) {
             screenSnapshot = std::make_shared<HydrocapScreenSnapshot>();
@@ -10089,13 +10228,14 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
         syncCameraSources(fullSources);
         // 按来源列表顺序叠放：越靠前的来源越先绘制（在底部），预览与录制保持一致。
         QList<HydrocapSourceLayerVisual> pendingVisuals;
-        const auto flushVisuals = [&processors, &pendingVisuals] {
+        const auto flushVisuals = [&addComposition, &pendingVisuals] {
             if (!pendingVisuals.isEmpty()) {
-                processors.push_back(makeSourceLayers(pendingVisuals));
+                auto mask = std::make_shared<QList<bool>>();
+                addComposition(makeSourceLayers(pendingVisuals, false, mask), pendingVisuals, false, mask);
                 pendingVisuals.clear();
             }
         };
-        const auto pushDrawing = [&processors, &flushVisuals](QStringList strokes) {
+        const auto pushDrawing = [&addComposition, &flushVisuals](QStringList strokes) {
             if (strokes.isEmpty()) {
                 return;
             }
@@ -10103,7 +10243,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
             auto drawing = std::make_shared<HydrocapAnnotationOverlay>();
             drawing->replaceStrokes(decodeDrawing(strokes));
             drawing->setCompositing(true);
-            processors.push_back(std::move(drawing));
+            addComposition(std::move(drawing));
         };
         if (fullSources) {
             if (specs.isEmpty()) {
@@ -10131,14 +10271,21 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                         auto visual = sourceVisual(layer);
                         if (visual.sharedCapture && screenSnapshot) {
                             flushVisuals();
-                            processors.push_back(makeScreenLayerBlit(screenSnapshot, visual));
+                            if (m_recordingCapturePlacement && spec.layer == capturePlacementScreen) {
+                                capturePlacementStage = processors.size();
+                            }
+                            addComposition(makeScreenLayerBlit(screenSnapshot, visual), {visual});
                         } else {
                             const auto feed = std::find_if(m_screenSources.cbegin(), m_screenSources.cend(),
                                 [&](const auto& entry) { return entry.first == spec.layer; });
                             if (feed != m_screenSources.cend()) {
                                 flushVisuals();
-                                processors.push_back(makeLiveScreenLayer(visual,
-                                    [source = feed->second] { return source->latest(); }));
+                                auto footprint = visual;
+                                footprint.sharedCapture = true;
+                                addComposition(makeLiveScreenLayer(visual,
+                                    [source = feed->second] { return source->latest(); }),
+                                    footprint.canvasPlacement ? QList<HydrocapSourceLayerVisual>{footprint}
+                                                              : QList<HydrocapSourceLayerVisual>{}, true);
                             }
                         }
                         continue;
@@ -10152,7 +10299,7 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                             [&](const ExtraCamera& entry) { return entry.layer == spec.layer; });
                         if (camera != m_extraCameras.end() && camera->overlay != nullptr) {
                             flushVisuals();
-                            processors.push_back(camera->overlay);
+                            addCameraComposition(camera->overlay);
                         }
                     } else if (layer.kind == SourceKind::Drawing) {
                         if (layer.position || layer.scale != 1.0 || layer.rotation != 0.0
@@ -10171,13 +10318,19 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
                     if (!screenFillsBase && screenVisible && screenSnapshot != nullptr
                         && !m_screenPlacement.isEmpty()) {
                         flushVisuals();
-                        processors.push_back(makeScreenBlit(screenSnapshot, m_screenPlacement));
+                        if (m_recordingCapturePlacement && capturePlacementScreen == -1) {
+                            capturePlacementStage = processors.size();
+                        }
+                        HydrocapSourceLayerVisual screen;
+                        screen.sharedCapture = true;
+                        screen.canvasPlacement = m_screenPlacement;
+                        addComposition(makeScreenBlit(screenSnapshot, m_screenPlacement), {screen});
                     }
                 } else if (spec.kind == SourceKind::Camera) {
                     if (m_cameraEnabled && m_camera != nullptr
                         && !sourceHidden(SourceKind::Camera)) {
                         flushVisuals();
-                        processors.push_back(m_camera);
+                        addCameraComposition(m_camera);
                     }
                 } else if (spec.kind == SourceKind::Drawing) {
                     if (m_previewDrawingEnabled && m_previewDrawing != nullptr
@@ -10198,10 +10351,58 @@ config::HydrocapRecordingConfig HydrocapMainWindow::makeConfig() const
             m_frameTap = std::make_shared<HydrocapFrameTap>();
         }
         processors.push_back(m_frameTap);
-        m_processorChain = std::make_shared<HydrocapVideoProcessorChain>(std::move(processors));
+        const auto count = processors.size();
+        auto plan = [composition = std::move(composition), count](int width, int height, bool updateMasks) {
+            const QSize size(width, height);
+            const QRect canvas(QPoint(), size);
+            QList<HydrocapLayerFootprint> footprints;
+            for (const auto& stage : composition) {
+                if (stage.layers.isEmpty()) {
+                    footprints.append({{}, {}, false});
+                    continue;
+                }
+                const auto rects = sourceLayerRects(size, stage.layers);
+                for (qsizetype i = 0; i < stage.layers.size(); ++i) {
+                    const auto& layer = stage.layers[i];
+                    auto footprint = sourceLayerFootprint(layer, rects[i], layer.sharedCapture ? size : QSize());
+                    if (stage.uncertain) {
+                        footprint.opaque = QRegion();
+                        footprint.extent = sourceLayerTransform(rects[i], layer.rotation)
+                            .mapRect(QRectF(rects[i])).toAlignedRect();
+                    }
+                    footprints.append(footprint);
+                }
+            }
+            QList<QRegion> above;
+            const auto visible = visibleCompositionLayers(canvas, footprints, updateMasks ? &above : nullptr);
+            std::vector<bool> stages(count, true);
+            qsizetype first = 0;
+            for (const auto& stage : composition) {
+                const auto length = std::max(qsizetype{1}, stage.layers.size());
+                const auto last = first + length;
+                if (updateMasks && stage.mask) *stage.mask = visible.sliced(first, length);
+                if (updateMasks && stage.opaqueAbove) *stage.opaqueAbove = above[first];
+                stages[stage.index] = std::any_of(visible.cbegin() + first, visible.cbegin() + last,
+                                                  [](bool keep) { return keep; });
+                first = last;
+            }
+            return stages;
+        };
+        if (capturePlacementStage) {
+            const bool outsideCanvas = !bottomScreenRect.intersects(QRectF(0, 0, 1, 1));
+            m_recordingCaptureVisible = [plan, index = *capturePlacementStage, outsideCanvas](int width, int height) {
+                if (outsideCanvas) return true; // WGC 直接复用黑帧，不抓取屏幕像素。
+                const auto stages = plan(width, height, false);
+                return static_cast<bool>(stages[index]);
+            };
+        }
+        m_processorChain = std::make_shared<HydrocapVideoProcessorChain>(std::move(processors),
+            [plan = std::move(plan)](int width, int height) { return plan(width, height, true); });
     }
     if (m_processorChain != nullptr) {
         config.videoOverlay = m_processorChain;
+        config.video.captureCanvasPlacement = m_recordingCapturePlacement;
+        config.video.captureCanvasVisible = m_recordingCaptureVisible;
     }
     return config;
 }

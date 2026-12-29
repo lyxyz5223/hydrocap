@@ -10,6 +10,9 @@
 
 #include "hydrocap/port/ihydrocapmediaprocessor.h"
 
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,7 +24,8 @@ namespace hydrocap::gui {
 class HydrocapVideoProcessorChain final : public port::IHydrocapVideoProcessor {
 public:
     explicit HydrocapVideoProcessorChain(
-        std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> processors);
+        std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> processors,
+        std::function<std::vector<bool>(int, int)> plan = {});
 
     [[nodiscard]] std::string_view name() const noexcept override { return "chain"; }
 
@@ -30,14 +34,27 @@ public:
 
     [[nodiscard]] media::HydrocapVideoFormat outputFormat(
         const media::HydrocapVideoFormat& in) const override;
+    void reportProfile() noexcept;
 
 private:
+    friend class HydrocapProcessorChainTestAccess;
     class StageSink;
+    struct StageProfile {
+        std::uint64_t calls{0};
+        std::chrono::steady_clock::duration total{};
+        std::chrono::steady_clock::duration maximum{};
+    };
 
     HydrocapStatus run(std::size_t index, const media::HydrocapVideoFrame& frame,
                      port::IHydrocapVideoFrameSink& out);
 
     std::vector<std::shared_ptr<port::IHydrocapVideoProcessor>> m_processors;
+    std::function<std::vector<bool>(int, int)> m_plan;
+    std::vector<bool> m_visibleStages;
+    int m_planWidth{0};
+    int m_planHeight{0};
+    // 录制视频消费者串行调用，停止并等待消费者退出后由 GUI 汇总。
+    std::vector<StageProfile> m_stageProfiles;
 };
 
 /**

@@ -474,6 +474,13 @@ public:
             prefix = "wgc";
             options.sourceId = prefix + ":"
                 + (config.deviceId.empty() ? std::string{"primary"} : config.deviceId);
+            if (config.captureCanvasPlacement) {
+                std::int32_t width = 0, height = 0;
+                options.region.resolvedOutputSize(width, height);
+                if (!config.captureCanvasVisible || config.captureCanvasVisible(width, height)) {
+                    options.region.captureCanvasPlacement = config.captureCanvasPlacement;
+                }
+            }
             // 区域比整块屏小：WGC 先抓整屏再裁，这里把目标尺寸一并交给它没有意义
             // （本后端不做抓取阶段缩放），由编码侧照常缩放。
             return std::unique_ptr<port::IHydrocapVideoSource>(new HydrocapDesktopVideoSource(

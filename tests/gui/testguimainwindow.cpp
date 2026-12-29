@@ -91,6 +91,15 @@
 
 namespace hydrocap::gui {
 
+class HydrocapProcessorChainTestAccess {
+public:
+    static bool contains(const HydrocapVideoProcessorChain& chain, std::string_view name)
+    {
+        return std::any_of(chain.m_processors.cbegin(), chain.m_processors.cend(),
+            [name](const auto& processor) { return processor->name() == name; });
+    }
+};
+
 class HydrocapCameraPreviewTestAccess {
 public:
     static std::shared_ptr<HydrocapCameraOverlay> useCapture(HydrocapMainWindow& window,
@@ -3673,6 +3682,50 @@ TEST(HydrocapGuiWindow, CameraSourceCanBeDraggedAndKeepsItsFrameWhenSourcesChang
     EXPECT_EQ(unchanged.latestImage().cacheKey(), cameraFrame.cacheKey());
 }
 
+TEST(HydrocapGuiWindow, FullCanvasScreenWithExplicitOriginSkipsTheRecordingBackgroundPass)
+{
+    using namespace hydrocap::gui;
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.advancedMode = true;
+    settings.fullScreenEnabled = false;
+    settings.fullSourceOrder = {QStringLiteral("layer:screen:0")};
+    settings.fullSourceLayers = {QStringLiteral("screen"),
+        QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0,0,1,1]})")};
+
+    for (const auto& origin : {QStringLiteral("0,0"), QStringLiteral("0.1,0")}) {
+        SCOPED_TRACE(origin.toStdString());
+        settings.fullSourcePositions = {origin};
+        ASSERT_TRUE(store.save(settings));
+        WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+        ASSERT_TRUE(harness.ready());
+        harness.clickStart();
+        ASSERT_EQ(harness.factory->created(), 1);
+        const auto chain = std::dynamic_pointer_cast<HydrocapVideoProcessorChain>(harness.factory->videoOverlay());
+        ASSERT_NE(chain, nullptr);
+        EXPECT_EQ(HydrocapProcessorChainTestAccess::contains(*chain, "source-layers"),
+                  origin != QStringLiteral("0,0"));
+        EXPECT_EQ(harness.factory->video().captureCanvasPlacement.has_value(), origin != QStringLiteral("0,0"));
+    }
+
+    settings.fullSourcePositions = {QStringLiteral("-0.03,0.04")};
+    settings.fullSourceProperties = {QStringLiteral(R"({"scale":0.9})")};
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.clickStart();
+    ASSERT_EQ(harness.factory->created(), 1);
+    const auto placement = harness.factory->video().captureCanvasPlacement;
+    ASSERT_TRUE(placement.has_value());
+    EXPECT_DOUBLE_EQ(placement->x, -0.03);
+    EXPECT_DOUBLE_EQ(placement->y, 0.04);
+    EXPECT_DOUBLE_EQ(placement->width, 0.9);
+    EXPECT_DOUBLE_EQ(placement->height, 0.9);
+}
+
 TEST(HydrocapGuiWindow, ScreenSourcesOpenAndCompositeDifferentTargetsDuringRecording)
 {
     using namespace hydrocap;
@@ -3771,6 +3824,36 @@ TEST(HydrocapGuiWindow, ScreenSourcesOpenAndCompositeDifferentTargetsDuringRecor
     EXPECT_LT(blueAt(50, 8), 0xff);
     EXPECT_LT(blueAt(10, 28), 0xff);
     EXPECT_EQ(blueAt(50, 28), 0xff);
+}
+
+TEST(HydrocapGuiWindow, RecordingDisablesCapturePlacementUnderAnOpaqueImage)
+{
+    using namespace hydrocap::gui;
+    QTemporaryDir files;
+    ASSERT_TRUE(files.isValid());
+    QImage opaque(320, 180, QImage::Format_RGB32);
+    opaque.fill(Qt::red);
+    const auto path = files.filePath(QStringLiteral("opaque.png"));
+    ASSERT_TRUE(opaque.save(path));
+    HydrocapRecordingSettings settings;
+    settings.directory = files.path();
+    settings.advancedMode = true;
+    settings.fullSourceOrder = {QStringLiteral("layer:screen:0"), QStringLiteral("layer:image:0")};
+    settings.fullSourceLayers = {QStringLiteral("screen"),
+        QStringLiteral(R"({"mode":"monitor","monitor":"monitor:0","canvas":[0,0,1,1]})"),
+        QStringLiteral("image"), path};
+    settings.fullSourcePositions = {QStringLiteral("0.1,0.1"), QStringLiteral("0,0")};
+    settings.fullSourceProperties = {QStringLiteral(R"({"scale":0.7})"), QStringLiteral(R"({"scale":5})")};
+    HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
+    ASSERT_TRUE(store.save(settings));
+    WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
+    ASSERT_TRUE(harness.ready());
+    harness.clickStart();
+    ASSERT_EQ(harness.factory->created(), 1);
+    const auto track = harness.factory->video();
+    ASSERT_TRUE(track.captureCanvasPlacement);
+    ASSERT_TRUE(track.captureCanvasVisible);
+    EXPECT_FALSE(track.captureCanvasVisible(320, 180));
 }
 
 TEST(HydrocapGuiWindow, TextLayerEditorSavesContentAndAppearance)

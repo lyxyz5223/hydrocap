@@ -589,6 +589,8 @@ private:
     qsizetype m_drawingEditLayer{-1};
     QStringList m_savedPrimaryDrawing;
     QList<SourceLayer> m_sourceLayers;
+    mutable std::optional<config::HydrocapCanvasPlacement> m_recordingCapturePlacement;
+    mutable std::function<bool(int, int)> m_recordingCaptureVisible;
     bool m_screenSourceEnabled{true};
     QList<SourceSpec> m_sourceOrder;
     int m_dragSourceRow{-1};

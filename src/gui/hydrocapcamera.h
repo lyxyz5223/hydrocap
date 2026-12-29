@@ -15,6 +15,7 @@
 #include "hydrocap/port/ihydrocapmediaprocessor.h"
 
 #include <QImage>
+#include <QRegion>
 #include <QObject>
 #include <QPointer>
 #include <QRectF>
@@ -204,6 +205,8 @@ public:
     std::string_view name() const noexcept override;
     HydrocapStatus process(const media::HydrocapVideoFrame& in,
                          port::IHydrocapVideoFrameSink& out) override;
+    HydrocapStatus processVisible(const media::HydrocapVideoFrame& in,
+                                  port::IHydrocapVideoFrameSink& out, const QRegion& opaqueAbove);
     media::HydrocapVideoFormat outputFormat(const media::HydrocapVideoFormat& in) const override;
 
 signals:
@@ -244,5 +247,8 @@ private:
      */
     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_scratch;
 };
+
+std::shared_ptr<port::IHydrocapVideoProcessor> makeCameraComposition(
+    std::shared_ptr<HydrocapCameraOverlay> camera, std::shared_ptr<const QRegion> opaqueAbove);
 
 } // namespace hydrocap::gui

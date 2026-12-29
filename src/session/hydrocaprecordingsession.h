@@ -230,6 +230,12 @@ private:
      * @note 每路一把而不是全局一把：两路的编码互不阻塞，同一路内部仍然只有一个写者。
      */
     [[nodiscard]] std::mutex& pipelineMutexFor(media::HydrocapMediaKind kind) noexcept;
+    struct VideoLockProfile {
+        std::int64_t count{0};
+        std::int64_t totalNs{0};
+        std::int64_t maxNs{0};
+    };
+    [[nodiscard]] std::unique_lock<std::mutex> lockVideoPipeline(VideoLockProfile& profile);
 
     /**
      * @brief 暂停后恢复时把视频帧的 pts 接到会话时间轴上。
@@ -613,6 +619,8 @@ private:
     std::int64_t m_failureUnixMs{0}; // 写方与快照读方都必须持 m_errorMutex
     HydrocapFlightHistory m_videoHistory, m_audioHistory;
     std::atomic<std::int64_t> m_processNs{0}, m_processCount{0};
+    // 在视频流水线锁内更新，所有采集源收尾后读取。
+    VideoLockProfile m_videoPrecheckLockProfile, m_videoEncodeLockProfile;
     bool m_diagnosticsChecked{false};   // 已检查过"有无错误"并输出过 profile 汇总；无错时不能吞掉之后的兜底提交
     bool m_diagnosticsSubmitted{false}; // 已确认有错误并尝试提交过快照，此后不再重复提交
 };

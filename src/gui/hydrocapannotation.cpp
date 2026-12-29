@@ -2,6 +2,7 @@
 #include "hydrocapiconbutton.h"
 
 #include "gui/hydrocapicons.h"
+#include "gui/hydrocapframegrabber.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
 #include "hydrocap/media/hydrocapvideoframe.h"
 
@@ -41,6 +42,10 @@
 #include <optional>
 #include <unordered_set>
 #include <utility>
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -694,6 +699,145 @@ private:
     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_buffers;
 };
 
+// 采集画布通常在整段录制中保持布局不变。提前计算像素映射，直接写目标平面。
+struct ScreenPlaneScale {
+    struct Sample {
+        int first;
+        int second;
+        int weight;
+    };
+    QRect source;
+    QRect target;
+    QRect visible;
+    bool nearest{false};
+    std::vector<Sample> columns;
+    std::vector<Sample> rows;
+    std::array<std::vector<std::int16_t>, 2> horizontalRows;
+
+    void prepare(const QRect& sample, const QRect& destination, const QRect& clipped, bool useNearest)
+    {
+        if (source == sample && target == destination && visible == clipped && nearest == useNearest) {
+            return;
+        }
+        source = sample;
+        target = destination;
+        visible = clipped;
+        nearest = useNearest;
+        const auto mapAxis = [useNearest](std::vector<Sample>& result, int first, int count,
+                                       int targetStart, int targetSize, int sourceStart, int sourceSize) {
+            result.resize(count);
+            for (int i = 0; i < count; ++i) {
+                const int p = first + i - targetStart;
+                if (useNearest) {
+                    const int index = sourceStart + static_cast<int>(std::int64_t(p) * sourceSize / targetSize);
+                    result[i] = {index, index, 0};
+                } else {
+                    const double position = std::clamp((p + 0.5) * sourceSize / targetSize - 0.5,
+                                                       0.0, double(sourceSize - 1));
+                    const int index = static_cast<int>(position);
+                    result[i] = {sourceStart + index, sourceStart + std::min(index + 1, sourceSize - 1),
+                                 qRound((position - index) * 256)};
+                }
+            }
+        };
+        mapAxis(columns, clipped.x(), clipped.width(), destination.x(), destination.width(),
+                sample.x(), sample.width());
+        mapAxis(rows, clipped.y(), clipped.height(), destination.y(), destination.height(),
+                sample.y(), sample.height());
+        if (!useNearest) {
+            for (auto& row : horizontalRows) {
+                row.resize(clipped.width());
+            }
+        }
+    }
+};
+
+struct ScreenBlitScratch {
+    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> buffers;
+    std::array<ScreenPlaneScale, media::g_maxVideoPlanes> planes;
+};
+
+void blitScreenPlane(const media::HydrocapPlaneView& source, const media::HydrocapPlaneView& destination,
+                     const QRect& sample, const QRect& target, const QRect& box,
+                     bool interleaved, ScreenPlaneScale& scale)
+{
+    auto* output = const_cast<std::uint8_t*>(destination.data);
+    const int bytes = interleaved ? 2 : 1;
+    if (sample.size() == target.size()) {
+        const QPoint origin = sample.topLeft() + box.topLeft() - target.topLeft();
+        for (int y = 0; y < box.height(); ++y) {
+            std::memcpy(output + (box.y() + y) * destination.stride + box.x() * bytes,
+                        source.data + (origin.y() + y) * source.stride + origin.x() * bytes,
+                        static_cast<std::size_t>(box.width()) * bytes);
+        }
+        return;
+    }
+    scale.prepare(sample, target, box, interleaved);
+    if (interleaved) {
+        for (int y = 0; y < box.height(); ++y) {
+            const auto* input = source.data + scale.rows[y].first * source.stride;
+            auto* row = output + (box.y() + y) * destination.stride + box.x() * bytes;
+            for (int x = 0; x < box.width(); ++x) {
+                std::memcpy(row + 2 * x, input + 2 * scale.columns[x].first, 2);
+            }
+        }
+        return;
+    }
+
+    // 相邻目标行通常共享一个采样行，只对新出现的源行做水平插值。
+    auto& [top, bottom] = scale.horizontalRows;
+    int topIndex = -1;
+    int bottomIndex = -1;
+    // 双线性权重使用 8 位小数。将水平结果移到 int16_t 的有符号范围内。
+    constexpr int horizontalBias = 32768;
+    constexpr int verticalBias = horizontalBias * 256 + 32768;
+    const auto resampleRow = [&](std::vector<std::int16_t>& row, int index) {
+        const auto* input = source.data + index * source.stride;
+        for (int x = 0; x < box.width(); ++x) {
+            const auto& h = scale.columns[x];
+            row[x] = static_cast<std::int16_t>(input[h.first] * 256
+                + (input[h.second] - input[h.first]) * h.weight - horizontalBias);
+        }
+    };
+    for (int y = 0; y < box.height(); ++y) {
+        const auto& vertical = scale.rows[y];
+        if (vertical.first == bottomIndex) {
+            top.swap(bottom);
+            std::swap(topIndex, bottomIndex);
+        }
+        if (vertical.first != topIndex) {
+            topIndex = vertical.first;
+            resampleRow(top, topIndex);
+        }
+        if (vertical.second != topIndex && vertical.second != bottomIndex) {
+            bottomIndex = vertical.second;
+            resampleRow(bottom, bottomIndex);
+        }
+        const auto* a = top.data();
+        const auto* b = vertical.second == topIndex ? a : bottom.data();
+        auto* row = output + (box.y() + y) * destination.stride + box.x();
+        const int weight = vertical.weight;
+        int x = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+        const auto weights = _mm_set1_epi32((weight << 16) | (256 - weight));
+        const auto bias = _mm_set1_epi32(verticalBias);
+        for (; x + 8 <= box.width(); x += 8) {
+            const auto first = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + x));
+            const auto second = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + x));
+            const auto low = _mm_srli_epi32(_mm_add_epi32(
+                _mm_madd_epi16(_mm_unpacklo_epi16(first, second), weights), bias), 16);
+            const auto high = _mm_srli_epi32(_mm_add_epi32(
+                _mm_madd_epi16(_mm_unpackhi_epi16(first, second), weights), bias), 16);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(row + x),
+                            _mm_packus_epi16(_mm_packs_epi32(low, high), _mm_setzero_si128()));
+        }
+#endif
+        for (; x < box.width(); ++x) {
+            row[x] = static_cast<std::uint8_t>((a[x] * (256 - weight) + b[x] * weight + verticalBias) >> 16);
+        }
+    }
+}
+
 /**
  * @brief 把屏幕缓存帧按归一化矩形画到画布上，保留画布上已有的其他内容。
  * @note 与 ScreenPlacement 的区别：后者从黑底重建整个画面（只能垫在最底层），
@@ -703,7 +847,7 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
                      const media::HydrocapVideoFrame& canvas,
                      const QRectF& placement,
                      std::optional<media::HydrocapVideoFrame>& output,
-                     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& buffers,
+                     ScreenBlitScratch& scratch,
                      const QRectF& crop = QRectF(0, 0, 1, 1))
 {
     if (!source.valid() || !canvas.valid() || placement.isEmpty()) {
@@ -719,7 +863,7 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
         output = source;
         return true;
     }
-    output = cloneFrame(canvas, buffers);
+    output = cloneFrame(canvas, scratch.buffers);
     const bool nv12 = format.pixelFormat == media::HydrocapPixelFormat::Nv12;
     const bool subsampled = nv12 || format.pixelFormat == media::HydrocapPixelFormat::Yuv420p;
     for (std::size_t i = 0; i < canvas.planes().size(); ++i) {
@@ -744,36 +888,16 @@ bool blitScreenFrame(const media::HydrocapVideoFrame& source,
         if (box.isEmpty()) {
             continue;
         }
-        const QImage image(srcPlane.data, size.width(), size.height(), srcPlane.stride, imageFormat);
-        QImage canvasImage(data, size.width(), size.height(), destPlane.stride, imageFormat);
         const QRect sample = QTransform::fromScale(size.width(), size.height()).mapRect(crop)
-            .toAlignedRect().intersected(image.rect());
+            .toAlignedRect().intersected(QRect(QPoint(), size));
         if (sample.isEmpty()) {
             continue;
         }
-        if (interleavedChroma) {
-            // UV 是交错存储的，裁切和缩放时始终成对取样。
-            for (int y = box.top(); y <= box.bottom(); ++y) {
-                auto* row = data + y * destPlane.stride;
-                const int sampleY = sample.y() + (y - target.top()) * sample.height() / target.height();
-                const auto* src = srcPlane.data + sampleY * srcPlane.stride;
-                for (int x = box.left(); x <= box.right(); ++x) {
-                    const int sampleX = sample.x() + (x - target.left()) * sample.width() / target.width();
-                    std::memcpy(row + 2 * x, src + 2 * sampleX, 2);
-                }
-            }
-        } else if (imageFormat == QImage::Format_Grayscale8) {
-            const auto cropped = sample == image.rect() ? image : image.copy(sample);
-            const QImage scaled = cropped.scaled(target.size(), Qt::IgnoreAspectRatio,
-                                               Qt::SmoothTransformation);
-            if (!scaled.isNull()) {
-                for (int y = box.top(); y <= box.bottom(); ++y) {
-                    auto* row = data + y * destPlane.stride;
-                    const auto* src = scaled.constScanLine(y - target.top());
-                    std::memcpy(row + box.left(), src + box.left() - target.left(), box.width());
-                }
-            }
+        if (imageFormat == QImage::Format_Grayscale8) {
+            blitScreenPlane(srcPlane, destPlane, sample, target, box, interleavedChroma, scratch.planes[i]);
         } else {
+            const QImage image(srcPlane.data, size.width(), size.height(), srcPlane.stride, imageFormat);
+            QImage canvasImage(data, size.width(), size.height(), destPlane.stride, imageFormat);
             QPainter painter(&canvasImage);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
             painter.drawImage(target, image, sample);
@@ -794,7 +918,7 @@ public:
     HydrocapStatus process(const media::HydrocapVideoFrame& in,
                          port::IHydrocapVideoFrameSink& out) override
     {
-        if (in.valid() && m_snapshot != nullptr) {
+        if (in.valid() && !in.captureCanvasPlaced() && m_snapshot != nullptr) {
             m_snapshot->store(in);
         }
         return out.onVideoFrame(in);
@@ -816,7 +940,7 @@ public:
     HydrocapStatus process(const media::HydrocapVideoFrame& in,
                          port::IHydrocapVideoFrameSink& out) override
     {
-        if (!in.valid() || m_snapshot == nullptr) {
+        if (!in.valid() || in.captureCanvasPlaced() || m_snapshot == nullptr) {
             return out.onVideoFrame(in);
         }
         const auto source = m_snapshot->frame();
@@ -824,7 +948,7 @@ public:
             return out.onVideoFrame(in);
         }
         std::optional<media::HydrocapVideoFrame> result;
-        if (!blitScreenFrame(*source, in, m_placement, result, m_buffers) || !result) {
+        if (!blitScreenFrame(*source, in, m_placement, result, m_scratch) || !result) {
             return out.onVideoFrame(in);
         }
         return out.onVideoFrame(*result);
@@ -833,7 +957,7 @@ public:
 private:
     std::shared_ptr<HydrocapScreenSnapshot> m_snapshot;
     QRectF m_placement;
-    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_buffers;
+    ScreenBlitScratch m_scratch;
 };
 
 class ScreenLayerBlitProcessor final : public port::IHydrocapVideoProcessor {
@@ -849,7 +973,7 @@ public:
     HydrocapStatus process(const media::HydrocapVideoFrame& in,
                          port::IHydrocapVideoFrameSink& out) override
     {
-        if (!in.valid() || m_snapshot == nullptr || !m_layer.visible) {
+        if (!in.valid() || in.captureCanvasPlaced() || m_snapshot == nullptr || !m_layer.visible) {
             return out.onVideoFrame(in);
         }
         const auto source = m_snapshot->frame();
@@ -866,7 +990,7 @@ public:
         const auto placement = QTransform::fromScale(1.0 / frameSize.width(), 1.0 / frameSize.height())
             .mapRect(image.destination);
         std::optional<media::HydrocapVideoFrame> result;
-        if (!blitScreenFrame(*source, in, placement, result, m_buffers, image.source) || !result) {
+        if (!blitScreenFrame(*source, in, placement, result, m_scratch, image.source) || !result) {
             return out.onVideoFrame(in);
         }
         return out.onVideoFrame(*result);
@@ -875,15 +999,15 @@ public:
 private:
     std::shared_ptr<HydrocapScreenSnapshot> m_snapshot;
     HydrocapSourceLayerVisual m_layer;
-    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_buffers;
+    ScreenBlitScratch m_scratch;
 };
 
 class SourceLayers final : public port::IHydrocapVideoProcessor {
 public:
     SourceLayers(QList<HydrocapSourceLayerVisual> layers, bool opaqueBackground,
-                 std::function<QImage()> latest = {})
+                 std::function<QImage()> latest = {}, std::shared_ptr<const QList<bool>> visibility = {})
         : m_layers(std::move(layers)), m_opaqueBackground(opaqueBackground),
-          m_latest(std::move(latest)) {}
+          m_latest(std::move(latest)), m_visibility(std::move(visibility)) {}
     std::string_view name() const noexcept override { return "source-layers"; }
     media::HydrocapVideoFormat outputFormat(const media::HydrocapVideoFormat& in) const override
     {
@@ -894,6 +1018,52 @@ public:
     {
         if (!in.valid()) {
             return out.onVideoFrame(in);
+        }
+        if (m_opaqueBackground && m_layers.isEmpty()) {
+            if (in.captureCanvasPlaced()) {
+                return out.onVideoFrame(in);
+            }
+            if (!m_blackCanvas || !(m_blackCanvas->format() == in.format())) {
+                m_blackCanvas.reset();
+                m_blackCanvas = cloneFrame(in, m_buffer);
+                const auto& format = in.format();
+                const auto planes = m_blackCanvas->planes();
+                auto* first = const_cast<std::uint8_t*>(planes[0].data);
+                switch (format.pixelFormat) {
+                case media::HydrocapPixelFormat::Bgra:
+                case media::HydrocapPixelFormat::Rgba:
+                case media::HydrocapPixelFormat::Rgb24: {
+                    const auto imageFormat = format.pixelFormat == media::HydrocapPixelFormat::Rgb24
+                        ? QImage::Format_RGB888 : format.pixelFormat == media::HydrocapPixelFormat::Rgba
+                        ? QImage::Format_RGBX8888 : QImage::Format_RGB32;
+                    QImage image(first, format.width, format.height, planes[0].stride, imageFormat);
+                    image.fill(Qt::black);
+                    break;
+                }
+                case media::HydrocapPixelFormat::Nv12:
+                case media::HydrocapPixelFormat::Yuv420p:
+                case media::HydrocapPixelFormat::Yuv444p: {
+                    const bool subsampled = format.pixelFormat != media::HydrocapPixelFormat::Yuv444p;
+                    for (std::size_t i = 0; i < planes.size(); ++i) {
+                        const bool chroma = i != 0;
+                        const int divisor = chroma && subsampled ? 2 : 1;
+                        const int height = (format.height + divisor - 1) / divisor;
+                        const int width = (format.width + divisor - 1) / divisor
+                            * (chroma && format.pixelFormat == media::HydrocapPixelFormat::Nv12 ? 2 : 1);
+                        auto* data = const_cast<std::uint8_t*>(planes[i].data);
+                        for (int y = 0; y < height; ++y) {
+                            std::memset(data + y * planes[i].stride, chroma ? 128 : 16, width);
+                        }
+                    }
+                    break;
+                }
+                }
+            }
+            const auto cachedPlanes = m_blackCanvas->planes();
+            std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+            std::copy(cachedPlanes.begin(), cachedPlanes.end(), planes.begin());
+            return out.onVideoFrame(media::HydrocapVideoFrame(in.format(), in.pts(), m_blackCanvas->buffer(),
+                                                            planes, cachedPlanes.size(), in.duration()));
         }
         const QSize size(in.format().width, in.format().height);
         bool imageChanged = false;
@@ -906,21 +1076,28 @@ public:
             m_layers.front().image = std::move(image);
         }
         if (m_overlay.size() != size || imageChanged) {
+            m_staticCanvas.reset();
             if (m_overlay.size() != size) {
                 m_overlay = QImage(size, QImage::Format_ARGB32);
             }
             m_overlay.fill(m_opaqueBackground ? Qt::black : Qt::transparent);
             QPainter painter(&m_overlay);
-            paintSourceLayers(painter, m_overlay.rect(), m_layers);
+            auto visibleLayers = m_layers;
+            if (m_visibility && m_visibility->size() == visibleLayers.size()) {
+                for (qsizetype i = 0; i < visibleLayers.size(); ++i) visibleLayers[i].visible &= (*m_visibility)[i];
+            }
+            paintSourceLayers(painter, m_overlay.rect(), visibleLayers);
             painter.end();
             QRegion covered = m_opaqueBackground ? QRegion(m_overlay.rect()) : QRegion();
             const auto rects = sourceLayerRects(size, m_layers);
+            QRegion opaque;
             for (std::size_t index = 0; index < rects.size(); ++index) {
-                const auto& layer = m_layers[static_cast<qsizetype>(index)];
+                const auto& layer = visibleLayers[static_cast<qsizetype>(index)];
                 if (!layer.visible || layer.sharedCapture) {
                     continue;
                 }
                 const auto& bounds = rects[index];
+                if (!m_latest) opaque += sourceLayerFootprint(layer, bounds).opaque;
                 const auto rect = sourceLayerTransform(QRectF(bounds),
                     layer.rotation).mapRect(QRectF(bounds))
                     .toAlignedRect();
@@ -932,9 +1109,17 @@ public:
                 }
             }
             m_rects.assign(covered.begin(), covered.end());
+            m_coversCanvas = !m_latest && QRegion(m_overlay.rect()).subtracted(opaque).isEmpty();
         }
         if (m_rects.empty()) {
             return out.onVideoFrame(in);
+        }
+        if (m_staticCanvas && m_staticCanvas->format() == in.format()) {
+            const auto cached = m_staticCanvas->planes();
+            std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+            std::copy(cached.begin(), cached.end(), planes.begin());
+            return out.onVideoFrame(media::HydrocapVideoFrame(in.format(), in.pts(), m_staticCanvas->buffer(),
+                                                             planes, cached.size(), in.duration()));
         }
         auto frame = cloneFrame(in, m_buffer);
         if (!compositePacked(in, m_overlay, m_rects, frame)) {
@@ -942,6 +1127,7 @@ public:
                 compositeYuv(in, m_overlay, rect, frame);
             }
         }
+        if (m_coversCanvas) m_staticCanvas = frame;
         return out.onVideoFrame(frame);
     }
 
@@ -949,6 +1135,10 @@ private:
     QList<HydrocapSourceLayerVisual> m_layers;
     bool m_opaqueBackground;
     std::function<QImage()> m_latest;
+    std::shared_ptr<const QList<bool>> m_visibility;
+    std::optional<media::HydrocapVideoFrame> m_blackCanvas;
+    std::optional<media::HydrocapVideoFrame> m_staticCanvas;
+    bool m_coversCanvas{false};
     std::vector<QRect> m_rects;
     QImage m_overlay;
     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_buffer;
@@ -1040,10 +1230,57 @@ void paintSourceLayer(QPainter& painter, const QRectF& bounds,
     painter.restore();
 }
 
+HydrocapLayerFootprint sourceLayerFootprint(const HydrocapSourceLayerVisual& layer, const QRectF& bounds,
+                                          const QSize& inputSize)
+{
+    if (!layer.visible || bounds.isEmpty() || layer.appearance.opacity <= 0) return {};
+    const auto imageSize = inputSize.isEmpty() ? layer.image.size() : inputSize;
+    const QRectF box = layer.text.isEmpty()
+        ? sourceImagePlacement(bounds, imageSize, layer.appearance).destination : QRectF(bounds);
+    const auto transform = sourceLayerTransform(bounds, layer.rotation);
+    const auto extent = transform.mapRect(box).toAlignedRect();
+    const bool opaque = layer.appearance.opacity == 1
+        && layer.text.isEmpty() && (layer.sharedCapture || (!layer.image.isNull() && !layer.image.hasAlphaChannel()));
+    if (!opaque) return {extent, {}};
+    if (layer.rotation != 0) {
+        // 内缩一个像素后才栅格化，避免把旋转边缘的部分覆盖像素当成不透明区域。
+        const QRectF inset = box.adjusted(1, 1, -1, -1);
+        return {extent, inset.isEmpty() ? QRegion{} : QRegion(transform.map(QPolygonF(inset)).toPolygon())};
+    }
+    const auto inner = QRectF(QPointF(std::ceil(box.left()), std::ceil(box.top())),
+                              QPointF(std::floor(box.right()), std::floor(box.bottom())));
+    return {extent, inner.isEmpty() ? QRegion() : QRegion(inner.toRect())};
+}
+
+QList<bool> visibleCompositionLayers(const QRect& canvas, const QList<HydrocapLayerFootprint>& layers,
+                                    QList<QRegion>* opaqueAbove)
+{
+    QList<bool> visible(layers.size(), true);
+    QRegion covered;
+    if (opaqueAbove) opaqueAbove->resize(layers.size());
+    for (qsizetype i = layers.size(); i-- > 0;) {
+        if (opaqueAbove) (*opaqueAbove)[i] = covered;
+        const auto& layer = layers[i];
+        const QRect extent = layer.known ? layer.extent.intersected(canvas) : canvas;
+        visible[i] = !extent.isEmpty() && (covered.isEmpty() || !QRegion(extent).subtracted(covered).isEmpty());
+        if (visible[i] && !layer.opaque.isEmpty()) covered += layer.opaque.intersected(QRegion(canvas));
+    }
+    return visible;
+}
+
 void paintSourceLayers(QPainter& painter, const QRect& canvas,
                        const QList<HydrocapSourceLayerVisual>& layers, bool clipToCanvas)
 {
     const auto rects = sourceLayerRects(canvas.size(), layers);
+    QList<HydrocapLayerFootprint> footprints;
+    QList<bool> visible;
+    if (clipToCanvas && layers.size() > 1) {
+        for (qsizetype index = 0; index < layers.size(); ++index) {
+            footprints.append(layers[index].sharedCapture ? HydrocapLayerFootprint{}
+                : sourceLayerFootprint(layers[index], rects[index].translated(canvas.topLeft())));
+        }
+        visible = visibleCompositionLayers(canvas, footprints);
+    }
     painter.save();
     if (clipToCanvas) {
         painter.setClipRect(canvas, Qt::IntersectClip);
@@ -1051,7 +1288,8 @@ void paintSourceLayers(QPainter& painter, const QRect& canvas,
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     for (qsizetype index = 0; index < layers.size(); ++index) {
         const auto& rect = rects[static_cast<std::size_t>(index)];
-        if (!rect.isEmpty() && layers[index].visible && !layers[index].sharedCapture) {
+        if (!rect.isEmpty() && layers[index].visible && !layers[index].sharedCapture
+            && (visible.isEmpty() || visible[index])) {
             const QRectF bounds(rect.translated(canvas.topLeft()));
             painter.save();
             painter.setWorldTransform(sourceLayerTransform(bounds, layers[index].rotation), true);
@@ -1063,9 +1301,11 @@ void paintSourceLayers(QPainter& painter, const QRect& canvas,
 }
 
 std::shared_ptr<port::IHydrocapVideoProcessor> makeSourceLayers(QList<HydrocapSourceLayerVisual> layers,
-                                                             bool opaqueBackground)
+                                                             bool opaqueBackground,
+                                                             std::shared_ptr<const QList<bool>> visibility)
 {
-    return std::make_shared<SourceLayers>(std::move(layers), opaqueBackground);
+    return std::make_shared<SourceLayers>(std::move(layers), opaqueBackground, std::function<QImage()>{},
+                                          std::move(visibility));
 }
 
 std::shared_ptr<port::IHydrocapVideoProcessor> makeLiveScreenLayer(
@@ -1113,6 +1353,20 @@ std::shared_ptr<port::IHydrocapVideoProcessor> makeScreenBlit(
 std::shared_ptr<port::IHydrocapVideoProcessor> makeScreenLayerBlit(
     std::shared_ptr<HydrocapScreenSnapshot> snapshot, const HydrocapSourceLayerVisual& layer)
 {
+    if (layer.rotation != 0 || layer.appearance.opacity != 1) {
+        auto visual = layer;
+        visual.sharedCapture = false;
+        return makeLiveScreenLayer(std::move(visual), [snapshot = std::move(snapshot),
+                lastBuffer = std::shared_ptr<const media::HydrocapFrameBuffer>{}, image = QImage{}]() mutable {
+            const auto frame = snapshot ? snapshot->frame() : std::nullopt;
+            if (!frame || !frame->valid()) return QImage{};
+            if (lastBuffer != frame->buffer()) {
+                image = frameToImage(*frame).image;
+                lastBuffer = frame->buffer();
+            }
+            return image;
+        });
+    }
     return std::make_shared<ScreenLayerBlitProcessor>(std::move(snapshot), layer);
 }
 

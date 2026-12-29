@@ -1650,7 +1650,7 @@ HydrocapStatus HydrocapRecordingSession::acceptFrame(const media::HydrocapVideoF
 
     if (processor != nullptr && downstream != nullptr) {
         {
-            std::lock_guard lock(pipelineMutexFor(media::HydrocapMediaKind::Video));
+            const auto lock = lockVideoPipeline(m_videoPrecheckLockProfile);
             if (m_encoder == nullptr || !m_encoder->isOpen() || m_encoder->isDrained()) {
                 m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
                 return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
@@ -1666,14 +1666,12 @@ HydrocapStatus HydrocapRecordingSession::acceptFrame(const media::HydrocapVideoF
         // 里的 rebaseIfNeeded —— 而它不是幂等的（offsetNs 非 0 时每调一次加一次），
         // 暂停恢复之后每帧 pts 都被加了两次偏移；不带处理器的路径只加一次，两条路结果不同。
         // 缩放本身不改 pts，提前 rebase 没有任何必要。
-        const bool profiling = processor == m_videoProcessor.get() && videoProfileEnabled();
-        const auto processStart = std::chrono::steady_clock::now();
+        const bool profiling = videoProfileEnabled();
+        const auto processStart = profiling ? steadyNowNs() : 0;
         const HydrocapStatus processed = processor->process(frame, *downstream);
         if (profiling) {
-            m_processNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - processStart)
-                                    .count());
-            m_processCount.fetch_add(1);
+            m_processNs.fetch_add(steadyNowNs() - processStart, std::memory_order_relaxed);
+            m_processCount.fetch_add(1, std::memory_order_relaxed);
         }
         if (!processed.ok()) {
             recordError(processed, "process.video");
@@ -1688,7 +1686,7 @@ HydrocapStatus HydrocapRecordingSession::encodeVideoFrame(const media::HydrocapV
 {
     HydrocapStatus status;
     {
-        std::lock_guard lock(pipelineMutexFor(media::HydrocapMediaKind::Video));
+        const auto lock = lockVideoPipeline(m_videoEncodeLockProfile);
         if (m_encoder == nullptr || !m_encoder->isOpen() || m_encoder->isDrained()) {
             m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
             return HydrocapStatus{HydrocapErrorCode::FailedPrecondition,
@@ -1720,6 +1718,21 @@ HydrocapStatus HydrocapRecordingSession::encodeVideoFrame(const media::HydrocapV
         recordError(status, "encode.video");
     }
     return status;
+}
+
+std::unique_lock<std::mutex> HydrocapRecordingSession::lockVideoPipeline(VideoLockProfile& profile)
+{
+    auto& mutex = pipelineMutexFor(media::HydrocapMediaKind::Video);
+    if (!videoProfileEnabled()) {
+        return std::unique_lock{mutex};
+    }
+    const auto start = steadyNowNs();
+    std::unique_lock lock{mutex};
+    const auto wait = steadyNowNs() - start;
+    ++profile.count;
+    profile.totalNs += wait;
+    profile.maxNs = std::max(profile.maxNs, wait);
+    return lock;
 }
 
 HydrocapStatus HydrocapRecordingSession::padVideoCadence(const media::HydrocapVideoFrame& frame)
@@ -2241,6 +2254,16 @@ void HydrocapRecordingSession::finishDiagnostics() noexcept
                          "video process_incl_encode_count={} avg_ms={:.3f} filled={}", count,
                          count ? m_processNs.load() / 1.0e6 / static_cast<double>(count) : 0.0,
                          video.filledFrames.load());
+            const auto reportLock = [](std::string_view name, const VideoLockProfile& profile) {
+                if (profile.count != 0) {
+                    logging::log(logging::Level::Info, "profile.session",
+                                 "video lock={} count={} wait_avg_ms={:.3f} wait_max_ms={:.3f}",
+                                 name, profile.count, profile.totalNs / 1.0e6 / static_cast<double>(profile.count),
+                                 profile.maxNs / 1.0e6);
+                }
+            };
+            reportLock("before-process", m_videoPrecheckLockProfile);
+            reportLock("encode-entry", m_videoEncodeLockProfile);
         }
     }
     if (m_diagnosticsSubmitted || !hasError()) return;

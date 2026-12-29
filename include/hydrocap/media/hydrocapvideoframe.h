@@ -52,13 +52,15 @@ public:
                      std::shared_ptr<const HydrocapFrameBuffer> buffer,
                      std::array<HydrocapPlaneView, g_maxVideoPlanes> planes,
                      std::size_t planeCount,
-                     HydrocapMediaTime duration = HydrocapMediaTime::zero())
+                     HydrocapMediaTime duration = HydrocapMediaTime::zero(),
+                     bool captureCanvasPlaced = false)
         : m_format(format)
         , m_pts(pts)
         , m_duration(duration)
         , m_buffer(std::move(buffer))
         , m_planes(planes)
         , m_planeCount(planeCount)
+        , m_captureCanvasPlaced(captureCanvasPlaced)
     {
     }
 
@@ -79,6 +81,7 @@ public:
      * @return 时长；构造时未指定则为 0。
      */
     [[nodiscard]] HydrocapMediaTime duration() const noexcept { return m_duration; }
+    [[nodiscard]] bool captureCanvasPlaced() const noexcept { return m_captureCanvasPlaced; }
 
     /**
      * @brief 取有效平面视图。
@@ -116,6 +119,7 @@ private:
     std::shared_ptr<const HydrocapFrameBuffer> m_buffer;
     std::array<HydrocapPlaneView, g_maxVideoPlanes> m_planes{};
     std::size_t m_planeCount{0};
+    bool m_captureCanvasPlaced{false};
 };
 
 /** @brief 视频帧的共享只读句柄，用于队列与跨线程传递。 */

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 namespace hydrocap {
 namespace {
@@ -290,6 +291,158 @@ TEST(WgcGrabber, GrabReturnsRealDesktopPixels)
     EXPECT_EQ(result.stride, static_cast<std::ptrdiff_t>(region.width) * 4);
 
     grabber->release();
+}
+
+TEST(WgcGrabber, PlacesNv12CaptureOnABlackCanvasBeforeReadback)
+{
+    auto region = primaryMonitorRegion();
+    if (!region.valid() || !capture::isWgcAvailable()) {
+        GTEST_SKIP() << "No WGC desktop";
+    }
+    region.targetWidth = 320;
+    region.targetHeight = 180;
+    region.targetPixelFormat = media::HydrocapPixelFormat::Nv12;
+    region.captureCanvasPlacement = config::HydrocapCanvasPlacement{0.125, 0.25, 0.75, 0.5};
+    capture::HydrocapWgcTarget target;
+    target.monitor = capture::monitorForWgcRegion(region);
+    auto grabber = capture::createWgcScreenGrabber(target);
+    ASSERT_NE(grabber, nullptr);
+    const auto prepared = grabber->prepare(region);
+    if (!prepared.ok()) {
+        GTEST_SKIP() << prepared.message();
+    }
+
+    capture::HydrocapGrabResult frame;
+    for (int attempt = 0; attempt < 15 && !frame.captureCanvasPlaced; ++attempt) {
+        ASSERT_TRUE(grabber->grab(region, frame).ok());
+        if (!frame.captureCanvasPlaced) Sleep(10);
+    }
+    ASSERT_TRUE(frame.captureCanvasPlaced);
+    ASSERT_NE(frame.buffer, nullptr);
+    ASSERT_EQ(frame.pixelFormat, media::HydrocapPixelFormat::Nv12);
+    ASSERT_EQ(frame.stride, 320);
+    const auto* pixels = frame.buffer->data();
+    for (const auto offset : {0, 100 * 320, 100 * 320 + 319, 179 * 320 + 160}) {
+        EXPECT_NEAR(pixels[offset], 16, 1);
+    }
+    EXPECT_NEAR(pixels[320 * 180], 128, 1);
+    EXPECT_NEAR(pixels[320 * 180 + 1], 128, 1);
+}
+
+LRESULT CALLBACK paintClipTestWindow(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (message != WM_PAINT) {
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+    PAINTSTRUCT paint{};
+    const auto dc = BeginPaint(window, &paint);
+    RECT client{};
+    GetClientRect(window, &client);
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    client.right /= 4;
+    const auto red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(dc, &client, red);
+    DeleteObject(red);
+    EndPaint(window, &paint);
+    return 0;
+}
+
+TEST(WgcGrabber, ClipsNv12CanvasPlacementWithoutSqueezingTheCapture)
+{
+    if (!capture::isWgcAvailable()) {
+        GTEST_SKIP() << "No WGC desktop";
+    }
+    struct RestoreDpi {
+        DPI_AWARENESS_CONTEXT previous;
+        ~RestoreDpi() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } dpi{SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)};
+    if (!dpi.previous) {
+        GTEST_SKIP() << "Cannot create a test window in physical pixels";
+    }
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = &paintClipTestWindow;
+    windowClass.hInstance = GetModuleHandleW(nullptr);
+    windowClass.lpszClassName = L"hydrocap-wgc-clip-test";
+    if (RegisterClassW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        GTEST_SKIP() << "Cannot register test window";
+    }
+    const auto destroyWindow = [](HWND hwnd) { DestroyWindow(hwnd); };
+    std::unique_ptr<std::remove_pointer_t<HWND>, decltype(destroyWindow)> window{
+        CreateWindowExW(WS_EX_TOPMOST, windowClass.lpszClassName, L"wgc-clip-test", WS_POPUP | WS_VISIBLE,
+                       80, 80, 320, 160, nullptr, nullptr, windowClass.hInstance, nullptr), destroyWindow};
+    if (!window) {
+        GTEST_SKIP() << "Cannot create test window";
+    }
+    UpdateWindow(window.get());
+
+    POINT origin{};
+    ASSERT_TRUE(ClientToScreen(window.get(), &origin));
+    capture::HydrocapGrabRegion region;
+    region.x = origin.x;
+    region.y = origin.y;
+    region.width = region.targetWidth = 320;
+    region.height = region.targetHeight = 160;
+    region.targetPixelFormat = media::HydrocapPixelFormat::Nv12;
+    capture::HydrocapWgcTarget target;
+    target.window = window.get();
+    auto grabber = capture::createWgcScreenGrabber(target);
+    ASSERT_NE(grabber, nullptr);
+
+    capture::HydrocapClickHotspot hotspot;
+    for (const double x : {-1.0 / 320, -0.25, 0.75, 1.125}) {
+        SCOPED_TRACE(x);
+        const double y = x == 0.75 ? 0.75 : 0.25;
+        region.captureCanvasPlacement = config::HydrocapCanvasPlacement{x, y, 0.75, 0.5};
+        const auto status = grabber->prepare(region);
+        if (!status.ok()) {
+            GTEST_SKIP() << status.message();
+        }
+        if (x == -0.25) {
+            region.clickHighlight = {true, 16, 5000, 0, 0, 0};
+            region.clickHotspot = &hotspot;
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            // -80 + 240 × 0.75 = 100，光圈应和同一点的画面一起缩放及裁切。
+            hotspot.noteClick({region.x + 240, region.y + 80, now - 60});
+        }
+        capture::HydrocapGrabResult frame;
+        for (int i = 0; i < 15 && !frame.captureCanvasPlaced; ++i) {
+            ASSERT_TRUE(grabber->grab(region, frame).ok());
+            if (!frame.captureCanvasPlaced) Sleep(10);
+        }
+        ASSERT_TRUE(frame.captureCanvasPlaced);
+        ASSERT_NE(frame.buffer, nullptr);
+        const auto* row = frame.buffer->data() + (x == 0.75 ? 140 : 80) * frame.stride;
+        if (x == -1.0 / 320) {
+            EXPECT_NEAR(row[16], 82, 4);
+            EXPECT_GT(row[80], 220);
+            EXPECT_NEAR(row[244], 16, 1);
+        } else if (x == -0.25) {
+            EXPECT_GT(row[16], 220);
+            EXPECT_GT(row[150], 220);
+            EXPECT_NEAR(row[164], 16, 1);
+            std::uint8_t darkest = 255;
+            for (int dy = -14; dy <= 14; ++dy) {
+                darkest = std::min(darkest, row[dy * frame.stride + 100]);
+            }
+            EXPECT_LT(darkest, 180);
+            region.clickHighlight.enabled = false;
+            region.clickHotspot = nullptr;
+        } else if (x == 0.75) {
+            EXPECT_NEAR(frame.buffer->data()[118 * frame.stride + 314], 16, 1);
+            EXPECT_NEAR(row[238], 16, 1);
+            EXPECT_NEAR(row[270], 82, 4);
+            EXPECT_GT(row[314], 220);
+        } else {
+            const auto lumaSize = 320 * 160;
+            const auto* pixels = frame.buffer->data();
+            EXPECT_TRUE(std::all_of(pixels, pixels + lumaSize, [](auto y) { return y == 16; }));
+            EXPECT_TRUE(std::all_of(pixels + lumaSize, pixels + lumaSize * 3 / 2, [](auto uv) { return uv == 128; }));
+            capture::HydrocapGrabResult repeated;
+            ASSERT_TRUE(grabber->grab(region, repeated).ok());
+            EXPECT_EQ(repeated.buffer, frame.buffer);
+        }
+    }
 }
 
 TEST(WgcGrabber, FactoryPrefersWgcForTheWholeScreen)

@@ -29,6 +29,7 @@
 #endif
 
 #include "capture/hydrocapwgcgrabber.h"
+#include "logging/hydrocaplog.h"
 
 #include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Foundation.h>
@@ -40,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -231,6 +233,9 @@ public:
             m_region = region;
             status = startSession();
         }
+        if (status.ok() && nv12Output() && !m_previewDevice) {
+            m_canvasRects = canvasRects();
+        }
         return status;
     }
 
@@ -261,6 +266,18 @@ public:
         // 窗口没了就没有帧可等，直接报错（与旧窗口后端同语义）。
         if (m_target.window != nullptr && IsWindow(static_cast<HWND>(m_target.window)) == FALSE) {
             return {HydrocapErrorCode::DeviceUnavailable, "要录的窗口已经不在了（可能已被关闭）"};
+        }
+
+        if (m_canvasRects && !m_canvasRects->visible()) {
+            if (m_lastCompleted == nullptr) {
+                const auto status = makeEmptyFrame(result, true);
+                if (!status.ok()) {
+                    return status;
+                }
+                m_lastCompleted = result.buffer;
+                m_lastFramePlaced = true;
+            }
+            return copyLastFrame(result);
         }
 
         drainFrames();
@@ -301,6 +318,9 @@ public:
 
     void release() noexcept override
     {
+        m_canvasRects.reset();
+        m_lastFramePlaced = false;
+        m_loggedCanvasPlacement = false;
         m_lastPreview.reset();
         m_previewPool = {};
         m_previewTexturesFailed = false;
@@ -350,7 +370,8 @@ private:
             && m_region.width == region.width && m_region.height == region.height
             && m_region.targetWidth == region.targetWidth
             && m_region.targetHeight == region.targetHeight
-            && m_region.targetPixelFormat == region.targetPixelFormat;
+            && m_region.targetPixelFormat == region.targetPixelFormat
+            && m_region.captureCanvasPlacement == region.captureCanvasPlacement;
     }
 
     /** @brief 本帧要交付的宽（未指定目标尺寸时等于区域宽）。 */
@@ -748,9 +769,20 @@ private:
             if (target == nullptr) {
                 return {HydrocapErrorCode::Internal, "帧缓冲分配失败"};
             }
-            const HydrocapStatus converted =
-                convertToNv12(target->data(), target->size(), outWidth, outHeight, pasteX, pasteY,
-                              clipRight - clipLeft, clipBottom - clipTop);
+            const auto cropWidth = clipRight - clipLeft;
+            const auto cropHeight = clipBottom - clipTop;
+            auto placement = pasteX == 0 && pasteY == 0 && cropWidth == m_region.width
+                    && cropHeight == m_region.height ? m_canvasRects : std::nullopt;
+            auto converted = convertToNv12(target->data(), target->size(), outWidth, outHeight,
+                                            pasteX, pasteY, cropWidth, cropHeight, placement);
+            if (!converted.ok() && placement) {
+                m_canvasRects.reset();
+                placement.reset();
+                logging::log(logging::Level::Warn, "capture.wgc",
+                             "GPU canvas placement failed; using recording compositor");
+                converted = convertToNv12(target->data(), target->size(), outWidth, outHeight,
+                                          pasteX, pasteY, cropWidth, cropHeight, std::nullopt);
+            }
             if (!converted.ok()) {
                 return converted;
             }
@@ -760,11 +792,26 @@ private:
                 const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch())
                                        .count();
+                // 光圈在目标矩形内绘制，沿用原采集区域坐标，并裁在屏幕层的边缘。
+                const RECT pixels = placement ? placement->destination : RECT{0, 0, outWidth, outHeight};
+                HydrocapGrabRegion clippedRegion;
+                if (placement) {
+                    const auto& sourceRect = placement->source;
+                    clippedRegion.x = m_region.x + sourceRect.left;
+                    clippedRegion.y = m_region.y + sourceRect.top;
+                    clippedRegion.width = sourceRect.right - sourceRect.left;
+                    clippedRegion.height = sourceRect.bottom - sourceRect.top;
+                }
+                const auto& clickRegion = placement ? clippedRegion : m_region;
+                auto* luma = target->data() + static_cast<std::ptrdiff_t>(pixels.top) * outWidth + pixels.left;
+                auto* chroma = target->data() + static_cast<std::ptrdiff_t>(outWidth) * outHeight
+                    + static_cast<std::ptrdiff_t>(pixels.top / 2) * outWidth + pixels.left;
+                const auto width = pixels.right - pixels.left;
+                const auto height = pixels.bottom - pixels.top;
+                const auto marks = m_region.clickHotspot->snapshot();
                 const HydrocapStatus painted = HydrocapClickHighlightRenderer::drawOnNv12(
-                    m_region.clickHighlight, m_region.clickHotspot->snapshot(), nowMs, m_region,
-                    target->data(), static_cast<std::ptrdiff_t>(outWidth),
-                    target->data() + static_cast<std::ptrdiff_t>(outWidth) * outHeight,
-                    static_cast<std::ptrdiff_t>(outWidth), outWidth, outHeight);
+                    m_region.clickHighlight, marks, nowMs, clickRegion, luma, outWidth,
+                    chroma, outWidth, width, height);
                 if (!painted.ok()) {
                     return painted;
                 }
@@ -773,19 +820,27 @@ private:
                         continue;
                     }
                     const HydrocapStatus extraPainted = HydrocapClickHighlightRenderer::drawOnNv12(
-                        extra, m_region.clickHotspot->snapshot(), nowMs, m_region,
-                        target->data(), static_cast<std::ptrdiff_t>(outWidth),
-                        target->data() + static_cast<std::ptrdiff_t>(outWidth) * outHeight,
-                        static_cast<std::ptrdiff_t>(outWidth), outWidth, outHeight);
+                        extra, marks, nowMs, clickRegion, luma, outWidth, chroma, outWidth, width, height);
                     if (!extraPainted.ok()) {
                         return extraPainted;
                     }
                 }
             }
             m_lastCompleted = target;
+            m_lastFramePlaced = placement.has_value();
             m_hasFrame = true;
             result.buffer = std::move(target);
             applyOutputMeta(result);
+            result.captureCanvasPlaced = m_lastFramePlaced;
+            if (placement && !m_loggedCanvasPlacement) {
+                m_loggedCanvasPlacement = true;
+                const auto& dst = placement->destination;
+                const auto& src = placement->source;
+                logging::log(logging::Level::Info, "capture.wgc",
+                             "GPU canvas placement NV12 {}x{} rect=({},{},{},{}) source=({},{},{},{})",
+                             outWidth, outHeight, dst.left, dst.top, dst.right, dst.bottom,
+                             src.left, src.top, src.right, src.bottom);
+            }
             return {};
         }
 
@@ -1158,22 +1213,67 @@ private:
         return true;
     }
 
-    /**
-     * @brief 用 GPU 把区域纹理转成目标尺寸的 NV12 并读回内存。
-     * @param[out] destination 目标内存（紧凑 NV12：先 Y 后 UV）。
-     * @param[in]  capacity    目标容量。
-     * @param[in]  outWidth    输出宽。
-     * @param[in]  outHeight   输出高。
-     * @param[in]  cropX/cropY/cropWidth/cropHeight 区域纹理里真正有效的那一块。
-     * @return 成功返回空状态。
-     *
-     * @note 区域被屏幕边缘裁掉一部分时，有效块只占区域纹理的一角：这时先把整块输出
-     *       清成黑色，再把有效块缩放到它在目标图里的对应位置。整块有效（绝大多数
-     *       情况）就不清、直接铺满。
-     */
+    struct CanvasRects {
+        RECT source{};
+        RECT destination{};
+
+        [[nodiscard]] bool visible() const noexcept
+        {
+            return destination.right > destination.left && destination.bottom > destination.top;
+        }
+    };
+
+    [[nodiscard]] std::optional<CanvasRects> canvasRects() const noexcept
+    {
+        if (!m_region.captureCanvasPlacement) {
+            return std::nullopt;
+        }
+        const auto& p = *m_region.captureCanvasPlacement;
+        const int width = outputWidth();
+        const int height = outputHeight();
+        if (!(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.width) && std::isfinite(p.height)
+              && p.width > 0 && p.height > 0 && width > 0 && height > 0)
+            || (width & 1) != 0 || (height & 1) != 0) {
+            return std::nullopt;
+        }
+        const auto left = std::max(0.0, p.x);
+        const auto top = std::max(0.0, p.y);
+        const auto right = std::min(1.0, p.x + p.width);
+        const auto bottom = std::min(1.0, p.y + p.height);
+        if (left >= right || top >= bottom) {
+            return CanvasRects{};
+        }
+        // 先裁到画布内，再按 NV12 色度单元对齐。只剩细条时至少保留一个 2×2 色度单元。
+        const auto aligned = [](double lo, double hi, int size) {
+            auto start = 2 * std::lround(lo * size / 2);
+            auto end = 2 * std::lround(hi * size / 2);
+            if (start == end) {
+                start = 2 * static_cast<long>(std::floor(lo * size / 2));
+                end = start + 2;
+            }
+            return std::pair{start, end};
+        };
+        const auto [x1, x2] = aligned(left, right, width);
+        const auto [y1, y2] = aligned(top, bottom, height);
+        // 以未裁剪的目标矩形反算源像素，避免把整张采集图挤进剩下的区域。
+        const auto sourceEdges = [](long lo, long hi, int outputSize, double origin, double extent, long inputSize) {
+            const auto edge = [&](long pixel) {
+                const double fraction = (double(pixel) / outputSize - origin) / extent;
+                return std::lround(std::clamp(fraction, 0.0, 1.0) * inputSize);
+            };
+            const auto start = std::min(edge(lo), inputSize - 1);
+            return std::pair{start, std::max(edge(hi), start + 1)};
+        };
+        const auto [sx1, sx2] = sourceEdges(x1, x2, width, p.x, p.width, m_region.width);
+        const auto [sy1, sy2] = sourceEdges(y1, y2, height, p.y, p.height, m_region.height);
+        return CanvasRects{RECT{sx1, sy1, sx2, sy2}, RECT{x1, y1, x2, y2}};
+    }
+
+    // placement 存在时，往完整 NV12 画布写入源裁剪区域，未覆盖部分由视频处理器填黑。
     HydrocapStatus convertToNv12(std::uint8_t* destination, std::size_t capacity,
                                std::int32_t outWidth, std::int32_t outHeight, std::int32_t cropX,
-                               std::int32_t cropY, std::int32_t cropWidth, std::int32_t cropHeight)
+                               std::int32_t cropY, std::int32_t cropWidth, std::int32_t cropHeight,
+                               const std::optional<CanvasRects>& placement)
     {
         if (destination == nullptr) {
             return {HydrocapErrorCode::Internal, "帧缓冲为空"};
@@ -1202,13 +1302,17 @@ private:
         const bool wholeRegion = cropX == 0 && cropY == 0 && cropWidth == m_region.width
                               && cropHeight == m_region.height;
 
-        RECT sourceRect{};
-        sourceRect.left = cropX;
-        sourceRect.top = cropY;
-        sourceRect.right = cropX + cropWidth;
-        sourceRect.bottom = cropY + cropHeight;
+        const RECT sourceRect = placement ? placement->source
+            : RECT{cropX, cropY, cropX + cropWidth, cropY + cropHeight};
         m_videoContext->VideoProcessorSetStreamSourceRect(m_videoProcessor.Get(), 0, TRUE,
                                                           &sourceRect);
+        m_videoContext->VideoProcessorSetStreamDestRect(m_videoProcessor.Get(), 0, placement.has_value(),
+                                                       placement ? &placement->destination : nullptr);
+        if (placement) {
+            D3D11_VIDEO_COLOR black{};
+            black.RGBA.A = 1.0F;
+            m_videoContext->VideoProcessorSetOutputBackgroundColor(m_videoProcessor.Get(), FALSE, &black);
+        }
 
         // 只有区域被裁掉时才需要显式的目标矩形；铺满时让驱动自己按比例填满。
         RECT targetRect{};
@@ -1571,6 +1675,7 @@ private:
         }
         result.buffer = m_lastCompleted;
         applyOutputMeta(result);
+        result.captureCanvasPlaced = m_lastFramePlaced;
         return {};
     }
 
@@ -1581,7 +1686,7 @@ private:
      * @note 首帧窗口内一帧都没来（长时间静止的桌面、或目标窗口被最小化）：交黑帧让
      *       录制能起来，不要在这里把会话判死。与 DDA 后端同口径。
      */
-    HydrocapStatus makeEmptyFrame(HydrocapGrabResult& result)
+    HydrocapStatus makeEmptyFrame(HydrocapGrabResult& result, bool placedCanvas = false)
     {
         const bool nv12 = nv12Output();
         const bool scaled = scaledBgraOutput();
@@ -1599,7 +1704,13 @@ private:
         if (target == nullptr) {
             return {HydrocapErrorCode::Internal, "帧缓冲分配失败"};
         }
-        std::memset(target->data(), 0, bytes);
+        if (placedCanvas) {
+            const auto lumaBytes = rowBytes * static_cast<std::size_t>(outputHeight());
+            std::memset(target->data(), 16, lumaBytes);
+            std::memset(target->data() + lumaBytes, 128, bytes - lumaBytes);
+        } else {
+            std::memset(target->data(), 0, bytes);
+        }
         result.buffer = std::move(target);
         applyOutputMeta(result);
         return {};
@@ -1704,6 +1815,9 @@ private:
     std::vector<std::shared_ptr<media::HydrocapFrameBuffer>> m_poolBuffers;
     /** @brief 最近一张画好叠加层的帧。 */
     std::shared_ptr<media::HydrocapFrameBuffer> m_lastCompleted;
+    std::optional<CanvasRects> m_canvasRects;
+    bool m_lastFramePlaced{false};
+    bool m_loggedCanvasPlacement{false};
     /** @brief 最近一张**没画**叠加层的帧，光圈动画期间用它重画。 */
     std::shared_ptr<media::HydrocapFrameBuffer> m_lastRaw;
     /** @brief 捕获项在虚拟桌面里的原点（显示器左上角 / 窗口矩形左上角）。 */

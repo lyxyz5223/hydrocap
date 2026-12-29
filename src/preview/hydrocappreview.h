@@ -157,6 +157,7 @@ struct Scene {
     Color background{};
     // 从底到顶；shared_ptr<const> 让异步实现可以继续持有旧快照而无需复制资源。
     std::vector<std::shared_ptr<const RenderItem>> items;
+    std::optional<Rect> clip;
 };
 
 struct RenderOutput {

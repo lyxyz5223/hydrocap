@@ -16,6 +16,7 @@
 #include <QImage>
 #include <QObject>
 #include <QPointF>
+#include <QRegion>
 #include <QString>
 #include <QTransform>
 #include <QVector>
@@ -82,12 +83,22 @@ void paintSourceImage(QPainter& painter, const QRectF& bounds, const QImage& ima
 std::vector<QRect> sourceLayerRects(const QSize& size,
                                     const QList<HydrocapSourceLayerVisual>& layers);
 QTransform sourceLayerTransform(const QRectF& bounds, qreal rotation);
+struct HydrocapLayerFootprint {
+    QRect extent;
+    QRegion opaque;
+    bool known{true};
+};
+HydrocapLayerFootprint sourceLayerFootprint(const HydrocapSourceLayerVisual& layer, const QRectF& bounds,
+                                          const QSize& inputSize = {});
+QList<bool> visibleCompositionLayers(const QRect& canvas, const QList<HydrocapLayerFootprint>& layers,
+                                    QList<QRegion>* opaqueAbove = nullptr);
 void paintSourceLayer(QPainter& painter, const QRectF& bounds,
                       const HydrocapSourceLayerVisual& layer);
 void paintSourceLayers(QPainter& painter, const QRect& canvas,
                        const QList<HydrocapSourceLayerVisual>& layers, bool clipToCanvas = true);
 std::shared_ptr<port::IHydrocapVideoProcessor> makeSourceLayers(QList<HydrocapSourceLayerVisual> layers,
-                                                             bool opaqueBackground = false);
+                                                             bool opaqueBackground = false,
+                                                             std::shared_ptr<const QList<bool>> visibility = {});
 std::shared_ptr<port::IHydrocapVideoProcessor> makeLiveScreenLayer(
     HydrocapSourceLayerVisual layer, std::function<QImage()> latest);
 std::shared_ptr<port::IHydrocapVideoProcessor> makeScreenPlacement(const QRectF& placement);

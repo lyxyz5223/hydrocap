@@ -1009,6 +1009,12 @@ media::HydrocapVideoFormat HydrocapCameraOverlay::outputFormat(
 HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& in,
                                           port::IHydrocapVideoFrameSink& out)
 {
+    return processVisible(in, out, {});
+}
+
+HydrocapStatus HydrocapCameraOverlay::processVisible(const media::HydrocapVideoFrame& in,
+                                             port::IHydrocapVideoFrameSink& out, const QRegion& opaqueAbove)
+{
     if (!in.valid()) {
         return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "camera overlay got an invalid frame"};
     }
@@ -1046,6 +1052,16 @@ HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& i
         box.width &= ~1;
         box.height &= ~1;
         if (box.width <= 0 || box.height <= 0) {
+            lock.unlock();
+            return out.onVideoFrame(in);
+        }
+    }
+
+    if (!opaqueAbove.isEmpty()) {
+        const QRect bounds = QRect(box.x, box.y, box.width, box.height)
+            .intersected(QRect(0, 0, format.width, format.height));
+        if (bounds.isEmpty() || (opaqueAbove.boundingRect().contains(bounds)
+            && (opaqueAbove.rectCount() == 1 || QRegion(bounds).subtracted(opaqueAbove).isEmpty()))) {
             lock.unlock();
             return out.onVideoFrame(in);
         }
@@ -1130,6 +1146,26 @@ HydrocapStatus HydrocapCameraOverlay::process(const media::HydrocapVideoFrame& i
                                    in.duration()};
     lock.unlock();
     return out.onVideoFrame(output);
+}
+
+std::shared_ptr<port::IHydrocapVideoProcessor> makeCameraComposition(
+    std::shared_ptr<HydrocapCameraOverlay> camera, std::shared_ptr<const QRegion> opaqueAbove)
+{
+    class CameraComposition final : public port::IHydrocapVideoProcessor {
+    public:
+        CameraComposition(std::shared_ptr<HydrocapCameraOverlay> camera, std::shared_ptr<const QRegion> opaqueAbove)
+            : m_camera(std::move(camera)), m_opaqueAbove(std::move(opaqueAbove)) {}
+        std::string_view name() const noexcept override { return m_camera->name(); }
+        media::HydrocapVideoFormat outputFormat(const media::HydrocapVideoFormat& in) const override { return in; }
+        HydrocapStatus process(const media::HydrocapVideoFrame& in, port::IHydrocapVideoFrameSink& out) override
+        {
+            return m_camera->processVisible(in, out, *m_opaqueAbove);
+        }
+    private:
+        std::shared_ptr<HydrocapCameraOverlay> m_camera;
+        std::shared_ptr<const QRegion> m_opaqueAbove;
+    };
+    return std::make_shared<CameraComposition>(std::move(camera), std::move(opaqueAbove));
 }
 
 } // namespace hydrocap::gui

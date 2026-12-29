@@ -88,6 +88,7 @@ struct HydrocapGrabRegion {
      * 采集源会按实际返回的格式装配帧，所以忽略是安全的。
      */
     media::HydrocapPixelFormat targetPixelFormat{media::HydrocapPixelFormat::Bgra};
+    std::optional<config::HydrocapCanvasPlacement> captureCanvasPlacement;
 
     /**
      * @brief 判断区域是否可用。
@@ -153,6 +154,7 @@ struct HydrocapGrabResult {
      *       W/2，NV12 是 W）。所以这里显式给一个字段，而不是在调用方写特例。
      */
     std::ptrdiff_t stride2{0};
+    bool captureCanvasPlaced{false};
 #ifdef _WIN32
     // Optional output for an explicitly attached GPU preview consumer.
     std::shared_ptr<ID3D11ShaderResourceView> previewView;

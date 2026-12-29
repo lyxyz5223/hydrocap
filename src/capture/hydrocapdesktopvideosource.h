@@ -324,6 +324,7 @@ private:
         std::ptrdiff_t stride{0};                         /**< 第一平面的行跨度。 */
         std::ptrdiff_t stride2{0};                        /**< 第二平面的行跨度（NV12 的 UV）。 */
         media::HydrocapPixelFormat pixelFormat{media::HydrocapPixelFormat::Bgra}; /**< 像素格式。 */
+        bool captureCanvasPlaced{false};
     };
     std::deque<PendingFrame> m_queue;               /**< 有界队列。 */
     std::size_t m_queueLimit{12};                    /**< 队列帧数上限，超出丢最旧。 */

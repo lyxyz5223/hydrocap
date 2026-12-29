@@ -1,9 +1,12 @@
 #include "gui/hydrocaplogging.h"
+#include "gui/hydrocapprocessorchain.h"
+#include "hydrocap/media/hydrocapvideoframe.h"
 
 #include <QDebug>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 
 #include <gtest/gtest.h>
@@ -84,6 +87,51 @@ TEST(GuiLoggingTest, BridgesQtMessagesAndDrainsBeforeRestoringThePreviousHandler
     EXPECT_TRUE(text.contains(QStringLiteral("导出失败: 1234")));
     EXPECT_TRUE(text.contains(QStringLiteral("保留最后一条消息")));
     EXPECT_TRUE(text.contains(QStringLiteral("进程正常退出")));
+}
+
+TEST(GuiLoggingTest, RecordingChainReportsEachStageInOrderWhenProfilingIsEnabled)
+{
+    class Sink final : public port::IHydrocapVideoFrameSink {
+    public:
+        HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame&) override { return {}; }
+    } sink;
+
+    const auto previousProfile = qgetenv("HYDROCAP_PROFILE");
+    const auto restoreProfile = qScopeGuard([&] {
+        if (previousProfile.isNull()) {
+            qunsetenv("HYDROCAP_PROFILE");
+        } else {
+            qputenv("HYDROCAP_PROFILE", previousProfile);
+        }
+    });
+    QTemporaryDir temporary;
+    ASSERT_TRUE(temporary.isValid());
+    QString path;
+    {
+        HydrocapLogging logging(temporary.path());
+        path = logging.logPath();
+        const auto tap = std::make_shared<HydrocapFrameTap>();
+        const media::HydrocapVideoFrame frame({}, {}, nullptr, {}, 0);
+        ASSERT_TRUE(qunsetenv("HYDROCAP_PROFILE"));
+        HydrocapVideoProcessorChain disabled({tap});
+        ASSERT_TRUE(disabled.process(frame, sink).ok());
+        disabled.reportProfile();
+
+        ASSERT_TRUE(qputenv("HYDROCAP_PROFILE", "1"));
+        HydrocapVideoProcessorChain enabled({tap, tap});
+        ASSERT_TRUE(enabled.process(frame, sink).ok());
+        enabled.reportProfile();
+        enabled.reportProfile();
+    }
+    QFile log(path);
+    ASSERT_TRUE(log.open(QIODevice::ReadOnly));
+    const auto text = log.readAll();
+    EXPECT_EQ(text.count("[profile.recording-chain]"), 3);
+    EXPECT_TRUE(text.contains("stages=frame-tap -> frame-tap"));
+    const auto first = text.indexOf("stage=0 name=frame-tap calls=1 self_avg_ms=");
+    const auto second = text.indexOf("stage=1 name=frame-tap calls=1 self_avg_ms=");
+    EXPECT_GE(first, 0);
+    EXPECT_GT(second, first);
 }
 
 TEST(GuiLoggingTest, SanitizesQtCategoriesAndKeepsValidNamesStable)

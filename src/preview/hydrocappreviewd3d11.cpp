@@ -239,6 +239,7 @@ struct D3D11Pipeline {
         rasterizerDesc.FillMode = D3D11_FILL_SOLID;
         rasterizerDesc.CullMode = D3D11_CULL_NONE;
         rasterizerDesc.DepthClipEnable = TRUE;
+        rasterizerDesc.ScissorEnable = TRUE;
         if (HRESULT hr = device->CreateRasterizerState(&rasterizerDesc, &rasterizer); FAILED(hr))
             return deviceError(hrMessage("CreateRasterizerState", hr));
         return {};
@@ -756,6 +757,14 @@ Error D3D11RenderBackend::drawScene(const Scene& scene, ID3D11RenderTargetView* 
     const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(scene.canvas.width),
                                   static_cast<float>(scene.canvas.height), 0.0f, 1.0f};
     m_context->RSSetViewports(1, &viewport);
+    D3D11_RECT clip{0, 0, scene.canvas.width, scene.canvas.height};
+    if (scene.clip) {
+        clip.left = std::clamp(static_cast<LONG>(std::floor(scene.clip->x)), 0L, clip.right);
+        clip.top = std::clamp(static_cast<LONG>(std::floor(scene.clip->y)), 0L, clip.bottom);
+        clip.right = std::clamp(static_cast<LONG>(std::ceil(scene.clip->x + scene.clip->width)), clip.left, clip.right);
+        clip.bottom = std::clamp(static_cast<LONG>(std::ceil(scene.clip->y + scene.clip->height)), clip.top, clip.bottom);
+    }
+    m_context->RSSetScissorRects(1, &clip);
     const auto channel = [alpha = scene.background.alpha](std::uint8_t value) {
         return static_cast<float>(value) * static_cast<float>(alpha) / (255.0f * 255.0f);
     };

@@ -99,10 +99,13 @@ public:
         // 先把旋转后的目标矩形包围盒裁到画布，避免为框外像素做逐像素逆变换。
         const float extentX = std::abs(cosine) * halfW + std::abs(sine) * halfH;
         const float extentY = std::abs(sine) * halfW + std::abs(cosine) * halfH;
-        const int left = std::max(0, static_cast<int>(std::floor(centerX - extentX)));
-        const int top = std::max(0, static_cast<int>(std::floor(centerY - extentY)));
-        const int right = std::min(target.width - 1, static_cast<int>(std::ceil(centerX + extentX)));
-        const int bottom = std::min(target.height - 1, static_cast<int>(std::ceil(centerY + extentY)));
+        const auto clip = context.scene().clip.value_or(Rect{0, 0, float(target.width), float(target.height)});
+        const int left = std::max({0, int(std::floor(clip.x)), int(std::floor(centerX - extentX))});
+        const int top = std::max({0, int(std::floor(clip.y)), int(std::floor(centerY - extentY))});
+        const int right = std::min({target.width - 1, int(std::ceil(clip.x + clip.width)) - 1,
+                                    int(std::ceil(centerX + extentX))});
+        const int bottom = std::min({target.height - 1, int(std::ceil(clip.y + clip.height)) - 1,
+                                     int(std::ceil(centerY + extentY))});
         for (int y = top; y <= bottom; ++y) {
             for (int x = left; x <= right; ++x) {
                 const float dx = static_cast<float>(x) + 0.5f - centerX;

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -127,6 +128,11 @@ struct HydrocapCursorConfig {
 /**
  * @brief 视频轨道配置。
  */
+struct HydrocapCanvasPlacement {
+    double x, y, width, height;
+    bool operator==(const HydrocapCanvasPlacement&) const = default;
+};
+
 struct HydrocapVideoTrackConfig {
     bool enabled{true};                  /**< 是否录制视频。 */
     std::string deviceId;                /**< 设备标识，空表示主显示器。 */
@@ -184,6 +190,9 @@ struct HydrocapVideoTrackConfig {
     std::uint8_t clickHighlightShadowBlue{0};   /**< 光圈阴影色。 */
     /** 额外的点击光圈来源；每个元素是一路独立的样式。 */
     std::vector<HydrocapClickHighlightConfig> extraClickHighlights;
+    // 录制场景内底层屏幕的归一化目的矩形，由支持的采集后端应用。
+    std::optional<HydrocapCanvasPlacement> captureCanvasPlacement;
+    std::function<bool(int, int)> captureCanvasVisible;
 };
 
 /**

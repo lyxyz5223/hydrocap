@@ -203,6 +203,15 @@ TEST(PreviewRendering, D3D11RendersSameSceneAsCpuWithoutCoreChanges)
     auto second = backend->render(scene);
     ASSERT_TRUE(second.ok()) << second.error.message;
     expectImageNear(second->image, expected->image, 1);
+
+    scene.clip = Rect{1, 1, 2, 2};
+    const auto clipped = cpu.render(scene);
+    ASSERT_TRUE(clipped.ok()) << clipped.error.message;
+    EXPECT_EQ(channel(clipped->image, 0, 0, 0), scene.background.red);
+    EXPECT_EQ(channel(clipped->image, 1, 1, 0), channel(expected->image, 1, 1, 0));
+    actual = backend->render(scene);
+    ASSERT_TRUE(actual.ok()) << actual.error.message;
+    expectImageNear(actual->image, clipped->image, 1);
 }
 
 TEST(PreviewRendering, D3D11UpdatesBgraVideoWithPaddedRows)

@@ -810,6 +810,116 @@ TEST(AnnotationOverlay, ScreenPlacementKeepsNv12ChromaPairsAligned)
     EXPECT_EQ(output[1].data[11], 70);
 }
 
+TEST(AnnotationOverlay, CompositionUsesTheUnionOfOpaqueLayersAndClipsToTheCanvas)
+{
+    const QRect canvas(0, 0, 100, 60);
+    HydrocapSourceLayerVisual image;
+    image.image = QImage(20, 20, QImage::Format_RGB32);
+    image.image.fill(Qt::white);
+    const auto left = sourceLayerFootprint(image, QRect(0, 0, 50, 60));
+    auto right = sourceLayerFootprint(image, QRect(50, 0, 50, 60));
+    const HydrocapLayerFootprint bottom{QRect(-20, 0, 120, 60), {}};
+    EXPECT_EQ(visibleCompositionLayers(canvas, {bottom, left, right}), (QList<bool>{false, true, true}));
+    image.appearance.opacity = 0.5;
+    right = sourceLayerFootprint(image, QRect(50, 0, 50, 60));
+    EXPECT_EQ(visibleCompositionLayers(canvas, {bottom, left, right}), (QList<bool>{true, true, true}));
+    image.appearance.opacity = 1;
+    image.rotation = 15;
+    const auto rotated = sourceLayerFootprint(image, canvas);
+    EXPECT_TRUE(rotated.opaque.contains(canvas.center()));
+    EXPECT_FALSE(rotated.opaque.contains(rotated.extent.topLeft()));
+    image.rotation = 0;
+    image.image = image.image.convertToFormat(QImage::Format_ARGB32);
+    EXPECT_TRUE(sourceLayerFootprint(image, canvas).opaque.isEmpty());
+}
+
+TEST(AnnotationOverlay, OpaqueStaticCanvasReusesItsOutputAcrossFrames)
+{
+    const HydrocapVideoFormat format{32, 24, HydrocapPixelFormat::Bgra, {60, 1}};
+    const auto pixels = HydrocapFrameBuffer::allocate(32 * 24 * 4);
+    std::array<HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = {pixels->data(), 32 * 4};
+    HydrocapSourceLayerVisual source;
+    source.canvasPlacement = QRectF(0, 0, 1, 1);
+    source.image = QImage(32, 24, QImage::Format_RGB32);
+    source.image.fill(Qt::red);
+    auto stage = makeSourceLayers({source});
+    CollectingSink sink;
+    ASSERT_TRUE(stage->process(HydrocapVideoFrame(format, {}, pixels, planes, 1), sink).ok());
+    ASSERT_TRUE(stage->process(HydrocapVideoFrame(format, std::chrono::milliseconds(17), pixels, planes, 1), sink).ok());
+    ASSERT_EQ(sink.frames.size(), 2u);
+    EXPECT_EQ(sink.frames[0].buffer(), sink.frames[1].buffer());
+    EXPECT_EQ(sink.frames[1].pts(), std::chrono::milliseconds(17));
+    EXPECT_EQ(sink.frames[0].planes()[0].data[2], 255);
+}
+
+TEST(AnnotationOverlay, RecordingMovesAndScalesAnNv12ScreenOverAReusableBlackCanvas)
+{
+    constexpr int width = 3072;
+    constexpr int height = 1920;
+    constexpr int lumaSize = width * height;
+    const auto pixels = HydrocapFrameBuffer::allocate(lumaSize * 3 / 2);
+    std::fill_n(pixels->data(), lumaSize, 180);
+    for (int y = 0; y < 120; ++y) {
+        for (int x = 0; x < 120; ++x) {
+            pixels->data()[y * width + x] = static_cast<std::uint8_t>(x + y);
+        }
+    }
+    for (int i = lumaSize; i < lumaSize * 3 / 2; i += 2) {
+        pixels->data()[i] = 208;
+        pixels->data()[i + 1] = 64;
+    }
+    std::array<HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+    planes[0] = {pixels->data(), width};
+    planes[1] = {pixels->data() + lumaSize, width};
+    const HydrocapVideoFormat format{width, height, HydrocapPixelFormat::Nv12, {60, 1}};
+    auto snapshot = std::make_shared<HydrocapScreenSnapshot>();
+    HydrocapSourceLayerVisual screen;
+    screen.sharedCapture = true;
+    screen.canvasPlacement = QRectF(0.025, 0.025, 0.94, 0.94);
+    auto background = makeSourceLayers({}, true);
+    auto composite = makeScreenLayerBlit(snapshot, screen);
+    CollectingSink blank;
+    CollectingSink result;
+    std::shared_ptr<const HydrocapFrameBuffer> blackBuffer;
+    auto steadyTime = std::chrono::steady_clock::duration::zero();
+    for (int i = 0; i <= 6; ++i) {
+        const auto pts = std::chrono::milliseconds(17 * i);
+        const HydrocapVideoFrame frame(format, pts, pixels, planes, 2);
+        const auto start = std::chrono::steady_clock::now();
+        snapshot->store(frame);
+        ASSERT_TRUE(background->process(frame, blank).ok());
+        if (i == 0) {
+            blackBuffer = blank.frames.front().buffer();
+        }
+        EXPECT_EQ(blank.frames.front().buffer(), blackBuffer);
+        ASSERT_TRUE(composite->process(blank.frames.front(), result).ok());
+        if (i > 0) {
+            steadyTime += std::chrono::steady_clock::now() - start;
+        }
+        ASSERT_EQ(result.frames.size(), 1u);
+        EXPECT_EQ(result.frames.front().pts(), pts);
+        const auto output = result.frames.front().planes();
+        EXPECT_EQ(output[0].data[0], 16);
+        EXPECT_EQ(output[1].data[0], 128);
+        EXPECT_EQ(output[1].data[1], 128);
+        EXPECT_EQ(output[0].data[100 * width + 100], 80);
+        EXPECT_EQ(output[0].data[200 * width + 200], 180);
+        EXPECT_EQ(output[1].data[100 * width + 100], 208);
+        EXPECT_EQ(output[1].data[100 * width + 101], 64);
+        blank.frames.clear();
+        result.frames.clear();
+    }
+    RecordProperty("steadyFrameUs", std::to_string(
+        std::chrono::duration_cast<std::chrono::microseconds>(steadyTime).count() / 6));
+
+    const HydrocapVideoFrame gpuCanvas(format, {}, pixels, planes, 2, {}, true);
+    ASSERT_TRUE(background->process(gpuCanvas, blank).ok());
+    ASSERT_TRUE(composite->process(blank.frames.front(), result).ok());
+    ASSERT_EQ(result.frames.size(), 1u);
+    EXPECT_EQ(result.frames.front().buffer(), pixels);
+}
+
 TEST(AnnotationOverlay, SharedScreenLayersUseTheOriginalCaptureAndCropOverhang)
 {
     const auto buffer = HydrocapFrameBuffer::allocate(32000);
