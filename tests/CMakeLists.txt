@@ -72,7 +72,9 @@ endif()
 #  所以放在最后。会话头把 observerThrew() 内联在类里、新依赖 <atomic>——
 #  "内联实现 + 新依赖"正是这套检查该拦的东西，只 glob 公共头会漏掉它。
 #
-#  mux / codec 的头要额外挂 FFmpeg 的 include，按模块挂进来是另一件事，暂不纳入。
+#  mux / codec / media 与 gui / preview 分别有独立的 FFmpeg / Qt 依赖边界，
+#  用专用 OBJECT 目标分别做自包含检查，既不把第三方头泄漏进核心头检查，
+#  也能在编译期拦截各实现模块头文件的漏 include 问题。
 # ─────────────────────────────────────────────────────────────────────
 set(_internal_headers)
 if (TARGET hydrocap_logging)
@@ -106,8 +108,6 @@ if (TARGET hydrocap_runtime)
          ${CMAKE_SOURCE_DIR}/src/runtime/*.h)
     list(APPEND _internal_headers ${_runtime_headers})
 endif()
-# src/gui 不进来：它的头 include <QWidget> 之类，脱离 Qt 的 include 路径必然编不过，
-# 那是"需要 Qt"，不是"头不自包含"。GUI 的编译正确性由它自己的目标保证。
 
 if (_internal_headers)
     set(_internal_sources)
@@ -127,4 +127,111 @@ if (_internal_headers)
     endif()
     target_include_directories(hydrocap_internal_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
     hydrocap_set_warnings(hydrocap_internal_header_check)
+endif()
+
+# 仅在生成内容变化时落盘，避免每次 CMake reconfigure 改动时间戳触发整批头文件重编。
+function(_hydrocap_write_if_changed _path _content)
+    if(EXISTS "${_path}")
+        file(READ "${_path}" _existing)
+        if(_existing STREQUAL "${_content}")
+            return()
+        endif()
+    endif()
+    file(WRITE "${_path}" "${_content}")
+endfunction()
+
+# FFmpeg 相关内部头自包含检查（src/codec、src/mux、src/media）
+set(_ffmpeg_headers)
+if (TARGET hydrocap_codec)
+    file(GLOB _codec_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/codec/*.h)
+    list(APPEND _ffmpeg_headers ${_codec_headers})
+endif()
+if (TARGET hydrocap_mux)
+    file(GLOB _mux_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/mux/*.h)
+    list(APPEND _ffmpeg_headers ${_mux_headers})
+endif()
+if (TARGET hydrocap_media)
+    file(GLOB _media_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/media/*.h)
+    list(APPEND _ffmpeg_headers ${_media_headers})
+endif()
+
+if (_ffmpeg_headers)
+    set(_ffmpeg_sources)
+    foreach(_header IN LISTS _ffmpeg_headers)
+        string(REPLACE "/" "_" _flat ${_header})
+        string(REPLACE ".h" "" _flat ${_flat})
+        set(_tu ${_selfcontained_dir}/ffmpeg_${_flat}.cpp)
+        _hydrocap_write_if_changed("${_tu}" "#include \"${_header}\"\n")
+        list(APPEND _ffmpeg_sources ${_tu})
+    endforeach()
+
+    add_library(hydrocap_ffmpeg_header_check OBJECT ${_ffmpeg_sources})
+    target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::api)
+    if (TARGET hydrocap::ffmpeg)
+        target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::ffmpeg)
+    endif()
+    if (TARGET hydrocap_codec)
+        target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::codec)
+    endif()
+    if (TARGET hydrocap_mux)
+        target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::mux)
+    endif()
+    if (TARGET hydrocap_media)
+        target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::media)
+    endif()
+    if (TARGET hydrocap_logging)
+        target_link_libraries(hydrocap_ffmpeg_header_check PRIVATE hydrocap::logging)
+    endif()
+    target_include_directories(hydrocap_ffmpeg_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    hydrocap_set_warnings(hydrocap_ffmpeg_header_check)
+endif()
+
+# Preview 内部头自包含检查（src/preview）
+if (TARGET hydrocap_preview)
+    file(GLOB _preview_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/preview/*.h)
+    set(_preview_sources)
+    foreach(_header IN LISTS _preview_headers)
+        if (NOT WIN32 AND _header MATCHES "d3d11")
+            continue()
+        endif()
+        string(REPLACE "/" "_" _flat ${_header})
+        string(REPLACE ".h" "" _flat ${_flat})
+        set(_tu ${_selfcontained_dir}/preview_${_flat}.cpp)
+        _hydrocap_write_if_changed("${_tu}" "#include \"${_header}\"\n")
+        list(APPEND _preview_sources ${_tu})
+    endforeach()
+
+    add_library(hydrocap_preview_header_check OBJECT ${_preview_sources})
+    target_link_libraries(hydrocap_preview_header_check PRIVATE hydrocap::preview)
+    if (WIN32)
+        target_compile_definitions(hydrocap_preview_header_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    target_include_directories(hydrocap_preview_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    hydrocap_set_warnings(hydrocap_preview_header_check)
+endif()
+
+# GUI 内部头自包含检查（src/gui）
+if (TARGET hydrocap_gui)
+    file(GLOB _gui_headers RELATIVE ${CMAKE_SOURCE_DIR}/src
+         ${CMAKE_SOURCE_DIR}/src/gui/*.h)
+    set(_gui_sources)
+    foreach(_header IN LISTS _gui_headers)
+        string(REPLACE "/" "_" _flat ${_header})
+        string(REPLACE ".h" "" _flat ${_flat})
+        set(_tu ${_selfcontained_dir}/gui_${_flat}.cpp)
+        _hydrocap_write_if_changed("${_tu}" "#include \"${_header}\"\n")
+        list(APPEND _gui_sources ${_tu})
+    endforeach()
+
+    add_library(hydrocap_gui_header_check OBJECT ${_gui_sources})
+    target_link_libraries(hydrocap_gui_header_check PRIVATE hydrocap::gui)
+    if (TARGET hydrocap_logging)
+        target_link_libraries(hydrocap_gui_header_check PRIVATE hydrocap::logging)
+    endif()
+    target_include_directories(hydrocap_gui_header_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    hydrocap_set_warnings(hydrocap_gui_header_check)
 endif()

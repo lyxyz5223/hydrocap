@@ -29,6 +29,8 @@
 #include <QThread>
 #include <QToolButton>
 
+#include <set>
+
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -1031,6 +1033,84 @@ TEST(AnnotationOverlay, CompositesA4kFrameWithoutBlendingTheWholeCanvas)
         qInfo("4K annotation composite: %.1f ms/frame", average);
         EXPECT_LT(average, 50.0) << "单帧合成过慢，60fps 录制会被拖垮";
     }
+}
+
+TEST(AnnotationOverlay, ProcessorChainReusesUniqueBufferInPlaceAcrossStages)
+{
+    QImage redBox(20, 20, QImage::Format_ARGB32);
+    redBox.fill(Qt::red);
+    QImage blueBox(20, 20, QImage::Format_ARGB32);
+    blueBox.fill(Qt::blue);
+
+    // 探针阶段：记录第一组图层交付下来的帧缓冲地址，并检验它处于链内可就地复用状态。
+    const media::HydrocapFrameBuffer* stage1Buffer = nullptr;
+    bool stage1Mutable = false;
+    class ProbeStage final : public port::IHydrocapVideoProcessor {
+    public:
+        ProbeStage(const media::HydrocapFrameBuffer*& ptr, bool& mut)
+            : m_ptr(ptr), m_mut(mut) {}
+        std::string_view name() const noexcept override { return "probe"; }
+        media::HydrocapVideoFormat outputFormat(const media::HydrocapVideoFormat& in) const override
+        {
+            return in;
+        }
+        HydrocapStatus process(const media::HydrocapVideoFrame& in,
+                               port::IHydrocapVideoFrameSink& out) override
+        {
+            m_ptr = in.buffer().get();
+            m_mut = canMutateFrameInPlace(in);
+            return out.onVideoFrame(in);
+        }
+    private:
+        const media::HydrocapFrameBuffer*& m_ptr;
+        bool& m_mut;
+    };
+
+    auto group1 = makeSourceLayers({HydrocapSourceLayerVisual{redBox, QPointF(0.2, 0.2)}});
+    auto probe = std::make_shared<ProbeStage>(stage1Buffer, stage1Mutable);
+    auto group2 = makeSourceLayers({HydrocapSourceLayerVisual{blueBox, QPointF(0.7, 0.7)}});
+    HydrocapVideoProcessorChain chain({group1, probe, group2});
+
+    const auto input = makeSolidBgra(100, 80, 0, 0, 0);
+    const auto* inputBuffer = input.buffer().get();
+    CollectingSink sink;
+    ASSERT_TRUE(chain.process(input, sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+
+    // 1. 外部调用方的输入帧绝不能被修改。
+    EXPECT_NE(sink.frames.front().buffer().get(), inputBuffer);
+    EXPECT_EQ(pixelAt(input, 20, 16)[2], 0);
+    EXPECT_EQ(pixelAt(input, 70, 56)[0], 0);
+    // 2. 第一组后下游拿到链内独占可写缓冲，第二组直接就地混合而不再整帧拷贝。
+    EXPECT_TRUE(stage1Mutable);
+    EXPECT_EQ(sink.frames.front().buffer().get(), stage1Buffer);
+    // 3. 两组图层都正确合入了同一输出帧。
+    EXPECT_EQ(pixelAt(sink.frames.front(), 20, 16)[2], 255);
+    EXPECT_EQ(pixelAt(sink.frames.front(), 70, 56)[0], 255);
+
+    // 4. 即使末尾挂了 FrameTap（持续持有上一帧引用），多帧稳态运行仍复用 scratch 缓冲池且跨阶段零拷贝。
+    auto tap = std::make_shared<HydrocapFrameTap>();
+    HydrocapVideoProcessorChain tappedChain({group1, probe, group2, tap});
+    std::set<const media::HydrocapFrameBuffer*> seenBuffers;
+    struct LastFrameSink final : public port::IHydrocapVideoFrameSink {
+        std::optional<media::HydrocapVideoFrame> latest;
+        HydrocapStatus onVideoFrame(const media::HydrocapVideoFrame& frame) override
+        {
+            latest = frame;
+            return {};
+        }
+    } lastSink;
+    for (int i = 0; i < 8; ++i) {
+        stage1Buffer = nullptr;
+        stage1Mutable = false;
+        ASSERT_TRUE(tappedChain.process(input, lastSink).ok());
+        ASSERT_TRUE(lastSink.latest.has_value());
+        EXPECT_TRUE(stage1Mutable);
+        EXPECT_EQ(lastSink.latest->buffer().get(), stage1Buffer);
+        seenBuffers.insert(lastSink.latest->buffer().get());
+    }
+    EXPECT_LE(seenBuffers.size(), 3u)
+        << "稳态下应复用 scratch 缓冲池，不应每帧重新分配新缓冲";
 }
 
 } // namespace

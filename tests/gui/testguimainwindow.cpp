@@ -834,7 +834,7 @@ TEST(HydrocapGuiWindow, GlobalHotkeyMessagesOpenTheMatchingIconToolbar)
     ASSERT_TRUE(spinUntil([&] { return findBar(screenshotName) != nullptr; }));
     auto* screenshot = findBar(screenshotName);
     const auto buttons = screenshot->findChildren<QPushButton*>();
-    ASSERT_EQ(buttons.size(), 9);
+    ASSERT_EQ(buttons.size(), 17);
     for (const auto* button : buttons) {
         EXPECT_TRUE(button->text().isEmpty());
         EXPECT_FALSE(button->icon().isNull());
@@ -5024,12 +5024,21 @@ TEST(HydrocapGuiWindow, ClosingMainWindowWithoutCloseToTrayQuitsTheApplication)
     pumpEvents();
 
     bool timedOut = false;
-    QTimer::singleShot(0, harness.window.get(), [&] { harness.window->close(); });
-    QTimer::singleShot(2000, qApp, [&] {
+    QTimer trigger;
+    trigger.setSingleShot(true);
+    QObject::connect(&trigger, &QTimer::timeout, harness.window.get(),
+                     [&] { harness.window->close(); });
+    trigger.start(0);
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    QObject::connect(&watchdog, &QTimer::timeout, qApp, [&] {
         timedOut = true;
         QCoreApplication::exit(2);
     });
+    watchdog.start(2000);
     const int exitCode = QCoreApplication::exec();
+    watchdog.stop();
+    trigger.stop();
     EXPECT_FALSE(timedOut) << "关闭到托盘被禁用时，关掉主窗口应当结束事件循环";
     EXPECT_EQ(exitCode, 0);
 }
@@ -5054,23 +5063,29 @@ TEST(HydrocapGuiWindow, QuitActionEndsHiddenWindowSession)
     ASSERT_NE(quitAction, nullptr) << "文件菜单/托盘里找不到退出动作";
 
     bool timedOut = false;
-    QTimer::singleShot(0, quitAction, &QAction::trigger);
-    QTimer::singleShot(2000, qApp, [&] {
+    QTimer trigger;
+    trigger.setSingleShot(true);
+    QObject::connect(&trigger, &QTimer::timeout, quitAction, &QAction::trigger);
+    trigger.start(0);
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    QObject::connect(&watchdog, &QTimer::timeout, qApp, [&] {
         timedOut = true;
         QCoreApplication::exit(2);
     });
+    watchdog.start(2000);
     // 必须走 QCoreApplication::exec()：QCoreApplication::quit() 只有在它自己的
     // 主事件循环里（in_exec）才生效；测试若用局部 QEventLoop，quit() 会直接返回，
     // 无法验证真实应用里的退出路径。
     const int exitCode = QCoreApplication::exec();
+    watchdog.stop();
+    trigger.stop();
     EXPECT_FALSE(timedOut) << "隐藏的主窗口点退出后事件循环没有结束，进程会留在托盘";
     EXPECT_EQ(exitCode, 0);
     EXPECT_TRUE(harness.window->isHidden());
 }
 
 // ── 托盘菜单的"退出"也要真正结束隐藏的主窗口会话 ──────────────────
-//
-// 与上一条同理，必须放在文件末尾。
 TEST(HydrocapGuiWindow, TrayQuitActionEndsHiddenWindowSession)
 {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
@@ -5099,12 +5114,20 @@ TEST(HydrocapGuiWindow, TrayQuitActionEndsHiddenWindowSession)
     ASSERT_NE(quitAction, nullptr) << "托盘菜单里没有'退出'";
 
     bool timedOut = false;
-    QTimer::singleShot(0, quitAction, &QAction::trigger);
-    QTimer::singleShot(2000, qApp, [&] {
+    QTimer trigger;
+    trigger.setSingleShot(true);
+    QObject::connect(&trigger, &QTimer::timeout, quitAction, &QAction::trigger);
+    trigger.start(0);
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    QObject::connect(&watchdog, &QTimer::timeout, qApp, [&] {
         timedOut = true;
         QCoreApplication::exit(2);
     });
+    watchdog.start(2000);
     const int exitCode = QCoreApplication::exec();
+    watchdog.stop();
+    trigger.stop();
     EXPECT_FALSE(timedOut) << "从托盘点退出后事件循环没有结束，进程会留在托盘";
     EXPECT_EQ(exitCode, 0);
     EXPECT_TRUE(harness.window->isHidden());

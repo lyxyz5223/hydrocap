@@ -102,6 +102,12 @@ public:
      */
     [[nodiscard]] HydrocapStatus failure() const;
 
+    /**
+     * @brief 读取并重置自上次查询以来的写盘队列峰值深度（供每秒性能聚合）。
+     * @return 峰值队列长度。
+     */
+    [[nodiscard]] std::size_t takeMaxQueueDepth() noexcept;
+
 private:
     /** @brief 交给写盘线程做的一件事。 */
     enum class HydrocapWriterTaskKind {
@@ -153,6 +159,7 @@ private:
     mutable std::mutex m_mutex;              /**< 保护队列与失败状态。 */
     std::condition_variable m_cv;            /**< 队列非空 / 任务完成 / 停止请求。 */
     std::deque<HydrocapWriterTask*> m_queue;   /**< 待执行的任务，FIFO。 */
+    std::size_t m_maxQueueDepth{0};          /**< 周期内写盘队列峰值深度。 */
     std::thread m_thread;                    /**< 写盘线程。 */
     bool m_shouldStop{false};                /**< 停止请求。 */
     bool m_hasFailure{false};                /**< 是否已经失败过。 */

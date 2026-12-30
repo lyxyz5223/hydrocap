@@ -19,7 +19,35 @@
 #include <string_view>
 #include <vector>
 
+namespace hydrocap::media {
+class HydrocapFrameBuffer;
+}
+
 namespace hydrocap::gui {
+
+/**
+ * @brief 标识当前处理器链上可安全就地覆写的链内独占帧缓冲。
+ *
+ * 上游阶段分配/复用缓冲并在当前线程同步向下游交付时建立此作用域（同时登记预期引用计数：
+ * 缓冲留在上游复用池中时为 2，未入池时为 1）。下游阶段若观察到 `canMutateFrameInPlace(in)`
+ * 为 true（同线程链路内且 `buffer.use_count() == expectedOwners`），即可直接就地混合脏区，
+ * 既消除多组图层间的整帧拷贝，又不破坏上游缓冲池在帧被 FrameTap / 编码器暂存后的跨帧复用。
+ */
+class HydrocapMutableFrameScope final {
+public:
+    explicit HydrocapMutableFrameScope(const media::HydrocapFrameBuffer* buffer,
+                                       long expectedOwners = 1) noexcept;
+    ~HydrocapMutableFrameScope();
+    HydrocapMutableFrameScope(const HydrocapMutableFrameScope&) = delete;
+    HydrocapMutableFrameScope& operator=(const HydrocapMutableFrameScope&) = delete;
+
+private:
+    const media::HydrocapFrameBuffer* m_previous{nullptr};
+    long m_previousExpectedOwners{0};
+};
+
+/** @brief 判断输入帧缓冲是否属于当前处理器链且独占所有权，可安全就地混合。 */
+[[nodiscard]] bool canMutateFrameInPlace(const media::HydrocapVideoFrame& frame) noexcept;
 
 class HydrocapVideoProcessorChain final : public port::IHydrocapVideoProcessor {
 public:

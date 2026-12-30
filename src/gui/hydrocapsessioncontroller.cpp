@@ -574,6 +574,17 @@ public:
             Qt::QueuedConnection);
     }
 
+    void onWarning(const HydrocapStatus& warning) override
+    {
+        const QString message = statusText(warning);
+        auto* owner = &m_owner;
+        const std::uint64_t generation = m_generation;
+        QMetaObject::invokeMethod(
+            owner,
+            [owner, message, generation] { owner->handleSessionWarning(message, generation); },
+            Qt::QueuedConnection);
+    }
+
     // 产物路径由 stop() 的返回值给出，比回调更准（它带着最终文件名）；这里不重复。
     void onCompleted(const port::HydrocapSessionResult& /*result*/) override {}
 
@@ -703,6 +714,9 @@ QString HydrocapSessionController::start(const config::HydrocapRecordingConfig& 
 
         m_prepared = false;
         m_pendingError.clear();
+        m_lastDurationMs = 0;
+        m_lastFramesWritten = 0;
+        m_lastDroppedFrames = 0;
         m_outputPath = m_session->outputPath();
         m_startedAt = nowIso8601();
         {
@@ -765,6 +779,9 @@ QString HydrocapSessionController::start(const config::HydrocapRecordingConfig& 
 
     m_session = std::move(session);
     m_pendingError.clear();
+    m_lastDurationMs = 0;
+    m_lastFramesWritten = 0;
+    m_lastDroppedFrames = 0;
     m_outputPath = m_session->outputPath();
     m_startedAt = nowIso8601();
     {
@@ -1010,6 +1027,15 @@ void HydrocapSessionController::handleSessionError(const QString& message, std::
     m_pendingError = message;
 }
 
+void HydrocapSessionController::handleSessionWarning(const QString& message,
+                                                     std::uint64_t generation)
+{
+    if (generation != m_generation || message.isEmpty()) {
+        return;
+    }
+    emit warningOccurred(message);
+}
+
 void HydrocapSessionController::handleFinished(const QString& outputPath, const QString& error)
 {
     if (m_stopThread.joinable()) {
@@ -1046,7 +1072,11 @@ void HydrocapSessionController::poll()
     // 计数器只负责显示，成片时长仍由内核按实际写入的包算。
     const qint64 wallMs = recordingElapsedMs();
     const qint64 encodedMs = static_cast<qint64>(stats.elapsed.count() / 1'000'000);
-    emit elapsedChanged(encodedMs > wallMs ? encodedMs : wallMs);
+    const qint64 elapsedMs = encodedMs > wallMs ? encodedMs : wallMs;
+    m_lastDurationMs = elapsedMs;
+    m_lastFramesWritten = stats.frameCount;
+    m_lastDroppedFrames = stats.droppedFrames;
+    emit elapsedChanged(elapsedMs);
     emit metricsChanged(stats.frameCount, stats.droppedFrames, stats.fps, stats.bytesWritten);
 
     // 与 CLI 的 worker 同频（200 ms）刷新同一条记录：GUI 录制期间 `--status` 读到的
@@ -1080,12 +1110,25 @@ void HydrocapSessionController::publishRecord(port::HydrocapSessionState state)
         return;
     }
 
+    if (!m_stopThread.joinable()) {
+        const port::HydrocapSessionStats stats = m_session->stats();
+        const qint64 wallMs = recordingElapsedMs();
+        const qint64 encodedMs = static_cast<qint64>(stats.elapsed.count() / 1'000'000);
+        m_lastDurationMs = encodedMs > wallMs ? encodedMs : wallMs;
+        m_lastFramesWritten = stats.frameCount;
+        m_lastDroppedFrames = stats.droppedFrames;
+    }
+
     ipc::HydrocapSessionRecord record;
     record.pid = ipc::currentProcessId();
     record.output = m_outputPath;
     record.startedAt = m_startedAt;
     record.state = std::string(port::toString(state));
     record.foreground = true;
+    record.durationMs = m_lastDurationMs;
+    record.framesWritten = m_lastFramesWritten;
+    record.droppedFrames = m_lastDroppedFrames;
+    record.paused = state == port::HydrocapSessionState::Paused;
 
     // 写不进去只是降级（`--status` 读不到实时状态），不该打断录制。
     // 但"写成功过"要记下来：保存时只删自己确实写出去的那条记录。

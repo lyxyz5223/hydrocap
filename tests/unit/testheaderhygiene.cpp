@@ -26,13 +26,18 @@ struct HeaderFile {
     std::string text;
 };
 
+fs::path utf8Path(std::string_view text)
+{
+    return fs::path{std::u8string(text.begin(), text.end())};
+}
+
 /**
  * @brief 递归读取公共头文件。
  * @return 按路径排序的头文件列表；目录不存在时返回空。
  */
 std::vector<HeaderFile> loadPublicHeaders()
 {
-    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
+    const fs::path root = utf8Path(HYDROCAP_PUBLIC_INCLUDE_DIR);
     std::vector<fs::path> paths;
 
     if (!fs::exists(root)) {

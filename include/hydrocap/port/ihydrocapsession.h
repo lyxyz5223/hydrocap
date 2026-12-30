@@ -163,6 +163,12 @@ public:
     virtual void onError(const HydrocapStatus& /*status*/) {}
 
     /**
+     * @brief 录制期间的非致命告警（例如音频设备断开后切换静音兜底）。
+     * @param[in] warning 告警详情；会话不会因此终止。
+     */
+    virtual void onWarning(const HydrocapStatus& /*warning*/) {}
+
+    /**
      * @brief 正常结束。
      * @param[in] result 产物描述。
      */

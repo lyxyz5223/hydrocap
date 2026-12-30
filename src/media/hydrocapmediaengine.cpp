@@ -478,7 +478,8 @@ bool hasEncoder(const char* name)
     return findEncoderByName(name) != nullptr;
 }
 
-const AVCodec* pickVideoEncoder(bool webm)
+const AVCodec* pickVideoEncoder(bool webm,
+                                HydrocapExportEncoder preference = HydrocapExportEncoder::Auto)
 {
     if (webm) {
         const AVCodec* codec = findEncoderByName("libvpx-vp9");
@@ -486,9 +487,24 @@ const AVCodec* pickVideoEncoder(bool webm)
             return codec;
         }
     } else {
-        for (const char* name : {"libx264", "libopenh264", "h264_mf"}) {
-            if (const AVCodec* codec = findEncoderByName(name)) {
-                return codec;
+        if (preference == HydrocapExportEncoder::Hardware) {
+            for (const char* name : {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"}) {
+                if (const AVCodec* codec = findEncoderByName(name)) {
+                    return codec;
+                }
+            }
+        }
+        if (preference == HydrocapExportEncoder::Software) {
+            for (const char* name : {"libx264", "libopenh264"}) {
+                if (const AVCodec* codec = findEncoderByName(name)) {
+                    return codec;
+                }
+            }
+        } else {
+            for (const char* name : {"libx264", "libopenh264", "h264_mf"}) {
+                if (const AVCodec* codec = findEncoderByName(name)) {
+                    return codec;
+                }
             }
         }
     }
@@ -505,14 +521,20 @@ const AVCodec* pickAudioEncoder(bool webm)
     return findEncoderByName("aac");
 }
 
-int64_t videoBitRate(int width, int height)
+int64_t videoBitRate(int width, int height,
+                     HydrocapExportQuality quality = HydrocapExportQuality::Medium)
 {
-    return std::clamp<int64_t>(int64_t(width) * height * 3, 500000, 25000000);
+    const double scale = quality == HydrocapExportQuality::High ? 1.6
+        : quality == HydrocapExportQuality::Low                 ? 0.55
+                                                                : 1.0;
+    return std::clamp<int64_t>(static_cast<int64_t>(double(width) * height * 3.0 * scale),
+                               400000, 35000000);
 }
 
 bool openVideoEncoder(const AVCodec* codec, int width, int height, AVRational timeBase,
                       AVRational frameRate, const AVFormatContext* format, bool webm,
-                      AVCodecContext*& context, std::string* error)
+                      AVCodecContext*& context, std::string* error,
+                      HydrocapExportQuality quality = HydrocapExportQuality::Medium)
 {
     if (codec == nullptr) {
         return fail(error, "找不到可用的视频编码器");
@@ -523,24 +545,35 @@ bool openVideoEncoder(const AVCodec* codec, int width, int height, AVRational ti
     }
     context->width = width;
     context->height = height;
-    context->pix_fmt = AV_PIX_FMT_YUV420P;
+    const std::string name = codec->name != nullptr ? codec->name : std::string();
+    context->pix_fmt = (name == "h264_qsv") ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
     context->time_base = timeBase;
     context->framerate = frameRate;
+    context->max_b_frames = 0;
     context->thread_count = 0;
     AVDictionary* options = nullptr;
-    const std::string name = codec->name != nullptr ? codec->name : std::string();
+    const char* x264Crf = quality == HydrocapExportQuality::High ? "18"
+        : quality == HydrocapExportQuality::Low                  ? "28"
+                                                                 : "23";
+    const char* vp9Crf = quality == HydrocapExportQuality::High ? "24"
+        : quality == HydrocapExportQuality::Low                 ? "36"
+                                                                : "30";
     if (name == "libx264") {
         av_dict_set(&options, "preset", "veryfast", 0);
-        av_dict_set(&options, "crf", "23", 0);
+        av_dict_set(&options, "crf", x264Crf, 0);
     } else if (name == "libvpx-vp9") {
-        av_dict_set(&options, "crf", "30", 0);
+        av_dict_set(&options, "crf", vp9Crf, 0);
         context->bit_rate = 0;
+    } else if (name == "h264_nvenc" || name == "h264_qsv" || name == "h264_amf") {
+        context->bit_rate = videoBitRate(width, height, quality);
     } else if (name == "h264_mf" || name == "libopenh264") {
-        context->bit_rate = 8000000;
+        context->bit_rate = quality == HydrocapExportQuality::High ? 14000000
+            : quality == HydrocapExportQuality::Low                ? 4000000
+                                                                   : 8000000;
     } else if (name == "mpeg4") {
-        context->bit_rate = videoBitRate(width, height);
+        context->bit_rate = videoBitRate(width, height, quality);
     } else {
-        context->bit_rate = videoBitRate(width, height);
+        context->bit_rate = videoBitRate(width, height, quality);
     }
     if (name == "libvpx-vp9" && webm) {
         av_dict_set(&options, "b", "0", 0);
@@ -551,6 +584,8 @@ bool openVideoEncoder(const AVCodec* codec, int width, int height, AVRational ti
     int result = avcodec_open2(context, codec, &options);
     av_dict_free(&options);
     if (result < 0) {
+        freeCodecContext(context);
+        context = nullptr;
         return fail(error, avError(result, "无法打开视频编码器"));
     }
     return true;
@@ -852,7 +887,8 @@ struct HydrocapMediaExportSession::Impl {
     }
 
     bool open(const std::string& path, HydrocapExportFormat formatKind, int w, int h, int frameRate,
-              const std::vector<HydrocapAudioSlice>& audioSlices, std::string* error)
+              const std::vector<HydrocapAudioSlice>& audioSlices,
+              const HydrocapExportOptions& exportOptions, std::string* error)
     {
         outputPath = path;
         width = w;
@@ -869,10 +905,38 @@ struct HydrocapMediaExportSession::Impl {
         if (result < 0 || format == nullptr) {
             return fail(error, avError(result, "无法创建输出容器"));
         }
-        const AVCodec* videoCodec = pickVideoEncoder(webm);
         const AVCodec* audioCodec = pickAudioEncoder(webm);
-        if (!openVideoEncoder(videoCodec, width, height, AVRational{1, fps},
-                              AVRational{fps, 1}, format, webm, videoEncoder, error)) {
+        bool videoOpened = false;
+        if (!webm && exportOptions.encoder == HydrocapExportEncoder::Hardware) {
+            for (const char* name : {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"}) {
+                const AVCodec* hwCodec = findEncoderByName(name);
+                if (hwCodec != nullptr
+                    && openVideoEncoder(hwCodec, width, height, AVRational{1, fps},
+                                        AVRational{fps, 1}, format, false, videoEncoder, error,
+                                        exportOptions.quality)) {
+                    videoOpened = true;
+                    break;
+                }
+            }
+            if (!videoOpened) {
+                for (const char* name : {"libx264", "libopenh264", "mpeg4"}) {
+                    const AVCodec* swCodec = findEncoderByName(name);
+                    if (swCodec != nullptr
+                        && openVideoEncoder(swCodec, width, height, AVRational{1, fps},
+                                            AVRational{fps, 1}, format, false, videoEncoder, error,
+                                            exportOptions.quality)) {
+                        videoOpened = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            const AVCodec* videoCodec = pickVideoEncoder(webm, exportOptions.encoder);
+            videoOpened = openVideoEncoder(videoCodec, width, height, AVRational{1, fps},
+                                           AVRational{fps, 1}, format, webm, videoEncoder, error,
+                                           exportOptions.quality);
+        }
+        if (!videoOpened) {
             return false;
         }
         if (!openAudioEncoder(audioCodec, format, audioEncoder, error)) {
@@ -896,7 +960,7 @@ struct HydrocapMediaExportSession::Impl {
         if (result < 0) {
             return fail(error, avError(result, "无法写入音频流参数"));
         }
-        if (!sws.open(width, height, AV_PIX_FMT_BGRA, width, height, AV_PIX_FMT_YUV420P)) {
+        if (!sws.open(width, height, AV_PIX_FMT_BGRA, width, height, videoEncoder->pix_fmt)) {
             return fail(error, "无法创建视频转换器");
         }
         const AVChannelLayout stereo = stereoLayout();
@@ -924,7 +988,7 @@ struct HydrocapMediaExportSession::Impl {
         if (videoFrame == nullptr || audioFrame == nullptr || packet == nullptr) {
             return fail(error, "内存不足");
         }
-        videoFrame->format = AV_PIX_FMT_YUV420P;
+        videoFrame->format = videoEncoder->pix_fmt;
         videoFrame->width = width;
         videoFrame->height = height;
         result = av_frame_get_buffer(videoFrame, 0);
@@ -947,7 +1011,7 @@ struct HydrocapMediaExportSession::Impl {
         const uint8_t* source[4] = {frame.pixels.data(), nullptr, nullptr, nullptr};
         int sourceLines[4] = {width * 4, 0, 0, 0};
         sws.context = sws_getCachedContext(sws.context, width, height, AV_PIX_FMT_BGRA,
-                                           width, height, AV_PIX_FMT_YUV420P, SWS_BICUBIC,
+                                           width, height, videoEncoder->pix_fmt, SWS_BICUBIC,
                                            nullptr, nullptr, nullptr);
         if (sws.context == nullptr) {
             return fail(error, "无法转换视频帧");
@@ -1068,7 +1132,15 @@ bool HydrocapMediaExportSession::open(const std::string& output, HydrocapExportF
                                     const std::vector<HydrocapAudioSlice>& audioSlices,
                                     std::string* error)
 {
-    return m_impl->open(output, format, width, height, fps, audioSlices, error);
+    return open(output, format, width, height, fps, audioSlices, HydrocapExportOptions{}, error);
+}
+
+bool HydrocapMediaExportSession::open(const std::string& output, HydrocapExportFormat format,
+                                    int width, int height, int fps,
+                                    const std::vector<HydrocapAudioSlice>& audioSlices,
+                                    const HydrocapExportOptions& options, std::string* error)
+{
+    return m_impl->open(output, format, width, height, fps, audioSlices, options, error);
 }
 
 bool HydrocapMediaExportSession::writeFrame(const HydrocapBgraFrame& frame, std::string* error)

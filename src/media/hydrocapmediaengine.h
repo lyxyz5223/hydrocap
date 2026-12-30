@@ -45,6 +45,26 @@ enum class HydrocapExportFormat {
     WebM,
 };
 
+/** @brief 导出视频画质档位。 */
+enum class HydrocapExportQuality {
+    High,
+    Medium,
+    Low,
+};
+
+/** @brief 导出视频编码器偏好。 */
+enum class HydrocapExportEncoder {
+    Auto,
+    Hardware,
+    Software,
+};
+
+/** @brief 导出编码可选参数（画质档位与编码器偏好）。 */
+struct HydrocapExportOptions {
+    HydrocapExportQuality quality{HydrocapExportQuality::Medium};
+    HydrocapExportEncoder encoder{HydrocapExportEncoder::Auto};
+};
+
 /** @brief 进程内媒体工具函数集合。全部返回 false 时 error 给出一行可读原因。 */
 class HydrocapMediaEngine final {
 public:
@@ -87,6 +107,9 @@ public:
     bool open(const std::string& output, HydrocapExportFormat format, int width, int height,
               int fps, const std::vector<HydrocapAudioSlice>& audioSlices,
               std::string* error = nullptr);
+    bool open(const std::string& output, HydrocapExportFormat format, int width, int height,
+              int fps, const std::vector<HydrocapAudioSlice>& audioSlices,
+              const HydrocapExportOptions& options, std::string* error = nullptr);
     bool writeFrame(const HydrocapBgraFrame& frame, std::string* error = nullptr);
     bool finish(std::string* error = nullptr);
     void abort();

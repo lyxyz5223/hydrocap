@@ -28,6 +28,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,7 +46,22 @@ struct HydrocapWasapiSourceOptions {
     bool loopback{false};                   /**< true 录系统回放（扬声器），false 录麦克风。 */
     std::uint32_t loopbackProcessId{0};
     std::string loopbackProcessPath;
+    bool recoverOnDeviceLoss{true};         /**< true 表示设备热拔出时静音兜底并尝试后台重连。 */
 };
+
+/**
+ * @brief 计算 WASAPI 时间轴缺口需要补齐的静音采样帧数。
+ * @param[in] emittedFrames 已交付给下游的累计采样帧数。
+ * @param[in] observedNs    自首包以来经过的挂钟/QPC 纳秒数。
+ * @param[in] sampleRate    采样率（Hz）。
+ * @param[in] thresholdNs   触发补零的最小漂移阈值（默认 20 ms）。
+ * @return 需要补齐的静音采样帧数；低于阈值或参数无效时返回 0。
+ */
+[[nodiscard]] std::int64_t computeWasapiGapFrames(
+    std::int64_t emittedFrames,
+    std::int64_t observedNs,
+    std::int32_t sampleRate,
+    std::int64_t thresholdNs = 20'000'000LL) noexcept;
 
 /**
  * @brief WASAPI 采集源。
@@ -137,10 +153,19 @@ public:
      * @return 错误状态；没有错误时返回 Ok。
      * @note 采集线程不能把错误穿回调用方（那时 start() 早就返回了），只能记在这里。
      */
-    [[nodiscard]] HydrocapStatus lastError() const;
+    [[nodiscard]] HydrocapStatus lastError() const override;
+
+    /**
+     * @brief 注册运行期非致命告警回调。
+     * @param[in] callback 告警回调；传空对象清除。
+     */
+    void setWarningCallback(std::function<void(const HydrocapStatus&)> callback) override;
 
 private:
     struct Impl; /**< COM 对象与设备缓冲信息，只在创建它的线程内使用。 */
+
+    /** @brief 向已注册的观察者发送运行期非致命告警。 */
+    void emitWarning(const HydrocapStatus& warning) const;
 
     /**
      * @brief 采集线程体：初始化 COM、打开设备、循环取包，退出时按相反顺序释放。
@@ -191,10 +216,11 @@ private:
     std::atomic<std::int32_t> m_nativeSampleRate{48000}; /**< 设备原生采样率，prepare/start 后更新。 */
     std::atomic<std::uint16_t> m_nativeChannels{2};      /**< 设备原生通道数，prepare/start 后更新。 */
 
-    mutable std::mutex m_stateMutex;          /**< 保护 m_format / m_lastError / m_prepared。 */
+    mutable std::mutex m_stateMutex;          /**< 保护 m_format / m_lastError / m_prepared / m_warningCallback。 */
     media::HydrocapAudioFormat m_format{};      /**< 设备实际格式，prepare 或 start 成功后填写。 */
     bool m_prepared{false};                   /**< prepare() 是否已成功报出过设备格式。 */
     HydrocapStatus m_lastError;                 /**< 采集线程记录的最后一个错误。 */
+    std::function<void(const HydrocapStatus&)> m_warningCallback; /**< 运行期非致命告警回调。 */
 
     // start() 等采集线程"设备已就绪或已失败"用的握手。
     std::mutex m_readyMutex;                  /**< 保护 m_ready / m_startStatus。 */

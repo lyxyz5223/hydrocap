@@ -24,6 +24,7 @@
 #include "hydrocap/port/ihydrocapframesink.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -148,6 +149,13 @@ public:
      * @note 与 emittedFrames 一样，必须 stop() 之后读才有确定含义。
      */
     [[nodiscard]] virtual std::int64_t skippedFrames() const noexcept { return -1; }
+
+    /**
+     * @brief 注册运行期非致命告警回调（例如设备热拔出后切换静音兜底）。
+     * @param[in] callback 告警回调；传空对象清除。
+     * @note 默认实现什么都不做；仅支持降级恢复的采集源会触发它。
+     */
+    virtual void setWarningCallback(std::function<void(const HydrocapStatus&)> /*callback*/) {}
 
 protected:
     IHydrocapMediaSource() = default;

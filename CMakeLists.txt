@@ -100,6 +100,17 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
                         "（没有得到英文 /showIncludes 输出）；头文件依赖可能不会触发重编。"
                         "请从 vcvars 环境配置，或设置 -DCMAKE_CL_SHOWINCLUDES_PREFIX=...")
     endif()
+
+    # Ninja 写出的 @*.rsp 响应文件是不带 BOM 的 UTF-8；中文 Windows（936 代码页）下
+    # link.exe 把无 BOM 响应文件按 ANSI/GBK 读，一旦仓库或依赖路径含中文就会 LNK1104。
+    # 仅在路径确含非 ASCII 字节（按字节边界匹配，避免跨字节误判纯 ASCII 路径）且未配置自定义
+    # linker launcher 时启用 UTF-8 BOM 包装。
+    string(HEX "${CMAKE_CURRENT_SOURCE_DIR}${CMAKE_BINARY_DIR}" _hydrocap_path_hex)
+    if(NOT _hydrocap_path_hex MATCHES "^([0-7][0-9a-f])*$" AND NOT CMAKE_CXX_LINKER_LAUNCHER)
+        set(CMAKE_CXX_LINKER_LAUNCHER
+            "${CMAKE_COMMAND};-P;${CMAKE_CURRENT_SOURCE_DIR}/cmake/hydrocaplinkutf8rsp.cmake;--"
+            CACHE STRING "Ensure UTF-8 BOM on Ninja linker response files for non-ASCII paths" FORCE)
+    endif()
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")

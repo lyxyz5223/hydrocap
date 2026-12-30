@@ -12,12 +12,14 @@ add_executable(hydrocap_gui_tests
     testguiannotation.cpp
     testguicamera.cpp
     testguicrash.cpp
+    testguieditormodel.cpp
     testguilogging.cpp
     testguimainwindow.cpp
     testguiplayerpage.cpp
     testguiresolutionrow.cpp
     testguiregionframeoverlay.cpp
     testguiscreengeometry.cpp
+    testguiscreenshoteditor.cpp
     testguisettings.cpp
     testguisettingsdialog.cpp
     testguisettingsstore.cpp
@@ -51,16 +53,18 @@ if (HYDROCAP_WINDEPLOYQT)
         COMMENT "部署 Qt 运行库到 hydrocap_gui_tests 所在目录")
 endif()
 
-# windeployqt 默认只带 windows 平台插件；界面测试走离屏，需要把 qoffscreen 一并带上。
+# windeployqt 默认只带 windows 平台插件；界面测试走离屏，需要把 qoffscreen（Release/Debug）一并带上。
 set(HYDROCAP_QT_PLATFORM_DIR "${Qt6_DIR}/../../../plugins/platforms")
-if (EXISTS "${HYDROCAP_QT_PLATFORM_DIR}/qoffscreen.dll")
-    add_custom_command(TARGET hydrocap_gui_tests POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:hydrocap_gui_tests>/platforms"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${HYDROCAP_QT_PLATFORM_DIR}/qoffscreen.dll"
-                "$<TARGET_FILE_DIR:hydrocap_gui_tests>/platforms/qoffscreen.dll"
-        COMMENT "部署 Qt 离屏平台插件到 hydrocap_gui_tests 所在目录")
-endif()
+foreach(_hydrocap_offscreen IN ITEMS qoffscreen.dll qoffscreend.dll)
+    if (EXISTS "${HYDROCAP_QT_PLATFORM_DIR}/${_hydrocap_offscreen}")
+        add_custom_command(TARGET hydrocap_gui_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:hydrocap_gui_tests>/platforms"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${HYDROCAP_QT_PLATFORM_DIR}/${_hydrocap_offscreen}"
+                    "$<TARGET_FILE_DIR:hydrocap_gui_tests>/platforms/${_hydrocap_offscreen}"
+            COMMENT "部署 Qt 离屏平台插件 ${_hydrocap_offscreen} 到 hydrocap_gui_tests 所在目录")
+    endif()
+endforeach()
 
 include(GoogleTest)
 gtest_discover_tests(hydrocap_gui_tests DISCOVERY_TIMEOUT 60

@@ -25,6 +25,7 @@ HydrocapStatus HydrocapPacketWriter::start()
     m_shouldStop = false;
     m_hasFailure = false;
     m_failure = HydrocapStatus{};
+    m_maxQueueDepth = 0;
     try {
         m_thread = std::thread(&HydrocapPacketWriter::run, this);
     } catch (...) {
@@ -72,6 +73,18 @@ HydrocapStatus HydrocapPacketWriter::failure() const
     return m_hasFailure ? m_failure : HydrocapStatus{};
 }
 
+std::size_t HydrocapPacketWriter::takeMaxQueueDepth() noexcept
+{
+    try {
+        std::lock_guard lock(m_mutex);
+        const std::size_t peak = m_maxQueueDepth;
+        m_maxQueueDepth = m_queue.size();
+        return peak;
+    } catch (...) {
+        return 0;
+    }
+}
+
 HydrocapStatus HydrocapPacketWriter::submit(HydrocapWriterTask& task, bool forced)
 {
     std::unique_lock lock(m_mutex);
@@ -91,6 +104,9 @@ HydrocapStatus HydrocapPacketWriter::submit(HydrocapWriterTask& task, bool force
 
     try {
         m_queue.push_back(&task);
+        if (m_queue.size() > m_maxQueueDepth) {
+            m_maxQueueDepth = m_queue.size();
+        }
     } catch (...) {
         // 入队要分配节点，内存耗尽时这里会抛 std::bad_alloc。调用链的尽头是采集线程的
         // std::thread 入口（onVideoFrame/onAudioFrame → acceptFrame → encode → routePacket

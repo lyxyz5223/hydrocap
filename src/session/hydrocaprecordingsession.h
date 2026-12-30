@@ -45,6 +45,15 @@
 
 namespace hydrocap::session {
 
+/**
+ * @brief 从固定样本数组中计算 P95 延迟（纳秒，不进行堆分配）。
+ * @param[in] samples 样本指针。
+ * @param[in] count   样本个数。
+ * @return P95 耗时（纳秒）；无样本时返回 0。
+ */
+[[nodiscard]] std::int64_t computeLatencyP95Ns(const std::int64_t* samples,
+                                               std::size_t count) noexcept;
+
 /** @brief 独占封装器的写盘线程（定义在 hydrocappacketwriter.h）。 */
 class HydrocapPacketWriter;
 
@@ -378,6 +387,12 @@ private:
     void notifyState(port::HydrocapSessionState state);
 
     /**
+     * @brief 向观察者上报运行期非致命告警（不改变会话状态）。
+     * @param[in] warning 告警详情；成功状态会被忽略。
+     */
+    void notifyWarning(const HydrocapStatus& warning);
+
+    /**
      * @brief 取记录下来的首个错误。
      * @return 错误状态；没有错误时返回 Ok。
      */
@@ -619,8 +634,24 @@ private:
     std::int64_t m_failureUnixMs{0}; // 写方与快照读方都必须持 m_errorMutex
     HydrocapFlightHistory m_videoHistory, m_audioHistory;
     std::atomic<std::int64_t> m_processNs{0}, m_processCount{0};
+    /** @brief 记录单帧编码+写盘耗时，每秒输出一次低开销性能摘要（慢帧时升级为 Warn）。 */
+    void recordEncodePerf(std::int64_t endNs, std::int64_t durationNs) noexcept;
+
+    struct VideoPerfWindow {
+        static constexpr std::size_t s_maxSamples = 128;
+        std::array<std::int64_t, s_maxSamples> samplesNs{};
+        std::size_t sampleCount{0};
+        std::uint64_t frames{0};
+        std::uint64_t slowFrames{0};
+        std::int64_t sumNs{0};
+        std::int64_t minNs{0};
+        std::int64_t maxNs{0};
+        std::int64_t windowStartNs{0};
+    };
+
     // 在视频流水线锁内更新，所有采集源收尾后读取。
     VideoLockProfile m_videoPrecheckLockProfile, m_videoEncodeLockProfile;
+    VideoPerfWindow m_videoPerf;
     bool m_diagnosticsChecked{false};   // 已检查过"有无错误"并输出过 profile 汇总；无错时不能吞掉之后的兜底提交
     bool m_diagnosticsSubmitted{false}; // 已确认有错误并尝试提交过快照，此后不再重复提交
 };

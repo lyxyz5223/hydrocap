@@ -815,5 +815,88 @@ TEST(LoggingTest, ThreadIdReuseDoesNotMergeAcrossThreadLifetimes)
     EXPECT_NE(text.find(" [info] [T"), std::string::npos);
 }
 
+TEST(LoggingTest, HighWatermarkEmitsThrottledWarningAt85Percent)
+{
+    const TempDirectory temporary;
+    Options options = fileOptions(temporary);
+    options.normalCapacity = 10;
+    options.console = true;
+    std::mutex gate;
+    std::condition_variable gateCv;
+    bool releaseWriter = false;
+    bool writerPaused = false;
+    options.consoleWriter = [&](std::string_view) {
+        std::unique_lock lock(gate);
+        if (!releaseWriter) {
+            writerPaused = true;
+            gateCv.notify_all();
+            gateCv.wait(lock, [&] { return releaseWriter; });
+        }
+    };
+    {
+        Session session(options);
+        // 第 1 条触发 writer 进入阻塞回调，后续 9 条填满 90% (>= 85%) 触发高水位告警。
+        write(Level::Info, "burst", "block-writer");
+        {
+            std::unique_lock lock(gate);
+            gateCv.wait_for(lock, std::chrono::seconds(2), [&] { return writerPaused; });
+        }
+        for (int i = 0; i < 9; ++i) {
+            write(Level::Info, "burst", "fill-" + std::to_string(i));
+        }
+        {
+            std::lock_guard lock(gate);
+            releaseWriter = true;
+        }
+        gateCv.notify_all();
+        flush();
+
+        // 10 秒节流窗口内再次触发不应重复记数。
+        const auto firstCount = stats().highWatermarkWarnings;
+        EXPECT_EQ(firstCount, 1u);
+    }
+    const std::string text = readFile(options.file);
+    EXPECT_NE(text.find("normal log queue high watermark"), std::string::npos) << text;
+}
+
+TEST(LoggingTest, PruneDiagnosticsEnforcesByteCapWhileSkippingActivePid)
+{
+    const TempDirectory temporary;
+    const auto dir = temporary.path() / "diag";
+    std::filesystem::create_directories(dir);
+
+    const auto writeSized = [&](const std::string& name, std::size_t bytes,
+                                std::chrono::hours ageHours) {
+        const auto path = dir / name;
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << std::string(bytes, 'x');
+        }
+        std::error_code ec;
+        std::filesystem::last_write_time(
+            path, std::filesystem::file_time_type::clock::now() - ageHours, ec);
+        return path;
+    };
+
+    const auto oldDead1 = writeSized("worker-999991.log", 2048, std::chrono::hours(5));
+    const auto oldDead2 = writeSized("worker-999992.log", 2048, std::chrono::hours(3));
+    const auto recentDead = writeSized("worker-999993.log", 1024, std::chrono::hours(1));
+#ifdef _WIN32
+    const auto selfPid = static_cast<unsigned long>(_getpid());
+#else
+    const auto selfPid = static_cast<unsigned long>(getpid());
+#endif
+    const auto activeSelf =
+        writeSized("worker-" + std::to_string(selfPid) + ".log", 2048, std::chrono::hours(10));
+
+    // 上限 3500 字节：当前存活进程(2048B)必须保留，最旧的死进程日志被依次清理直到 <= 3500B。
+    pruneDiagnosticsDirectory(dir, 3500);
+
+    EXPECT_TRUE(std::filesystem::exists(activeSelf)) << "正在运行的当前进程日志不能被删除";
+    EXPECT_FALSE(std::filesystem::exists(oldDead1)) << "最旧的非存活日志应被容量上限清理";
+    EXPECT_FALSE(std::filesystem::exists(oldDead2)) << "次旧的非存活日志应被容量上限清理";
+    EXPECT_TRUE(std::filesystem::exists(recentDead)) << "未超上限的最新日志应保留";
+}
+
 } // namespace
 } // namespace hydrocap::logging

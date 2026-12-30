@@ -74,6 +74,15 @@ namespace hydrocap::codec {
     const media::HydrocapVideoFormat& format);
 
 /**
+ * @brief 通过 FFmpeg 通用编码 ID 查找白名单之外的兜底后端（解决 docs/06 §9 C1）。
+ * @param[in] codecId    "h264" / "hevc"（也接受别名，空表示 h264）。
+ * @param[in] preference Auto / Software / Hardware；显式软件/硬件不会跨类回退。
+ * @return 注册在当前 FFmpeg 构建中的默认编码器名；不支持或与偏好冲突时返回空。
+ */
+[[nodiscard]] std::string_view genericVideoEncoderFallback(
+    std::string_view codecId, port::HydrocapEncoderPreference preference) noexcept;
+
+/**
  * @brief 列出本机真正能打开的视频编码后端，按优先级排序。
  * @param[in] codecId 编码标识，空表示 h264。
  * @return 后端名列表（例如 "libopenh264"）；一个都没有时为空。
@@ -84,9 +93,8 @@ namespace hydrocap::codec {
 /**
  * @brief 基于 libavcodec 的视频编码器。
  * @note 非线程安全：send/receive 必须由同一线程调用。
- * @warning 后端白名单只含 Windows 后端（nvenc/qsv/amf/mf/x264/openh264），且 pix_fmt 固定为
- *          yuv420p，后者会让只吃 nv12 的 h264_qsv 永远被跳过。两处均为已知风险 C1/C2，
- *          详见 docs/06-编码模块实现.md §8。
+ * @note 按白名单优先级（硬件/软件）试开，列表耗尽后通过 `avcodec_find_encoder(codecId)`
+ *       做通用兜底，并按编码器声明的像素格式列表协商输入格式（docs/06 §9 C1/C2 已闭环）。
  */
 class HydrocapLibavVideoEncoder final : public port::IHydrocapVideoEncoder {
 public:

@@ -21,6 +21,7 @@
 #include "gui/hydrocapregionselector.h"
 #include "gui/hydrocapscreengeometry.h"
 #include "gui/hydrocapscreenshoteditor.h"
+#include "gui/hydrocapscreenshotpin.h"
 #include "gui/hydrocapsegmentedbuttons.h"
 #include "runtime/hydrocapruntime.h"
 #include "capture/hydrocapdesktopvideosource.h"
@@ -1603,6 +1604,8 @@ public:
     {
         m_drawing = drawing;
         m_drawingImage = {};
+        m_drawingOverflowImage = {};
+        m_drawingOverflowPreview.reset();
         m_drawingBounds = {};
         invalidateComposition();
         update();
@@ -1763,7 +1766,7 @@ public:
             }
         };
         if (!m_zOrder.isEmpty()) {
-            const auto& visible = visibleTokens(frame, rects);
+            const QList<bool> visible = visibleTokens(frame, rects);
             for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
                 if (!visible[i]) continue;
                 const auto token = m_zOrder[i];
@@ -2140,6 +2143,9 @@ protected:
                 const qreal pixelRatio = devicePixelRatioF();
                 if (!annotationImageMatches(m_drawingImage, frame.size(), pixelRatio)) {
                     m_drawingImage = makeAnnotationImage(frame.size(), pixelRatio);
+                    m_drawingOverflowImage = {};
+                    m_drawingOverflowPreview.reset();
+                    m_drawingOverflowFrameSize = {};
                     m_drawingStrokes = m_drawing->snapshot();
                     m_drawingBounds = annotationDirtyRect(m_drawingStrokes, frame.size(), false);
                     QPainter drawingPainter(&m_drawingImage);
@@ -2168,7 +2174,7 @@ protected:
                 painter.setClipRect(frame, Qt::IntersectClip);
                 painter.fillRect(frame, Qt::black);
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
-                const auto& visible = visibleTokens(frame, rects);
+                const QList<bool> visible = visibleTokens(frame, rects);
                 for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
                     if (!visible[i]) continue;
                     const auto token = m_zOrder[i];
@@ -2571,6 +2577,8 @@ private:
             const qreal drawingRatio = devicePixelRatioF();
             if (!annotationImageMatches(m_drawingImage, frame.size(), drawingRatio)) {
                 m_drawingImage = makeAnnotationImage(frame.size(), drawingRatio);
+                m_drawingOverflowImage = {};
+                m_drawingOverflowPreview.reset();
                 m_drawingStrokes = m_drawing->snapshot();
                 m_drawingBounds = annotationDirtyRect(m_drawingStrokes, frame.size(), false);
                 QPainter drawingPainter(&m_drawingImage);
@@ -2578,19 +2586,35 @@ private:
             }
             const bool overflow = !QRect(QPoint(), frame.size()).contains(m_drawingBounds);
             if (overflow) {
-                QImage full(pixelWidth, pixelHeight, QImage::Format_ARGB32_Premultiplied);
-                if (full.isNull()) {
-                    return false;
+                const QSize canvasPixels(pixelWidth, pixelHeight);
+                // 越界自由绘图缓存裁剪到画布范围，只在画布尺寸/偏移/笔画变化时重新栅格化，
+                // 避免每帧重新分配整窗透明图并破坏预览后端纹理复用（docs/11 §12）。
+                if (m_drawingOverflowImage.size() != canvasPixels
+                    || m_drawingOverflowOrigin != frame.topLeft()
+                    || m_drawingOverflowFrameSize != frame.size()
+                    || !qFuzzyCompare(m_drawingOverflowRatio, ratio)
+                    || !m_drawingOverflowPreview) {
+                    QImage full(pixelWidth, pixelHeight, QImage::Format_ARGB32_Premultiplied);
+                    if (full.isNull()) {
+                        return false;
+                    }
+                    full.fill(Qt::transparent);
+                    full.setDevicePixelRatio(ratio);
+                    QPainter drawingPainter(&full);
+                    drawingPainter.setClipRect(QRect(0, 0, width(), height()));
+                    drawingPainter.translate(frame.topLeft());
+                    paintAnnotationStrokes(drawingPainter, frame.size(), m_drawingStrokes);
+                    drawingPainter.end();
+                    m_drawingOverflowImage = std::move(full);
+                    m_drawingOverflowOrigin = frame.topLeft();
+                    m_drawingOverflowFrameSize = frame.size();
+                    m_drawingOverflowRatio = ratio;
+                    m_drawingOverflowPreview = toPreviewImage(m_drawingOverflowImage);
                 }
-                full.fill(Qt::transparent);
-                full.setDevicePixelRatio(ratio);
-                QPainter drawingPainter(&full);
-                drawingPainter.translate(frame.topLeft());
-                paintAnnotationStrokes(drawingPainter, frame.size(), m_drawingStrokes);
                 auto placement = geometry(QRectF(0, 0, width(), height()));
                 placement.destination = {0.0f, 0.0f, static_cast<float>(pixelWidth),
                                          static_cast<float>(pixelHeight)};
-                return append(toPreviewImage(full), placement);
+                return append(m_drawingOverflowPreview, placement);
             }
             return append(previewImage(m_drawingImage), geometry(frameLogical));
         };
@@ -2599,7 +2623,11 @@ private:
         if (m_alreadyComposited) {
             complete = appendFrame(geometry(frameLogical));
         } else if (!m_zOrder.isEmpty()) {
-            const auto& visible = visibleTokens(frame, rects);
+            // 先同步一次外部 QPixmap 缓存，避免循环中 framePreviewImage() 触发 invalidateComposition() 清空 m_visibleTokens。
+            if (!directDisplay || (!m_gpuView && !m_videoPixels) || !pixmap().isNull()) {
+                (void)framePreviewImage();
+            }
+            const QList<bool> visible = visibleTokens(frame, rects);
             for (qsizetype i = 0; i < m_zOrder.size(); ++i) {
                 if (!complete) {
                     break;
@@ -2826,6 +2854,11 @@ private:
     HydrocapCameraOptions m_cameraOptions;
     HydrocapAnnotationOverlay* m_drawing{nullptr};
     QImage m_drawingImage;
+    QImage m_drawingOverflowImage;
+    std::shared_ptr<const hydrocap::preview::Image> m_drawingOverflowPreview;
+    QPoint m_drawingOverflowOrigin;
+    QSize m_drawingOverflowFrameSize;
+    qreal m_drawingOverflowRatio{0.0};
     QRect m_drawingBounds;
     std::vector<HydrocapAnnotationStroke> m_drawingStrokes;
     hydrocap::preview::CpuRenderBackend m_cpuPreviewBackend;
@@ -3034,6 +3067,7 @@ HydrocapMainWindow::HydrocapMainWindow(runtime::HydrocapRuntime& runtime, Hydroc
 
 HydrocapMainWindow::~HydrocapMainWindow()
 {
+    closeAllScreenshotPins();
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
         const auto window = reinterpret_cast<HWND>(winId());
         UnregisterHotKey(window, kScreenshotHotkey);
@@ -5594,6 +5628,11 @@ void HydrocapMainWindow::buildTray()
     menu->addAction(tr("开始录制"), this, &HydrocapMainWindow::startRecording);
     menu->addAction(tr("停止录制"), this, &HydrocapMainWindow::stopRecording);
     menu->addSeparator();
+    m_closePinsAction = menu->addAction(tr("关闭全部贴图"), this,
+                                        &HydrocapMainWindow::closeAllScreenshotPins);
+    m_closePinsAction->setObjectName(QStringLiteral("trayClosePinsAction"));
+    m_closePinsAction->setEnabled(false);
+    menu->addSeparator();
     menu->addAction(tr("退出"), this, &HydrocapMainWindow::quitApplication);
     m_tray->setContextMenu(menu);
 
@@ -5625,6 +5664,13 @@ void HydrocapMainWindow::connectSignals()
         m_clickDurationSpin->setEnabled(on);
         m_clickColorButton->setEnabled(on);
         m_clickShadowColorButton->setEnabled(on);
+        if (m_quickCaptureBar) {
+            if (auto* quickClick =
+                    m_quickCaptureBar->findChild<QPushButton*>(QStringLiteral("quickClickHighlight"))) {
+                const QSignalBlocker blocker(quickClick);
+                quickClick->setChecked(on);
+            }
+        }
         schedulePreviewRefresh();
     });
     connect(m_clickRadiusSpin, &QSpinBox::editingFinished,
@@ -5661,8 +5707,20 @@ void HydrocapMainWindow::connectSignals()
     connect(m_audioModeCombo, &QComboBox::currentIndexChanged, this,
             // 切音源时把当前设备 id 传回去：混音与单路共用一条"选中哪个扬声器/麦克风"的
             // 记忆，切回来不该把用户刚选的设备丢掉。
-            [this](int) {
+            [this](int index) {
                 refreshAudioDeviceList(m_audioDeviceCombo->currentData().toString());
+                if (m_quickCaptureBar) {
+                    if (auto* quickAudio = m_quickCaptureBar->findChild<QPushButton*>(
+                            QStringLiteral("quickAudioMode"))) {
+                        const bool muted = index <= 0;
+                        quickAudio->setIcon(icon(muted ? HydrocapIcon::VolumeMute : HydrocapIcon::Volume,
+                                                 HydrocapFloatingSurface::iconColor()));
+                        const QString tip =
+                            tr("音频：%1（点击切换）").arg(m_audioModeCombo->currentText());
+                        quickAudio->setToolTip(tip);
+                        quickAudio->setAccessibleName(tip);
+                    }
+                }
             });
 
     // 100ms 刷新一次，按真实时间计算剩余秒数；只改显示，不依赖 tick 次数。
@@ -5680,6 +5738,8 @@ void HydrocapMainWindow::connectSignals()
             &HydrocapMainWindow::onMetrics);
     connect(m_controller, &HydrocapSessionController::finished, this, &HydrocapMainWindow::onFinished);
     connect(m_controller, &HydrocapSessionController::failed, this, &HydrocapMainWindow::onFailed);
+    connect(m_controller, &HydrocapSessionController::warningOccurred, this,
+            [this](const QString& message) { setHint(tr("提示：%1").arg(message)); });
     connect(m_controller, &HydrocapSessionController::inputActivitySaveFailed, this, [this] {
         showErrorNotice(this, tr("输入轨保存失败"), tr("视频已保存，输入事件文件写入失败。"));
     });
@@ -8446,6 +8506,11 @@ void HydrocapMainWindow::syncCaptureWindowBand()
             applyWindowBand(widget, m_floatingBarHighBand);
         }
     }
+    for (const auto& pin : m_screenshotPins) {
+        if (pin && pin->isVisible()) {
+            applyWindowBand(pin.data(), m_floatingBarHighBand);
+        }
+    }
     if (m_regionFrameOverlay != nullptr) {
         m_regionFrameOverlay->setHighBandEnabled(m_floatingBarHighBand);
     }
@@ -8554,10 +8619,28 @@ void HydrocapMainWindow::showQuickCaptureBar(bool recording)
                                    tr("使用当前配置录制"));
         row->addWidget(new HydrocapSegmentedButtons(
             bar, {full, region, window, current}, HydrocapSegmentedButtons::Mode::Exclusive));
+        auto* quickAudio = makeButton("quickAudioMode", HydrocapIcon::Volume, tr("切换音频模式"));
+        auto* quickClick = makeButton("quickClickHighlight", HydrocapIcon::Cursor, tr("点击高亮光圈"));
+        quickClick->setCheckable(true);
+        row->addWidget(quickAudio);
+        row->addWidget(quickClick);
         auto* capture = makeButton("quickCapture", HydrocapIcon::Record, tr("开始录制"));
         auto* close = makeButton("quickClose", HydrocapIcon::Close, tr("关闭工具栏"));
         row->addWidget(capture);
         row->addWidget(close);
+        connect(quickAudio, &QPushButton::clicked, bar, [this] {
+            if (m_audioModeCombo != nullptr && m_audioModeCombo->count() > 0) {
+                const int next = (m_audioModeCombo->currentIndex() + 1) % m_audioModeCombo->count();
+                m_audioModeCombo->setCurrentIndex(next);
+                refreshSourceList();
+            }
+        });
+        connect(quickClick, &QPushButton::toggled, bar, [this](bool on) {
+            if (m_clickHighlightCheck != nullptr && m_clickHighlightCheck->isChecked() != on) {
+                m_clickHighlightCheck->setChecked(on);
+                refreshSourceList();
+            }
+        });
         connect(full, &QPushButton::clicked, bar, [this] {
             const auto screens = QGuiApplication::screens();
             auto* screen = QGuiApplication::screenAt(QCursor::pos());
@@ -8620,6 +8703,23 @@ void HydrocapMainWindow::showQuickCaptureBar(bool recording)
     (m_hotkeyRecordMode == HotkeyRecordMode::Full ? full
         : m_hotkeyRecordMode == HotkeyRecordMode::Region ? region
         : m_hotkeyRecordMode == HotkeyRecordMode::Window ? window : current)->setChecked(true);
+    if (auto* quickAudio = bar->findChild<QPushButton*>(QStringLiteral("quickAudioMode"))) {
+        quickAudio->setEnabled(modesEnabled && m_audioModeCombo != nullptr);
+        const bool muted = m_audioModeCombo == nullptr || m_audioModeCombo->currentIndex() == 0;
+        quickAudio->setIcon(icon(muted ? HydrocapIcon::VolumeMute : HydrocapIcon::Volume,
+                                 HydrocapFloatingSurface::iconColor()));
+        const QString tip = m_audioModeCombo != nullptr
+            ? tr("音频：%1（点击切换）").arg(m_audioModeCombo->currentText())
+            : tr("切换音频模式");
+        quickAudio->setToolTip(tip);
+        quickAudio->setAccessibleName(tip);
+    }
+    if (auto* quickClick = bar->findChild<QPushButton*>(QStringLiteral("quickClickHighlight"))) {
+        quickClick->setEnabled(modesEnabled && m_clickHighlightCheck != nullptr);
+        const QSignalBlocker blocker(quickClick);
+        quickClick->setChecked(m_clickHighlightCheck != nullptr
+                               && m_clickHighlightCheck->isChecked());
+    }
     auto* action = bar->findChild<QPushButton*>(QStringLiteral("quickCapture"));
     action->setEnabled(m_startButton->isEnabled());
     action->setIcon(m_startButton->icon());
@@ -8735,12 +8835,57 @@ void HydrocapMainWindow::showIndependentScreenshot()
             grabbed.image = m_previewLabel->composedImage(grabbed.image);
             return grabbed;
         });
+    auto* editor = static_cast<HydrocapScreenshotEditor*>(m_independentScreenshot.get());
+    connect(editor, &HydrocapScreenshotEditor::pinRequested, this,
+            &HydrocapMainWindow::createScreenshotPin);
     connect(m_independentScreenshot.get(), &QDialog::finished, this,
             [this] { syncRegionFrame(); });
     m_independentScreenshot->show();
     applyWindowBand(m_independentScreenshot.get(), m_floatingBarHighBand);
     m_independentScreenshot->activateWindow();
     syncRegionFrame();
+}
+
+void HydrocapMainWindow::createScreenshotPin(const QImage& image, const QRect& screenRect)
+{
+    if (image.isNull()) {
+        return;
+    }
+    auto* pin = new HydrocapScreenshotPin(image, screenRect, outputDirectory());
+    pin->setAttribute(Qt::WA_DeleteOnClose, true);
+    m_screenshotPins.append(pin);
+    connect(pin, &HydrocapScreenshotPin::closed, this, [this](HydrocapScreenshotPin* closedPin) {
+        m_screenshotPins.removeAll(closedPin);
+        updateClosePinsAction();
+    });
+    connect(pin, &QObject::destroyed, this, [this] { updateClosePinsAction(); });
+    updateClosePinsAction();
+    pin->show();
+    applyWindowBand(pin, m_floatingBarHighBand);
+    pin->raise();
+}
+
+void HydrocapMainWindow::closeAllScreenshotPins()
+{
+    const auto pins = m_screenshotPins;
+    m_screenshotPins.clear();
+    for (const auto& pin : pins) {
+        if (pin) {
+            pin->close();
+        }
+    }
+    updateClosePinsAction();
+}
+
+void HydrocapMainWindow::updateClosePinsAction()
+{
+    m_screenshotPins.erase(
+        std::remove_if(m_screenshotPins.begin(), m_screenshotPins.end(),
+                       [](const QPointer<HydrocapScreenshotPin>& pin) { return pin.isNull(); }),
+        m_screenshotPins.end());
+    if (m_closePinsAction != nullptr) {
+        m_closePinsAction->setEnabled(!m_screenshotPins.isEmpty());
+    }
 }
 
 void HydrocapMainWindow::setPrimaryStopMode(bool stop)
@@ -10740,6 +10885,7 @@ void HydrocapMainWindow::closeEvent(QCloseEvent* event)
     if (m_independentScreenshot) {
         m_independentScreenshot->close();
     }
+    closeAllScreenshotPins();
     // 同步保存：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。
     m_controller->shutdown();
 

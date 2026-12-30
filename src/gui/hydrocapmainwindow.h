@@ -30,6 +30,7 @@
 #include <QColor>
 #include <QImage>
 #include <QMainWindow>
+#include <QPointer>
 #include <QRect>
 #include <QString>
 #include <QElapsedTimer>
@@ -42,6 +43,7 @@
 #include <memory>
 #include <optional>
 
+class QAction;
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
@@ -83,6 +85,7 @@ struct HydrocapGrabbedFrame;
 class HydrocapFloatingBar;
 class HydrocapFloatingSurface;
 class HydrocapPlayerPage;
+class HydrocapScreenshotPin;
 class HydrocapSessionController;
 class HydrocapResolutionRow;
 class HydrocapCountdownOverlay;
@@ -430,6 +433,11 @@ private:
     HydrocapFloatingBar* m_floatingBar{nullptr};      /**< 录制期间的悬浮条。 */
     std::unique_ptr<HydrocapFloatingSurface> m_quickCaptureBar;
     std::unique_ptr<QDialog> m_independentScreenshot;
+    QList<QPointer<HydrocapScreenshotPin>> m_screenshotPins;
+    QAction* m_closePinsAction{nullptr};
+    void createScreenshotPin(const QImage& image, const QRect& screenRect);
+    void closeAllScreenshotPins();
+    void updateClosePinsAction();
     QString m_screenshotShortcut;
     QString m_recordingShortcut;
     QString m_inputActivityShortcut{QStringLiteral("Ctrl+Shift+F12")};

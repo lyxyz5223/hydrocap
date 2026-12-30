@@ -1,4 +1,5 @@
 #include "gui/hydrocapcamera.h"
+#include "gui/hydrocapprocessorchain.h"
 
 #include "hydrocap/core/hydrocapstatus.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
@@ -1103,12 +1104,27 @@ HydrocapStatus HydrocapCameraOverlay::processVisible(const media::HydrocapVideoF
         m_cache.height = box.height;
     }
 
-    // 整块复制：处理器必须交出与输入同样有效的帧，而输入内存是只读的。缓冲跨帧复用，
-    // 省掉 60 fps 下每次新建 4K 帧的缺页开销。
+    // 在处理器链独占所有权时就地混合摄像头画中画区域，避免每组图层整帧复制 4K 画面；
+    // 否则从 scratch 池借出一份独立缓冲，绝不修改外部只读帧或静态缓存帧。
+    const QSize frameSize(format.width, format.height);
+    const auto sourcePlanes = in.planes();
+    if (canMutateFrameInPlace(in)) {
+        std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
+        for (std::size_t i = 0; i < sourcePlanes.size(); ++i) {
+            planes[i] = sourcePlanes[i];
+        }
+        blitScaled(m_cache, planes, frameSize);
+        whitenBorder(m_cache, planes, frameSize);
+        lock.unlock();
+        return out.onVideoFrame(in);
+    }
+
     std::shared_ptr<media::HydrocapFrameBuffer> buffer;
+    bool pooled = false;
     for (const auto& candidate : m_scratch) {
-        if (candidate.use_count() == 1 && candidate->size() >= source->size()) {
+        if (candidate != nullptr && candidate.use_count() == 1 && candidate->size() >= source->size()) {
             buffer = candidate;
+            pooled = true;
             break;
         }
     }
@@ -1121,30 +1137,25 @@ HydrocapStatus HydrocapCameraOverlay::processVisible(const media::HydrocapVideoF
         }
         if (m_scratch.size() < g_scratchLimit) {
             m_scratch.push_back(buffer);
-        } else {
-            for (auto& slot : m_scratch) {
-                if (slot.use_count() == 1) {
-                    slot = buffer;
-                    break;
-                }
-            }
+            pooled = true;
         }
     }
     std::memcpy(buffer->data(), source->data(), source->size());
     const std::uint8_t* base = source->data();
     std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
-    const auto sourcePlanes = in.planes();
     for (std::size_t i = 0; i < sourcePlanes.size(); ++i) {
         const auto offset = static_cast<std::ptrdiff_t>(sourcePlanes[i].data - base);
         planes[i] = media::HydrocapPlaneView{buffer->data() + offset, sourcePlanes[i].stride};
     }
 
-    const QSize frameSize(format.width, format.height);
     blitScaled(m_cache, planes, frameSize);
     whitenBorder(m_cache, planes, frameSize);
-    media::HydrocapVideoFrame output{format, in.pts(), buffer, planes, in.planes().size(),
-                                   in.duration()};
+    const media::HydrocapFrameBuffer* mutablePtr = buffer.get();
+    const long expectedOwners = pooled ? 2L : 1L;
+    media::HydrocapVideoFrame output(format, in.pts(), std::move(buffer), planes,
+                                     in.planes().size(), in.duration());
     lock.unlock();
+    const HydrocapMutableFrameScope mutableScope(mutablePtr, expectedOwners);
     return out.onVideoFrame(output);
 }
 

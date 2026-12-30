@@ -22,7 +22,9 @@
 #include "runtime/hydrocapruntime.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QString>
+#include <QWidget>
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -62,6 +64,8 @@ struct Harness {
                          [this](const QString& message) { errors.push_back(message); });
         QObject::connect(controller.get(), &HydrocapSessionController::finished,
                          [this](const QString& path) { outputs.push_back(path); });
+        QObject::connect(controller.get(), &HydrocapSessionController::warningOccurred,
+                         [this](const QString& message) { warnings.push_back(message); });
     }
 
     /** @brief 一份最简配置；假会话不看它，只有真内核需要。 */
@@ -78,6 +82,7 @@ struct Harness {
     std::unique_ptr<HydrocapSessionController> controller;
     std::vector<HydrocapSessionState> states;
     std::vector<QString> errors;
+    std::vector<QString> warnings;
     std::vector<QString> outputs;
 };
 
@@ -363,6 +368,43 @@ TEST(HydrocapGuiController, FailureTeardownRunsOffUiThread)
         << "报完 failed 之后锁必须已经放掉";
 }
 
+// ── 10. 非致命告警透传到 UI 且不终止录制；session.json 携带实时统计 ─────
+TEST(HydrocapGuiController, WarningForwardsWithoutStoppingAndRecordIncludesLiveStats)
+{
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
+    pumpEvents();
+
+    HydrocapFakeGuiSession* session = harness.factory->last();
+    ASSERT_NE(session, nullptr);
+
+    hydrocap::port::HydrocapSessionStats liveStats;
+    liveStats.elapsed = hydrocap::media::HydrocapMediaTime{5'000'000'000LL};
+    liveStats.frameCount = 150;
+    liveStats.droppedFrames = 3;
+    session->setStats(liveStats);
+
+    session->warnNow(hydrocap::HydrocapStatus{
+        hydrocap::HydrocapErrorCode::DeviceUnavailable,
+        "音频设备已断开，已切换为静音继续录制"});
+    ASSERT_TRUE(spinUntil([&] { return !harness.warnings.empty(); }));
+    EXPECT_TRUE(harness.errors.empty());
+    EXPECT_TRUE(harness.controller->isBusy());
+    EXPECT_NE(harness.warnings.front().toStdString().find("静音"), std::string::npos);
+
+    ASSERT_TRUE(spinUntil([&] {
+        hydrocap::ipc::HydrocapSessionRecord record;
+        return hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), record)
+               && record.framesWritten == 150U && record.droppedFrames == 3U
+               && record.durationMs >= 5000;
+    }));
+
+    harness.controller->stop();
+    session->releaseStop();
+    ASSERT_TRUE(spinUntil([&] { return !harness.outputs.empty(); }));
+    EXPECT_TRUE(harness.errors.empty());
+}
+
 } // namespace
 
 /**
@@ -410,5 +452,22 @@ int main(int argc, char** argv)
     }
 
     ::testing::InitGoogleTest(&argc, argv);
+
+    class QtIsolationListener final : public ::testing::EmptyTestEventListener {
+    public:
+        void OnTestEnd(const ::testing::TestInfo&) override
+        {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                if (widget != nullptr && widget->isVisible()) {
+                    widget->close();
+                }
+            }
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            QCoreApplication::processEvents();
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            QCoreApplication::processEvents();
+        }
+    };
+    ::testing::UnitTest::GetInstance()->listeners().Append(new QtIsolationListener());
     return RUN_ALL_TESTS();
 }

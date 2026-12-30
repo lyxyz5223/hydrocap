@@ -58,10 +58,8 @@ constexpr media::HydrocapTimebase g_encoderTimebase{1, 1'000'000};
 /**
  * @brief 各编码标识的后端优先级。
  * @note 硬件优先、软件兜底。这里是"尝试顺序"，不是"可用性保证"——缺驱动或 DLL 的
- *       后端会在 open 时失败，自动落到下一个。
- * @warning 已知风险 C1：白名单只含 Windows 后端，非 Windows 平台即使有可用编码器也会报
- *          NotSupported；C2：pix_fmt 固定 yuv420p，只吃 nv12 的 h264_qsv 永远被跳过。
- *          详见 docs/06-编码模块实现.md §8。
+ *       后端会在 open 时失败，自动落到下一个；全部失败后再以 `avcodec_find_encoder(codecId)`
+ *       做通用兜底，确保非 Windows 或自定义 FFmpeg 构建也能找到注册编码器（docs/06 §9 C1）。
  */
 constexpr std::array<std::string_view, 6> g_h264Backends{
     "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264", "libopenh264"};
@@ -93,11 +91,9 @@ constexpr std::array<std::string_view, 4> g_hevcHardwareBackends{
     "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"};
 
 /**
- * @brief 规范编码标识。
- * @param[in] codecId 调用方给的名字。
- * @return 内部使用的规范名。
+ * @brief 规范编码标识（无堆分配视图版本，供 noexcept 探测路径使用）。
  */
-std::string normalizeCodecId(std::string_view codecId)
+std::string_view normalizeCodecIdView(std::string_view codecId) noexcept
 {
     if (codecId.empty() || codecId == "h264" || codecId == "avc1" || codecId == "avc") {
         return "h264";
@@ -105,7 +101,17 @@ std::string normalizeCodecId(std::string_view codecId)
     if (codecId == "hevc" || codecId == "h265" || codecId == "hvc1") {
         return "hevc";
     }
-    return std::string(codecId);
+    return codecId;
+}
+
+/**
+ * @brief 规范编码标识。
+ * @param[in] codecId 调用方给的名字。
+ * @return 内部使用的规范名。
+ */
+std::string normalizeCodecId(std::string_view codecId)
+{
+    return std::string(normalizeCodecIdView(codecId));
 }
 
 /**
@@ -170,6 +176,115 @@ std::span<const std::string_view> hardwareBackendsFor(std::string_view codecId) 
         return g_hevcHardwareBackends;
     }
     return {};
+}
+
+/**
+ * @brief 把规范编码标识映射到 FFmpeg 的 AVCodecID。
+ * @param[in] codecId 规范化后的编码名。
+ * @return 对应的 AVCodecID；不认识时返回 AV_CODEC_ID_NONE。
+ */
+AVCodecID avCodecIdFor(std::string_view codecId) noexcept
+{
+    if (codecId == "h264") {
+        return AV_CODEC_ID_H264;
+    }
+    if (codecId == "hevc") {
+        return AV_CODEC_ID_HEVC;
+    }
+    return AV_CODEC_ID_NONE;
+}
+
+/**
+ * @brief 判断一个 AVCodec 是否属于硬件（或混合）编码器。
+ * @param[in] codec FFmpeg 编码器描述。
+ * @return true 表示硬件/混合编码器。
+ */
+bool isHardwareCodec(const AVCodec* codec) noexcept
+{
+    if (codec == nullptr) {
+        return false;
+    }
+    if ((codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) != 0) {
+        return true;
+    }
+    return avcodec_get_hw_config(codec, 0) != nullptr;
+}
+
+/**
+ * @brief 判断编码器是否接受 4:2:0（YUV420P / NV12）或动态格式列表。
+ */
+bool supportsCommon420(const AVCodec* codec) noexcept
+{
+    if (codec == nullptr) {
+        return false;
+    }
+    const AVPixelFormat* supported = nullptr;
+    int count = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const void* raw = nullptr;
+    if (avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &raw, &count) >= 0
+        && raw != nullptr && count > 0) {
+        supported = static_cast<const AVPixelFormat*>(raw);
+    }
+#else
+    if (codec->pix_fmts != nullptr) {
+        supported = codec->pix_fmts;
+        while (supported[count] != AV_PIX_FMT_NONE) {
+            ++count;
+        }
+    }
+#endif
+    if (supported == nullptr || count <= 0) {
+        return true;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (supported[i] == AV_PIX_FMT_NV12 || supported[i] == AV_PIX_FMT_YUV420P) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 在白名单之后按需追加 FFmpeg 通用兜底后端（去重，并扫描注册表覆盖非 Windows 硬件/软件后端）。
+ * @param[in,out] candidates        已有的候选列表。
+ * @param[in]     normalizedCodecId 规范化后的编码标识。
+ * @param[in]     preference        调用方偏好。
+ */
+void appendGenericFallback(std::vector<std::string_view>& candidates,
+                           std::string_view normalizedCodecId,
+                           port::HydrocapEncoderPreference preference)
+{
+    const auto pushUnique = [&](std::string_view name) {
+        if (!name.empty()
+            && std::find(candidates.begin(), candidates.end(), name) == candidates.end()) {
+            candidates.push_back(name);
+        }
+    };
+    pushUnique(genericVideoEncoderFallback(normalizedCodecId, preference));
+
+    const AVCodecID avId = avCodecIdFor(normalizedCodecId);
+    if (avId == AV_CODEC_ID_NONE) {
+        return;
+    }
+    void* opaque = nullptr;
+    while (const AVCodec* codec = av_codec_iterate(&opaque)) {
+        if (av_codec_is_encoder(codec) == 0 || codec->id != avId || codec->name == nullptr
+            || codec->name[0] == '\0') {
+            continue;
+        }
+        const bool hardware = isHardwareCodec(codec);
+        if (preference == port::HydrocapEncoderPreference::Software && hardware) {
+            continue;
+        }
+        if (preference == port::HydrocapEncoderPreference::Hardware && !hardware) {
+            continue;
+        }
+        if (!supportsCommon420(codec)) {
+            continue;
+        }
+        pushUnique(codec->name);
+    }
 }
 
 /**
@@ -271,19 +386,58 @@ std::uint32_t defaultBitrateKbps(const media::HydrocapVideoFormat& format) noexc
 /**
  * @brief 某个后端愿意接收的帧格式。
  * @param[in] backend 后端名。
+ * @param[in] codec   FFmpeg 编码器描述（可选，用于从编码器声明的像素格式列表做通用协商）。
  * @return 该后端打开的像素格式。
  * @note 两种 4:2:0 布局在编码质量上没有差别，选哪个只看后端收不收：
- *       qsv 只认 nv12/qsv 表面，给 yuv420p 会直接被 open 拒绝（实测报
- *       "Specified pixel format yuv420p is not supported by the h264_qsv encoder"），
- *       于是整条链路退到纯软件后端。给它 nv12 就能走集显硬件编码：
- *       同一台机器 3072x1920@60 实测 72 fps，而软件后端只有 31 fps。
+ *       qsv 只认 nv12/qsv 表面，给 yuv420p 会直接被 open 拒绝；非 Windows / 通用兜底编码器
+ *       （如 videotoolbox / vaapi）也可能只接受 nv12。若编码器声明了像素格式列表且首选不在其中，
+ *       自动在 NV12 / YUV420P 间协商一个编码器支持的格式。
  */
-AVPixelFormat preferredInputFormat(std::string_view backend) noexcept
+AVPixelFormat preferredInputFormat(std::string_view backend, const AVCodec* codec = nullptr) noexcept
 {
-    if (backend == "h264_qsv" || backend == "hevc_qsv") {
+    const AVPixelFormat desired =
+        (backend == "h264_qsv" || backend == "hevc_qsv") ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    if (codec == nullptr) {
+        return desired;
+    }
+    const AVPixelFormat* supported = nullptr;
+    int count = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const void* raw = nullptr;
+    if (avcodec_get_supported_config(nullptr, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &raw, &count) >= 0
+        && raw != nullptr && count > 0) {
+        supported = static_cast<const AVPixelFormat*>(raw);
+    }
+#else
+    if (codec->pix_fmts != nullptr) {
+        supported = codec->pix_fmts;
+        while (supported[count] != AV_PIX_FMT_NONE) {
+            ++count;
+        }
+    }
+#endif
+    if (supported == nullptr || count <= 0) {
+        return desired;
+    }
+    bool hasNv12 = false;
+    bool hasYuv420p = false;
+    for (int i = 0; i < count; ++i) {
+        if (supported[i] == desired) {
+            return desired;
+        }
+        if (supported[i] == AV_PIX_FMT_NV12) {
+            hasNv12 = true;
+        } else if (supported[i] == AV_PIX_FMT_YUV420P) {
+            hasYuv420p = true;
+        }
+    }
+    if (hasNv12) {
         return AV_PIX_FMT_NV12;
     }
-    return AV_PIX_FMT_YUV420P;
+    if (hasYuv420p) {
+        return AV_PIX_FMT_YUV420P;
+    }
+    return desired;
 }
 
 /**
@@ -431,7 +585,7 @@ AVCodecContext* tryOpenBackend(std::string_view backend,
         return nullptr;
     }
 
-    applySettings(*context, format, config, preferredInputFormat(backend), backend);
+    applySettings(*context, format, config, preferredInputFormat(backend, codec), backend);
     const int ret = avcodec_open2(context, codec, nullptr);
     if (ret < 0) {
         error = std::string(backend) + ": " + avErrorText(ret);
@@ -648,13 +802,38 @@ std::vector<std::string_view> videoEncoderBackendOrder(
     return std::vector<std::string_view>{candidates.begin(), candidates.end()};
 }
 
+std::string_view genericVideoEncoderFallback(std::string_view codecId,
+                                             port::HydrocapEncoderPreference preference) noexcept
+{
+    const std::string_view normalized = normalizeCodecIdView(codecId);
+    const AVCodecID avId = avCodecIdFor(normalized);
+    if (avId == AV_CODEC_ID_NONE) {
+        return {};
+    }
+    const AVCodec* codec = avcodec_find_encoder(avId);
+    if (codec == nullptr || codec->name == nullptr || codec->name[0] == '\0') {
+        return {};
+    }
+    const bool hardware = isHardwareCodec(codec);
+    if (preference == port::HydrocapEncoderPreference::Software && hardware) {
+        return {};
+    }
+    if (preference == port::HydrocapEncoderPreference::Hardware && !hardware) {
+        return {};
+    }
+    return codec->name;
+}
+
 std::vector<std::string> availableVideoEncoderBackends(std::string_view codecId)
 {
     std::vector<std::string> usable;
     const std::string normalized = normalizeCodecId(codecId);
     const media::HydrocapVideoFormat probe{320, 240, media::HydrocapPixelFormat::Bgra, {30, 1}};
+    std::vector<std::string_view> candidates =
+        videoEncoderBackendOrder(normalized, port::HydrocapEncoderPreference::Auto, probe);
+    appendGenericFallback(candidates, normalized, port::HydrocapEncoderPreference::Auto);
     const HydrocapAvLogSilencer silence;
-    for (const std::string_view backend : backendsFor(normalized)) {
+    for (const std::string_view backend : candidates) {
         std::string error;
         // 与 open() 用同一套判据：能打开 **且** 真能编一帧才算可用。
         AVCodecContext* context = openVerifiedBackend(backend, probe, port::HydrocapEncoderConfig{}, error);
@@ -707,6 +886,8 @@ HydrocapStatus HydrocapLibavVideoEncoder::open(const media::HydrocapVideoFormat&
     const char* forcedBackend = std::getenv("HYDROCAP_VIDEO_BACKEND");
     if (forcedBackend != nullptr && forcedBackend[0] != '\0') {
         candidates.assign(1, forcedBackend);
+    } else {
+        appendGenericFallback(candidates, m_codecId, preference);
     }
     if (candidates.empty()) {
         return HydrocapStatus{HydrocapErrorCode::NotSupported, "unsupported video codec: " + m_codecId};

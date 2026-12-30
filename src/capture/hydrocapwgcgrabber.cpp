@@ -521,9 +521,11 @@ private:
             // 请求 NV12 时把 GPU 转换链路一次性建好。放在这里而不是第一次 grab()：
             // 建不出来就是建不出来，早一点报给用户（"换 --backend dxgi"）比录到一半
             // 才发现要好。本机实测这条链路每帧只花 0.5 ms 的 CPU 时间。
-            if (nv12Output() && !ensureVideoProcessor(outputWidth(), outputHeight())) {
+            if (nv12Output()
+                && (!ensureVideoProcessor(outputWidth(), outputHeight())
+                    || !ensureNv12Output(outputWidth(), outputHeight()))) {
                 return {HydrocapErrorCode::NotSupported,
-                        "本机不支持 GPU 颜色转换（ID3D11VideoProcessor），"
+                        "本机不支持 GPU 颜色转换（ID3D11VideoProcessor / NV12 输出），"
                         "请改用 --backend dxgi"};
             }
             return {};
@@ -1188,6 +1190,21 @@ private:
         m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor.Get(), &outputSpace);
         m_videoContext->VideoProcessorSetStreamFrameFormat(
             m_videoProcessor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        return true;
+    }
+
+    /**
+     * @brief 确保 NV12 输出纹理与暂存纹理存在（仅 NV12 输出路径调用，避免 BGRA 奇数尺寸失败）。
+     */
+    [[nodiscard]] bool ensureNv12Output(std::int32_t outWidth, std::int32_t outHeight)
+    {
+        if (m_nv12Texture != nullptr && m_nv12Staging != nullptr && m_videoOutWidth == outWidth
+            && m_videoOutHeight == outHeight) {
+            return true;
+        }
+        m_videoOutputView.Reset();
+        m_nv12Texture.Reset();
+        m_nv12Staging.Reset();
 
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(outWidth);
@@ -1281,7 +1298,8 @@ private:
         if (m_region.width <= 0 || m_region.height <= 0) {
             return {HydrocapErrorCode::FailedPrecondition, "抓屏区域宽高必须为正"};
         }
-        if (!ensureTextures() || !ensureVideoProcessor(outWidth, outHeight)) {
+        if (!ensureTextures() || !ensureVideoProcessor(outWidth, outHeight)
+            || !ensureNv12Output(outWidth, outHeight)) {
             return {HydrocapErrorCode::Internal, "创建 GPU 颜色转换器失败"};
         }
 

@@ -746,7 +746,8 @@ TEST(WgcGrabber, ScaledBgraWithHighlightDrawsTheRingAtOutputSize)
                std::chrono::steady_clock::now().time_since_epoch())
                .count()
            < deadline) {
-        ASSERT_TRUE(grabber->grab(region, result).ok());
+        const HydrocapStatus grabbed = grabber->grab(region, result);
+        ASSERT_TRUE(grabbed.ok()) << grabbed.message();
         ASSERT_NE(result.buffer, nullptr);
         EXPECT_EQ(result.pixelFormat, media::HydrocapPixelFormat::Bgra);
         EXPECT_EQ(result.stride, static_cast<std::ptrdiff_t>(outWidth) * 4)

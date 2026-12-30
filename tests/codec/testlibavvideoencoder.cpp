@@ -733,4 +733,24 @@ TEST(HydrocapLibavVideoEncoderTest, PacketPtsFallbackKeepsTheTimelineMonotonic)
     EXPECT_GT(second, first);
 }
 
+// ── 15. 通用兜底（docs/06 §9 C1）：按 AVCodecID 发现白名单外后端且尊重偏好 ──
+TEST(HydrocapLibavVideoEncoderTest, GenericFallbackResolvesRegisteredEncoderAndRespectsPreference)
+{
+    // 已知编码（h264）在 Auto 下应能通过 avcodec_find_encoder(AV_CODEC_ID_H264) 解析出已注册编码器；
+    // 不支持的编码（vp8）与显式相反偏好不会越界返回。
+    const std::string_view autoH264 =
+        genericVideoEncoderFallback("h264", port::HydrocapEncoderPreference::Auto);
+    EXPECT_FALSE(autoH264.empty()) << "FFmpeg 构建应至少注册一个 H.264 编码器作为通用兜底";
+    EXPECT_EQ(genericVideoEncoderFallback("", port::HydrocapEncoderPreference::Auto), autoH264);
+    EXPECT_TRUE(genericVideoEncoderFallback("vp8", port::HydrocapEncoderPreference::Auto).empty());
+
+    const std::string_view swH264 =
+        genericVideoEncoderFallback("h264", port::HydrocapEncoderPreference::Software);
+    const std::string_view hwH264 =
+        genericVideoEncoderFallback("h264", port::HydrocapEncoderPreference::Hardware);
+    // 同一个默认注册编码器要么是软件、要么是硬件，不能同时满足两个互斥偏好。
+    EXPECT_FALSE(!swH264.empty() && !hwH264.empty());
+    EXPECT_TRUE(swH264 == autoH264 || hwH264 == autoH264);
+}
+
 } // namespace hydrocap::codec

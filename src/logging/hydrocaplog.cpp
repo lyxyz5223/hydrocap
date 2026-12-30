@@ -17,6 +17,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
 #endif
 
 namespace hydrocap::logging {
@@ -105,25 +108,88 @@ void reportFailure() noexcept
 #endif
 }
 
-// 仅清理本程序诊断目录下符合固定 PID 文件名的旧归档，不触碰用户指定的日志路径。
-void pruneDiagnostics(const Path& directory)
+bool isDiagnosticPidActive(std::uint32_t pid) noexcept
 {
+    if (pid == 0) {
+        return false;
+    }
+#ifdef _WIN32
+    if (pid == static_cast<std::uint32_t>(GetCurrentProcessId())) {
+        return true;
+    }
+    const HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (handle == nullptr) {
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    const DWORD wait = WaitForSingleObject(handle, 0);
+    CloseHandle(handle);
+    return wait == WAIT_TIMEOUT;
+#else
+    if (pid == static_cast<std::uint32_t>(spdlog::details::os::pid())) {
+        return true;
+    }
+    if (pid > static_cast<std::uint32_t>(std::numeric_limits<pid_t>::max())) {
+        return false;
+    }
+    const int rc = ::kill(static_cast<pid_t>(pid), 0);
+    return rc == 0 || errno == EPERM;
+#endif
+}
+
+// 仅清理本程序诊断目录下符合固定 PID 文件名的旧归档，不触碰用户指定的日志路径与存活进程日志。
+void pruneDiagnostics(const Path& directory, std::size_t maxTotalBytes)
+{
+    struct DiagnosticFile {
+        std::filesystem::file_time_type modified;
+        Path path;
+        std::uint64_t bytes{0};
+        bool activePid{false};
+    };
+
     std::error_code error;
-    std::vector<std::pair<std::filesystem::file_time_type, Path>> history;
+    std::vector<DiagnosticFile> history;
+    std::uint64_t totalBytes = 0;
     for (const auto& item : std::filesystem::directory_iterator(directory, error)) {
         if (!item.is_regular_file(error) || item.path().extension() != ".log") continue;
         const auto stem = item.path().stem().u8string();
         if (!stem.starts_with(u8"worker-") && !stem.starts_with(u8"emergency-") && !stem.starts_with(u8"failure-")) continue;
-        auto pid = std::u8string_view{stem}.substr(stem.find(u8'-') + 1);
-        if (pid.ends_with(u8".1") || pid.ends_with(u8".2")) pid.remove_suffix(2);
-        if (pid.empty() || pid.find_first_not_of(u8"0123456789") != pid.npos) continue;
+        auto pidView = std::u8string_view{stem}.substr(stem.find(u8'-') + 1);
+        if (pidView.ends_with(u8".1") || pidView.ends_with(u8".2")) pidView.remove_suffix(2);
+        if (pidView.empty() || pidView.find_first_not_of(u8"0123456789") != pidView.npos) continue;
+        std::uint64_t pidNum64 = 0;
+        bool pidOverflow = false;
+        for (const char8_t ch : pidView) {
+            pidNum64 = pidNum64 * 10u + static_cast<std::uint64_t>(ch - u8'0');
+            if (pidNum64 > std::numeric_limits<std::uint32_t>::max()) {
+                pidOverflow = true;
+                break;
+            }
+        }
+        if (pidOverflow) continue;
+        const auto pidNum = static_cast<std::uint32_t>(pidNum64);
         const auto modified = item.last_write_time(error);
-        if (!error) history.emplace_back(modified, item.path());
+        if (error) continue;
+        const auto size = item.file_size(error);
+        if (error) continue;
+        totalBytes += size;
+        history.push_back(DiagnosticFile{modified, item.path(), size, isDiagnosticPidActive(pidNum)});
     }
-    std::sort(history.rbegin(), history.rend());
-    for (std::size_t i = 30; i < history.size(); ++i) {
-        if (history[i].first < std::filesystem::file_time_type::clock::now() - 24h) {
-            std::filesystem::remove(history[i].second, error);
+    std::sort(history.begin(), history.end(), [](const DiagnosticFile& a, const DiagnosticFile& b) {
+        return a.modified > b.modified;
+    });
+    const auto cutoff = std::filesystem::file_time_type::clock::now() - 24h;
+    for (std::size_t i = history.size(); i > 0; --i) {
+        const std::size_t idx = i - 1;
+        auto& entry = history[idx];
+        if (entry.activePid) {
+            continue;
+        }
+        const bool overCount = idx >= 30 && entry.modified < cutoff;
+        const bool overBytes = maxTotalBytes > 0 && totalBytes > maxTotalBytes;
+        if (overCount || overBytes) {
+            if (std::filesystem::remove(entry.path, error)) {
+                totalBytes = totalBytes >= entry.bytes ? totalBytes - entry.bytes : 0;
+            }
         }
     }
 }
@@ -150,6 +216,15 @@ Path defaultDirectory()
     if (const char* home = std::getenv("HOME")) return Path{home} / ".local/state/hydrocap/diagnostics";
 #endif
     return std::filesystem::temp_directory_path() / "hydrocap" / "diagnostics";
+}
+
+void pruneDiagnosticsDirectory(const std::filesystem::path& directory,
+                               std::size_t maxTotalBytes) noexcept
+{
+    try {
+        pruneDiagnostics(directory, maxTotalBytes);
+    } catch (...) {
+    }
 }
 
 class HydrocapLogBackend final : public port::IHydrocapLogger {
@@ -226,8 +301,13 @@ public:
             if (m_main.stopping) return;
             entry.sequence = ++m_nextSequence;
             auto& queue = critical ? m_main.priority : m_main.normal;
-            if (queue.size() < (critical ? m_options.criticalCapacity : m_options.normalCapacity)) {
+            const std::size_t capacity = critical ? m_options.criticalCapacity : m_options.normalCapacity;
+            if (queue.size() < capacity) {
                 queue.push_back(std::move(entry));
+                if (!critical && capacity > 0 && queue.size() * 100 >= capacity * 85) {
+                    m_highWatermarkPending = true;
+                    m_highWatermarkDepth = std::max(m_highWatermarkDepth, queue.size());
+                }
                 m_main.wake.notify_one();
             } else if (critical) {
                 rescue(std::move(entry));
@@ -382,7 +462,7 @@ private:
     {
         inWriter = true;
         if (backup && m_pruneDiagnostics) {
-            try { pruneDiagnostics(m_options.diagnosticDirectory); } catch (...) { failed(); }
+            try { pruneDiagnostics(m_options.diagnosticDirectory, m_options.maxDirectoryBytes); } catch (...) { failed(); }
         }
         auto& lane = backup ? m_backup : m_main;
         // 每次只取一页普通记录和当前全部关键记录：关键记录不必等整条普通积压写尽，
@@ -432,6 +512,25 @@ private:
                 lane.normal.pop_front();
             }
             const bool remaining = !lane.priority.empty() || !lane.normal.empty();
+            std::size_t watermarkDepth = 0;
+            if (!backup && m_highWatermarkPending) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool stillHigh =
+                    m_options.normalCapacity > 0
+                    && lane.normal.size() * 100 >= m_options.normalCapacity * 85;
+                if (!m_hasLastWatermarkWarn || now - m_lastWatermarkWarn >= 10s) {
+                    watermarkDepth = m_highWatermarkDepth;
+                    m_highWatermarkPending = false;
+                    m_highWatermarkDepth = 0;
+                    m_lastWatermarkWarn = now;
+                    m_hasLastWatermarkWarn = true;
+                    ++m_stats.highWatermarkWarnings;
+                } else if (!stillHigh) {
+                    // 节流窗口内队列已回落至水位线以下：清除挂起标记，避免 10 秒后在空队列上误报陈旧告警。
+                    m_highWatermarkPending = false;
+                    m_highWatermarkDepth = 0;
+                }
+            }
             const bool done = lane.stopping && !remaining;
             const bool drained = !remaining;
             const bool due = std::chrono::steady_clock::now() >= deadline;
@@ -482,6 +581,17 @@ private:
                 }
                 priority.clear();
                 normal.clear();
+                if (watermarkDepth > 0) {
+                    try {
+                        HydrocapEntry warn{
+                            Level::Warn, "logging",
+                            fmt::format("normal log queue high watermark: {}/{}", watermarkDepth,
+                                        m_options.normalCapacity)};
+                        warn.internal = true;
+                        deliver(warn);
+                    } catch (...) {
+                    }
+                }
             }
             if (refresh) {
                 if (!backup) {
@@ -533,6 +643,10 @@ private:
     HydrocapLogStats m_stats, m_reported;
     std::uint64_t m_nextSequence{};
     bool m_pruneDiagnostics{};
+    bool m_highWatermarkPending{false};
+    std::size_t m_highWatermarkDepth{0};
+    bool m_hasLastWatermarkWarn{false};
+    std::chrono::steady_clock::time_point m_lastWatermarkWarn{};
     std::thread m_writer, m_rescue;
 };
 

@@ -38,6 +38,17 @@ add_library(hydrocap_gui STATIC
     hydrocapcamera.h
     hydrocapcrashhandler.cpp
     hydrocapcrashhandler.h
+    hydrocapeditoranimation.h
+    hydrocapeditorcamera.h
+    hydrocapeditorexport.cpp
+    hydrocapeditorexport.h
+    hydrocapeditorkeyframelane.h
+    hydrocapeditormodel.cpp
+    hydrocapeditormodel.h
+    hydrocapeditorrenderer.cpp
+    hydrocapeditorrenderer.h
+    hydrocapeditortimeline.cpp
+    hydrocapeditortimeline.h
     hydrocapeditorwindow.cpp
     hydrocapeditorwindow.h
     hydrocapffmpeg.cpp
@@ -52,6 +63,9 @@ add_library(hydrocap_gui STATIC
     hydrocapfloatingbar.h
     hydrocapframegrabber.cpp
     hydrocapscreenshoteditor.cpp
+    hydrocapscreenshoteditor.h
+    hydrocapscreenshotpin.cpp
+    hydrocapscreenshotpin.h
     hydrocapframegrabber.h
     hydrocapicons.cpp
     hydrocaperrornotice.cpp

@@ -449,5 +449,26 @@ TEST(WasapiAudioSourceTest, FramesAfterPrepareMatchThePreparedFormat)
     }
 }
 
+TEST(WasapiAudioSourceTest, ComputeWasapiGapFramesHandlesDriftThresholdAndLongGaps)
+{
+    using capture::computeWasapiGapFrames;
+
+    // 低于 20 ms 阈值不补零，防止正常缓冲抖动触发静音注入。
+    EXPECT_EQ(computeWasapiGapFrames(480, 29'000'000LL, 48000), 0);
+    // 负抖动（已交付领先于观察时间）不补零。
+    EXPECT_EQ(computeWasapiGapFrames(4800, 50'000'000LL, 48000), 0);
+    // 刚好 20 ms 缺口：48 kHz 下为 960 采样帧。
+    EXPECT_EQ(computeWasapiGapFrames(480, 30'000'000LL, 48000), 960);
+    // 30 秒回环静默缺口：48 kHz 下准确补齐 1,440,000 采样帧。
+    EXPECT_EQ(computeWasapiGapFrames(4800, 30'100'000'000LL, 48000), 1'440'000);
+    // 超长时间录制（10 小时）不发生 int64 乘法溢出。
+    const std::int64_t tenHoursFrames = 10LL * 3600LL * 48000LL;
+    const std::int64_t tenHoursPlusHalfSecNs = (10LL * 3600LL) * 1'000'000'000LL + 500'000'000LL;
+    EXPECT_EQ(computeWasapiGapFrames(tenHoursFrames, tenHoursPlusHalfSecNs, 48000), 24000);
+    // 非法输入防御。
+    EXPECT_EQ(computeWasapiGapFrames(0, 1'000'000'000LL, 0), 0);
+    EXPECT_EQ(computeWasapiGapFrames(-1, 1'000'000'000LL, 48000), 0);
+}
+
 } // namespace
 } // namespace hydrocap

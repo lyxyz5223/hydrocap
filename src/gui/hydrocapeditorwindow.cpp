@@ -2,7 +2,12 @@
 
 #include "gui/hydrocapeditoranimation.h"
 #include "gui/hydrocapeditorcamera.h"
+#include "gui/hydrocapeditorexport.h"
 #include "gui/hydrocapeditorkeyframelane.h"
+#include "gui/hydrocapeditormodel.h"
+#include "gui/hydrocapeditorrenderer.h"
+#include "gui/hydrocapeditortimeline.h"
+#include "gui/hydrocapsubtitledialog.h"
 #include "gui/hydrocaperrornotice.h"
 #include "gui/hydrocapicons.h"
 #include "media/hydrocapmediaengine.h"
@@ -37,6 +42,7 @@
 #include <QRadialGradient>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
+#include <QAbstractSpinBox>
 #include <QDoubleSpinBox>
 #include <QDrag>
 #include <QDragEnterEvent>
@@ -48,6 +54,7 @@
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -69,6 +76,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSet>
+#include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
@@ -86,182 +94,23 @@
 
 #include <algorithm>
 #include <array>
-#include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <variant>
 
 namespace hydrocap::gui {
+using namespace hydrocap::gui::editor;
+
 namespace {
-
-constexpr QSize renderSize(960, 540);
-constexpr int fps = 30;
-enum class EffectKind { Zoom, Circle, Key, Mosaic, Flash, Label, Camera };
-using editor::Property;
-using editor::Curve;
-using editor::Keyframe;
-using editor::CameraMode;
-using editor::CameraPose;
-using editor::CameraSettings;
-constexpr EffectKind effectKinds[] = {EffectKind::Zoom, EffectKind::Circle, EffectKind::Key,
-                                      EffectKind::Mosaic, EffectKind::Flash, EffectKind::Label,
-                                      EffectKind::Camera};
-
-bool isCameraEffect(EffectKind kind)
-{
-    return kind == EffectKind::Camera || kind == EffectKind::Zoom;
-}
-
-bool validEffectKind(int value)
-{
-    return value >= int(EffectKind::Zoom) && value <= int(EffectKind::Camera);
-}
-
-QString effectName(EffectKind kind)
-{
-    switch (kind) {
-    case EffectKind::Zoom: return QObject::tr("放大");
-    case EffectKind::Circle: return QObject::tr("圆圈聚焦");
-    case EffectKind::Key: return QObject::tr("按键显示");
-    case EffectKind::Mosaic: return QObject::tr("区域马赛克");
-    case EffectKind::Flash: return QObject::tr("点击闪光");
-    case EffectKind::Label: return QObject::tr("文字标注");
-    case EffectKind::Camera: return QObject::tr("摄像机");
-    }
-    return {};
-}
-
-bool followsMouse(EffectKind kind)
-{
-    return isCameraEffect(kind) || kind == EffectKind::Circle
-        || kind == EffectKind::Mosaic || kind == EffectKind::Flash;
-}
-
-QString effectDescription(EffectKind kind)
-{
-    switch (kind) {
-    case EffectKind::Zoom: return QObject::tr("跟随每一次点击平滑推近，适合突出操作位置");
-    case EffectKind::Circle: return QObject::tr("压暗四周并圈出当前操作区域，支持柔和过渡");
-    case EffectKind::Key: return QObject::tr("在按键发生时弹出对应按键的按键帽提示");
-    case EffectKind::Mosaic: return QObject::tr("对当前操作区域做实时像素化遮挡");
-    case EffectKind::Flash: return QObject::tr("在点击处扩散高亮涟漪");
-    case EffectKind::Label: return QObject::tr("在画面中显示自定义说明文字");
-    case EffectKind::Camera: return QObject::tr("用取景框和关键帧编排推拉、平移，也可平稳跟随鼠标");
-    }
-    return {};
-}
-
-QColor effectColor(EffectKind kind)
-{
-    switch (kind) {
-    case EffectKind::Zoom: return QColor("#6551a5");
-    case EffectKind::Circle: return QColor("#976024");
-    case EffectKind::Key: return QColor("#23715c");
-    case EffectKind::Mosaic: return QColor("#3d6ea8");
-    case EffectKind::Flash: return QColor("#a86f2d");
-    case EffectKind::Label: return QColor("#a14e73");
-    case EffectKind::Camera: return QColor("#326b7a");
-    }
-    return QColor("#6551a5");
-}
-
-QColor mixColor(const QColor& from, const QColor& to, double amount)
-{
-    const double t = std::clamp(amount, 0.0, 1.0);
-    return QColor::fromRgbF(from.redF() + (to.redF() - from.redF()) * t,
-                            from.greenF() + (to.greenF() - from.greenF()) * t,
-                            from.blueF() + (to.blueF() - from.blueF()) * t,
-                            from.alphaF() + (to.alphaF() - from.alphaF()) * t);
-}
-
-constexpr int assetThumbRole = Qt::UserRole + 2;
-constexpr int assetMetaRole = Qt::UserRole + 3;
-constexpr int assetKindRole = Qt::UserRole + 4; // 1 = video, 2 = image
-constexpr int effectDescriptionRole = Qt::UserRole + 1;
-
-struct Click {
-    qint64 time;
-    QPointF point;
-};
-
-struct KeyEvent {
-    qint64 time;
-    QString label;
-};
-
-struct Asset {
-    QString path;
-    qint64 length{0};
-    bool image{false};
-    bool audio{false};
-    QSize videoSize;
-    QList<Click> clicks;
-    QList<Click> pointer;
-    QList<KeyEvent> keys;
-};
-
-struct Slice {
-    Asset asset;
-    qint64 in{0};
-    qint64 length{0};
-};
-
-struct Clip {
-    QList<Slice> slices;
-    qint64 start{0};
-    int track{0};
-    quint64 settingsId{0};
-    qint64 length() const
-    {
-        qint64 total = 0;
-        for (const auto& slice : slices) {
-            total += slice.length;
-        }
-        return total;
-    }
-    qint64 end() const { return start + length(); }
-};
-
-struct Effect {
-    EffectKind kind;
-    qint64 start;
-    qint64 length{1000};
-    QPointF offset;
-    double zoom{1.8};
-    double radius{0.14};
-    double blockSize{0.04};
-    int animation{180};
-    int curve{1};
-    QString text;
-    int track{0};
-    bool follow{true};
-    bool enterAnimation{true};
-    bool exitAnimation{true};
-    bool connectAuto{true};
-    quint64 autoRun{0};
-    std::optional<QPointF> autoTarget;
-    std::optional<qint64> autoScene;
-    std::optional<QPointF> manualFocus;
-    qint64 triggerOffset{0};
-    double opacity{1.0};
-    editor::Channels channels;
-    CameraSettings camera;
-    int cameraExitMs{280};
-    bool cameraGuides{true};
-    quint64 settingsId{0};
-};
-
-quint64 newSettingsId()
-{
-    static quint64 next = 1;
-    return next++;
-}
 
 using SettingsValue = std::variant<Effect, Clip>;
 
@@ -348,1527 +197,6 @@ protected:
     }
 };
 
-bool trackingEnabled(const Effect& effect)
-{
-    return isCameraEffect(effect.kind) ? effect.camera.mode == CameraMode::Follow : effect.follow;
-}
-
-void setTrackingEnabled(Effect& effect, bool enabled)
-{
-    if (isCameraEffect(effect.kind)) {
-        effect.camera.mode = enabled ? CameraMode::Follow : CameraMode::Manual;
-    } else {
-        effect.follow = enabled;
-    }
-}
-
-bool hasRadius(EffectKind kind)
-{
-    return kind == EffectKind::Circle || kind == EffectKind::Mosaic || kind == EffectKind::Flash;
-}
-
-struct PropertyUi {
-    QString name;
-    double min;
-    double max;
-    double units;
-    QString suffix;
-};
-
-PropertyUi propertyUi(EffectKind kind, Property property)
-{
-    switch (property) {
-    case Property::X: return {isCameraEffect(kind) ? QObject::tr("取景水平偏移")
-                                                   : QObject::tr("水平偏移"), -1, 1, 100, QStringLiteral(" %")};
-    case Property::Y: return {isCameraEffect(kind) ? QObject::tr("取景垂直偏移")
-                                                   : QObject::tr("垂直偏移"), -1, 1, 100, QStringLiteral(" %")};
-    case Property::Scale:
-        if (kind == EffectKind::Label) {
-            return {QObject::tr("字号倍率"), 0.3, 5, 1, QStringLiteral(" ×")};
-        }
-        return {kind == EffectKind::Camera ? QObject::tr("镜头倍率") : QObject::tr("放大倍数"),
-                1, 10, 1, QStringLiteral(" ×")};
-    case Property::Radius: return {QObject::tr("区域半径"), 0.03, 0.45, 100, QStringLiteral(" %")};
-    case Property::Opacity: return {QObject::tr("不透明度"), 0, 1, 100, QStringLiteral(" %")};
-    case Property::Count: break;
-    }
-    return {{}, 0, 1, 1, {}};
-}
-
-double baseProperty(const Effect& effect, Property property)
-{
-    switch (property) {
-    case Property::X: return effect.offset.x();
-    case Property::Y: return effect.offset.y();
-    case Property::Scale: return effect.zoom;
-    case Property::Radius: return effect.radius;
-    case Property::Opacity: return effect.opacity;
-    case Property::Count: break;
-    }
-    return 0;
-}
-
-void setBaseProperty(Effect& effect, Property property, double value)
-{
-    switch (property) {
-    case Property::X: effect.offset.setX(value); break;
-    case Property::Y: effect.offset.setY(value); break;
-    case Property::Scale: effect.zoom = value; break;
-    case Property::Radius: effect.radius = value; break;
-    case Property::Opacity: effect.opacity = value; break;
-    case Property::Count: break;
-    }
-}
-
-double propertyAt(const Effect& effect, Property property, qint64 time)
-{
-    return editor::valueAt(effect.channels[int(property)], time - effect.start,
-                           baseProperty(effect, property));
-}
-
-constexpr std::array<Property, 4> inspectorGroups{Property::X, Property::Scale, Property::Radius, Property::Opacity};
-
-bool hasPropertyGroup(EffectKind kind, Property group)
-{
-    switch (group) {
-    case Property::X: return true;
-    case Property::Scale: return isCameraEffect(kind) || kind == EffectKind::Label;
-    case Property::Radius: return hasRadius(kind);
-    case Property::Opacity: return !isCameraEffect(kind) && kind != EffectKind::Mosaic;
-    default: return false;
-    }
-}
-
-QString propertyGroupName(EffectKind kind, Property group)
-{
-    if (group == Property::X) {
-        return isCameraEffect(kind) ? QObject::tr("取景位置") : QObject::tr("位置");
-    }
-    return propertyUi(kind, group).name;
-}
-
-std::array<Property, 2> propertyGroup(Property group)
-{
-    return group == Property::X ? std::array{Property::X, Property::Y}
-                                : std::array{group, Property::Count};
-}
-
-bool keyAt(const editor::Channel& channel, qint64 time)
-{
-    const auto found = editor::findKey(channel, time);
-    return found != channel.cend() && found->time == time;
-}
-
-bool sameAnimation(const editor::Channel& a, const editor::Channel& b)
-{
-    return std::equal(a.cbegin(), a.cend(), b.cbegin(), b.cend(), [](const Keyframe& x, const Keyframe& y) {
-        return x.time == y.time && x.value == y.value && x.curve == y.curve
-            && x.first == y.first && x.second == y.second;
-    });
-}
-
-bool removePropertyKey(Effect& effect, Property property, qint64 local)
-{
-    auto& channel = effect.channels[int(property)];
-    const auto found = editor::findKey(channel, local);
-    if (found == channel.cend() || found->time != local) {
-        return false;
-    }
-    const auto value = found->value;
-    channel.removeAt(found - channel.cbegin());
-    if (channel.isEmpty()) {
-        setBaseProperty(effect, property, value);
-    }
-    return true;
-}
-
-void setPositionAt(Effect& effect, qint64 time, QPointF position)
-{
-    position = {std::clamp(position.x(), -1., 1.), std::clamp(position.y(), -1., 1.)};
-    auto& x = effect.channels[int(Property::X)];
-    auto& y = effect.channels[int(Property::Y)];
-    if (x.isEmpty() && y.isEmpty()) {
-        effect.offset = position;
-    } else {
-        editor::setValue(x, time - effect.start, position.x());
-        editor::setValue(y, time - effect.start, position.y());
-    }
-}
-
-void setPropertyAt(Effect& effect, Property property, qint64 time, double value)
-{
-    if (property == Property::X || property == Property::Y) {
-        setPositionAt(effect, time, {property == Property::X ? value : propertyAt(effect, Property::X, time),
-                                     property == Property::Y ? value : propertyAt(effect, Property::Y, time)});
-        return;
-    }
-    const auto ui = propertyUi(effect.kind, property);
-    value = std::clamp(value, ui.min, ui.max);
-    auto& channel = effect.channels[int(property)];
-    if (channel.isEmpty()) {
-        setBaseProperty(effect, property, value);
-    } else {
-        editor::setValue(channel, time - effect.start, value);
-    }
-}
-
-void rebaseEffectContent(Effect& effect, qint64 delta)
-{
-    editor::rebase(effect.channels, delta);
-    effect.triggerOffset -= delta;
-}
-
-Effect makeEffect(EffectKind kind, qint64 start, qint64 length)
-{
-    Effect effect{kind, start, length};
-    switch (kind) {
-    case EffectKind::Zoom:
-        effect.zoom = 1.8;
-        effect.animation = 280;
-        effect.camera = editor::zoomFollowDefaults();
-        break;
-    case EffectKind::Camera:
-        effect.zoom = 1.5;
-        effect.animation = 300;
-        effect.cameraExitMs = 300;
-        break;
-    case EffectKind::Circle:
-        effect.radius = 0.14;
-        effect.animation = 220;
-        break;
-    case EffectKind::Key:
-        effect.animation = 130;
-        break;
-    case EffectKind::Mosaic:
-        effect.radius = 0.16;
-        effect.blockSize = 0.04;
-        effect.animation = 0;
-        effect.enterAnimation = false;
-        effect.exitAnimation = false;
-        break;
-    case EffectKind::Flash:
-        effect.radius = 0.16;
-        effect.animation = 520;
-        break;
-    case EffectKind::Label:
-        effect.text = QObject::tr("文字标注");
-        effect.zoom = 1.0;
-        effect.animation = 160;
-        break;
-    }
-    return effect;
-}
-
-struct Hit {
-    Slice slice;
-    qint64 timelineStart;
-};
-
-struct CameraCache {
-    QList<Clip> clips;
-    QList<Effect> effects;
-    QHash<qsizetype, std::shared_ptr<const editor::CameraPath>> paths;
-};
-
-struct AutoZoomSettings {
-    double zoom{1.8};
-    int leadMs{180};
-    int holdMs{660};
-    int returnMs{280};
-    int mergeMs{420};
-    double mergeRadius{.055};
-    bool connect{true};
-};
-
-struct Project {
-    QList<Clip> clips;
-    QList<Effect> effects;
-    QStringList videoTracks{QObject::tr("视频 1")};
-    QStringList tracks{QObject::tr("效果 1")};
-    quint64 nextAutoRun{1};
-    AutoZoomSettings autoZoom;
-    mutable CameraCache cameraCache;
-
-    bool canPlace(const Effect& candidate, int ignored = -1) const
-    {
-        if (candidate.track < 0 || candidate.track >= tracks.size() || candidate.start < 0
-            || candidate.length < 100 || candidate.start + candidate.length > duration()) {
-            return false;
-        }
-        for (int i = 0; i < effects.size(); ++i) {
-            const auto& other = effects[i];
-            if (i != ignored && other.track == candidate.track
-                && candidate.start < other.start + other.length
-                && other.start < candidate.start + candidate.length) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    qint64 duration() const
-    {
-        qint64 result = 0;
-        for (const auto& clip : clips) {
-            result = std::max(result, clip.end());
-        }
-        return result;
-    }
-
-    int clipIndexAt(qint64 position, int track = -1) const
-    {
-        for (int i = 0; i < clips.size(); ++i) {
-            if (track >= 0 && clips[i].track != track) {
-                continue;
-            }
-            if (position >= clips[i].start && position < clips[i].end()) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    qint64 nextClipStart(qint64 position) const
-    {
-        qint64 next = duration();
-        for (const auto& clip : clips) {
-            if (clip.start > position) {
-                next = std::min(next, clip.start);
-            }
-        }
-        return next;
-    }
-
-    bool canPlaceClip(const Clip& candidate, int ignored = -1) const
-    {
-        if (candidate.track < 0 || candidate.track >= videoTracks.size()
-            || candidate.start < 0 || candidate.length() <= 0) {
-            return false;
-        }
-        for (int i = 0; i < clips.size(); ++i) {
-            if (i == ignored || clips[i].track != candidate.track) {
-                continue;
-            }
-            const auto& other = clips[i];
-            if (candidate.start < other.end() && other.start < candidate.end()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    Hit at(qint64 position) const
-    {
-        if (position < 0) {
-            return {};
-        }
-        // The first video track is the topmost layer when tracks overlap in time.
-        for (int track = 0; track < videoTracks.size(); ++track) {
-            for (const auto& clip : clips) {
-                if (clip.track != track || position < clip.start || position >= clip.end()) {
-                    continue;
-                }
-                qint64 start = clip.start;
-                qint64 local = position - clip.start;
-                for (const auto& slice : clip.slices) {
-                    if (local < slice.length) {
-                        return {slice, start};
-                    }
-                    local -= slice.length;
-                    start += slice.length;
-                }
-            }
-        }
-        return {};
-    }
-};
-
-bool effectActiveAt(const Project& project, qint64 time)
-{
-    for (const auto& effect : project.effects) {
-        if (time >= effect.start && time < effect.start + effect.length) {
-            return true;
-        }
-    }
-    return false;
-}
-
-QString seconds(qint64 time)
-{
-    return QString::number(time / 1000.0, 'f', 3);
-}
-
-QString clockText(qint64 time)
-{
-    return QStringLiteral("%1:%2.%3").arg(time / 60000, 2, 10, QLatin1Char('0'))
-        .arg(time / 1000 % 60, 2, 10, QLatin1Char('0'))
-        .arg(time % 1000, 3, 10, QLatin1Char('0'));
-}
-
-void loadInputEvents(const QString& path, Asset& result)
-{
-    QFile sidecar(path + QStringLiteral(".input.json"));
-    if (!sidecar.open(QIODevice::ReadOnly)) {
-        return;
-    }
-    const auto doc = QJsonDocument::fromJson(sidecar.readAll()).object();
-    if (doc.value(QStringLiteral("version")).toInt() != 1) {
-        return;
-    }
-    for (const auto& value : doc.value(QStringLiteral("events")).toArray()) {
-        const auto event = value.toObject();
-        const auto time = event.value(QStringLiteral("ms")).toInteger(-1);
-        if (time < 0 || time >= result.length) {
-            continue;
-        }
-        const auto kind = event.value(QStringLiteral("kind")).toString();
-        if (kind == QStringLiteral("key")) {
-            QString label = event.value(QStringLiteral("key")).toString();
-            if (label.isEmpty()) {
-                const int vk = event.value(QStringLiteral("vk")).toInt(-1);
-                if (vk >= 0) {
-                    label = QStringLiteral("0x%1").arg(vk, 2, 16, QLatin1Char('0')).toUpper();
-                }
-            }
-            result.keys.append({time, label});
-        } else if (kind == QStringLiteral("click")) {
-            result.clicks.append({time, {event.value(QStringLiteral("x")).toDouble(.5),
-                                         event.value(QStringLiteral("y")).toDouble(.5)}});
-        } else if (kind == QStringLiteral("move")) {
-            result.pointer.append({time, {event.value(QStringLiteral("x")).toDouble(.5),
-                                           event.value(QStringLiteral("y")).toDouble(.5)}});
-        }
-    }
-    std::sort(result.keys.begin(), result.keys.end(), [](const KeyEvent& a, const KeyEvent& b) {
-        return a.time < b.time;
-    });
-    std::sort(result.clicks.begin(), result.clicks.end(), [](const Click& a, const Click& b) {
-        return a.time < b.time;
-    });
-    // A click can fill gaps in the motion samples. At the same timestamp, the move
-    // describes the pointer trajectory; the click position remains the trigger target.
-    auto samples = result.clicks;
-    samples.append(result.pointer);
-    std::stable_sort(samples.begin(), samples.end(), [](const Click& a, const Click& b) {
-        return a.time < b.time;
-    });
-    auto write = samples.begin();
-    for (auto read = samples.begin(); read != samples.end(); ++read) {
-        if (write != samples.begin() && (write - 1)->time == read->time) {
-            *(write - 1) = *read;
-        } else {
-            *write++ = *read;
-        }
-    }
-    samples.erase(write, samples.end());
-    result.pointer = std::move(samples);
-}
-
-Asset inspectAsset(const QString& path, bool allowPlayer = true)
-{
-    QImageReader reader(path);
-    if (reader.canRead()) {
-        Asset image{path, 4000, true, false, reader.size()};
-        loadInputEvents(path, image);
-        return image;
-    }
-
-    Asset result;
-    result.path = path;
-    media::HydrocapMediaProbe info;
-    std::string error;
-    if (media::HydrocapMediaEngine::probe(path.toStdString(), info, &error)) {
-        const double duration = info.durationSeconds;
-        if (std::isfinite(duration) && duration > 0 && duration < 864000) {
-            result.length = qRound64(duration * 1000);
-        }
-        if (info.width > 0 && info.height > 0) {
-            result.videoSize = QSize(info.width, info.height);
-        }
-        result.audio = info.hasAudio;
-    } else {
-        qWarning().noquote() << "[editor] 素材探测失败 path=" << path
-                             << "error=" << QString::fromStdString(error);
-    }
-    if (allowPlayer && (result.length <= 0 || !result.videoSize.isValid())) {
-        qInfo().noquote() << "[editor] 素材信息不足，回退播放器探测 path=" << path
-                          << "duration=" << result.length << "size=" << result.videoSize;
-        QEventLoop loop;
-        QTimer timeout;
-        timeout.setSingleShot(true);
-        QMediaPlayer player;
-        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-        QObject::connect(&player, &QMediaPlayer::mediaStatusChanged, &loop,
-                         [&loop](QMediaPlayer::MediaStatus status) {
-            if (status == QMediaPlayer::LoadedMedia || status == QMediaPlayer::InvalidMedia) {
-                loop.quit();
-            }
-        });
-        timeout.start(3000);
-        player.setSource(QUrl::fromLocalFile(path));
-        if (player.mediaStatus() != QMediaPlayer::LoadedMedia
-            && player.mediaStatus() != QMediaPlayer::InvalidMedia) {
-            loop.exec(QEventLoop::ExcludeUserInputEvents);
-        }
-        if (!player.hasVideo() || player.duration() <= 0) {
-            return {};
-        }
-        result.length = player.duration();
-        result.audio = player.hasAudio();
-        result.videoSize = player.metaData().value(QMediaMetaData::Resolution).toSize();
-        if (!result.videoSize.isValid()) {
-            result.videoSize = renderSize;
-        }
-    }
-    loadInputEvents(path, result);
-    return result;
-}
-
-QImage makeAssetThumbnail(const QString& path, bool image)
-{
-    const QSize target(192, 108);
-    QImage source;
-    if (image) {
-        QImageReader reader(path);
-        reader.setAutoTransform(true);
-        const QSize size = reader.size();
-        if (size.isValid()) {
-            reader.setScaledSize(size.scaled(target, Qt::KeepAspectRatioByExpanding));
-        }
-        source = reader.read();
-    } else {
-        media::HydrocapBgraFrame frame;
-        std::string error;
-        if (media::HydrocapMediaEngine::thumbnail(path.toStdString(), target.width(), target.height(),
-                                                frame, &error)
-            && frame.width > 0 && frame.height > 0
-            && frame.pixels.size() >= std::size_t(frame.width) * frame.height * 4) {
-            source = QImage(reinterpret_cast<const uchar*>(frame.pixels.data()), frame.width,
-                            frame.height, frame.width * 4, QImage::Format_ARGB32).copy();
-        } else {
-            qWarning().noquote() << "[editor] 生成视频缩略图失败 path=" << path
-                                 << "error=" << QString::fromStdString(error);
-        }
-    }
-    if (source.isNull()) {
-        return {};
-    }
-    source = source.scaled(target, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-    const QRect crop((source.width() - target.width()) / 2,
-                     (source.height() - target.height()) / 2,
-                     target.width(), target.height());
-    return source.copy(crop);
-}
-
-struct AssetLoadResult {
-    QString path;
-    Asset asset;
-    QImage thumbnail;
-};
-
-QList<Slice> section(const Clip& clip, qint64 begin, qint64 end)
-{
-    QList<Slice> result;
-    qint64 start = 0;
-    for (const auto& source : clip.slices) {
-        auto slice = source;
-        const qint64 left = std::max(begin, start);
-        const qint64 right = std::min(end, start + slice.length);
-        if (left < right) {
-            slice.in += left - start;
-            slice.length = right - left;
-            result.append(slice);
-        }
-        start += source.length;
-    }
-    return result;
-}
-
-QString normalizedAssetPath(const QString& path)
-{
-    const QFileInfo info(path);
-    const QString canonical = info.canonicalFilePath();
-    return canonical.isEmpty() ? QDir::cleanPath(info.absoluteFilePath()) : canonical;
-}
-
-qint64 clickSnapDistance(double pixelsPerSecond)
-{
-    // 吸附距离用屏幕像素表示，随缩放比例换算成毫秒，避免放大后吸附范围跟着变大。
-    constexpr double snapPixels = 8.0;
-    return std::max<qint64>(1, qRound64(snapPixels * 1000.0 / std::max(1.0, pixelsPerSecond)));
-}
-
-double smoothStep(double t)
-{
-    t = std::clamp(t, 0.0, 1.0);
-    return t * t * (3 - 2 * t);
-}
-
-bool autoConnects(const Effect& first, const Effect& second)
-{
-    return first.autoRun != 0 && first.autoRun == second.autoRun
-        && first.autoScene == second.autoScene
-        && first.track == second.track && first.kind == second.kind
-        && (first.kind == EffectKind::Zoom || first.kind == EffectKind::Circle)
-        && first.start + first.length == second.start
-        && first.connectAuto && second.connectAuto;
-}
-
-const Effect* connectedEffect(const Project& project, const Effect& effect, bool previous)
-{
-    if (effect.autoRun == 0) {
-        return nullptr;
-    }
-    for (const auto& other : project.effects) {
-        if (previous ? autoConnects(other, effect) : autoConnects(effect, other)) {
-            return &other;
-        }
-    }
-    return nullptr;
-}
-
-double effectMix(const Effect& effect, qint64 time, const Effect* previous, const Effect* next)
-{
-    if (effect.animation <= 0) {
-        return 1.0;
-    }
-    const qint64 elapsed = time - effect.start;
-    const bool enter = effect.enterAnimation && !previous;
-    const bool exit = effect.exitAnimation && !next;
-    const qint64 duration = std::min<qint64>(effect.animation,
-        std::max<qint64>(1, enter && exit ? effect.length / 2 : effect.length));
-    double mix = std::clamp(std::min(enter ? elapsed : duration,
-        exit ? effect.length - elapsed : duration) / double(duration), 0.0, 1.0);
-    if (effect.curve == 1) {
-        mix = smoothStep(mix);
-    } else if (effect.curve == 2) {
-        mix = 1 - std::pow(1 - mix, 3);
-    }
-    return std::clamp(mix, 0.0, 1.0);
-}
-
-struct EffectClick {
-    QPointF point{.5, .5};
-    qint64 age{-1};
-    bool hasEvents{false};
-};
-
-QPointF clickedPoint(const Project& project, const Effect& effect, qint64 time,
-                     EffectClick& result)
-{
-    auto hit = project.at(time);
-    if (hit.slice.length <= 0) {
-        hit = project.at(effect.start);
-    }
-    QPointF point(.5, .5);
-    result = {};
-    const qint64 focusTime = effect.follow ? time : effect.start;
-    if (hit.slice.length > 0) {
-        const auto& clicks = hit.slice.asset.clicks;
-        result.hasEvents = !clicks.isEmpty();
-        qint64 bestTime = -1;
-        qint64 nearDistance = std::numeric_limits<qint64>::max();
-        QPointF bestPoint(.5, .5);
-        QPointF nearPoint(.5, .5);
-        for (const auto& click : clicks) {
-            if (click.time < hit.slice.in || click.time >= hit.slice.in + hit.slice.length) {
-                continue;
-            }
-            const qint64 eventTime = hit.timelineStart + click.time - hit.slice.in;
-            if (eventTime <= focusTime && eventTime >= effect.start - 50 && eventTime > bestTime) {
-                bestTime = eventTime;
-                bestPoint = click.point;
-            }
-            const qint64 distance = std::llabs(eventTime - effect.start);
-            if (distance < nearDistance) {
-                nearDistance = distance;
-                nearPoint = click.point;
-            }
-        }
-        if (bestTime >= 0) {
-            point = bestPoint;
-            result.age = time - bestTime;
-        } else if (nearDistance <= 500) {
-            point = nearPoint;
-        }
-    }
-    point += effect.offset;
-    result.point = QPointF(std::clamp(point.x(), 0.0, 1.0),
-                           std::clamp(point.y(), 0.0, 1.0));
-    return result.point;
-}
-
-QPointF rawCursorPoint(const Project& project, const Effect& effect, qint64 sampleTime)
-{
-    auto hit = project.at(sampleTime);
-    if (hit.slice.length <= 0) {
-        hit = project.at(effect.start);
-    }
-    if (hit.slice.length > 0) {
-        const auto& pointer = hit.slice.asset.pointer;
-        const qint64 sliceBegin = hit.slice.in;
-        const qint64 sliceEnd = hit.slice.in + hit.slice.length;
-        const auto compare = [](const Click& sample, qint64 value) { return sample.time < value; };
-        const auto begin = std::lower_bound(pointer.cbegin(), pointer.cend(), sliceBegin, compare);
-        const auto end = std::lower_bound(begin, pointer.cend(), sliceEnd, compare);
-        if (begin != end) {
-            const qint64 local = std::clamp(hit.slice.in + sampleTime - hit.timelineStart,
-                                            sliceBegin, sliceEnd - 1);
-            const auto next = std::upper_bound(begin, end, local,
-                [](qint64 value, const Click& move) { return value < move.time; });
-            QPointF point = begin->point;
-            if (next != begin) {
-                const auto& previous = *std::prev(next);
-                point = previous.point;
-                if (next != end) {
-                    const auto span = next->time - previous.time;
-                    // Hold steady across long gaps; interpolate normally for dense pointer samples.
-                    const double mix = span <= 450 ? (local - previous.time) / double(span)
-                                                 : smoothStep(1.0 - (next->time - local) / 220.0);
-                    point = previous.point + (next->point - previous.point) * mix;
-                }
-            }
-            point += effect.offset;
-            return QPointF(std::clamp(point.x(), 0.0, 1.0),
-                           std::clamp(point.y(), 0.0, 1.0));
-        }
-    }
-    EffectClick click;
-    return clickedPoint(project, effect, sampleTime, click);
-}
-
-QPointF cursorPoint(const Project& project, const Effect& effect, qint64 time)
-{
-    const auto target = [&]() {
-        const auto point = *effect.autoTarget + effect.offset;
-        return QPointF(std::clamp(point.x(), 0.0, 1.0), std::clamp(point.y(), 0.0, 1.0));
-    };
-    if (effect.autoTarget && (!effect.follow || time <= effect.start + effect.triggerOffset)) {
-        return target();
-    }
-    if (!effect.follow || effect.kind == EffectKind::Mosaic || effect.kind == EffectKind::Flash) {
-        return rawCursorPoint(project, effect, effect.follow ? time : effect.start);
-    }
-    // Time-domain filter: the result does not depend on playback or seek order.
-    const auto hit = project.at(time);
-    const qint64 begin = std::max(effect.start, hit.timelineStart);
-    const qint64 end = std::min(effect.start + effect.length - 1,
-                                hit.timelineStart + hit.slice.length - 1);
-    if (begin > end) {
-        return rawCursorPoint(project, effect, time);
-    }
-    const qint64 signalStart = effect.autoTarget ? std::max(begin, effect.start + effect.triggerOffset)
-                                                : begin;
-    if (signalStart > end) {
-        return rawCursorPoint(project, effect, time);
-    }
-    const auto sample = [&](qint64 delta) {
-        return rawCursorPoint(project, effect, std::clamp(time + delta, signalStart, end));
-    };
-    const auto smoothed = (sample(-90) + sample(-45) * 2 + sample(0) * 3
-                         + sample(45) * 2 + sample(90)) / 9;
-    if (effect.autoTarget) {
-        const auto origin = target();
-        return origin + (smoothed - origin) * smoothStep((time - signalStart) / 110.0);
-    }
-    return smoothed;
-}
-
-bool keyEventAge(const Project& project, const Effect& effect, qint64 time,
-                 qint64& age, qint64& visibleMs, QString& label)
-{
-    const auto hit = project.at(time);
-    if (hit.slice.length <= 0) {
-        return false;
-    }
-    visibleMs = std::max<qint64>(300, effect.length);
-    label.clear();
-    const auto& keys = hit.slice.asset.keys;
-    if (keys.isEmpty()) {
-        age = -1;
-        return true;
-    }
-    const qint64 local = hit.slice.in + time - hit.timelineStart;
-    const auto event = std::upper_bound(keys.begin(), keys.end(), local,
-                                        [](qint64 value, const KeyEvent& key) {
-                                            return value < key.time;
-                                        });
-    if (event == keys.begin()) {
-        return false;
-    }
-    const auto& key = *std::prev(event);
-    if (key.time < hit.slice.in) {
-        return false;
-    }
-    const qint64 eventTime = hit.timelineStart + key.time - hit.slice.in;
-    if (eventTime < effect.start - 50 || eventTime >= effect.start + effect.length) {
-        return false;
-    }
-    age = time - eventTime;
-    if (age < 0 || age >= visibleMs) {
-        return false;
-    }
-    label = key.label;
-    return true;
-}
-
-QPointF effectAnchor(const Project& project, const Effect& original, qint64 time)
-{
-    Effect effect = original;
-    effect.offset = {propertyAt(original, Property::X, time), propertyAt(original, Property::Y, time)};
-    if (effect.kind == EffectKind::Key) {
-        return QPointF(std::clamp(0.5 + effect.offset.x(), 0.0, 1.0),
-                       std::clamp(0.86 + effect.offset.y(), 0.0, 1.0));
-    }
-    if (effect.kind == EffectKind::Label) {
-        return QPointF(std::clamp(0.5 + effect.offset.x(), 0.0, 1.0),
-                       std::clamp(0.5 + effect.offset.y(), 0.0, 1.0));
-    }
-    if (followsMouse(effect.kind)) {
-        return cursorPoint(project, effect, time);
-    }
-    EffectClick click;
-    return clickedPoint(project, effect, time, click);
-}
-
-struct EffectPose {
-    QPointF center;
-    double zoom;
-    double radius;
-    double mix;
-    double opacity;
-    double inputWeight;
-};
-
-EffectPose effectPose(const Project& project, const Effect& effect, qint64 time)
-{
-    const auto* previous = connectedEffect(project, effect, true);
-    const auto* next = connectedEffect(project, effect, false);
-    const double mix = effectMix(effect, time, previous, next);
-    auto center = effectAnchor(project, effect, time);
-    double zoom = propertyAt(effect, Property::Scale, time);
-    double radius = propertyAt(effect, Property::Radius, time);
-    double opacity = propertyAt(effect, Property::Opacity, time);
-    double weight = 1;
-    if (previous) {
-        const auto transition = std::clamp<qint64>(effect.animation, 1, effect.length);
-        weight = smoothStep((time - effect.start) / double(transition));
-        if (weight < 1) {
-            const auto last = effect.start - 1;
-            const auto from = effectAnchor(project, *previous, last);
-            const auto blend = [weight](double before, double now) {
-                return before + (now - before) * weight;
-            };
-            center = from + (center - from) * weight;
-            zoom = blend(propertyAt(*previous, Property::Scale, last), zoom);
-            radius = blend(propertyAt(*previous, Property::Radius, last), radius);
-            opacity = blend(propertyAt(*previous, Property::Opacity, last), opacity);
-        }
-    }
-    return {center, zoom, radius, mix, opacity, weight};
-}
-
-std::shared_ptr<const editor::CameraPath> cameraPath(const Project& project, const Effect& effect)
-{
-    // Retain the shared Qt list storage as the cache version. An edit detaches it;
-    // seeks and playback don't. Each export snapshot owns a separate cache instance.
-    auto& cache = project.cameraCache;
-    if (cache.clips.constData() != project.clips.constData()
-        || cache.effects.constData() != project.effects.constData()) {
-        cache.clips = project.clips;
-        cache.effects = project.effects;
-        cache.paths.clear();
-    }
-    const auto indexOf = [&](const Effect& shot) { return &shot - project.effects.constData(); };
-    const auto index = indexOf(effect);
-    if (const auto existing = cache.paths.constFind(index); existing != cache.paths.cend()) {
-        return *existing;
-    }
-
-    QVector<const Effect*> group{&effect};
-    if (effect.autoRun != 0 && effect.connectAuto) {
-        QVector<const Effect*> ordered;
-        for (const auto& shot : project.effects) {
-            if (shot.autoRun == effect.autoRun && shot.track == effect.track && shot.kind == effect.kind) {
-                ordered.append(&shot);
-            }
-        }
-        std::sort(ordered.begin(), ordered.end(), [](const Effect* a, const Effect* b) { return a->start < b->start; });
-        const auto joins = [](const Effect* a, const Effect* b) {
-            return autoConnects(*a, *b) && trackingEnabled(*a) && trackingEnabled(*b);
-        };
-        auto first = std::find(ordered.cbegin(), ordered.cend(), &effect);
-        auto past = first + 1;
-        while (first != ordered.cbegin() && joins(*(first - 1), *first)) {
-            --first;
-        }
-        while (past != ordered.cend() && joins(*(past - 1), *past)) {
-            ++past;
-        }
-        group = QVector<const Effect*>(first, past);
-    }
-
-    editor::CameraPath input;
-    QVector<editor::CameraSettingsSpan> settings;
-    const auto groupEnd = group.back()->start + group.back()->length;
-    const auto step = std::max<qint64>(12, (groupEnd - group.front()->start) / 180000);
-    QPointF last(.5, .5);
-    for (const auto* shot : group) {
-        settings.append(editor::CameraSettingsSpan{shot->start, shot->camera});
-        const auto end = shot->start + shot->length;
-        const auto trigger = std::clamp(shot->start + shot->triggerOffset, shot->start, end - 1);
-        auto raw = *shot;
-        raw.offset = {};
-        raw.follow = true;
-        const auto sample = [&](qint64 time, bool priority) {
-            if (shot->autoTarget && time <= trigger) {
-                last = *shot->autoTarget;
-            } else {
-                const auto hit = project.at(time);
-                if (hit.slice.length > 0 && !hit.slice.asset.pointer.isEmpty()) {
-                    last = rawCursorPoint(project, raw, time);
-                }
-            }
-            input.append(editor::CameraSample{time, last, propertyAt(*shot, Property::Scale, time), priority});
-        };
-        for (auto time = shot->start; time < end; time += step) {
-            sample(time, time == shot->start && shot->autoTarget.has_value());
-        }
-        if (input.back().time != end - 1) {
-            sample(end - 1, false);
-        }
-        // Preserve actual clicks even when they fall between timer samples; only the
-        // visible slice supplies input. This also retains events in merged click clusters.
-        for (const auto& clip : project.clips) {
-            if (clip.start >= end || clip.end() <= shot->start) {
-                continue;
-            }
-            auto start = clip.start;
-            for (const auto& slice : clip.slices) {
-                const auto lower = slice.in + std::max<qint64>(0, (shot->autoTarget ? trigger : shot->start) - start);
-                const auto upper = slice.in + std::min(slice.length, end - start);
-                if (lower < upper) {
-                    const auto& clicks = slice.asset.clicks;
-                    const auto first = std::lower_bound(clicks.cbegin(), clicks.cend(), lower,
-                        [](const Click& click, qint64 t) { return click.time < t; });
-                    for (auto click = first; click != clicks.cend() && click->time < upper; ++click) {
-                        const auto t = start + click->time - slice.in;
-                        const auto visible = project.at(t);
-                        if (visible.timelineStart == start && visible.slice.asset.path == slice.asset.path
-                            && visible.slice.in == slice.in) {
-                            input.append(editor::CameraSample{t, click->point,
-                                         propertyAt(*shot, Property::Scale, t), true});
-                        }
-                    }
-                }
-                start += slice.length;
-            }
-        }
-    }
-    const auto path = std::make_shared<const editor::CameraPath>(
-        editor::buildCameraPath(input, group.front()->camera, settings));
-    for (const auto* shot : group) {
-        cache.paths.insert(indexOf(*shot), path);
-    }
-    return path;
-}
-
-QPointF cameraFocus(const Project& project, const Effect& effect, qint64 time)
-{
-    const auto fallback = effect.autoTarget.value_or(QPointF(.5, .5));
-    if (trackingEnabled(effect)) {
-        return editor::cameraSubjectAt(*cameraPath(project, effect), time, fallback);
-    }
-    return effect.manualFocus.value_or(fallback);
-}
-
-QPointF cameraSubject(const Project& project, const Effect& effect, qint64 time)
-{
-    const QPointF offset(propertyAt(effect, Property::X, time), propertyAt(effect, Property::Y, time));
-    return cameraFocus(project, effect, time) + offset;
-}
-
-CameraPose blendCamera(CameraPose from, const CameraPose& to, double weight)
-{
-    from.center += (to.center - from.center) * weight;
-    from.zoom += (to.zoom - from.zoom) * weight;
-    return from;
-}
-
-double cameraEnvelope(const Effect& effect, qint64 time, bool previous, bool next)
-{
-    auto in = effect.enterAnimation && !previous ? effect.animation : 0;
-    auto out = effect.exitAnimation && !next ? effect.cameraExitMs : 0;
-    if (in + out > effect.length) {
-        const auto total = in + out;
-        in = int(qRound64(effect.length * in / double(total)));
-        out = int(effect.length) - in;
-    }
-    const auto elapsed = time - effect.start;
-    double t = 1;
-    if (in > 0) {
-        t = std::min(t, elapsed / double(in));
-    }
-    if (out > 0) {
-        t = std::min(t, (effect.length - elapsed) / double(out));
-    }
-    const auto interpolation = effect.curve == 0 ? Curve::Linear
-        : effect.curve == 2 ? Curve::EaseOut : effect.curve == 3 ? Curve::EaseIn : Curve::Smooth;
-    return editor::progress(Keyframe{0, 0, interpolation}, t);
-}
-
-CameraPose cameraView(const Project& project, qint64 time)
-{
-    QList<const Effect*> shots;
-    for (int index = 0; index < project.effects.size(); ++index) {
-        const auto& effect = project.effects[index];
-        if (isCameraEffect(effect.kind)
-            && time >= effect.start && time < effect.start + effect.length) {
-            shots.append(&effect);
-        }
-    }
-    std::stable_sort(shots.begin(), shots.end(), [](const Effect* a, const Effect* b) {
-        return a->track > b->track;
-    });
-    CameraPose result;
-    for (const auto* effect : shots) {
-        const auto* previous = connectedEffect(project, *effect, true);
-        const auto* next = connectedEffect(project, *effect, false);
-        auto goal = editor::cameraAt(cameraSubject(project, *effect, time),
-                                     propertyAt(*effect, Property::Scale, time), effect->camera);
-        if (previous) {
-            const auto end = effect->start - 1;
-            const auto transition = std::clamp<qint64>(effect->camera.settleMs, 1, effect->length);
-            const auto t = editor::progress(Keyframe{0, 0, effect->camera.motionCurve},
-                                             (time - effect->start) / double(transition));
-            if (t < 1) {
-                const auto source = trackingEnabled(*effect) && trackingEnabled(*previous)
-                    ? cameraFocus(project, *effect, time) + QPointF(propertyAt(*previous, Property::X, end),
-                                                                   propertyAt(*previous, Property::Y, end))
-                    : cameraSubject(project, *previous, end);
-                const auto from = editor::cameraAt(source,
-                    propertyAt(*previous, Property::Scale, end), previous->camera);
-                goal = blendCamera(from, goal, t);
-            }
-        }
-        // Overlaps blend between views, never multiply independent zoom factors.
-        const auto strength = cameraEnvelope(*effect, time, previous, next);
-        if (strength > 0) {
-            result = editor::clampCameraPose(blendCamera(result, goal, strength), effect->camera.limitToSource);
-        }
-    }
-    return result;
-}
-
-QImage renderFrame(const QImage& source, const Project& project, qint64 time,
-                   const QSize& size)
-{
-    QImage result(size, QImage::Format_RGB32);
-    result.fill(Qt::black);
-    QPainter painter(&result);
-    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
-    const QSize scaled = source.size().scaled(size, Qt::KeepAspectRatio);
-    const QRectF frame(QPointF((size.width() - scaled.width()) / 2.0,
-                               (size.height() - scaled.height()) / 2.0), scaled);
-    const auto framePoint = [&](const QPointF& point) {
-        return frame.topLeft() + QPointF(point.x() * frame.width(), point.y() * frame.height());
-    };
-    QList<const Effect*> enabled;
-    for (const auto& effect : project.effects) {
-        if (time >= effect.start && time < effect.start + effect.length) {
-            enabled.append(&effect);
-        }
-    }
-    std::stable_sort(enabled.begin(), enabled.end(), [](const Effect* a, const Effect* b) {
-        return a->track > b->track;
-    });
-
-    painter.save();
-    const auto view = cameraView(project, time);
-    painter.setClipRect(frame);
-    painter.translate(frame.center());
-    painter.scale(view.zoom, view.zoom);
-    painter.translate(-framePoint(view.center));
-    painter.drawImage(frame, source);
-    const QTransform zoomTransform = painter.transform();
-    painter.restore();
-
-    for (const auto* item : enabled) {
-        const auto& effect = *item;
-        if (isCameraEffect(effect.kind)) {
-            continue;
-        }
-        const auto pose = effectPose(project, effect, time);
-        const double presence = effect.kind == EffectKind::Mosaic ? 1.0 : pose.mix * pose.opacity;
-        switch (effect.kind) {
-        case EffectKind::Zoom:
-        case EffectKind::Camera:
-            break;
-        case EffectKind::Circle: {
-            const QPointF center = zoomTransform.map(framePoint(pose.center));
-            const double radius = std::max(8.0, size.height() * pose.radius);
-            QRadialGradient shade(center, radius * 1.22);
-            shade.setColorAt(0.78, Qt::transparent);
-            shade.setColorAt(1.0, QColor(0, 0, 0, qRound(150 * presence)));
-            painter.fillRect(result.rect(), shade);
-            painter.setPen(QPen(QColor(255, 255, 255, qRound(235 * presence)),
-                                std::max(2.0, radius / 16)));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawEllipse(center, radius, radius);
-            painter.setPen(QPen(QColor(255, 214, 120, qRound(200 * presence)), 2));
-            painter.drawEllipse(center, radius * 0.72, radius * 0.72);
-            break;
-        }
-        case EffectKind::Key: {
-            qint64 age = -1;
-            qint64 visibleMs = 0;
-            QString keyLabel;
-            if (!keyEventAge(project, effect, time, age, visibleMs, keyLabel)) {
-                break;
-            }
-            const QPointF center = zoomTransform.map(framePoint(pose.center));
-            double pop = 1.0;
-            double alpha = presence;
-            if (age >= 0) {
-                pop = 0.86 + 0.14 * (1 - std::pow(1 - std::clamp(age / 115.0, 0.0, 1.0), 3));
-            }
-            QFont font;
-            font.setPixelSize(std::max(20, int(size.height() * 0.065)));
-            font.setBold(true);
-            painter.setFont(font);
-            const double pad = std::max(18, int(size.height() * 0.035));
-            const double keyHeight = std::max(64.0, double(size.height()) * 0.14);
-            const double keyWidth = keyLabel.isEmpty()
-                ? keyHeight
-                : std::max(64.0, painter.fontMetrics().horizontalAdvance(keyLabel) + pad * 2);
-            painter.save();
-            painter.translate(center);
-            painter.scale(pop, pop);
-            painter.setOpacity(alpha);
-            const QRectF cap(-keyWidth / 2.0, -keyHeight / 2.0, keyWidth, keyHeight);
-            QPainterPath shadow;
-            shadow.addRoundedRect(cap.translated(0, 8), 12, 12);
-            painter.fillPath(shadow, QColor(0, 0, 0, 120));
-            QLinearGradient side(0, cap.top(), 0, cap.bottom() + 8);
-            side.setColorAt(0, QColor("#c8d2e2"));
-            side.setColorAt(1, QColor("#8f9db3"));
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(side);
-            painter.drawRoundedRect(cap.translated(0, 5), 12, 12);
-            QLinearGradient face(0, cap.top(), 0, cap.bottom());
-            face.setColorAt(0, QColor("#ffffff"));
-            face.setColorAt(0.55, QColor("#eef3fb"));
-            face.setColorAt(1, QColor("#d7e0ed"));
-            painter.setPen(QPen(QColor(255, 255, 255, 210), 1.5));
-            painter.setBrush(face);
-            painter.drawRoundedRect(cap, 12, 12);
-            painter.setPen(QPen(QColor(255, 255, 255, 150), 1));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(cap.adjusted(4, 4, -4, -4), 9, 9);
-            if (!keyLabel.isEmpty()) {
-                painter.setPen(QColor("#1d2533"));
-                painter.drawText(cap, Qt::AlignCenter, keyLabel);
-            } else {
-                // 没有记录具体按键名时画一个按键帽图标，而不是文字提示。
-                const double cellW = std::max(7.0, keyWidth * 0.12);
-                const double cellH = std::max(5.0, keyHeight * 0.10);
-                const double gap = cellW * 0.35;
-                const double totalW = 3 * cellW + 2 * gap;
-                const double totalH = 2 * cellH + gap;
-                const QPointF origin(-totalW / 2.0, -totalH / 2.0);
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(QColor("#334155"));
-                for (int row = 0; row < 2; ++row) {
-                    for (int col = 0; col < 3; ++col) {
-                        painter.drawRoundedRect(
-                            QRectF(origin.x() + col * (cellW + gap), origin.y() + row * (cellH + gap),
-                                   cellW, cellH), 2, 2);
-                    }
-                }
-            }
-            painter.restore();
-            break;
-        }
-        case EffectKind::Mosaic: {
-            const QPointF center = zoomTransform.map(framePoint(pose.center));
-            const double radius = std::max(8.0, size.height() * pose.radius);
-            const QRect region = QRectF(center.x() - radius, center.y() - radius,
-                                        radius * 2, radius * 2)
-                                     .toAlignedRect().intersected(result.rect());
-            if (region.isEmpty()) {
-                break;
-            }
-            const int block = std::max(3, int(size.height() * effect.blockSize));
-            const int smallWidth = std::max(1, region.width() / block);
-            const int smallHeight = std::max(1, region.height() / block);
-            const QImage patch = result.copy(region);
-            const QImage pixel = patch.scaled(smallWidth, smallHeight, Qt::IgnoreAspectRatio,
-                                              Qt::FastTransformation)
-                                     .scaled(region.size(), Qt::IgnoreAspectRatio,
-                                             Qt::FastTransformation);
-            painter.save();
-            painter.setOpacity(presence);
-            QPainterPath clip;
-            clip.addEllipse(center, radius, radius);
-            painter.setClipPath(clip);
-            painter.drawImage(region.topLeft(), pixel);
-            painter.restore();
-            painter.setPen(QPen(QColor(255, 255, 255, qRound(180 * presence)), 2));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawEllipse(center, radius, radius);
-            break;
-        }
-        case EffectKind::Flash: {
-            EffectClick click;
-            clickedPoint(project, effect, time, click);
-            const QPointF center = zoomTransform.map(framePoint(pose.center));
-            const qint64 elapsed = time - effect.start;
-            double progress = 0.0;
-            bool active = true;
-            if (click.hasEvents) {
-                if (click.age < 0 || click.age > effect.animation) {
-                    active = false;
-                } else {
-                    progress = std::clamp(click.age / double(std::max<qint64>(1, effect.animation)),
-                                          0.0, 1.0);
-                }
-            } else {
-                const qint64 period = std::max<qint64>(350, effect.animation);
-                progress = (elapsed % period) / double(period);
-            }
-            if (!active) {
-                break;
-            }
-            const double baseRadius = std::max(24.0, size.height() * effect.radius);
-            const double radius = baseRadius * (0.55 + progress * 1.15);
-            const double attack = effect.enterAnimation ? smoothStep(progress / 0.12) : 1.0;
-            const double release = effect.exitAnimation ? std::pow(1.0 - progress, 1.7) : 1.0;
-            const double alpha = attack * release * pose.opacity;
-            QRadialGradient glow(center, radius * 1.6);
-            glow.setColorAt(0, QColor(255, 255, 240, qRound(230 * alpha)));
-            glow.setColorAt(0.35, QColor(255, 220, 120, qRound(170 * alpha)));
-            glow.setColorAt(1, QColor(255, 170, 60, 0));
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(glow);
-            painter.drawEllipse(center, radius * 1.6, radius * 1.6);
-            const double core = baseRadius * (0.32 + 0.18 * progress);
-            painter.setBrush(QColor(255, 252, 235, qRound(210 * alpha * (1.0 - progress * 0.7))));
-            painter.drawEllipse(center, core, core);
-            painter.setBrush(Qt::NoBrush);
-            for (int ring = 0; ring < 3; ++ring) {
-                const double r = radius * (0.55 + ring * 0.32);
-                const double ringAlpha = alpha * (1.0 - ring * 0.22);
-                painter.setPen(QPen(QColor(255, 232, 155, qRound(240 * ringAlpha)),
-                                    std::max(2.5, baseRadius * 0.075 - ring * 1.2)));
-                painter.drawEllipse(center, r, r);
-            }
-            painter.setPen(QPen(QColor(255, 245, 200, qRound(210 * alpha)),
-                                std::max(2.0, baseRadius * 0.045)));
-            const double arm = radius * 1.15;
-            painter.drawLine(QPointF(center.x() - arm, center.y()),
-                             QPointF(center.x() + arm, center.y()));
-            painter.drawLine(QPointF(center.x(), center.y() - arm),
-                             QPointF(center.x(), center.y() + arm));
-            break;
-        }
-        case EffectKind::Label: {
-            const QPointF center = zoomTransform.map(framePoint(pose.center));
-            QFont font;
-            font.setPixelSize(std::max(16, int(size.height() * 0.055
-                                                * std::max(0.3, pose.zoom))));
-            font.setBold(true);
-            painter.setFont(font);
-            auto text = effect.text.isEmpty() ? QObject::tr("文字标注") : effect.text;
-            text = painter.fontMetrics().elidedText(text, Qt::ElideRight,
-                                                    int(size.width() * 0.78));
-            const int padX = std::max(14, int(size.height() * 0.035));
-            const double w = painter.fontMetrics().horizontalAdvance(text) + padX * 2;
-            const double h = painter.fontMetrics().height() + 20;
-            const QRectF box(center.x() - w / 2.0, center.y() - h / 2.0, w, h);
-            painter.save();
-            painter.setOpacity(presence);
-            QPainterPath shadow;
-            shadow.addRoundedRect(box.translated(0, 4), 10, 10);
-            painter.fillPath(shadow, QColor(0, 0, 0, 95));
-            painter.setPen(QPen(QColor(255, 255, 255, 90), 1));
-            painter.setBrush(QColor(15, 21, 31, 200));
-            painter.drawRoundedRect(box, 10, 10);
-            painter.setPen(QColor("#f7fbff"));
-            painter.drawText(box, Qt::AlignCenter, text);
-            painter.restore();
-            break;
-        }
-        }
-    }
-    painter.end();
-    return result;
-}
-
-const QString effectMime = QStringLiteral("application/x-hydrocap-effect");
-const QString assetMime = QStringLiteral("application/x-hydrocap-asset");
-const QString configureDropMime = QStringLiteral("application/x-hydrocap-configure-drop");
-
-class Timeline;
-
-class Library final : public QListWidget {
-public:
-    explicit Library(QString type, QWidget* parent = nullptr)
-        : QListWidget(parent), m_type(std::move(type))
-    {
-        setDragEnabled(true);
-        setUniformItemSizes(true);
-    }
-
-    void setConfigureDropTarget(Timeline* target);
-
-protected:
-    void startDrag(Qt::DropActions) override
-    {
-        if (!currentItem()) {
-            return;
-        }
-        QDrag drag(this);
-        auto* mime = new QMimeData;
-        mime->setData(m_type, currentItem()->data(Qt::UserRole).toString().toUtf8());
-        drag.setMimeData(mime);
-        drag.exec(Qt::CopyAction);
-    }
-
-    void mousePressEvent(QMouseEvent* event) override;
-    void mouseMoveEvent(QMouseEvent* event) override;
-    void mouseReleaseEvent(QMouseEvent* event) override;
-    bool eventFilter(QObject* watched, QEvent* event) override;
-
-private:
-    bool updateConfigureDrag(const QPoint& global, Qt::KeyboardModifiers modifiers, bool drop);
-    void clearConfigureDrag();
-
-    QString m_type;
-    QPointer<Timeline> m_timeline;
-    std::unique_ptr<QMimeData> m_rightMime;
-    QPoint m_rightPress;
-    bool m_rightPressed{false};
-    bool m_rightDragging{false};
-    bool m_overTimeline{false};
-};
-
-QString assetMetaText(const Asset& asset)
-{
-    QStringList parts;
-    parts << (asset.image ? QObject::tr("图片") : QObject::tr("视频"));
-    if (asset.videoSize.isValid()) {
-        parts << QStringLiteral("%1×%2").arg(asset.videoSize.width()).arg(asset.videoSize.height());
-    }
-    if (asset.image) {
-        parts << QObject::tr("静态");
-    } else {
-        parts << QObject::tr("%1 秒").arg(seconds(asset.length));
-    }
-    if (asset.audio) {
-        parts << QObject::tr("含音频");
-    }
-    return parts.join(QStringLiteral(" · "));
-}
-
-class EffectDelegate final : public QStyledItemDelegate {
-public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override
-    {
-        return {option.rect.width(), 72};
-    }
-
-    void paint(QPainter* painter, const QStyleOptionViewItem& option,
-               const QModelIndex& index) const override
-    {
-        painter->save();
-        painter->setRenderHint(QPainter::Antialiasing, true);
-        const QPalette& pal = option.palette;
-        const QColor base = pal.color(QPalette::Base);
-        const QColor window = pal.color(QPalette::Window);
-        const QColor text = pal.color(QPalette::Text);
-        const QColor highlight = pal.color(QPalette::Highlight);
-        const QColor cardBase = mixColor(base, window, 0.25);
-        const QColor border = mixColor(base, text, 0.20);
-        const QColor muted = mixColor(text, base, 0.42);
-        const QRectF card = QRectF(option.rect).adjusted(4, 3, -4, -3);
-        const bool hovered = option.state & QStyle::State_MouseOver;
-        const bool selected = option.state & QStyle::State_Selected;
-        painter->fillRect(QRectF(option.rect), base);
-        painter->setPen(QPen(selected ? highlight : border, selected ? 1.5 : 1.0));
-        painter->setBrush(selected ? mixColor(cardBase, highlight, 0.22)
-                                   : (hovered ? mixColor(cardBase, highlight, 0.10) : cardBase));
-        painter->drawRoundedRect(card, 8, 8);
-        const auto kind = static_cast<EffectKind>(index.data(Qt::UserRole).toInt());
-        const QRectF icon(card.left() + 10, card.top() + (card.height() - 38) / 2, 38, 38);
-        painter->setPen(QPen(selected ? highlight : mixColor(base, text, 0.24), 1));
-        painter->setBrush(mixColor(base, text, selected ? 0.09 : 0.05));
-        painter->drawRoundedRect(icon, 10, 10);
-        painter->setPen(QPen(selected ? highlight : mixColor(text, base, 0.10), 1.8));
-        painter->setBrush(Qt::NoBrush);
-        const QPointF c = icon.center();
-        switch (kind) {
-        case EffectKind::Zoom:
-            painter->drawEllipse(c + QPointF(-2, -2), 7, 7);
-            painter->drawLine(c + QPointF(3, 3), c + QPointF(10, 10));
-            break;
-        case EffectKind::Camera:
-            painter->drawRoundedRect(QRectF(c.x() - 11, c.y() - 8, 22, 16), 3, 3);
-            painter->drawEllipse(c, 4.5, 4.5);
-            break;
-        case EffectKind::Circle:
-            painter->drawEllipse(c, 10, 10);
-            painter->drawEllipse(c, 4, 4);
-            break;
-        case EffectKind::Key:
-            painter->drawRoundedRect(QRectF(c.x() - 11, c.y() - 8, 22, 16), 4, 4);
-            painter->drawLine(c + QPointF(-5, 1), c + QPointF(5, 1));
-            break;
-        case EffectKind::Mosaic:
-            for (int row = 0; row < 2; ++row) {
-                for (int column = 0; column < 2; ++column) {
-                    const QRectF square(c.x() - 10 + column * 11, c.y() - 10 + row * 11, 9, 9);
-                    painter->drawRect(square);
-                }
-            }
-            break;
-        case EffectKind::Flash:
-            for (int ray = 0; ray < 8; ++ray) {
-                const double angle = ray * 3.14159265358979323846 / 4;
-                painter->drawLine(c + QPointF(4 * std::cos(angle), 4 * std::sin(angle)),
-                                  c + QPointF(11 * std::cos(angle), 11 * std::sin(angle)));
-            }
-            painter->drawEllipse(c, 3, 3);
-            break;
-        case EffectKind::Label: {
-            QFont glyph = option.font;
-            glyph.setBold(true);
-            glyph.setPixelSize(20);
-            painter->setFont(glyph);
-            painter->drawText(icon, Qt::AlignCenter, QStringLiteral("T"));
-            break;
-        }
-        }
-        QFont title = option.font;
-        title.setBold(true);
-        title.setPixelSize(13);
-        painter->setFont(title);
-        painter->setPen(text);
-        const double textLeft = icon.right() + 10;
-        const double textWidth = std::max(10.0, card.right() - textLeft - 8);
-        painter->drawText(QRectF(textLeft, card.top() + 6, textWidth, 20),
-                          Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
-        QFont description = option.font;
-        description.setPixelSize(11);
-        painter->setFont(description);
-        painter->setPen(muted);
-        painter->drawText(QRectF(textLeft, card.top() + 27, textWidth, card.height() - 32),
-                          Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
-                          index.data(effectDescriptionRole).toString());
-        painter->restore();
-    }
-};
-
-class AssetDelegate final : public QStyledItemDelegate {
-public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override
-    {
-        return {option.rect.width(), 84};
-    }
-
-    void paint(QPainter* painter, const QStyleOptionViewItem& option,
-               const QModelIndex& index) const override
-    {
-        painter->save();
-        painter->setRenderHint(QPainter::Antialiasing, true);
-        const QPalette& pal = option.palette;
-        const QColor base = pal.color(QPalette::Base);
-        const QColor window = pal.color(QPalette::Window);
-        const QColor text = pal.color(QPalette::Text);
-        const QColor highlight = pal.color(QPalette::Highlight);
-        const QColor cardBase = mixColor(base, window, 0.20);
-        const QColor border = mixColor(base, text, 0.18);
-        const QColor muted = mixColor(text, base, 0.45);
-        const QRectF card = QRectF(option.rect).adjusted(4, 3, -4, -3);
-        const bool hovered = option.state & QStyle::State_MouseOver;
-        const bool selected = option.state & QStyle::State_Selected;
-        painter->fillRect(QRectF(option.rect), base);
-        painter->setPen(QPen(selected ? highlight : border, selected ? 1.5 : 1.0));
-        painter->setBrush(selected ? mixColor(cardBase, highlight, 0.22)
-                                   : (hovered ? mixColor(cardBase, highlight, 0.10) : cardBase));
-        painter->drawRoundedRect(card, 8, 8);
-        const QRectF thumb(card.left() + 8, card.top() + (card.height() - 63) / 2, 112, 63);
-        const QImage image = index.data(assetThumbRole).value<QImage>();
-        if (image.isNull()) {
-            QLinearGradient gradient(thumb.topLeft(), thumb.bottomRight());
-            gradient.setColorAt(0, mixColor(base, text, 0.10));
-            gradient.setColorAt(1, mixColor(base, text, 0.04));
-            painter->setBrush(gradient);
-            painter->setPen(QPen(border, 1));
-            painter->drawRoundedRect(thumb, 6, 6);
-            painter->setPen(QPen(muted, 1.6));
-            painter->setBrush(Qt::NoBrush);
-            const QPointF c = thumb.center();
-            painter->drawRoundedRect(QRectF(c.x() - 17, c.y() - 12, 34, 24), 4, 4);
-            painter->drawLine(c + QPointF(-9, -2), c + QPointF(9, -2));
-            painter->drawLine(c + QPointF(-9, 4), c + QPointF(9, 4));
-        } else {
-            painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(mixColor(base, text, 0.25), 1));
-            painter->drawRoundedRect(thumb, 6, 6);
-            QPainterPath clip;
-            clip.addRoundedRect(thumb, 6, 6);
-            painter->setClipPath(clip);
-            const QSize scaled = image.size().scaled(thumb.size().toSize(), Qt::KeepAspectRatioByExpanding);
-            const QRectF target(QPointF(thumb.center().x() - scaled.width() / 2.0,
-                                        thumb.center().y() - scaled.height() / 2.0), QSizeF(scaled));
-            painter->drawImage(target, image);
-            painter->setClipping(false);
-        }
-        const int kind = index.data(assetKindRole).toInt();
-        if (kind == 2) {
-            const QColor badgeBackground = mixColor(text, base, 0.15);
-            const QColor badgeText = mixColor(base, text, 0.05);
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(QColor(badgeBackground.red(), badgeBackground.green(),
-                                     badgeBackground.blue(), 215));
-            painter->drawRoundedRect(QRectF(thumb.left() + 5, thumb.top() + 5, 34, 18), 4, 4);
-            painter->setPen(badgeText);
-            QFont badge = option.font;
-            badge.setPixelSize(10);
-            painter->setFont(badge);
-            painter->drawText(QRectF(thumb.left() + 5, thumb.top() + 5, 34, 18),
-                              Qt::AlignCenter, QObject::tr("图片"));
-        }
-        QFont title = option.font;
-        title.setBold(true);
-        title.setPixelSize(13);
-        painter->setFont(title);
-        painter->setPen(text);
-        const double textLeft = thumb.right() + 9;
-        const double textWidth = std::max(10.0, card.right() - textLeft - 8);
-        const QString name = painter->fontMetrics().elidedText(
-            index.data(Qt::DisplayRole).toString(), Qt::ElideMiddle, int(textWidth));
-        painter->drawText(QRectF(textLeft, card.top() + 12, textWidth, 20),
-                          Qt::AlignLeft | Qt::AlignVCenter, name);
-        QFont meta = option.font;
-        meta.setPixelSize(11);
-        painter->setFont(meta);
-        painter->setPen(muted);
-        painter->drawText(QRectF(textLeft, card.top() + 33, textWidth, 18),
-                          Qt::AlignLeft | Qt::AlignVCenter,
-                          painter->fontMetrics().elidedText(
-                              index.data(assetMetaRole).toString(), Qt::ElideRight, int(textWidth)));
-        painter->drawText(QRectF(textLeft, card.top() + 51, textWidth, 16),
-                          Qt::AlignLeft | Qt::AlignVCenter,
-                          painter->fontMetrics().elidedText(
-                              index.data(Qt::UserRole).toString(), Qt::ElideMiddle, int(textWidth)));
-        painter->restore();
-    }
-};
 
 struct PreviewHandle {
     QPointF position;
@@ -2314,2142 +642,6 @@ private:
     }
 };
 
-class Timeline final : public QWidget {
-    friend class Library;
-
-public:
-    enum class Tool { Select, Scissors };
-
-    explicit Timeline(Project& project, QWidget* parent = nullptr)
-        : QWidget(parent), project(project)
-    {
-        setAcceptDrops(true);
-        setMouseTracking(true);
-        setFixedHeight(top + rowHeight * 2);
-        setFocusPolicy(Qt::StrongFocus);
-        setToolTip(tr("右键轨道头可添加、重命名、移动或删除轨道；双击轨道头可重命名"));
-        edgeTimer = new QTimer(this);
-        edgeTimer->setInterval(30);
-        connect(edgeTimer, &QTimer::timeout, this, [this] { autoEdgeScroll(); });
-    }
-
-    Project& project;
-    qint64 position{0};
-    qint64 rangeBegin{-1};
-    qint64 rangeEnd{-1};
-    int selectedEffect{-1};
-    QSet<int> selectedClips;
-    double pixelsPerSecond{86};
-    int keyframeLaneHeight{0};
-    QScrollArea* scroll{nullptr};
-    QSlider* zoomSlider{nullptr};
-    int activeVideoTrack{0};
-    int activeTrack{0};
-    Tool tool{Tool::Select};
-    qint64 cutPreview{-1};
-    int lastScroll{0};
-    std::function<void(qint64)> seek;
-    std::function<void()> stopPlayback;
-    std::function<void(QString, qint64, int)> addMedia;
-    std::function<qint64(const QString&)> mediaLength;
-    std::function<bool(EffectKind, qint64, int)> addEffect;
-    std::function<bool(const QVector<Effect>&)> addEffects;
-    std::function<void(int)> editEffect;
-    std::function<void()> editAnimation;
-    std::function<void()> showKeyframeLane;
-    std::function<void()> changed;
-    std::function<void()> removeSelection;
-    std::function<void(qint64, int)> cutAt;
-    std::function<void(int)> editClip;
-    std::function<void()> finishTrim;
-
-    int videoCount() const { return int(project.videoTracks.size()); }
-    int totalRows() const { return videoCount() + int(project.tracks.size()); }
-    bool isVideoRow(int row) const { return row >= 0 && row < videoCount(); }
-    bool isEffectRow(int row) const { return row >= videoCount() && row < totalRows(); }
-    int effectTrackAtRow(int row) const { return row - videoCount(); }
-    int effectRow(int track) const { return videoCount() + track; }
-
-    struct DropPreview {
-        bool visible{false};
-        bool effect{false};
-        int kind{0};
-        QString path;
-        qint64 start{0};
-        qint64 length{0};
-        int track{0};
-        QString title;
-        QVector<Effect> effects;
-    };
-
-    struct DropRequest {
-        int kind{-1}; // -1 indicates a media drop
-        QString path;
-        qint64 time{0};
-        qint64 mediaLength{0};
-        int row{-1};
-        int clipIndex{-1};
-        quint64 clipId{0};
-        int preferredTrack{-1};
-    };
-
-    struct DropOptions {
-        int track{-1};
-        qint64 mediaLength{-1};
-        bool automatic{true};
-        qint64 effectLength{1000};
-        std::optional<AutoZoomSettings> zoom;
-    };
-
-    std::function<void(const DropRequest&)> configureDrop;
-
-    void showConfigureDropPreview(DropPreview draft)
-    {
-        const bool wasVisible = dropPreview.visible;
-        const qint64 oldEnd = previewEnd();
-        dropPreview = std::move(draft);
-        if (wasVisible != dropPreview.visible || oldEnd != previewEnd()) {
-            updateGeometryForDuration();
-        } else {
-            update();
-        }
-    }
-
-    void setTool(Tool value)
-    {
-        if (tool == value) {
-            return;
-        }
-        tool = value;
-        cutting = false;
-        cutPreview = -1;
-        scrub = false;
-        draggedClip = -1;
-        draggingClip = false;
-        draggingEffect = false;
-        if (edgeTimer) {
-            edgeTimer->stop();
-        }
-        hoverEffect = -1;
-        hoverClip = -1;
-        hoverEdge = 0;
-        unsetCursor();
-        update();
-    }
-
-    bool isScrubbing() const { return scrub; }
-    bool isDragging() const { return draggingClip || draggingEffect; }
-
-    void resetHover()
-    {
-        hoverEffect = -1;
-        hoverClip = -1;
-        hoverEdge = 0;
-        update();
-    }
-
-    int x(qint64 time) const
-    {
-        const qint64 pixels = gutter + qRound64(time * pixelsPerSecond / 1000.0);
-        return int(std::clamp<qint64>(pixels, 0, 20'000'000));
-    }
-
-    qint64 timeAt(double point) const
-    {
-        return std::max<qint64>(0, qRound64((point - gutter) * 1000.0 / pixelsPerSecond));
-    }
-
-    int clipAt(qint64 time) const
-    {
-        return project.clipIndexAt(time);
-    }
-
-    void addTrack()
-    {
-        int number = int(project.tracks.size()) + 1;
-        QString name;
-        do {
-            name = tr("效果 %1").arg(number++);
-        } while (project.tracks.contains(name));
-        project.tracks.append(name);
-        activeTrack = int(project.tracks.size()) - 1;
-        changed();
-        if (scroll) {
-            scroll->ensureVisible(headerOffset() + gutter, top + effectRow(activeTrack) * rowHeight,
-                                  0, rowHeight);
-        }
-    }
-
-    void addVideoTrack()
-    {
-        int number = int(project.videoTracks.size()) + 1;
-        QString name;
-        do {
-            name = tr("视频 %1").arg(number++);
-        } while (project.videoTracks.contains(name));
-        project.videoTracks.append(name);
-        activeVideoTrack = int(project.videoTracks.size()) - 1;
-        changed();
-        if (scroll) {
-            scroll->ensureVisible(headerOffset() + gutter, top + activeVideoTrack * rowHeight,
-                                  0, rowHeight);
-        }
-    }
-
-    void renameVideoTrack(int track)
-    {
-        if (track < 0 || track >= project.videoTracks.size()) {
-            return;
-        }
-        bool accepted = false;
-        const QString name = QInputDialog::getText(this, tr("重命名视频轨道"),
-            tr("名称"), QLineEdit::Normal, project.videoTracks[track], &accepted).trimmed();
-        if (accepted && !name.isEmpty()) {
-            project.videoTracks[track] = name;
-            changed();
-        }
-    }
-
-    void removeVideoTrack(int track)
-    {
-        if (track < 0 || track >= project.videoTracks.size() || project.videoTracks.size() <= 1) {
-            return;
-        }
-        const auto count = std::count_if(project.clips.begin(), project.clips.end(),
-            [track](const Clip& clip) { return clip.track == track; });
-        if (count > 0) {
-            const auto answer = QMessageBox::question(this, tr("删除视频轨道"),
-                tr("轨道“%1”上有 %2 个片段，删除轨道会一并删除这些片段。")
-                    .arg(project.videoTracks[track]).arg(count),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (answer != QMessageBox::Yes) {
-                return;
-            }
-        }
-        for (int i = project.clips.size() - 1; i >= 0; --i) {
-            if (project.clips[i].track == track) {
-                project.clips.removeAt(i);
-            } else if (project.clips[i].track > track) {
-                --project.clips[i].track;
-            }
-        }
-        project.videoTracks.removeAt(track);
-        selectedClips.clear();
-        if (track < activeVideoTrack) {
-            --activeVideoTrack;
-        } else if (track == activeVideoTrack) {
-            activeVideoTrack = std::min(track, int(project.videoTracks.size()) - 1);
-        }
-        activeVideoTrack = std::clamp(activeVideoTrack, 0,
-                                      int(project.videoTracks.size()) - 1);
-        resetHover();
-        if (finishTrim) {
-            finishTrim();
-        }
-        changed();
-    }
-
-    void moveVideoTrack(int from, int to)
-    {
-        if (from < 0 || to < 0 || from >= project.videoTracks.size()
-            || to >= project.videoTracks.size() || from == to) {
-            return;
-        }
-        project.videoTracks.swapItemsAt(from, to);
-        for (auto& clip : project.clips) {
-            if (clip.track == from) {
-                clip.track = to;
-            } else if (clip.track == to) {
-                clip.track = from;
-            }
-        }
-        activeVideoTrack = to;
-        resetHover();
-        changed();
-    }
-
-    void renameTrack(int track)
-    {
-        if (track < 0 || track >= project.tracks.size()) {
-            return;
-        }
-        bool accepted = false;
-        const QString name = QInputDialog::getText(this, tr("重命名轨道"),
-            tr("名称"), QLineEdit::Normal, project.tracks[track], &accepted).trimmed();
-        if (accepted && !name.isEmpty()) {
-            project.tracks[track] = name;
-            changed();
-        }
-    }
-
-    void removeTrack(int track)
-    {
-        if (track < 0 || track >= project.tracks.size() || project.tracks.size() <= 1) {
-            return;
-        }
-        const QList<Effect> effects = std::as_const(project.effects);
-        const auto count = std::count_if(effects.begin(), effects.end(),
-            [track](const Effect& effect) { return effect.track == track; });
-        if (count > 0) {
-            const auto answer = QMessageBox::question(this, tr("删除轨道"),
-                tr("轨道“%1”上有 %2 个效果，删除轨道会一并删除这些效果。").arg(project.tracks[track]).arg(count),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (answer != QMessageBox::Yes) {
-                return;
-            }
-        }
-        for (int i = project.effects.size() - 1; i >= 0; --i) {
-            if (project.effects[i].track == track) {
-                project.effects.removeAt(i);
-            } else if (project.effects[i].track > track) {
-                --project.effects[i].track;
-            }
-        }
-        project.tracks.removeAt(track);
-        selectedEffect = -1;
-        if (track < activeTrack) {
-            --activeTrack;
-        } else if (track == activeTrack) {
-            activeTrack = std::min(track, int(project.tracks.size()) - 1);
-        }
-        activeTrack = std::clamp(activeTrack, 0, int(project.tracks.size()) - 1);
-        resetHover();
-        changed();
-    }
-
-    void setZoom(int value, double anchorContentX)
-    {
-        if (value == pixelsPerSecond) {
-            if (zoomSlider && zoomSlider->value() != value) {
-                const QSignalBlocker blocker(zoomSlider);
-                zoomSlider->setValue(value);
-            }
-            return;
-        }
-        const int generation = ++zoomGeneration;
-        qint64 anchor = 0;
-        double viewportX = 0;
-        if (scroll) {
-            const double clampedX = std::max(anchorContentX, double(headerOffset() + gutter));
-            anchor = timeAt(clampedX);
-            viewportX = x(anchor) - headerOffset();
-        }
-        pixelsPerSecond = value;
-        updateGeometryForDuration();
-        if (scroll) {
-            auto* bar = scroll->horizontalScrollBar();
-            bar->setValue(qRound(x(anchor) - viewportX));
-            // The scroll area updates its scrollbar range on the next layout pass; restore the
-            // intended offset then so zooming keeps the time under the cursor fixed. The
-            // generation check makes rapid wheel/slider zooms keep only the latest anchor.
-            QTimer::singleShot(0, this, [this, anchor, viewportX, generation] {
-                if (!scroll || generation != zoomGeneration) {
-                    return;
-                }
-                scroll->horizontalScrollBar()->setValue(qRound(x(anchor) - viewportX));
-            });
-        }
-        if (zoomSlider && zoomSlider->value() != value) {
-            const QSignalBlocker blocker(zoomSlider);
-            zoomSlider->setValue(value);
-        }
-    }
-
-    qint64 previewEnd() const
-    {
-        if (!dropPreview.visible) {
-            return 0;
-        }
-        qint64 end = dropPreview.start + dropPreview.length;
-        for (const auto& effect : dropPreview.effects) {
-            end = std::max(end, effect.start + effect.length);
-        }
-        return end;
-    }
-
-    qint64 contentDuration() const
-    {
-        qint64 duration = project.duration();
-        if (dropPreview.visible) {
-            duration = std::max(duration, previewEnd());
-        }
-        return std::min<qint64>(duration, 24 * 3600000);
-    }
-
-    void updateGeometryForDuration()
-    {
-        const qint64 duration = contentDuration();
-        const qint64 content = qint64(gutter) + qRound64(duration * pixelsPerSecond / 1000.0) + 80;
-        setMinimumWidth(int(std::clamp<qint64>(std::max<qint64>(680, content), 680, 20'000'000)));
-        setFixedHeight(top + rowHeight * totalRows());
-        if (scroll) {
-            const int bar = scroll->horizontalScrollBar()->sizeHint().height();
-            const int desired = height() + bar + 2;
-            const int available = std::max(keyframeLaneHeight ? 90 : 140,
-                                           scroll->window()->height() - 340 - keyframeLaneHeight);
-            scroll->setFixedHeight(std::min(desired, available));
-        }
-        update();
-    }
-
-    qint64 tickStep() const
-    {
-        static constexpr qint64 steps[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000,
-                                           30000, 60000, 120000, 300000, 600000, 1800000, 3600000,
-                                           7200000, 21600000, 86400000};
-        for (const qint64 step : steps) {
-            if (step * pixelsPerSecond / 1000.0 >= 80.0) {
-                return step;
-            }
-        }
-        return 86400000;
-    }
-
-    QString tickLabel(qint64 time, qint64 step) const
-    {
-        const QString text = clockText(time);
-        if (step >= 1000) {
-            return text.left(5);
-        }
-        if (step >= 100) {
-            return text.left(7);
-        }
-        if (step >= 50) {
-            return text.left(8);
-        }
-        return text;
-    }
-
-protected:
-    void paintEvent(QPaintEvent* event) override
-    {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        const QPalette& pal = palette();
-        const QColor base = pal.color(QPalette::Base);
-        const QColor text = pal.color(QPalette::Text);
-        const QColor highlight = pal.color(QPalette::Highlight);
-        const QColor rowEven = base;
-        const QColor rowOdd = mixColor(base, text, 0.035);
-        const QColor gridMinor = mixColor(base, text, 0.12);
-        const QColor gridMajor = mixColor(base, text, 0.22);
-        const QColor tickText = mixColor(text, base, 0.10);
-        const QColor headerBase = mixColor(base, text, 0.06);
-        const QColor headerActive = mixColor(base, highlight, 0.28);
-        const QColor videoBlock = mixColor(highlight, QColor(Qt::black), 0.36);
-        const QColor labelBackground = mixColor(base, text, 0.90);
-        const QColor labelText = mixColor(base, text, 0.04);
-        const QColor previewOutline = mixColor(base, text, 0.78);
-        p.fillRect(event->rect(), base);
-        QStringList labels = project.videoTracks + project.tracks;
-        const int contentBottom = top + rowHeight * labels.size();
-        for (int row = 0; row < labels.size(); ++row) {
-            const int y = top + row * rowHeight;
-            p.fillRect(QRect(gutter, y, width() - gutter, rowHeight - 1),
-                       row % 2 ? rowOdd : rowEven);
-        }
-        const qint64 step = tickStep();
-        const qint64 minor = step / 5;
-        const qint64 duration = contentDuration();
-        const int visibleLeft = std::max(event->rect().left(), headerOffset() + gutter);
-        const int visibleRight = std::min(event->rect().right(), x(duration));
-        if (minor >= 20 && minor * pixelsPerSecond / 1000.0 >= 8.0) {
-            p.setPen(gridMinor);
-            for (qint64 t = timeAt(visibleLeft) / minor * minor; x(t) <= visibleRight; t += minor) {
-                p.drawLine(x(t), top, x(t), contentBottom);
-            }
-        }
-        for (qint64 t = timeAt(visibleLeft) / step * step; x(t) <= visibleRight; t += step) {
-            p.setPen(gridMajor);
-            p.drawLine(x(t), top - 6, x(t), contentBottom);
-            p.setPen(tickText);
-            p.drawText(x(t) + 4, 17, tickLabel(t, step));
-        }
-        if (rangeBegin >= 0 && rangeEnd > rangeBegin) {
-            QColor selection = highlight;
-            selection.setAlpha(60);
-            p.fillRect(QRect(x(rangeBegin), top, x(rangeEnd) - x(rangeBegin), contentBottom - top),
-                       selection);
-        }
-        const auto block = [&](QRect rect, const QString& title, QColor color, bool selected,
-                               bool hovered, int edge) {
-            if (hovered) {
-                color = color.lighter(selected ? 125 : 155);
-            }
-            const QColor outline = selected ? highlight
-                : hovered ? mixColor(color, highlight, 0.65) : color.lighter(135);
-            p.setPen(QPen(outline, selected || hovered ? 2 : 1));
-            p.setBrush(color);
-            p.drawRoundedRect(rect.adjusted(1, 2, -1, -2), 5, 5);
-            const QRect body = rect.adjusted(2, 4, -2, -4);
-            if (hovered || selected) {
-                const bool wide = body.width() >= 18;
-                for (int side : {-1, 1}) {
-                    const bool active = hovered && edge == side;
-                    const int thickness = wide ? (active ? 7 : 4) : (active ? 3 : 1);
-                    const int xPos = side < 0 ? rect.left() + 2
-                                              : rect.right() - 2 - thickness + 1;
-                    const QRectF grip(xPos, rect.top() + 6, thickness, rect.height() - 12);
-                    p.setPen(active ? QPen(pal.highlightedText().color(), 1) : Qt::NoPen);
-                    p.setBrush(active ? highlight : mixColor(highlight, pal.highlightedText().color(), 0.65));
-                    p.drawRoundedRect(grip, 2, 2);
-                }
-                if (hovered && edge != 0 && wide) {
-                    const int arrowX = edge < 0 ? body.left() + 12 : body.right() - 12;
-                    const int direction = edge < 0 ? 1 : -1;
-                    p.setPen(QPen(QColor("#ffffff"), 2));
-                    p.drawLine(arrowX, body.center().y(), arrowX + direction * 6, body.center().y());
-                    p.drawLine(arrowX + direction * 2, body.center().y() - 4,
-                               arrowX + direction * 6, body.center().y());
-                    p.drawLine(arrowX + direction * 2, body.center().y() + 4,
-                               arrowX + direction * 6, body.center().y());
-                }
-            }
-            if (body.width() > 18) {
-                p.setPen(QColor("#ffffff"));
-                p.drawText(rect.adjusted(10, 0, -8, 0), Qt::AlignVCenter,
-                           p.fontMetrics().elidedText(title, Qt::ElideRight, rect.width() - 19));
-            }
-        };
-        for (int i = 0; i < project.clips.size(); ++i) {
-            const auto& clip = project.clips.at(i);
-            const QString title = clip.slices.size() == 1
-                ? QFileInfo(clip.slices.front().asset.path).fileName()
-                : tr("合并素材 · %1 段").arg(clip.slices.size());
-            const bool hovered = hoverClip == i;
-            const int clipRow = clip.track;
-            block(blockRect(clip.start, clip.length(), clipRow),
-                  title, videoBlock, selectedClips.contains(i), hovered,
-                  hovered ? hoverEdge : 0);
-            qint64 sliceStart = clip.start;
-            for (const auto& slice : clip.slices) {
-                const auto marker = [&](qint64 ms, const QColor& color, int y) {
-                    if (ms >= slice.in && ms < slice.in + slice.length) {
-                        p.fillRect(x(sliceStart + ms - slice.in), y, 2, 7, color);
-                    }
-                };
-                const int markerY = top + clipRow * rowHeight;
-                for (const auto& click : slice.asset.clicks) {
-                    marker(click.time, QColor("#efbd69"), markerY + rowHeight - 19);
-                }
-                for (const auto& key : slice.asset.keys) {
-                    marker(key.time, QColor("#72dbb2"), markerY + rowHeight - 10);
-                }
-                sliceStart += slice.length;
-            }
-        }
-
-        for (int i = 0; i < project.effects.size(); ++i) {
-            const auto& effect = project.effects.at(i);
-            const int row = effectRow(effect.track);
-            const bool hovered = hoverEffect == i;
-            block(blockRect(effect.start, effect.length, row),
-                  effectName(effect.kind), effectColor(effect.kind), selectedEffect == i, hovered,
-                  hovered ? hoverEdge : 0);
-            if (selectedEffect == i) {
-                const auto bounds = blockRect(effect.start, effect.length, row);
-                p.save();
-                p.setClipRect(bounds, Qt::IntersectClip);
-                p.setPen(QPen(effectColor(effect.kind), 1));
-                p.setBrush(Qt::white);
-                QSet<int> columns;
-                for (const auto& channel : effect.channels) {
-                    for (const auto& key : channel) {
-                        if (key.time >= 0 && key.time < effect.length) {
-                            columns.insert(x(effect.start + key.time));
-                        }
-                    }
-                }
-                for (const int column : columns) {
-                    const QPointF mark(column, bounds.bottom() - 7);
-                    p.drawPolygon(QPolygonF{mark + QPointF(0, -4), mark + QPointF(4, 0),
-                                            mark + QPointF(0, 4), mark + QPointF(-4, 0)});
-                }
-                p.restore();
-            }
-        }
-        if (dropPreview.visible) {
-            const auto drawPreview = [&](const Effect& effect) {
-                const bool newTrack = effect.track >= project.tracks.size();
-                int row = effectRow(effect.track);
-                if (newTrack) {
-                    // 预览时不为新轨道改变布局高度，暂画在最后一条已有轨道上。
-                    row = effectRow(std::max(0, int(project.tracks.size()) - 1));
-                }
-                if (row < 0) {
-                    return;
-                }
-                p.save();
-                p.setOpacity(newTrack ? 0.42 : 0.62);
-                block(blockRect(effect.start, effect.length, row),
-                      (newTrack ? tr("新轨道 · ") : QString()) + effectName(effect.kind)
-                          + QStringLiteral(" · 放置预览"),
-                      effectColor(effect.kind), false, false, 0);
-                p.restore();
-                p.setBrush(Qt::NoBrush);
-                QPen previewPen(previewOutline, 2, Qt::DashLine);
-                previewPen.setDashPattern({6, 4});
-                p.setPen(previewPen);
-                p.drawRoundedRect(blockRect(effect.start, effect.length, row)
-                                      .adjusted(1, 2, -1, -2), 5, 5);
-            };
-            if (dropPreview.effect && !dropPreview.effects.isEmpty()) {
-                for (const auto& effect : dropPreview.effects) {
-                    drawPreview(effect);
-                }
-            } else {
-                const int row = dropPreviewRow();
-                if (row >= 0) {
-                    p.save();
-                    p.setOpacity(0.62);
-                    block(blockRect(dropPreview.start, dropPreview.length, row),
-                          dropPreview.title, videoBlock, false, false, 0);
-                    p.restore();
-                    p.setBrush(Qt::NoBrush);
-                    QPen previewPen(previewOutline, 2, Qt::DashLine);
-                    previewPen.setDashPattern({6, 4});
-                    p.setPen(previewPen);
-                    p.drawRoundedRect(blockRect(dropPreview.start, dropPreview.length, row)
-                                          .adjusted(1, 2, -1, -2), 5, 5);
-                }
-            }
-        }
-        const int header = headerOffset();
-        p.fillRect(QRect(header, 0, gutter, contentBottom), headerBase);
-        for (int row = 0; row < labels.size(); ++row) {
-            const int y = top + row * rowHeight;
-            const bool active = (isVideoRow(row) && row == activeVideoTrack)
-                || (isEffectRow(row) && effectTrackAtRow(row) == activeTrack);
-            if (active) {
-                p.fillRect(QRect(header, y, gutter, rowHeight - 1), headerActive);
-            }
-            p.setPen(text);
-            const QString label = active ? QStringLiteral("▶ ") + labels[row] : labels[row];
-            p.drawText(QRect(header + 10, y, gutter - 16, rowHeight), Qt::AlignVCenter,
-                       p.fontMetrics().elidedText(label, Qt::ElideRight, gutter - 16));
-        }
-        p.save();
-        p.setClipRect(QRect(header + gutter, 0, std::max(0, width() - header - gutter), height()));
-        p.setPen(QPen(highlight, 2));
-        p.drawLine(x(position), 0, x(position), contentBottom);
-        p.fillRect(x(position) - 4, 0, 9, 7, highlight);
-        p.restore();
-        if (tool == Tool::Scissors && cutPreview >= 0) {
-            const int cutX = x(cutPreview);
-            QColor glowColor = highlight;
-            glowColor.setAlpha(55);
-            const QPen glow(glowColor, 8);
-            p.setPen(glow);
-            p.drawLine(cutX, top, cutX, contentBottom);
-            QPen cutPen(highlight, 2, Qt::DashLine);
-            cutPen.setDashPattern({6, 4});
-            p.setPen(cutPen);
-            p.drawLine(cutX, top, cutX, contentBottom);
-            p.setPen(Qt::NoPen);
-            p.setBrush(highlight);
-            QPolygonF marker;
-            marker << QPointF(cutX - 6, 0) << QPointF(cutX + 6, 0) << QPointF(cutX, 10);
-            p.drawPolygon(marker);
-            const QString label = clockText(cutPreview);
-            const int labelWidth = p.fontMetrics().horizontalAdvance(label) + 12;
-            int labelLeft = cutX + 9;
-            if (labelLeft + labelWidth > width()) {
-                labelLeft = cutX - 9 - labelWidth;
-            }
-            const QRect labelRect(std::max(0, labelLeft), top + 2, labelWidth, 20);
-            p.setPen(Qt::NoPen);
-            p.setBrush(labelBackground);
-            p.drawRoundedRect(labelRect, 3, 3);
-            p.setPen(labelText);
-            p.drawText(labelRect, Qt::AlignCenter, label);
-        }
-        const auto rangeLabel = [&](qint64 start, qint64 length, int y, const QColor& accent) {
-            if (length <= 0) {
-                return;
-            }
-            const QString text = clockText(start) + QStringLiteral(" – ") + clockText(start + length);
-            const int labelWidth = p.fontMetrics().horizontalAdvance(text) + 12;
-            const int minLeft = header + gutter + 2;
-            const int left = std::clamp(x(start) + 4, minLeft,
-                                        std::max(minLeft, width() - labelWidth - 2));
-            const QRect labelBox(left, std::max(1, y), labelWidth, 18);
-            p.setPen(QPen(accent, 1));
-            p.setBrush(labelBackground);
-            p.drawRoundedRect(labelBox, 3, 3);
-            p.setPen(labelText);
-            p.drawText(labelBox, Qt::AlignCenter, text);
-        };
-        if (draggedClip >= 0 && moved && draggedClip < project.clips.size()) {
-            const auto& clip = project.clips.at(draggedClip);
-            rangeLabel(clip.start, clip.length(), top + clip.track * rowHeight + 2, highlight);
-        }
-        if (draggingEffect && selectedEffect >= 0 && selectedEffect < project.effects.size()) {
-            const auto& effect = project.effects.at(selectedEffect);
-            rangeLabel(effect.start, effect.length,
-                       top + effectRow(effect.track) * rowHeight + 2, highlight);
-        }
-        if (rangeBegin >= 0 && rangeEnd > rangeBegin) {
-            rangeLabel(rangeBegin, rangeEnd - rangeBegin, top + 2, highlight);
-        }
-    }
-
-    void wheelEvent(QWheelEvent* event) override
-    {
-        if (!scroll || !zoomSlider) {
-            QWidget::wheelEvent(event);
-            return;
-        }
-        auto* horizontal = scroll->horizontalScrollBar();
-        auto* vertical = scroll->verticalScrollBar();
-        const QPoint delta = event->pixelDelta().isNull() ? event->angleDelta() : event->pixelDelta();
-        const int amount = delta.y() != 0 ? delta.y() : delta.x();
-        if (event->modifiers() & Qt::ControlModifier) {
-            const double multiplier = std::pow(1.20, amount / 120.0);
-            const int value = std::clamp(qRound(zoomSlider->value() * multiplier),
-                                         zoomSlider->minimum(), zoomSlider->maximum());
-            setZoom(value, event->position().x());
-        } else if (event->modifiers() & Qt::ShiftModifier || delta.x() != 0 || vertical->maximum() == 0) {
-            horizontal->setValue(horizontal->value() - amount);
-        } else {
-            vertical->setValue(vertical->value() - amount);
-        }
-        event->accept();
-    }
-
-    void dragEnterEvent(QDragEnterEvent* event) override
-    {
-        const auto* mime = event->mimeData();
-        dragActive = false;
-        dragEffect = false;
-        dragKind = -1;
-        dragPath.clear();
-        dragLength = 0;
-        dragConfigure = mime->hasFormat(configureDropMime);
-        if (mime->hasFormat(effectMime)) {
-            bool parsed = false;
-            dragKind = mime->data(effectMime).toInt(&parsed);
-            dragEffect = true;
-            dragActive = parsed && validEffectKind(dragKind);
-        } else if (mime->hasFormat(assetMime)) {
-            dragPath = QString::fromUtf8(mime->data(assetMime));
-            dragLength = mediaLength ? mediaLength(dragPath) : 0;
-            dragActive = true;
-        }
-        if (dragActive) {
-            updateDropPreview(event->position());
-            event->acceptProposedAction();
-        } else {
-            event->ignore();
-        }
-    }
-
-    void dragMoveEvent(QDragMoveEvent* event) override
-    {
-        if (!dragActive) {
-            event->ignore();
-            return;
-        }
-        updateEdgeScroll(event->position());
-        if (updateDropPreview(event->position())) {
-            event->acceptProposedAction();
-        } else {
-            event->ignore();
-        }
-        update();
-    }
-
-    void dragLeaveEvent(QDragLeaveEvent* event) override
-    {
-        clearDropPreview();
-        QWidget::dragLeaveEvent(event);
-    }
-
-    void dropEvent(QDropEvent* event) override
-    {
-        const auto request = dropRequestAt(event->position());
-        if (!request || !computeDropPreview(event->position())) {
-            clearDropPreview();
-            event->ignore();
-            return;
-        }
-        if (dragConfigure) {
-            clearDropPreview();
-            if (!configureDrop) {
-                event->ignore();
-                return;
-            }
-            event->acceptProposedAction();
-            // Finish the gesture before entering a modal dialog.
-            QTimer::singleShot(0, this, [this, request = *request] { configureDrop(request); });
-            return;
-        }
-        bool accepted = false;
-        if (dropPreview.effect) {
-            const auto kind = static_cast<EffectKind>(dropPreview.kind);
-            if (!dropPreview.effects.isEmpty()) {
-                accepted = addEffects && addEffects(dropPreview.effects);
-            } else {
-                accepted = addEffect && addEffect(kind, dropPreview.start, dropPreview.track);
-            }
-        } else {
-            if (addMedia) {
-                addMedia(dropPreview.path, dropPreview.start, dropPreview.track);
-            }
-            accepted = true;
-        }
-        clearDropPreview();
-        if (accepted) {
-            event->acceptProposedAction();
-        } else {
-            event->ignore();
-        }
-    }
-
-    void contextMenuEvent(QContextMenuEvent* event) override
-    {
-        const QPoint point = event->pos();
-        const int row = rowAt(point);
-        const int index = effectAt(point);
-        QMenu menu(this);
-        const qint64 at = timeAt(point.x());
-        if (index >= 0) {
-            selectedClips.clear();
-            selectedEffect = index;
-            activeTrack = project.effects.at(index).track;
-            resetHover();
-            if (changed) {
-                changed();
-            }
-            update();
-            menu.addAction(tr("在此剪开"), this, [this, at, row] { cutAt(at, row); });
-            menu.addAction(tr("编辑效果…"), this, [this, index] { editEffect(index); });
-            menu.addAction(tr("展开关键帧行"), this, [this] { showKeyframeLane(); });
-            menu.addAction(tr("曲线编辑器"), this, [this] { editAnimation(); });
-            if (followsMouse(project.effects.at(index).kind)) {
-                menu.addAction(trackingEnabled(project.effects.at(index)) ? tr("取消跟随鼠标") : tr("跟随鼠标"),
-                               this, [this, index] {
-                    if (index < 0 || index >= project.effects.size()) {
-                        return;
-                    }
-                    const auto& source = project.effects.at(index);
-                    auto effect = source;
-                    if (isCameraEffect(effect.kind) && trackingEnabled(effect)) {
-                        effect.manualFocus = cameraFocus(project, source,
-                            std::clamp(position, effect.start, effect.start + effect.length - 1));
-                    }
-                    setTrackingEnabled(effect, !trackingEnabled(effect));
-                    project.effects[index] = effect;
-                    if (changed) {
-                        changed();
-                    }
-                    update();
-                });
-            }
-            if (index >= 0 && index < project.effects.size()) {
-                auto* enterAction = menu.addAction(tr("开始动画"));
-                enterAction->setCheckable(true);
-                enterAction->setChecked(project.effects.at(index).enterAnimation);
-                QObject::connect(enterAction, &QAction::triggered, this, [this, index](bool checked) {
-                    if (index < 0 || index >= project.effects.size()) {
-                        return;
-                    }
-                    project.effects[index].enterAnimation = checked;
-                    if (changed) {
-                        changed();
-                    }
-                    update();
-                });
-                auto* exitAction = menu.addAction(tr("退出动画"));
-                exitAction->setCheckable(true);
-                exitAction->setChecked(project.effects.at(index).exitAnimation);
-                QObject::connect(exitAction, &QAction::triggered, this, [this, index](bool checked) {
-                    if (index < 0 || index >= project.effects.size()) {
-                        return;
-                    }
-                    project.effects[index].exitAnimation = checked;
-                    if (changed) {
-                        changed();
-                    }
-                    update();
-                });
-            }
-            menu.addAction(tr("删除效果"), this, [this] { removeSelection(); });
-        } else if (isVideoRow(row) && point.x() >= headerOffset() + gutter
-                   && clipAtPoint(point) >= 0) {
-            const int clip = clipAtPoint(point);
-            selectedEffect = -1;
-            if (!selectedClips.contains(clip)) {
-                selectedClips = {clip};
-            }
-            resetHover();
-            if (changed) {
-                changed();
-            }
-            update();
-            menu.addAction(tr("在此剪开"), this, [this, at, row] { cutAt(at, row); });
-            menu.addAction(tr("编辑素材区间…"), this, [this, clip] { editClip(clip); });
-            menu.addAction(tr("删除选中"), this, [this] { removeSelection(); });
-        } else {
-            menu.addAction(tr("添加视频轨道"), this, [this] { addVideoTrack(); });
-            menu.addAction(tr("添加效果轨道"), this, [this] { addTrack(); });
-            if (isVideoRow(row)) {
-                const int track = row;
-                menu.addAction(tr("重命名视频轨道…"), this,
-                               [this, track] { renameVideoTrack(track); });
-                menu.addAction(tr("上移视频轨道"), this,
-                               [this, track] { moveVideoTrack(track, track - 1); })
-                    ->setEnabled(track > 0);
-                menu.addAction(tr("下移视频轨道"), this,
-                               [this, track] { moveVideoTrack(track, track + 1); })
-                    ->setEnabled(track + 1 < project.videoTracks.size());
-                menu.addAction(tr("删除视频轨道"), this,
-                               [this, track] { removeVideoTrack(track); })
-                    ->setEnabled(project.videoTracks.size() > 1);
-            } else if (isEffectRow(row)) {
-                const int track = effectTrackAtRow(row);
-                menu.addAction(tr("重命名轨道…"), this, [this, track] { renameTrack(track); });
-                menu.addAction(tr("上移轨道"), this, [this, track] { moveTrack(track, track - 1); })
-                    ->setEnabled(track > 0);
-                menu.addAction(tr("下移轨道"), this, [this, track] { moveTrack(track, track + 1); })
-                    ->setEnabled(track + 1 < project.tracks.size());
-                menu.addAction(tr("删除轨道"), this, [this, track] { removeTrack(track); })
-                    ->setEnabled(project.tracks.size() > 1);
-            }
-        }
-        menu.exec(event->globalPos());
-    }
-
-    void mousePressEvent(QMouseEvent* event) override
-    {
-        if (event->button() != Qt::LeftButton) {
-            return;
-        }
-        if (stopPlayback) {
-            stopPlayback();
-        }
-        press = event->position();
-        moved = false;
-        resizeSide = 0;
-        scrub = false;
-        draggedClip = -1;
-        draggingClip = false;
-        draggingEffect = false;
-        cutting = false;
-        hoverEffect = -1;
-        hoverClip = -1;
-        hoverEdge = 0;
-        if (edgeTimer) {
-            edgeTimer->stop();
-        }
-        const qint64 time = timeAt(press.x());
-        const int row = rowAt(press);
-        if (press.x() < headerOffset() + gutter) {
-            if (isVideoRow(row)) {
-                activeVideoTrack = row;
-                update();
-            } else if (isEffectRow(row)) {
-                activeTrack = effectTrackAtRow(row);
-                update();
-            }
-            return;
-        }
-        if (tool == Tool::Scissors) {
-            if (row < 0 || row >= totalRows()) {
-                scrub = true;
-                seek(time);
-                update();
-                return;
-            }
-            cutting = true;
-            cutPreview = time;
-            setCursor(Qt::CrossCursor);
-            update();
-            return;
-        }
-        if (row < 0) {
-            scrub = true;
-            seek(time);
-            update();
-            return;
-        }
-        selectedEffect = -1;
-        if (isVideoRow(row)) {
-            activeVideoTrack = row;
-            const int clip = clipAtPoint(press);
-            if (clip < 0) {
-                if (!(event->modifiers() & Qt::ControlModifier)) {
-                    selectedClips.clear();
-                }
-                scrub = true;
-                seek(time);
-                update();
-                return;
-            }
-            if (event->modifiers() & Qt::ControlModifier) {
-                if (selectedClips.contains(clip)) {
-                    selectedClips.remove(clip);
-                } else {
-                    selectedClips.insert(clip);
-                }
-            } else {
-                selectedClips.clear();
-                selectedClips.insert(clip);
-            }
-            if (selectedClips.contains(clip)) {
-                draggedClip = clip;
-                draggingClip = true;
-                originalClip = project.clips.at(clip);
-                resizeSide = edgeAt(press.x(), originalClip.start, originalClip.length());
-            }
-            if (changed) {
-                changed();
-            }
-            update();
-            return;
-        } else if (isEffectRow(row)) {
-            selectedClips.clear();
-            activeTrack = effectTrackAtRow(row);
-            selectedEffect = effectAt(press);
-            if (selectedEffect >= 0) {
-                original = project.effects.at(selectedEffect);
-                resizeSide = edgeAt(press.x(), original.start, original.length);
-                draggingEffect = true;
-                if (changed) {
-                    changed();
-                }
-                update();
-                return;
-            }
-            scrub = true;
-        } else {
-            selectedClips.clear();
-            scrub = true;
-        }
-        seek(time);
-        update();
-    }
-
-    void mouseMoveEvent(QMouseEvent* event) override
-    {
-        const auto point = event->position();
-        if (!(event->buttons() & Qt::LeftButton)) {
-            updateHover(point);
-            return;
-        }
-        if (scrub) {
-            updateEdgeScroll(point);
-            seek(timeAt(point.x()));
-            return;
-        }
-        if (tool == Tool::Scissors) {
-            if (cutting) {
-                updateEdgeScroll(point);
-                const int row = rowAt(point);
-                if (point.x() >= headerOffset() + gutter && row >= 0
-                    && row < totalRows()) {
-                    cutPreview = timeAt(point.x());
-                    update();
-                }
-            }
-            return;
-        }
-        if (!draggingClip && !draggingEffect) {
-            return;
-        }
-        updateEdgeScroll(point);
-        dragTo(point);
-    }
-
-    void mouseReleaseEvent(QMouseEvent* event) override
-    {
-        if (tool == Tool::Scissors && cutting) {
-            cutting = false;
-            const int row = rowAt(event->position());
-            if (cutPreview >= 0 && row >= 0 && row < totalRows()) {
-                cutAt(cutPreview, row);
-            }
-            if (edgeTimer) {
-                edgeTimer->stop();
-            }
-            updateHover(event->position());
-            return;
-        }
-        if (draggedClip >= 0 && moved) {
-            finishTrim();
-            seek(position);
-        }
-        draggedClip = -1;
-        draggingClip = false;
-        draggingEffect = false;
-        scrub = false;
-        resizeSide = 0;
-        moved = false;
-        if (edgeTimer) {
-            edgeTimer->stop();
-        }
-        updateHover(event->position());
-        if (changed) {
-            changed();
-        }
-    }
-
-    void mouseDoubleClickEvent(QMouseEvent* event) override
-    {
-        if (tool == Tool::Scissors) {
-            return;
-        }
-        const int effect = effectAt(event->position());
-        if (effect >= 0) {
-            editEffect(effect);
-        } else if (event->position().x() < headerOffset() + gutter) {
-            const int row = rowAt(event->position());
-            if (isVideoRow(row)) {
-                renameVideoTrack(row);
-            } else if (isEffectRow(row)) {
-                renameTrack(effectTrackAtRow(row));
-            }
-        } else if (isVideoRow(rowAt(event->position()))) {
-            const int clip = clipAtPoint(event->position());
-            if (clip >= 0) {
-                editClip(clip);
-            }
-        }
-    }
-
-    void leaveEvent(QEvent* event) override
-    {
-        cutting = false;
-        if (edgeTimer) {
-            edgeTimer->stop();
-        }
-        if (hoverEffect >= 0 || hoverClip >= 0 || cutPreview >= 0) {
-            hoverEffect = -1;
-            hoverClip = -1;
-            hoverEdge = 0;
-            cutPreview = -1;
-            update();
-        }
-        unsetCursor();
-        QWidget::leaveEvent(event);
-    }
-
-private:
-    int headerOffset() const { return scroll ? scroll->horizontalScrollBar()->value() : 0; }
-
-    int rowAt(const QPointF& point) const
-    {
-        return point.y() < top ? -1 : int((point.y() - top) / rowHeight);
-    }
-
-    QRect blockRect(qint64 start, qint64 length, int row) const
-    {
-        const int left = x(start);
-        const int right = std::max(left + 3, x(start + length));
-        return QRect(left, top + row * rowHeight, right - left, rowHeight);
-    }
-
-    int clipAtPoint(const QPointF& point) const
-    {
-        const int row = rowAt(point);
-        if (point.x() < headerOffset() + gutter || !isVideoRow(row)) {
-            return -1;
-        }
-        for (int i = 0; i < project.clips.size(); ++i) {
-            const auto& clip = project.clips.at(i);
-            if (clip.track == row
-                && blockRect(clip.start, clip.length(), row).contains(point.toPoint())) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    int effectAt(const QPointF& point) const
-    {
-        if (point.x() < headerOffset() + gutter) {
-            return -1;
-        }
-        const int row = rowAt(point);
-        if (!isEffectRow(row)) {
-            return -1;
-        }
-        const int track = effectTrackAtRow(row);
-        for (int i = 0; i < project.effects.size(); ++i) {
-            const auto& effect = project.effects.at(i);
-            if (effect.track == track
-                && blockRect(effect.start, effect.length, row).contains(point.toPoint())) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    int edgeAt(double point, qint64 start, qint64 length) const
-    {
-        const int left = x(start);
-        const int right = std::max(left + 3, x(start + length));
-        const int width = right - left;
-        if (width <= 4) {
-            return 0;
-        }
-        const int edge = std::min(8, std::max(2, width / 4));
-        if (width <= edge * 2) {
-            return 0;
-        }
-        return std::abs(point - right) <= edge ? 1
-            : std::abs(point - left) <= edge ? -1 : 0;
-    }
-
-    void updateHover(const QPointF& point)
-    {
-        if (tool == Tool::Scissors) {
-            qint64 preview = -1;
-            const int row = rowAt(point);
-            if (point.x() >= headerOffset() + gutter && row >= 0 && row < totalRows()) {
-                preview = timeAt(point.x());
-            }
-            setCursor(preview >= 0 ? Qt::CrossCursor : Qt::ArrowCursor);
-            if (cutPreview != preview || hoverEffect != -1 || hoverClip != -1 || hoverEdge != 0) {
-                cutPreview = preview;
-                hoverEffect = -1;
-                hoverClip = -1;
-                hoverEdge = 0;
-                update();
-            }
-            return;
-        }
-        cutPreview = -1;
-        const int effect = effectAt(point);
-        int clip = -1;
-        int edge = 0;
-        if (effect >= 0) {
-            const auto& item = project.effects.at(effect);
-            edge = edgeAt(point.x(), item.start, item.length);
-            setCursor(edge ? Qt::SizeHorCursor : Qt::ArrowCursor);
-        } else if (isVideoRow(rowAt(point)) && point.x() >= headerOffset() + gutter) {
-            clip = clipAtPoint(point);
-            if (clip >= 0) {
-                const auto& item = project.clips.at(clip);
-                edge = edgeAt(point.x(), item.start, item.length());
-                setCursor(edge ? Qt::SizeHorCursor : Qt::ArrowCursor);
-            } else {
-                unsetCursor();
-            }
-        } else {
-            unsetCursor();
-        }
-        if (hoverEffect != effect || hoverClip != clip || hoverEdge != edge) {
-            hoverEffect = effect;
-            hoverClip = clip;
-            hoverEdge = edge;
-            update();
-        }
-    }
-
-    void dragTo(const QPointF& point)
-    {
-        const auto delta = qRound64((point.x() - press.x()) * 1000 / pixelsPerSecond);
-        if (std::abs(point.x() - press.x()) < 3 && rowAt(point) == rowAt(press) && !moved) {
-            return;
-        }
-        moved = true;
-        if (draggingClip && draggedClip >= 0) {
-            Clip candidate = originalClip;
-            if (resizeSide == -1) {
-                const auto length = originalClip.length();
-                const auto minLength = std::min<qint64>(100, length);
-                const auto extend = std::min(originalClip.slices.front().in, originalClip.start);
-                const auto begin = std::clamp(delta, -extend, length - minLength);
-                if (begin < 0) {
-                    candidate.slices = originalClip.slices;
-                    candidate.slices.first().in += begin;
-                    candidate.slices.first().length -= begin;
-                } else {
-                    candidate.slices = section(originalClip, begin, length);
-                }
-                candidate.start = originalClip.start + begin;
-            } else if (resizeSide == 1) {
-                const auto length = originalClip.length();
-                const auto minLength = std::min<qint64>(100, length);
-                const auto last = originalClip.slices.back();
-                const auto extend = std::max<qint64>(0, last.asset.length - last.in - last.length);
-                const auto end = std::clamp(length + delta, minLength, length + extend);
-                if (end > length) {
-                    candidate.slices = originalClip.slices;
-                    candidate.slices.last().length += end - length;
-                } else {
-                    candidate.slices = section(originalClip, 0, end);
-                }
-                candidate.start = originalClip.start;
-            } else {
-                const int targetRow = rowAt(point);
-                const int targetTrack = isVideoRow(targetRow) ? targetRow : originalClip.track;
-                qint64 left = 0;
-                qint64 right = std::numeric_limits<qint64>::max();
-                for (int i = 0; i < project.clips.size(); ++i) {
-                    if (i == draggedClip) {
-                        continue;
-                    }
-                    const auto& other = project.clips[i];
-                    if (other.track != targetTrack) {
-                        continue;
-                    }
-                    if (other.end() <= originalClip.start) {
-                        left = std::max(left, other.end());
-                    } else if (other.start >= originalClip.end()) {
-                        right = std::min(right, other.start);
-                    }
-                }
-                const qint64 latest = right == std::numeric_limits<qint64>::max()
-                    ? std::numeric_limits<qint64>::max() - originalClip.length()
-                    : right - originalClip.length();
-                candidate.track = targetTrack;
-                candidate.start = std::clamp(originalClip.start + delta, left, std::max(left, latest));
-            }
-            const bool allowed = project.canPlaceClip(candidate, draggedClip);
-            setCursor(resizeSide != 0 ? Qt::SizeHorCursor
-                                      : allowed ? Qt::ArrowCursor : Qt::ForbiddenCursor);
-            if (allowed) {
-                project.clips[draggedClip] = candidate;
-                activeVideoTrack = candidate.track;
-                changed();
-            }
-            return;
-        }
-        if (!draggingEffect || selectedEffect < 0 || project.duration() < 100) {
-            return;
-        }
-        Effect candidate = original;
-        const qint64 end = original.start + original.length;
-        if (resizeSide == 1) {
-            // 调整边界时把移动侧限制在相邻效果之间。直接拒绝越界候选会让快速拖到
-            // 相邻效果上的指针变成禁止图标，并因像素取整留下无法贴紧的缝隙。
-            qint64 maxEnd = project.duration();
-            for (int i = 0; i < project.effects.size(); ++i) {
-                const auto& other = project.effects.at(i);
-                if (i != selectedEffect && other.track == original.track
-                    && other.start >= end) {
-                    maxEnd = std::min(maxEnd, other.start);
-                }
-            }
-            const qint64 requestedEnd = std::clamp(
-                end + delta, original.start + qint64(100),
-                std::max(original.start + qint64(100), maxEnd));
-            candidate.length = requestedEnd - original.start;
-        } else if (resizeSide == -1) {
-            qint64 minStart = 0;
-            for (int i = 0; i < project.effects.size(); ++i) {
-                const auto& other = project.effects.at(i);
-                if (i != selectedEffect && other.track == original.track
-                    && other.start + other.length <= original.start) {
-                    minStart = std::max(minStart, other.start + other.length);
-                }
-            }
-            candidate.start = std::clamp(original.start + delta, minStart, end - 100);
-            candidate.length = end - candidate.start;
-            rebaseEffectContent(candidate, candidate.start - original.start);
-        } else {
-            candidate.start = std::clamp(original.start + delta, qint64(0),
-                                         project.duration() - original.length);
-            candidate.track = effectTrackAtRow(rowAt(point));
-        }
-        const bool allowed = project.canPlace(candidate, selectedEffect);
-        setCursor(resizeSide != 0 ? Qt::SizeHorCursor
-                                  : allowed ? Qt::ArrowCursor : Qt::ForbiddenCursor);
-        if (allowed) {
-            project.effects[selectedEffect] = candidate;
-            activeTrack = candidate.track;
-            changed();
-        }
-    }
-
-    void updateEdgeScroll(const QPointF& point)
-    {
-        if (!scroll || !edgeTimer) {
-            return;
-        }
-        edgePoint = point;
-        const double viewportX = point.x() - headerOffset();
-        const int width = scroll->viewport()->width();
-        if (viewportX < 26 || viewportX > width - 26) {
-            if (!edgeTimer->isActive()) {
-                edgeTimer->start();
-            }
-        } else {
-            edgeTimer->stop();
-        }
-    }
-
-    void autoEdgeScroll()
-    {
-        if (!scroll || !edgeTimer) {
-            return;
-        }
-        auto* bar = scroll->horizontalScrollBar();
-        const double viewportX = edgePoint.x() - headerOffset();
-        const int width = scroll->viewport()->width();
-        const int step = viewportX < 26 ? -28 : viewportX > width - 26 ? 28 : 0;
-        if (step == 0) {
-            edgeTimer->stop();
-            return;
-        }
-        const int old = bar->value();
-        const int value = std::clamp(old + step, bar->minimum(), bar->maximum());
-        if (value == old) {
-            edgeTimer->stop();
-            return;
-        }
-        bar->setValue(value);
-        edgePoint.setX(edgePoint.x() + (value - old));
-        if (scrub) {
-            seek(timeAt(edgePoint.x()));
-        } else if (tool == Tool::Scissors && cutting) {
-            const int row = rowAt(edgePoint);
-            if (edgePoint.x() >= headerOffset() + gutter && row >= 0
-                && row < totalRows()) {
-                cutPreview = timeAt(edgePoint.x());
-                update();
-            }
-        } else if (draggingClip || draggingEffect) {
-            dragTo(edgePoint);
-        } else if (dragActive) {
-            updateDropPreview(edgePoint);
-            update();
-        }
-    }
-
-    void moveTrack(int from, int to)
-    {
-        project.tracks.swapItemsAt(from, to);
-        for (auto& effect : project.effects) {
-            if (effect.track == from) {
-                effect.track = to;
-            } else if (effect.track == to) {
-                effect.track = from;
-            }
-        }
-        activeTrack = to;
-        resetHover();
-        changed();
-    }
-
-public:
-    static constexpr int gutter = 108;
-private:
-    static constexpr int top = 28;
-    static constexpr int rowHeight = 45;
-    QPointF press;
-    Effect original{EffectKind::Zoom, 0};
-    Clip originalClip;
-    int resizeSide{0};
-    int draggedClip{-1};
-    int hoverEffect{-1};
-    int hoverClip{-1};
-    int hoverEdge{0};
-    bool moved{false};
-    bool scrub{false};
-    bool cutting{false};
-    bool draggingClip{false};
-    bool draggingEffect{false};
-    int zoomGeneration{0};
-    QTimer* edgeTimer{nullptr};
-    QPointF edgePoint;
-    DropPreview dropPreview;
-    bool dragActive{false};
-    bool dragEffect{false};
-    bool dragConfigure{false};
-    int dragKind{-1};
-    QString dragPath;
-    qint64 dragLength{0};
-    int dropPreviewRow() const
-    {
-        return dropPreview.effect ? effectRow(dropPreview.track) : dropPreview.track;
-    }
-    int placeEffectCandidate(const Effect& base, int preferred,
-                             const QVector<Effect>& planned, int& nextNewTrack) const
-    {
-        const auto fits = [&](int track) {
-            if (track < 0 || base.start < 0 || base.length < 100
-                || base.start + base.length > project.duration()) {
-                return false;
-            }
-            for (const auto& other : project.effects) {
-                if (other.track == track && base.start < other.start + other.length
-                    && other.start < base.start + base.length) {
-                    return false;
-                }
-            }
-            for (const auto& other : planned) {
-                if (other.track == track && base.start < other.start + other.length
-                    && other.start < base.start + base.length) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (fits(preferred)) {
-            return preferred;
-        }
-        for (int t = 0; t < project.tracks.size(); ++t) {
-            if (fits(t)) {
-                return t;
-            }
-        }
-        const int chosen = std::max(nextNewTrack, int(project.tracks.size()));
-        nextNewTrack = chosen + 1;
-        return chosen;
-    }
-    std::optional<DropRequest> dropRequestAt(const QPointF& point) const
-    {
-        const int row = rowAt(point);
-        if (!dragActive || point.x() < headerOffset() + gutter || row < 0 || row >= totalRows()) {
-            return std::nullopt;
-        }
-        DropRequest request;
-        request.row = row;
-        request.time = timeAt(point.x());
-        if (dragEffect) {
-            request.kind = dragKind;
-            request.preferredTrack = isEffectRow(row) ? effectTrackAtRow(row) : activeTrack;
-            if (isVideoRow(row)) {
-                request.clipIndex = clipAtPoint(point);
-                if (request.clipIndex < 0) {
-                    return std::nullopt;
-                }
-                request.clipId = project.clips.at(request.clipIndex).settingsId;
-            }
-        } else {
-            request.path = dragPath;
-            request.mediaLength = dragLength;
-            request.preferredTrack = row;
-        }
-        return request;
-    }
-
-public:
-    DropPreview planDrop(const DropRequest& request, const DropOptions& options) const
-    {
-        DropPreview next;
-        const qint64 duration = project.duration();
-        const int kind = request.kind;
-        const int preferredTrack = options.track < 0 ? request.preferredTrack : options.track;
-        if (kind >= 0) {
-            if (!validEffectKind(kind) || duration < 100) {
-                return next;
-            }
-            const auto& automatic = options.zoom ? *options.zoom : project.autoZoom;
-            QVector<Effect> planned;
-            int nextNewTrack = int(project.tracks.size());
-            const auto place = [&](qint64 start) {
-                const qint64 length = std::min(options.effectLength, duration - start);
-                if (length < 100) {
-                    return;
-                }
-                Effect candidate = makeEffect(static_cast<EffectKind>(kind), start, length);
-                if (kind == int(EffectKind::Zoom) && options.zoom) {
-                    candidate.zoom = automatic.zoom;
-                    candidate.animation = automatic.leadMs;
-                    candidate.cameraExitMs = automatic.returnMs;
-                }
-                candidate.track = placeEffectCandidate(candidate, preferredTrack, planned,
-                                                       nextNewTrack);
-                planned.append(candidate);
-            };
-            if (request.clipIndex >= 0) {
-                if (request.clipIndex >= project.clips.size()) {
-                    return next;
-                }
-                const auto& targetClip = project.clips.at(request.clipIndex);
-                if (targetClip.length() < 100 || targetClip.settingsId != request.clipId
-                    || targetClip.track != request.row) {
-                    return next;
-                }
-                const qint64 minStart = targetClip.start;
-                const qint64 maxStart = std::min<qint64>(duration - 100, targetClip.end() - 100);
-                const bool clickBased = kind == int(EffectKind::Zoom)
-                    || kind == int(EffectKind::Circle) || kind == int(EffectKind::Mosaic)
-                    || kind == int(EffectKind::Flash);
-                const bool keyBased = kind == int(EffectKind::Key);
-                if (options.automatic && (clickBased || keyBased)) {
-                    struct Trigger { Click click; qint64 begin; qint64 end; };
-                    QVector<Trigger> events;
-                    const auto effectKind = static_cast<EffectKind>(kind);
-                    const bool zoom = effectKind == EffectKind::Zoom;
-                    const bool flows = effectKind == EffectKind::Zoom || effectKind == EffectKind::Circle;
-                    const qint64 lead = zoom ? automatic.leadMs : flows ? 180 : 0;
-                    const qint64 tail = zoom ? automatic.holdMs + automatic.returnMs
-                                           : flows ? 940 : effectKind == EffectKind::Flash ? 520
-                                                : keyBased ? 720 : 1000;
-                    qint64 sliceStart = targetClip.start;
-                    for (const auto& slice : targetClip.slices) {
-                        if (clickBased) {
-                            for (const auto& click : slice.asset.clicks) {
-                                if (click.time >= slice.in
-                                    && click.time < slice.in + slice.length) {
-                                    events.append(Trigger{{sliceStart + click.time - slice.in, click.point},
-                                                          sliceStart, sliceStart + slice.length});
-                                }
-                            }
-                        } else {
-                            for (const auto& key : slice.asset.keys) {
-                                if (key.time >= slice.in && key.time < slice.in + slice.length) {
-                                    events.append(Trigger{{sliceStart + key.time - slice.in, {}},
-                                                          sliceStart, sliceStart + slice.length});
-                                }
-                            }
-                        }
-                        sliceStart += slice.length;
-                    }
-                    std::stable_sort(events.begin(), events.end(),
-                        [](const Trigger& a, const Trigger& b) { return a.click.time < b.click.time; });
-                    QVector<qint64> starts;
-                    QVector<Trigger> triggers;
-                    QVector<qint64> lastEvents;
-                    for (const auto& event : events) {
-                        if (zoom && event.end - event.begin < 100) {
-                            continue;
-                        }
-                        const auto start = std::clamp(event.click.time - lead,
-                            zoom ? event.begin : minStart, zoom ? event.end - 100 : maxStart);
-                        if (!starts.isEmpty() && (!zoom || event.begin == triggers.last().begin)) {
-                            const auto difference = event.click.point - triggers.last().click.point;
-                            const bool close = zoom && event.click.time - lastEvents.last() <= automatic.mergeMs
-                                && std::hypot(difference.x(), difference.y()) <= automatic.mergeRadius;
-                            if (start - starts.last() < 100 || close) {
-                                lastEvents.last() = event.click.time;
-                                continue;
-                            }
-                        }
-                        starts.append(start);
-                        triggers.append(event);
-                        lastEvents.append(event.click.time);
-                    }
-                    if (!starts.isEmpty()) {
-                        QVector<Effect> candidates;
-                        for (int i = 0; i < starts.size(); ++i) {
-                            const auto cut = zoom ? triggers[i].end : targetClip.end();
-                            qint64 end = std::min(cut, std::max(starts[i] + 100, lastEvents[i] + tail));
-                            if (i + 1 < starts.size()) {
-                                end = std::min(end, starts[i + 1]);
-                            }
-                            const auto length = end - starts[i];
-                            if (length < 100) {
-                                continue;
-                            }
-                            Effect candidate = makeEffect(effectKind, starts[i], length);
-                            if (flows) {
-                                candidate.autoTarget = triggers[i].click.point;
-                                candidate.triggerOffset = std::min(triggers[i].click.time - starts[i], length - 1);
-                            }
-                            if (zoom) {
-                                candidate.autoScene = triggers[i].begin;
-                                candidate.zoom = automatic.zoom;
-                                candidate.animation = automatic.leadMs;
-                                candidate.cameraExitMs = automatic.returnMs;
-                                candidate.connectAuto = automatic.connect;
-                            } else if (keyBased) {
-                                // Fast typing changes the cap immediately instead of repeatedly fading.
-                                candidate.enterAnimation = candidates.isEmpty()
-                                    || candidates.back().start + candidates.back().length != starts[i];
-                                candidate.exitAnimation = i + 1 == starts.size() || end != starts[i + 1];
-                            }
-                            candidates.append(candidate);
-                        }
-                        const auto fitsTrack = [&](int track) {
-                            for (const auto& candidate : candidates) {
-                                for (const auto& other : project.effects) {
-                                    if (other.track == track
-                                        && candidate.start < other.start + other.length
-                                        && other.start < candidate.start + candidate.length) {
-                                        return false;
-                                    }
-                                }
-                            }
-                            return true;
-                        };
-                        int chosen = -1;
-                        if (preferredTrack >= 0 && preferredTrack < project.tracks.size()
-                            && fitsTrack(preferredTrack)) {
-                            chosen = preferredTrack;
-                        } else {
-                            for (int t = 0; t < project.tracks.size(); ++t) {
-                                if (fitsTrack(t)) {
-                                    chosen = t;
-                                    break;
-                                }
-                            }
-                        }
-                        if (chosen < 0) {
-                            chosen = std::max(nextNewTrack, int(project.tracks.size()));
-                            nextNewTrack = chosen + 1;
-                        }
-                        for (auto& candidate : candidates) {
-                            candidate.track = chosen;
-                            planned.append(candidate);
-                        }
-                    }
-                }
-                if (planned.isEmpty()) {
-                    // 没有录制点击（或不是点击放大）：仍在指针处放一个效果。
-                    const qint64 start = std::clamp(request.time, minStart, maxStart);
-                    const int kindValue = kind;
-                    if (kindValue != int(EffectKind::Key) && kindValue != int(EffectKind::Camera)) {
-                        const auto hit = project.at(start);
-                        qint64 distance = clickSnapDistance(pixelsPerSecond);
-                        qint64 snapped = start;
-                        for (const auto& click : hit.slice.asset.clicks) {
-                            const qint64 clickTime = hit.timelineStart + click.time - hit.slice.in;
-                            if (clickTime >= hit.timelineStart
-                                && clickTime < hit.timelineStart + hit.slice.length
-                                && std::abs(clickTime - start) < distance) {
-                                distance = std::abs(clickTime - start);
-                                snapped = clickTime;
-                            }
-                        }
-                        place(std::clamp(snapped, minStart, maxStart));
-                    } else {
-                        place(start);
-                    }
-                }
-            } else {
-                qint64 start = std::clamp<qint64>(request.time, 0, duration - 100);
-                if (kind != int(EffectKind::Key) && kind != int(EffectKind::Camera)) {
-                    const auto hit = project.at(start);
-                    qint64 distance = clickSnapDistance(pixelsPerSecond);
-                    qint64 snapped = start;
-                    for (const auto& click : hit.slice.asset.clicks) {
-                        const qint64 clickTime = hit.timelineStart + click.time - hit.slice.in;
-                        if (clickTime >= hit.timelineStart
-                            && clickTime < hit.timelineStart + hit.slice.length
-                            && std::abs(clickTime - start) < distance) {
-                            distance = std::abs(clickTime - start);
-                            snapped = clickTime;
-                        }
-                    }
-                    start = std::clamp(snapped, qint64(0), duration - 100);
-                }
-                place(start);
-            }
-            if (planned.isEmpty()) {
-                return next;
-            }
-            next.visible = true;
-            next.effect = true;
-            next.kind = kind;
-            next.start = planned.front().start;
-            next.length = planned.front().length;
-            next.track = planned.front().track;
-            next.title = planned.size() > 1
-                ? tr("%1 × %2 · 放置预览").arg(effectName(static_cast<EffectKind>(kind)))
-                      .arg(planned.size())
-                : effectName(static_cast<EffectKind>(kind)) + QStringLiteral(" · 放置预览");
-            next.effects = planned;
-            return next;
-        }
-        const qint64 length = options.mediaLength < 0 ? request.mediaLength : options.mediaLength;
-        const int row = preferredTrack;
-        if (!isVideoRow(row) || length <= 0 || length > request.mediaLength) {
-            return next;
-        }
-        // 第一个素材还没有任何项目时长可以限制，必须允许直接放到指针所在的时间位置。
-        const qint64 latestStart = std::max<qint64>(0, qint64(24 * 3600000) - length);
-        qint64 start = std::clamp<qint64>(request.time, 0, latestStart);
-        // 素材的吸附同样按屏幕像素换算：离同轨片段边缘在 8px 内才吸过去；
-        // 处在片段中间时不给预览，而不是不管缩放到哪都直接弹到片段末尾。
-        const qint64 snap = clickSnapDistance(pixelsPerSecond);
-        qint64 best = start;
-        qint64 bestDistance = snap + 1;
-        for (const auto& clip : project.clips) {
-            if (clip.track != row) {
-                continue;
-            }
-            const qint64 after = std::abs(start - clip.end());
-            if (after <= snap && after < bestDistance) {
-                best = clip.end();
-                bestDistance = after;
-            }
-            const qint64 beforeStart = clip.start - length;
-            if (beforeStart >= 0) {
-                const qint64 before = std::abs(start - beforeStart);
-                if (before <= snap && before < bestDistance) {
-                    best = beforeStart;
-                    bestDistance = before;
-                }
-            }
-        }
-        start = best;
-        for (const auto& clip : project.clips) {
-            if (clip.track == row && start < clip.end() && start + length > clip.start) {
-                return next;
-            }
-        }
-        next.visible = true;
-        next.effect = false;
-        next.path = request.path;
-        next.start = start;
-        next.length = length;
-        next.track = row;
-        next.title = QFileInfo(request.path).fileName() + QStringLiteral(" · 放置预览");
-        return next;
-    }
-
-private:
-    bool computeDropPreview(const QPointF& point)
-    {
-        const auto request = dropRequestAt(point);
-        dropPreview = request ? planDrop(*request, {}) : DropPreview{};
-        return dropPreview.visible;
-    }
-    bool updateDropPreview(const QPointF& point)
-    {
-        const bool wasVisible = dropPreview.visible;
-        const qint64 oldEnd = previewEnd();
-        const bool ok = computeDropPreview(point);
-        const qint64 newEnd = previewEnd();
-        if (wasVisible != dropPreview.visible || oldEnd != newEnd) {
-            updateGeometryForDuration();
-        }
-        return ok;
-    }
-
-    void clearDropPreview()
-    {
-        const bool hadPreview = dropPreview.visible;
-        dropPreview = DropPreview{};
-        dragActive = false;
-        dragEffect = false;
-        dragConfigure = false;
-        dragKind = -1;
-        dragPath.clear();
-        dragLength = 0;
-        if (edgeTimer) {
-            edgeTimer->stop();
-        }
-        if (hadPreview) {
-            updateGeometryForDuration();
-        } else {
-            update();
-        }
-    }
-};
-
-
-void Library::setConfigureDropTarget(Timeline* target)
-{
-    m_timeline = target;
-}
-
-void Library::mousePressEvent(QMouseEvent* event)
-{
-    if (event->button() == Qt::RightButton && m_timeline) {
-        if (auto* item = itemAt(event->position().toPoint())) {
-            setCurrentItem(item);
-            m_rightPressed = true;
-            m_rightDragging = false;
-            m_rightPress = event->globalPosition().toPoint();
-            m_rightMime = std::make_unique<QMimeData>();
-            m_rightMime->setData(m_type, item->data(Qt::UserRole).toString().toUtf8());
-            m_rightMime->setData(configureDropMime, QByteArrayLiteral("1"));
-            qApp->installEventFilter(this);
-            event->accept();
-            return;
-        }
-    }
-    QListWidget::mousePressEvent(event);
-}
-
-void Library::mouseMoveEvent(QMouseEvent* event)
-{
-    if (!m_rightPressed || !(event->buttons() & Qt::RightButton)) {
-        QListWidget::mouseMoveEvent(event);
-        return;
-    }
-    const QPoint global = event->globalPosition().toPoint();
-    if (!m_rightDragging
-        && (global - m_rightPress).manhattanLength() >= QApplication::startDragDistance()) {
-        m_rightDragging = true;
-    }
-    if (m_rightDragging && m_rightMime) {
-        const bool valid = updateConfigureDrag(global, event->modifiers(), false);
-        viewport()->setCursor(valid ? Qt::DragCopyCursor : Qt::ForbiddenCursor);
-    }
-    event->accept();
-}
-
-void Library::mouseReleaseEvent(QMouseEvent* event)
-{
-    if (!m_rightPressed || event->button() != Qt::RightButton) {
-        QListWidget::mouseReleaseEvent(event);
-        return;
-    }
-    m_rightPressed = false;
-    const QPoint global = event->globalPosition().toPoint();
-    const bool moved = m_rightDragging
-        || (global - m_rightPress).manhattanLength() >= QApplication::startDragDistance();
-    if (moved && m_rightMime) {
-        updateConfigureDrag(global, event->modifiers(), true);
-    } else if (!moved && m_rightMime && rect().contains(mapFromGlobal(global))) {
-        // Context-menu timing differs across platforms (press/release). A non-drag
-        // gesture emits the same existing list menu request exactly once on release.
-        const QPoint point = viewport()->mapFromGlobal(global);
-        QTimer::singleShot(0, this, [this, point] { emit customContextMenuRequested(point); });
-    }
-    clearConfigureDrag();
-    event->accept();
-}
-
-bool Library::eventFilter(QObject* watched, QEvent* event)
-{
-    if (event->type() == QEvent::ContextMenu
-        && static_cast<QContextMenuEvent*>(event)->reason() == QContextMenuEvent::Mouse) {
-        const auto* widget = qobject_cast<QWidget*>(watched);
-        if (widget && widget->window() == window()) {
-            event->accept();
-            return true;
-        }
-    } else if (m_rightPressed && m_rightDragging
-               && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
-               && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
-        if (event->type() == QEvent::KeyPress) {
-            clearConfigureDrag();
-        }
-        event->accept();
-        return true;
-    } else if (event->type() == QEvent::MouseButtonPress
-               || (event->type() == QEvent::WindowDeactivate && watched == window())) {
-        if (m_rightPressed) {
-            clearConfigureDrag();
-            m_rightPressed = false;
-        }
-        // A native context menu may follow the right release; the next press
-        // starts a new gesture and must never inherit this suppression.
-        qApp->removeEventFilter(this);
-    }
-    return QListWidget::eventFilter(watched, event);
-}
-
-bool Library::updateConfigureDrag(const QPoint& global, Qt::KeyboardModifiers modifiers, bool drop)
-{
-    if (!m_timeline || !m_rightMime) {
-        return false;
-    }
-    // Windows' native Qt QDrag synthesizes a left-button release even for a
-    // right-initiated operation. This editor-local gesture instead uses the
-    // viewport's captured press/move/release and the timeline's normal drop path.
-    const auto* under = QApplication::widgetAt(global);
-    if (!under || (under != m_timeline.data() && !m_timeline->isAncestorOf(under))) {
-        if (m_overTimeline) {
-            QDragLeaveEvent leave;
-            m_timeline->dragLeaveEvent(&leave);
-            m_overTimeline = false;
-        }
-        return false;
-    }
-    const QPoint point = m_timeline->mapFromGlobal(global);
-    if (!m_overTimeline) {
-        QDragEnterEvent enter(point, Qt::CopyAction, m_rightMime.get(), Qt::RightButton, modifiers);
-        m_timeline->dragEnterEvent(&enter);
-        m_overTimeline = enter.isAccepted();
-        if (!m_overTimeline) {
-            return false;
-        }
-    }
-    if (drop) {
-        QDropEvent event(point, Qt::CopyAction, m_rightMime.get(), Qt::NoButton, modifiers);
-        m_timeline->dropEvent(&event);
-        m_overTimeline = false;
-        return event.isAccepted();
-    }
-    QDragMoveEvent move(point, Qt::CopyAction, m_rightMime.get(), Qt::RightButton, modifiers);
-    m_timeline->dragMoveEvent(&move);
-    return move.isAccepted();
-}
-
-void Library::clearConfigureDrag()
-{
-    if (m_timeline && m_overTimeline) {
-        QDragLeaveEvent leave;
-        m_timeline->dragLeaveEvent(&leave);
-    }
-    m_overTimeline = false;
-    m_rightMime.reset();
-    if (m_rightDragging) {
-        viewport()->unsetCursor();
-    }
-}
-
-struct ExportRequest {
-    Project project;
-    qint64 start;
-    qint64 end;
-    QString path;
-    QSize size;
-};
-
-QString engineErrorText(const std::string& error, const QString& fallback)
-{
-    const QString detail = QString::fromStdString(error).trimmed();
-    return detail.isEmpty() ? fallback : detail;
-}
-
-QString exportProject(const ExportRequest& request, const std::atomic_bool& cancelled,
-                      std::atomic_int& progress)
-{
-    qInfo().noquote() << "[editor] 导出线程开始 path=" << request.path
-                      << "range=" << request.start << "-" << request.end
-                      << "size=" << request.size << "clips=" << request.project.clips.size();
-    const QFileInfo destination(request.path);
-    QTemporaryDir temp(destination.absoluteDir().filePath(QStringLiteral(".hydrocap-export-XXXXXX")));
-    if (!temp.isValid() || destination.exists()) {
-        return QObject::tr("目标文件已存在或目录不可写。");
-    }
-    const QString output = temp.filePath(destination.fileName());
-    QList<Hit> slices;
-    std::vector<media::HydrocapAudioSlice> audioSlices;
-    for (qint64 time = request.start; time < request.end;) {
-        auto hit = request.project.at(time);
-        if (hit.slice.length <= 0) {
-            hit = {};
-            hit.timelineStart = time;
-            const qint64 next = std::max(time + 1, request.project.nextClipStart(time));
-            hit.slice.length = std::min(next - time, request.end - time);
-        } else {
-            const qint64 offset = time - hit.timelineStart;
-            hit.timelineStart = time;
-            hit.slice.in += offset;
-            hit.slice.length = std::min(hit.slice.length - offset, request.end - time);
-        }
-        if (hit.slice.length <= 0) {
-            return QObject::tr("导出区间超出了素材。");
-        }
-        const qint64 framesBefore = ((time - request.start) * fps + 999) / 1000;
-        const qint64 framesAfter = ((time + hit.slice.length - request.start) * fps + 999) / 1000;
-        const qint64 sliceFrames = std::max<qint64>(1, framesAfter - framesBefore);
-        media::HydrocapAudioSlice audio;
-        if (hit.slice.asset.audio && !hit.slice.asset.path.isEmpty()) {
-            audio.path = hit.slice.asset.path.toStdString();
-        }
-        audio.startSeconds = hit.slice.in / 1000.0;
-        audio.durationSeconds = sliceFrames / double(fps);
-        audioSlices.push_back(std::move(audio));
-        time += hit.slice.length;
-        slices.append(hit);
-    }
-    const QString suffix = destination.suffix().toLower();
-    const media::HydrocapExportFormat format = suffix == QStringLiteral("webm")
-        ? media::HydrocapExportFormat::WebM
-        : suffix == QStringLiteral("mkv") ? media::HydrocapExportFormat::Mkv
-                                          : media::HydrocapExportFormat::Mp4;
-    media::HydrocapMediaExportSession session;
-    std::string error;
-    if (!session.open(output.toStdString(), format, request.size.width(), request.size.height(), fps,
-                      audioSlices, &error)) {
-        return engineErrorText(error, QObject::tr("无法启动视频编码器。"));
-    }
-    const auto fail = [&session, &output](const QString& message) {
-        session.abort();
-        QFile::remove(output);
-        return message;
-    };
-    qint64 frame = 0;
-    for (const auto& hit : slices) {
-        if (cancelled.load()) {
-            return fail(QObject::tr("已取消导出。"));
-        }
-        QImage image;
-        const bool gap = hit.slice.asset.path.isEmpty();
-        const bool imageAsset = !gap && hit.slice.asset.image;
-        const bool videoAsset = !gap && !imageAsset;
-        std::unique_ptr<media::HydrocapMediaDecoder> decoder;
-        QSize decodeSize;
-        if (videoAsset) {
-            decodeSize = hit.slice.asset.videoSize.isValid()
-                ? hit.slice.asset.videoSize.scaled(request.size, Qt::KeepAspectRatio)
-                : request.size;
-            decodeSize = QSize(std::max(2, decodeSize.width() & ~1),
-                               std::max(2, decodeSize.height() & ~1));
-            decoder = std::make_unique<media::HydrocapMediaDecoder>();
-            if (!decoder->open(hit.slice.asset.path.toStdString(), decodeSize.width(),
-                               decodeSize.height(), fps, hit.slice.in / 1000.0, &error)) {
-                return fail(QObject::tr("素材解码失败：%1")
-                                .arg(engineErrorText(error, QObject::tr("无法读取视频素材。"))));
-            }
-        } else if (gap) {
-            image = QImage(request.size, QImage::Format_RGB32);
-            image.fill(Qt::black);
-        } else {
-            QImageReader reader(hit.slice.asset.path);
-            reader.setAutoTransform(true);
-            image = reader.read();
-            if (image.isNull()) {
-                return fail(QObject::tr("无法读取图片素材。"));
-            }
-        }
-        const qint64 endFrame =
-            ((hit.timelineStart + hit.slice.length - request.start) * fps + 999) / 1000;
-        while (frame < endFrame) {
-            if (cancelled.load()) {
-                return fail(QObject::tr("已取消导出。"));
-            }
-            if (videoAsset) {
-                media::HydrocapBgraFrame decoded;
-                const auto result = decoder->read(decoded, &error);
-                if (result == media::HydrocapMediaDecoder::ReadResult::Error) {
-                    return fail(QObject::tr("素材解码失败：%1")
-                                    .arg(engineErrorText(error, QObject::tr("无法解码素材。"))));
-                }
-                if (result == media::HydrocapMediaDecoder::ReadResult::Frame && decoded.width > 0
-                    && decoded.height > 0
-                    && decoded.pixels.size() >= std::size_t(decoded.width) * decoded.height * 4) {
-                    image = QImage(reinterpret_cast<const uchar*>(decoded.pixels.data()), decoded.width,
-                                   decoded.height, decoded.width * 4, QImage::Format_ARGB32).copy();
-                } else if (image.isNull()) {
-                    return fail(QObject::tr("素材解码失败：素材帧不足。"));
-                }
-            }
-            QImage rendered = renderFrame(image, request.project,
-                                          request.start + frame * 1000 / fps, request.size);
-            if (rendered.isNull()) {
-                return fail(QObject::tr("无法渲染视频帧。"));
-            }
-            if (rendered.format() != QImage::Format_RGB32) {
-                rendered = rendered.convertToFormat(QImage::Format_RGB32);
-            }
-            media::HydrocapBgraFrame bgra;
-            bgra.width = rendered.width();
-            bgra.height = rendered.height();
-            bgra.pixels.resize(std::size_t(bgra.width) * bgra.height * 4);
-            const qsizetype rowBytes = bgra.width * 4;
-            for (int y = 0; y < bgra.height; ++y) {
-                std::memcpy(bgra.pixels.data() + std::size_t(y) * rowBytes, rendered.constScanLine(y),
-                            std::size_t(rowBytes));
-            }
-            if (!session.writeFrame(bgra, &error)) {
-                return fail(QObject::tr("视频编码失败：%1")
-                                .arg(engineErrorText(error, QObject::tr("无法写入视频帧。"))));
-            }
-            ++frame;
-            const qint64 total = std::max<qint64>(1, (request.end - request.start) * fps);
-            progress.store(int(std::min<qint64>(99, frame * 100000 / total)));
-        }
-    }
-    if (cancelled.load()) {
-        return fail(QObject::tr("已取消导出。"));
-    }
-    if (!session.finish(&error)) {
-        return fail(QObject::tr("视频编码失败：%1")
-                        .arg(engineErrorText(error, QObject::tr("无法完成导出。"))));
-    }
-    if (cancelled.load()) {
-        QFile::remove(output);
-        return QObject::tr("已取消导出。");
-    }
-    if (!QFile::rename(output, request.path)) {
-        return QObject::tr("无法保存导出文件。");
-    }
-    qInfo().noquote() << "[editor] 导出线程完成 path=" << request.path << "frames=" << frame;
-    return {};
-}
 
 } // namespace
 
@@ -4630,8 +822,129 @@ struct HydrocapEditorWindow::Workspace {
     QMediaPlayer* player;
     QVideoSink* sink;
     QAudioOutput* audioOutput;
+    struct AsyncFrameSlot {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::condition_variable drainedCv;
+        QVideoFrame pendingFrame;
+        std::uint64_t pendingRevision{0};
+        bool hasPending{false};
+        bool converting{false};
+        bool accepting{true};
+        QImage readyImage;
+        std::uint64_t readyRevision{0};
+        bool stopping{false};
+        std::thread worker;
+
+        AsyncFrameSlot()
+        {
+            worker = std::thread([this] {
+                while (true) {
+                    QVideoFrame local;
+                    std::uint64_t rev = 0;
+                    {
+                        std::unique_lock lock(mutex);
+                        cv.wait(lock, [this] { return stopping || hasPending; });
+                        if (stopping) {
+                            pendingFrame = QVideoFrame{};
+                            return;
+                        }
+                        local = std::move(pendingFrame);
+                        pendingFrame = QVideoFrame{};
+                        rev = pendingRevision;
+                        hasPending = false;
+                        converting = true;
+                    }
+                    // 在后台线程执行 QVideoFrame::toImage() 并立刻释放底层硬件解码表面，
+                    // 避免 GUI 线程同步回读卡顿或耗尽 D3D11 解码表面池。
+                    QImage converted = local.isValid() ? local.toImage() : QImage();
+                    local = QVideoFrame{};
+                    {
+                        std::lock_guard lock(mutex);
+                        converting = false;
+                        if (!stopping && accepting && !converted.isNull() && rev > readyRevision) {
+                            readyImage = std::move(converted);
+                            readyRevision = rev;
+                        }
+                    }
+                    drainedCv.notify_all();
+                }
+            });
+        }
+
+        ~AsyncFrameSlot() { stop(); }
+
+        void submit(const QVideoFrame& frame, std::uint64_t rev)
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (stopping || !accepting) {
+                    return;
+                }
+                pendingFrame = frame;
+                pendingRevision = rev;
+                hasPending = true;
+            }
+            cv.notify_one();
+        }
+
+        bool takeLatest(std::uint64_t afterRevision, QImage& outImage, std::uint64_t& outRevision)
+        {
+            std::lock_guard lock(mutex);
+            if (readyRevision > afterRevision && !readyImage.isNull()) {
+                outImage = std::move(readyImage);
+                outRevision = readyRevision;
+                return true;
+            }
+            return false;
+        }
+
+        void clear(std::uint64_t floorRevision, bool pauseAccepting = false)
+        {
+            std::unique_lock lock(mutex);
+            if (pauseAccepting) {
+                accepting = false;
+            }
+            pendingFrame = QVideoFrame{};
+            hasPending = false;
+            readyImage = QImage();
+            if (readyRevision < floorRevision) {
+                readyRevision = floorRevision;
+            }
+            drainedCv.wait(lock, [this] { return !converting; });
+            readyImage = QImage();
+            if (readyRevision < floorRevision) {
+                readyRevision = floorRevision;
+            }
+        }
+
+        void resume()
+        {
+            std::lock_guard lock(mutex);
+            accepting = true;
+        }
+
+        void stop()
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (stopping) {
+                    return;
+                }
+                stopping = true;
+                pendingFrame = QVideoFrame{};
+                hasPending = false;
+                readyImage = QImage();
+            }
+            cv.notify_all();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    };
     // A notification contains no decoder frame and can be updated from the renderer thread.
     std::shared_ptr<std::atomic_uint64_t> frameRevision{std::make_shared<std::atomic_uint64_t>(0)};
+    std::shared_ptr<AsyncFrameSlot> frameConverter{std::make_shared<AsyncFrameSlot>()};
     std::uint64_t displayedRevision{0};
     QSize previewSize;
     qint64 renderedPosition{-1};
@@ -4671,6 +984,25 @@ struct HydrocapEditorWindow::Workspace {
     std::optional<SettingsPreview> settingsPreview;
     std::atomic_bool cancelled{false};
     std::atomic_int exportProgress{0};
+    HydrocapEditorHistory history;
+    bool suppressHistory{false};
+    QString projectFilePath;
+    QPushButton* undoButton{nullptr};
+    QPushButton* redoButton{nullptr};
+    QPushButton* saveProjectButton{nullptr};
+    QPushButton* openProjectButton{nullptr};
+    QPushButton* subtitleButton{nullptr};
+
+    void recordUndoPoint();
+    void updateHistoryButtons();
+    bool undoEdit();
+    bool redoEdit();
+    void saveProjectInteractive();
+    void openProjectInteractive();
+    bool saveProjectFile(const QString& filePath, QString* error = nullptr);
+    bool loadProjectFile(const QString& filePath, QString* error = nullptr);
+    void openSubtitleDialog();
+    [[nodiscard]] int sourceNativeFps() const;
 };
 
 HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window(owner)
@@ -4880,6 +1212,16 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     toolGroup->setObjectName(QStringLiteral("editorToolGroup"));
     tools->addWidget(toolGroup);
     tools->addSpacing(10);
+    undoButton = editorIconButton(lower, icon(HydrocapIcon::Undo), tr("撤销（Ctrl+Z）"));
+    undoButton->setObjectName(QStringLiteral("editorUndo"));
+    undoButton->setEnabled(false);
+    redoButton = new HydrocapFlatButton(tr("重做"), lower);
+    redoButton->setObjectName(QStringLiteral("editorRedo"));
+    redoButton->setToolTip(tr("重做（Ctrl+Y）"));
+    redoButton->setEnabled(false);
+    tools->addWidget(undoButton);
+    tools->addWidget(redoButton);
+    tools->addSpacing(10);
     auto* addVideoTrackButton = editorIconButton(lower, icon(HydrocapIcon::VideoTrackPlus), tr("添加视频轨道"));
     addVideoTrackButton->setObjectName(QStringLiteral("editorAddVideoTrack"));
     auto* addTrackButton = editorIconButton(lower, icon(HydrocapIcon::ListPlus), tr("添加效果轨道"));
@@ -4909,6 +1251,14 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     keyframeLaneToggle->setEnabled(false);
     keyframeLaneToggle->setToolTip(tr("展开所选效果的关键帧，直接在时间线移动、跳转和删除"));
     tools->addWidget(keyframeLaneToggle);
+    saveProjectButton = new HydrocapFlatButton(tr("保存工程"), lower);
+    saveProjectButton->setObjectName(QStringLiteral("editorSaveProject"));
+    saveProjectButton->setToolTip(tr("保存为 .hcap.json 工程文件（Ctrl+S）"));
+    openProjectButton = new HydrocapFlatButton(tr("打开工程"), lower);
+    openProjectButton->setObjectName(QStringLiteral("editorOpenProject"));
+    openProjectButton->setToolTip(tr("打开 .hcap.json 工程文件（Ctrl+O）"));
+    tools->addWidget(saveProjectButton);
+    tools->addWidget(openProjectButton);
     auto* zoom = new QSlider(Qt::Horizontal, lower);
     zoom->setObjectName(QStringLiteral("editorTimelineZoom"));
     zoom->setRange(12, 600);
@@ -4951,6 +1301,9 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     status = new QLabel(&window);
     status->setObjectName(QStringLiteral("editorStatus"));
     status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    subtitleButton = new HydrocapFlatButton(tr("字幕与配音…"), &window);
+    subtitleButton->setObjectName(QStringLiteral("editorSubtitles"));
+    subtitleButton->setToolTip(tr("打开字幕编辑、语音识别与配音合成对话框"));
     exportButton = new HydrocapFlatButton(tr("导出…"), &window);
     exportButton->setProperty("hydrocapPrimary", true);
     exportButton->setIcon(icon(HydrocapIcon::Download));
@@ -4958,6 +1311,7 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     setEditorButtonIcon(exportButton, icon(HydrocapIcon::Download), tr("导出…"));
     exportButton->setObjectName(QStringLiteral("editorExport"));
     footer->addWidget(status, 1);
+    footer->addWidget(subtitleButton);
     footer->addWidget(exportButton);
     root->addLayout(footer);
 
@@ -5107,7 +1461,42 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     button(erase, [this] { remove(); });
     button(markIn, [this] { timeline->rangeBegin = timeline->position; timeline->update(); });
     button(markOut, [this] { timeline->rangeEnd = timeline->position; timeline->update(); });
+    button(undoButton, [this] { (void)undoEdit(); });
+    button(redoButton, [this] { (void)redoEdit(); });
+    button(saveProjectButton, [this] { saveProjectInteractive(); });
+    button(openProjectButton, [this] { openProjectInteractive(); });
+    button(subtitleButton, [this] { openSubtitleDialog(); });
     button(exportButton, [this] { exportVideo(); });
+    const auto textInputFocused = [] {
+        QWidget* focus = QApplication::focusWidget();
+        return focus != nullptr
+            && (qobject_cast<QLineEdit*>(focus) != nullptr
+                || qobject_cast<QAbstractSpinBox*>(focus) != nullptr);
+    };
+    auto* undoShortcut = new QShortcut(QKeySequence::Undo, &window);
+    QObject::connect(undoShortcut, &QShortcut::activated, &window, [this, textInputFocused] {
+        if (!textInputFocused()) {
+            (void)undoEdit();
+        }
+    });
+    auto* redoShortcut = new QShortcut(QKeySequence::Redo, &window);
+    QObject::connect(redoShortcut, &QShortcut::activated, &window, [this, textInputFocused] {
+        if (!textInputFocused()) {
+            (void)redoEdit();
+        }
+    });
+    // Windows 下 QKeySequence::Redo 已包含 Ctrl+Y；补充不冲突的 Ctrl+Shift+Z 兼容习惯。
+    auto* redoShiftZShortcut =
+        new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z), &window);
+    QObject::connect(redoShiftZShortcut, &QShortcut::activated, &window, [this, textInputFocused] {
+        if (!textInputFocused()) {
+            (void)redoEdit();
+        }
+    });
+    auto* saveShortcut = new QShortcut(QKeySequence::Save, &window);
+    QObject::connect(saveShortcut, &QShortcut::activated, &window, [this] { saveProjectInteractive(); });
+    auto* openShortcut = new QShortcut(QKeySequence::Open, &window);
+    QObject::connect(openShortcut, &QShortcut::activated, &window, [this] { openProjectInteractive(); });
     QObject::connect(mediaSearch, &QLineEdit::textChanged, &window, [this] { applyAssetFilter(); });
     QObject::connect(mediaFilter, &QComboBox::currentIndexChanged, &window,
                      [this] { applyAssetFilter(); });
@@ -5165,10 +1554,11 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
         timeline->setZoom(value, center);
         updateKeyframeLanes();
     });
-    // Let the sink replace its current frame in place. A queued signal would retain
-    // every hardware surface until the GUI thread gets around to consuming it.
-    QObject::connect(sink, &QVideoSink::videoFrameChanged, &window, [revision = frameRevision] {
-        revision->fetch_add(1, std::memory_order_relaxed);
+    // 单槽交接给后台转码线程：未消费的旧硬件表面会被立刻覆盖释放，GUI 线程不做同步 toImage() 回读。
+    QObject::connect(sink, &QVideoSink::videoFrameChanged, &window,
+                     [revision = frameRevision, converter = frameConverter](const QVideoFrame& frame) {
+        const auto rev = revision->fetch_add(1, std::memory_order_relaxed) + 1;
+        converter->submit(frame, rev);
     }, Qt::DirectConnection);
     QObject::connect(player, &QMediaPlayer::mediaStatusChanged, &window, [this](QMediaPlayer::MediaStatus state) {
         if (state == QMediaPlayer::InvalidMedia || state == QMediaPlayer::StalledMedia
@@ -5356,6 +1746,9 @@ HydrocapEditorWindow::Workspace::~Workspace()
     }
     player->stop();
     player->setSource({});
+    if (frameConverter) {
+        frameConverter->stop();
+    }
     qInfo().noquote() << "[editor] Workspace 析构完成";
 }
 
@@ -5366,9 +1759,19 @@ void HydrocapEditorWindow::Workspace::releaseMedia()
     pendingSeek = -1;
     stop();
     previewTimer->stop();
+    if (frameConverter) {
+        const auto floorRev = frameRevision->fetch_add(1, std::memory_order_relaxed) + 1;
+        frameConverter->clear(floorRev, /*pauseAccepting=*/true);
+        displayedRevision = floorRev;
+    }
     player->stop();
     player->setSource({});
     sink->setVideoFrame({});
+    if (frameConverter) {
+        const auto floorRev = frameRevision->fetch_add(1, std::memory_order_relaxed) + 1;
+        frameConverter->clear(floorRev, /*pauseAccepting=*/true);
+        displayedRevision = floorRev;
+    }
     lastFrame = {};
     current = {};
     cancelProxy();
@@ -5537,6 +1940,9 @@ void HydrocapEditorWindow::Workspace::open(const QString& path, const QString& d
 {
     qInfo().noquote() << "[editor] 打开录制 path=" << path << "directory=" << directory;
     const bool reopening = std::exchange(mediaSuspended, false);
+    if (frameConverter) {
+        frameConverter->resume();
+    }
     previewTimer->start();
     const QString sourcePath = path.isEmpty() ? QString() : normalizedAssetPath(path);
     if (!directory.isEmpty()) {
@@ -5565,11 +1971,13 @@ void HydrocapEditorWindow::Workspace::open(const QString& path, const QString& d
         return;
     }
     stop();
+    const QScopedValueRollback historyGuard(suppressHistory, true);
     if (!original.isEmpty()) {
         drafts.insert(original, project);
     }
     project = drafts.value(sourcePath);
     original = sourcePath;
+    projectFilePath.clear();
     timeline->selectedClips.clear();
     timeline->selectedEffect = -1;
     timeline->activeTrack = 0;
@@ -5596,6 +2004,8 @@ void HydrocapEditorWindow::Workspace::open(const QString& path, const QString& d
         }
         update();
     }
+    history.reset(captureSnapshot(project));
+    updateHistoryButtons();
     fitTimelineZoom(sourcePath);
     qInfo().noquote() << "[editor] 打开录制完成 clips=" << project.clips.size()
                       << "duration=" << project.duration();
@@ -5763,16 +2173,25 @@ void HydrocapEditorWindow::Workspace::loadPreviewFrame(const Project& source, qi
     if (newMedia) {
         pendingSeek = -1;
         lastFrame = {};
-        displayedRevision = frameRevision->load(std::memory_order_relaxed);
         cancelProxy();
         status->clear();
         player->setSource({});
+        if (frameConverter) {
+            const auto floorRev = frameRevision->fetch_add(1, std::memory_order_relaxed) + 1;
+            frameConverter->clear(floorRev, /*pauseAccepting=*/false);
+            displayedRevision = floorRev;
+        } else {
+            displayedRevision = frameRevision->load(std::memory_order_relaxed);
+        }
     }
     if (hit.slice.asset.image && lastFrame.isNull()) {
         QImageReader reader(hit.slice.asset.path);
         reader.setAutoTransform(true);
         lastFrame = reader.read();
     } else if (!hit.slice.asset.image && !hit.slice.asset.path.isEmpty()) {
+        if (frameConverter) {
+            frameConverter->resume();
+        }
         const qint64 local = hit.slice.in + position - hit.timelineStart;
         if (player->source().isEmpty()) {
             pendingSeek = local;
@@ -6042,9 +2461,237 @@ void HydrocapEditorWindow::Workspace::update()
     updatePlayhead();
     if (!interacting) {
         refreshPreview();
+        recordUndoPoint();
     } else {
         updatePreviewHandles();
     }
+}
+
+void HydrocapEditorWindow::Workspace::recordUndoPoint()
+{
+    if (suppressHistory || settingsPreview.has_value() || timeline == nullptr
+        || timeline->isDragging() || timeline->isScrubbing() || previewDragEffect >= 0) {
+        return;
+    }
+    if (history.commit(captureSnapshot(project))) {
+        updateHistoryButtons();
+    }
+}
+
+void HydrocapEditorWindow::Workspace::updateHistoryButtons()
+{
+    if (undoButton != nullptr) {
+        undoButton->setEnabled(history.canUndo());
+    }
+    if (redoButton != nullptr) {
+        redoButton->setEnabled(history.canRedo());
+    }
+}
+
+bool HydrocapEditorWindow::Workspace::undoEdit()
+{
+    if (!history.canUndo()) {
+        return false;
+    }
+    stop();
+    previewDragEffect = -1;
+    if (!closeSettings()) {
+        return false;
+    }
+    ProjectSnapshot snapshot;
+    if (!history.undo(snapshot)) {
+        return false;
+    }
+    const QScopedValueRollback historyGuard(suppressHistory, true);
+    applySnapshot(project, snapshot);
+    const qint64 total = project.duration();
+    if (timeline->rangeBegin >= 0) {
+        timeline->rangeBegin = std::clamp<qint64>(timeline->rangeBegin, 0, total);
+    }
+    if (timeline->rangeEnd >= 0) {
+        timeline->rangeEnd = std::clamp<qint64>(timeline->rangeEnd, 0, total);
+    }
+    timeline->selectedClips.clear();
+    timeline->selectedEffect = -1;
+    timeline->activeVideoTrack = std::clamp(timeline->activeVideoTrack, 0,
+                                            std::max(0, int(project.videoTracks.size()) - 1));
+    timeline->activeTrack = std::clamp(timeline->activeTrack, 0,
+                                       std::max(0, int(project.tracks.size()) - 1));
+    timeline->resetHover();
+    seek(std::clamp<qint64>(timeline->position, 0, total));
+    updateHistoryButtons();
+    status->setText(tr("已撤销"));
+    return true;
+}
+
+bool HydrocapEditorWindow::Workspace::redoEdit()
+{
+    if (!history.canRedo()) {
+        return false;
+    }
+    stop();
+    previewDragEffect = -1;
+    if (!closeSettings()) {
+        return false;
+    }
+    ProjectSnapshot snapshot;
+    if (!history.redo(snapshot)) {
+        return false;
+    }
+    const QScopedValueRollback historyGuard(suppressHistory, true);
+    applySnapshot(project, snapshot);
+    const qint64 total = project.duration();
+    if (timeline->rangeBegin >= 0) {
+        timeline->rangeBegin = std::clamp<qint64>(timeline->rangeBegin, 0, total);
+    }
+    if (timeline->rangeEnd >= 0) {
+        timeline->rangeEnd = std::clamp<qint64>(timeline->rangeEnd, 0, total);
+    }
+    timeline->selectedClips.clear();
+    timeline->selectedEffect = -1;
+    timeline->activeVideoTrack = std::clamp(timeline->activeVideoTrack, 0,
+                                            std::max(0, int(project.videoTracks.size()) - 1));
+    timeline->activeTrack = std::clamp(timeline->activeTrack, 0,
+                                       std::max(0, int(project.tracks.size()) - 1));
+    timeline->resetHover();
+    seek(std::clamp<qint64>(timeline->position, 0, total));
+    updateHistoryButtons();
+    status->setText(tr("已重做"));
+    return true;
+}
+
+void HydrocapEditorWindow::Workspace::saveProjectInteractive()
+{
+    const QFileInfo source(original);
+    const QString suggested = !projectFilePath.isEmpty() ? projectFilePath
+        : !original.isEmpty()
+            ? source.dir().filePath(source.completeBaseName() + QStringLiteral(".hcap.json"))
+            : QStringLiteral("project.hcap.json");
+    QString target = QFileDialog::getSaveFileName(
+        &window, tr("保存剪辑工程"), suggested, tr("Hydrocap 工程 (*.hcap.json);;JSON (*.json)"),
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (target.isEmpty()) {
+        return;
+    }
+    if (!target.endsWith(QStringLiteral(".hcap.json"), Qt::CaseInsensitive)
+        && !target.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive)) {
+        target += QStringLiteral(".hcap.json");
+    }
+    QString error;
+    if (!saveProjectFile(target, &error)) {
+        showErrorNotice(&window, tr("工程保存失败"), error);
+    }
+}
+
+void HydrocapEditorWindow::Workspace::openProjectInteractive()
+{
+    const QString startDir = !original.isEmpty() ? QFileInfo(original).absolutePath() : QString();
+    const QString chosen = QFileDialog::getOpenFileName(
+        &window, tr("打开剪辑工程"), startDir, tr("Hydrocap 工程 (*.hcap.json);;JSON (*.json)"),
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (chosen.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!loadProjectFile(chosen, &error)) {
+        showErrorNotice(&window, tr("工程加载失败"), error);
+    }
+}
+
+bool HydrocapEditorWindow::Workspace::saveProjectFile(const QString& filePath, QString* error)
+{
+    if (!saveProjectJson(project, original, filePath, error)) {
+        return false;
+    }
+    projectFilePath = filePath;
+    status->setText(tr("已保存工程 %1").arg(QDir::toNativeSeparators(filePath)));
+    return true;
+}
+
+bool HydrocapEditorWindow::Workspace::loadProjectFile(const QString& filePath, QString* error)
+{
+    Project loaded;
+    QString loadedOriginal;
+    if (!loadProjectJson(filePath, loaded, loadedOriginal, error)) {
+        return false;
+    }
+    stop();
+    if (!closeSettings()) {
+        if (error != nullptr) {
+            *error = tr("请先关闭或保存未完成的属性编辑。");
+        }
+        return false;
+    }
+    const QScopedValueRollback historyGuard(suppressHistory, true);
+    project = std::move(loaded);
+    original = loadedOriginal;
+    projectFilePath = filePath;
+    for (const auto& clip : project.clips) {
+        for (const auto& slice : clip.slices) {
+            if (!slice.asset.path.isEmpty()) {
+                const QString normalized = normalizedAssetPath(slice.asset.path);
+                if (QFileInfo::exists(normalized)) {
+                    addLibraryPath(normalized);
+                }
+                assetCache.insert(normalized, slice.asset);
+            }
+        }
+    }
+    timeline->selectedClips.clear();
+    timeline->selectedEffect = -1;
+    timeline->activeTrack = 0;
+    timeline->activeVideoTrack = 0;
+    timeline->rangeBegin = timeline->rangeEnd = -1;
+    timeline->resetHover();
+    seek(0);
+    history.reset(captureSnapshot(project));
+    updateHistoryButtons();
+    status->setText(tr("已打开工程 %1").arg(QDir::toNativeSeparators(filePath)));
+    return true;
+}
+
+void HydrocapEditorWindow::Workspace::openSubtitleDialog()
+{
+    QString targetPath = original;
+    if (targetPath.isEmpty()) {
+        for (const auto& clip : project.clips) {
+            for (const auto& slice : clip.slices) {
+                if (!slice.asset.image && !slice.asset.path.isEmpty()) {
+                    targetPath = slice.asset.path;
+                    break;
+                }
+            }
+            if (!targetPath.isEmpty()) {
+                break;
+            }
+        }
+    }
+    if (targetPath.isEmpty() || !QFileInfo::exists(targetPath)) {
+        showErrorNotice(&window, tr("字幕与配音"), tr("请先打开或添加可编辑的视频素材。"));
+        return;
+    }
+    stop();
+    HydrocapSubtitleDialog dialog(targetPath, &window);
+    dialog.setObjectName(QStringLiteral("editorSubtitleDialog"));
+    dialog.exec();
+}
+
+int HydrocapEditorWindow::Workspace::sourceNativeFps() const
+{
+    if (!original.isEmpty()) {
+        const auto found = assetCache.constFind(original);
+        if (found != assetCache.cend() && found->fps > 0) {
+            return std::clamp(found->fps, 1, 120);
+        }
+    }
+    for (const auto& clip : project.clips) {
+        for (const auto& slice : clip.slices) {
+            if (!slice.asset.image && slice.asset.fps > 0) {
+                return std::clamp(slice.asset.fps, 1, 120);
+            }
+        }
+    }
+    return 30;
 }
 
 void HydrocapEditorWindow::Workspace::updatePlayhead()
@@ -6469,12 +3116,11 @@ void HydrocapEditorWindow::Workspace::consumePreviewFrame()
     }
 
     bool newImage = false;
-    const auto revision = frameRevision->load(std::memory_order_relaxed);
-    if (revision != displayedRevision && !current.slice.asset.image && !current.slice.asset.path.isEmpty()) {
-        displayedRevision = revision;
-        // Only the current surface is borrowed, and it is released before rendering the effects.
-        auto image = sink->videoFrame().toImage();
-        if (!image.isNull()) {
+    if (!current.slice.asset.image && !current.slice.asset.path.isEmpty() && frameConverter) {
+        QImage image;
+        std::uint64_t readyRev = displayedRevision;
+        if (frameConverter->takeLatest(displayedRevision, image, readyRev)) {
+            displayedRevision = readyRev;
             lastFrame = std::move(image);
             newImage = true;
             if (priming) {
@@ -6686,12 +3332,13 @@ void HydrocapEditorWindow::Workspace::movePreviewEdit(const QPointF& point)
 
 void HydrocapEditorWindow::Workspace::endPreviewEdit()
 {
-    if (previewDragEffect >= 0 && previewDragEffect < project.effects.size()) {
+    const int finished = previewDragEffect;
+    previewDragEffect = -1;
+    previewDragKind = 0;
+    if (finished >= 0 && finished < project.effects.size()) {
         timeline->resetHover();
         update();
     }
-    previewDragEffect = -1;
-    previewDragKind = 0;
     status->clear();
 }
 
@@ -8085,8 +4732,30 @@ void HydrocapEditorWindow::Workspace::exportVideo()
             resolution->addItem(tr("%1 × %2").arg(size.width()).arg(size.height()), size);
         }
     }
+    auto* fpsBox = new HydrocapComboBox(&dialog);
+    fpsBox->setObjectName(QStringLiteral("editorExportFps"));
+    const int nativeFps = sourceNativeFps();
+    fpsBox->addItem(tr("原始帧率 (%1 fps)").arg(nativeFps), nativeFps);
+    for (int presetFps : {24, 30, 60}) {
+        if (presetFps != nativeFps) {
+            fpsBox->addItem(tr("%1 fps").arg(presetFps), presetFps);
+        }
+    }
+    auto* qualityBox = new HydrocapComboBox(&dialog);
+    qualityBox->setObjectName(QStringLiteral("editorExportQuality"));
+    qualityBox->addItem(tr("标准（推荐）"), int(media::HydrocapExportQuality::Medium));
+    qualityBox->addItem(tr("高画质"), int(media::HydrocapExportQuality::High));
+    qualityBox->addItem(tr("小体积"), int(media::HydrocapExportQuality::Low));
+    auto* encoderBox = new HydrocapComboBox(&dialog);
+    encoderBox->setObjectName(QStringLiteral("editorExportEncoder"));
+    encoderBox->addItem(tr("自动"), int(media::HydrocapExportEncoder::Auto));
+    encoderBox->addItem(tr("硬件优先"), int(media::HydrocapExportEncoder::Hardware));
+    encoderBox->addItem(tr("软件兼容"), int(media::HydrocapExportEncoder::Software));
     form->addRow(tr("格式"), format);
     form->addRow(tr("分辨率"), resolution);
+    form->addRow(tr("帧率"), fpsBox);
+    form->addRow(tr("画质"), qualityBox);
+    form->addRow(tr("编码器"), encoderBox);
     form->addRow(tr("范围"), scope);
     form->addRow(tr("起点"), from);
     form->addRow(tr("终点"), to);
@@ -8103,10 +4772,17 @@ void HydrocapEditorWindow::Workspace::exportVideo()
         showErrorNotice(&window, tr("剪辑提示"), tr("请选中素材或效果，或设置有效的导出区间。"));
         return;
     }
+    const int chosenFps = std::clamp(fpsBox->currentData().toInt(), 1, 120);
+    media::HydrocapExportOptions exportOptions;
+    exportOptions.quality =
+        static_cast<media::HydrocapExportQuality>(qualityBox->currentData().toInt());
+    exportOptions.encoder =
+        static_cast<media::HydrocapExportEncoder>(encoderBox->currentData().toInt());
     const auto suffix = format->currentText().toLower();
     qInfo().noquote() << "[editor] 导出参数 format=" << format->currentText()
                       << "scope=" << scope->currentText() << "range=" << start << "-" << end
-                      << "resolution=" << resolution->currentData().toSize();
+                      << "resolution=" << resolution->currentData().toSize()
+                      << "fps=" << chosenFps;
     const QFileInfo source(original);
     exportPath = QFileDialog::getSaveFileName(&window, tr("保存导出视频"),
         source.dir().filePath(source.completeBaseName() + QStringLiteral("_edit.") + suffix),
@@ -8127,7 +4803,8 @@ void HydrocapEditorWindow::Workspace::exportVideo()
     setEditorButtonIcon(exportButton, icon(HydrocapIcon::Stop), tr("取消导出"));
     exportButton->setText(tr("取消导出"));
     exportTimer->start();
-    const ExportRequest request{project, start, end, exportPath, resolution->currentData().toSize()};
+    const ExportRequest request{project, start, end, exportPath, resolution->currentData().toSize(),
+                                chosenFps, exportOptions};
     exportWatcher->setFuture(QtConcurrent::run([this, request] {
         return exportProject(request, cancelled, exportProgress);
     }));
@@ -8166,6 +4843,43 @@ void HydrocapEditorWindow::openRecording(const QString& path, const QString& dir
     }
     raise();
     activateWindow();
+}
+
+bool HydrocapEditorWindow::undo()
+{
+    return m_workspace != nullptr && m_workspace->undoEdit();
+}
+
+bool HydrocapEditorWindow::redo()
+{
+    return m_workspace != nullptr && m_workspace->redoEdit();
+}
+
+bool HydrocapEditorWindow::canUndo() const
+{
+    return m_workspace != nullptr && m_workspace->history.canUndo();
+}
+
+bool HydrocapEditorWindow::canRedo() const
+{
+    return m_workspace != nullptr && m_workspace->history.canRedo();
+}
+
+bool HydrocapEditorWindow::saveProjectToFile(const QString& filePath, QString* error)
+{
+    return m_workspace != nullptr && m_workspace->saveProjectFile(filePath, error);
+}
+
+bool HydrocapEditorWindow::openProjectFromFile(const QString& filePath, QString* error)
+{
+    return m_workspace != nullptr && m_workspace->loadProjectFile(filePath, error);
+}
+
+void HydrocapEditorWindow::openSubtitleDialog()
+{
+    if (m_workspace != nullptr) {
+        m_workspace->openSubtitleDialog();
+    }
 }
 
 } // namespace hydrocap::gui

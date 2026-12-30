@@ -9,6 +9,7 @@
 
 #include "session/hydrocapdefaultsessionfactory.h"
 #include "session/hydrocapflighthistory.h"
+#include "session/hydrocaprecordingsession.h"
 #include "hydrocap/media/hydrocapaudioformat.h"
 #include "hydrocap/media/hydrocapcodecparameters.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
@@ -2635,6 +2636,24 @@ TEST(RecordingSessionTest, MkvTargetRenamesThePartInsteadOfRemuxing)
     EXPECT_TRUE(std::filesystem::exists(stopped.value().outputPath)) << "改名后成品必须存在";
     EXPECT_FALSE(std::filesystem::exists(
         std::filesystem::path{stopped.value().outputPath.string() + ".part"}));
+}
+
+TEST(RecordingSessionTest, ComputeLatencyP95ReturnsExpectedQuantile)
+{
+    EXPECT_EQ(session::computeLatencyP95Ns(nullptr, 0), 0);
+
+    std::array<std::int64_t, 20> unsorted{};
+    for (std::size_t i = 0; i < unsorted.size(); ++i) {
+        unsorted[i] = static_cast<std::int64_t>((20 - i) * 1'000'000LL); // 20ms..1ms 逆序
+    }
+    // 20 个样本的 P95 应为第 19 个最小值 = 19 ms。
+    EXPECT_EQ(session::computeLatencyP95Ns(unsorted.data(), unsorted.size()), 19'000'000LL);
+
+    std::array<std::int64_t, 100> hundred{};
+    for (std::size_t i = 0; i < hundred.size(); ++i) {
+        hundred[i] = static_cast<std::int64_t>((i + 1) * 100'000LL);
+    }
+    EXPECT_EQ(session::computeLatencyP95Ns(hundred.data(), hundred.size()), 9'500'000LL);
 }
 
 } // namespace

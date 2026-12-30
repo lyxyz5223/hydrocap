@@ -2,6 +2,7 @@
 
 #include "capture/hydrocapwasapierrors.h"
 #include "hydrocap/media/hydrocapframebuffer.h"
+#include "logging/hydrocaplog.h"
 
 #include <windows.h>
 
@@ -11,8 +12,10 @@
 #include <mmdeviceapi.h>
 #include <wrl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -188,7 +191,50 @@ std::wstring toWide(const std::string& text)
     return result;
 }
 
+/**
+ * @brief 把采样帧数按采样率换算成纳秒（拆分整秒与余数避免 int64 溢出）。
+ */
+std::int64_t framesToNs(std::int64_t frames, std::int32_t sampleRate) noexcept
+{
+    if (sampleRate <= 0 || frames <= 0) {
+        return 0;
+    }
+    const std::int64_t rate = static_cast<std::int64_t>(sampleRate);
+    const std::int64_t wholeSeconds = frames / rate;
+    const std::int64_t remFrames = frames % rate;
+    return wholeSeconds * 1'000'000'000LL + (remFrames * 1'000'000'000LL) / rate;
+}
+
+/**
+ * @brief 判断 WASAPI 错误是否属于设备热拔出/服务重启类可降级错误。
+ */
+bool isRecoverableDeviceError(HRESULT hr) noexcept
+{
+    return hr == AUDCLNT_E_DEVICE_INVALIDATED
+        || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+}
+
 } // namespace
+
+std::int64_t computeWasapiGapFrames(std::int64_t emittedFrames,
+                                    std::int64_t observedNs,
+                                    std::int32_t sampleRate,
+                                    std::int64_t thresholdNs) noexcept
+{
+    if (sampleRate <= 0 || observedNs <= 0 || emittedFrames < 0 || thresholdNs < 0) {
+        return 0;
+    }
+    const std::int64_t emittedNs = framesToNs(emittedFrames, sampleRate);
+    const std::int64_t gapNs = observedNs - emittedNs;
+    if (gapNs < thresholdNs) {
+        return 0;
+    }
+    const std::int64_t rate = static_cast<std::int64_t>(sampleRate);
+    const std::int64_t wholeSeconds = gapNs / 1'000'000'000LL;
+    const std::int64_t remNs = gapNs % 1'000'000'000LL;
+    return wholeSeconds * rate + (remNs * rate) / 1'000'000'000LL;
+}
 
 /**
  * @brief 单线程独占的状态：COM 对象与设备缓冲信息。
@@ -308,6 +354,25 @@ HydrocapStatus HydrocapWasapiAudioSource::lastError() const
 {
     std::lock_guard lock(m_stateMutex);
     return m_lastError;
+}
+
+void HydrocapWasapiAudioSource::setWarningCallback(
+    std::function<void(const HydrocapStatus&)> callback)
+{
+    std::lock_guard lock(m_stateMutex);
+    m_warningCallback = std::move(callback);
+}
+
+void HydrocapWasapiAudioSource::emitWarning(const HydrocapStatus& warning) const
+{
+    std::function<void(const HydrocapStatus&)> callback;
+    {
+        std::lock_guard lock(m_stateMutex);
+        callback = m_warningCallback;
+    }
+    if (callback) {
+        callback(warning);
+    }
 }
 
 HydrocapStatus HydrocapWasapiAudioSource::prepare()
@@ -570,17 +635,161 @@ void HydrocapWasapiAudioSource::captureLoop()
 
     std::int64_t framesEmitted = 0; // 累计采样帧，同时是 pts 的唯一来源
     const auto pause = std::chrono::milliseconds{5};
+    const std::int64_t maxSilenceChunkFrames =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(format.sampleRate) / 100);
+    bool hasOrigin = false;
+    std::chrono::steady_clock::time_point originTime{};
+    bool hasQpcOrigin = false;
+    UINT64 originQpc100ns = 0;
+    std::int64_t qpcBaseFrames = 0;
+    bool deviceLost = false;
+    bool lostWarningSent = false;
+    bool formatMismatchLogged = false;
+    bool reconnectedPendingAnchor = false;
+    bool captureFailed = false;
+    bool sinkFailed = false;
+    const std::int64_t maxSingleGapFrames =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(format.sampleRate) * 5);
+    std::chrono::steady_clock::time_point nextReconnectAttempt{};
+
+    auto deliverSilence = [&](std::int64_t totalFrames) -> bool {
+        while (totalFrames > 0) {
+            if (m_stopRequested.load(std::memory_order_acquire)) {
+                return true;
+            }
+            const std::int64_t chunk = std::min(totalFrames, maxSilenceChunkFrames);
+            const std::int64_t ptsNs = framesToNs(framesEmitted, format.sampleRate);
+            std::shared_ptr<media::HydrocapFrameBuffer> buffer;
+            try {
+                const std::size_t bytes =
+                    static_cast<std::size_t>(chunk) * format.bytesPerFrame();
+                buffer = media::HydrocapFrameBuffer::allocate(bytes);
+            } catch (...) {
+                std::lock_guard lock(m_stateMutex);
+                m_lastError = HydrocapStatus{HydrocapErrorCode::Internal,
+                                             "cannot allocate a silence audio frame buffer"};
+                sinkFailed = true;
+                return false;
+            }
+            const media::HydrocapAudioFrame frame(format, media::HydrocapMediaTime{ptsNs}, buffer,
+                                                  chunk);
+            const HydrocapStatus delivered = m_sink->onAudioFrame(frame);
+            framesEmitted += chunk;
+            m_emittedFrames.store(framesEmitted, std::memory_order_relaxed);
+            if (!delivered.ok()) {
+                std::lock_guard lock(m_stateMutex);
+                m_lastError = delivered;
+                sinkFailed = true;
+                return false;
+            }
+            totalFrames -= chunk;
+        }
+        return true;
+    };
+
+    auto enterDeviceLost = [&](HRESULT hr) {
+        logging::log(logging::Level::Warn, "capture.audio",
+                     "audio device {} lost ({}); switching to silence fallback and retrying reconnect",
+                     m_options.sourceId, formatHresult(hr));
+        if (!lostWarningSent) {
+            lostWarningSent = true;
+            emitWarning(HydrocapStatus{
+                mapHresult(hr), "音频设备已断开，已切换为静音继续录制并尝试自动重连"});
+        }
+        closeDevice();
+        deviceLost = true;
+        hasQpcOrigin = false;
+        formatMismatchLogged = false;
+        if (!hasOrigin) {
+            hasOrigin = true;
+            originTime = std::chrono::steady_clock::now();
+        }
+        nextReconnectAttempt = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    };
 
     while (!m_stopRequested.load(std::memory_order_acquire)) {
+        if (deviceLost) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            if (m_stopRequested.load(std::memory_order_acquire)) {
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const std::int64_t elapsedNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - originTime).count();
+            const std::int64_t dueFrames =
+                computeWasapiGapFrames(framesEmitted, elapsedNs, format.sampleRate, 10'000'000LL);
+            if (dueFrames > 0 && !deliverSilence(dueFrames)) {
+                break;
+            }
+            if (now >= nextReconnectAttempt) {
+                Impl reopened;
+                media::HydrocapAudioFormat reopenedFormat{};
+                const HydrocapStatus reopenedStatus =
+                    openDeviceCore(reopened, /*startClient=*/true, reopenedFormat);
+                if (reopenedStatus.ok() && reopenedFormat == format) {
+                    const auto reconnectedAt = std::chrono::steady_clock::now();
+                    const std::int64_t catchupElapsedNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            reconnectedAt - originTime)
+                            .count();
+                    const std::int64_t catchupFrames = std::min(
+                        computeWasapiGapFrames(framesEmitted, catchupElapsedNs, format.sampleRate,
+                                               10'000'000LL),
+                        maxSingleGapFrames);
+                    if (catchupFrames > 0 && !deliverSilence(catchupFrames)) {
+                        closeImpl(reopened);
+                        break;
+                    }
+                    *m_impl = reopened;
+                    reopened = Impl{};
+                    deviceLost = false;
+                    lostWarningSent = false;
+                    hasQpcOrigin = false;
+                    reconnectedPendingAnchor = true;
+                    logging::log(logging::Level::Info, "capture.audio",
+                                 "audio device {} reconnected cleanly", m_options.sourceId);
+                } else {
+                    if (reopenedStatus.ok() && reopenedFormat != format && !formatMismatchLogged) {
+                        formatMismatchLogged = true;
+                        logging::log(logging::Level::Warn, "capture.audio",
+                                     "audio device {} reconnected with changed format ({} Hz / {} ch); keeping silence fallback",
+                                     m_options.sourceId, reopenedFormat.sampleRate,
+                                     reopenedFormat.channels);
+                    }
+                    closeImpl(reopened);
+                    nextReconnectAttempt = now + std::chrono::seconds{1};
+                }
+            }
+            continue;
+        }
+
         UINT32 pending = 0;
         HRESULT hr = m_impl->capture->GetNextPacketSize(&pending);
         if (FAILED(hr)) {
+            if (m_options.recoverOnDeviceLoss && isRecoverableDeviceError(hr)) {
+                enterDeviceLost(hr);
+                continue;
+            }
             std::lock_guard lock(m_stateMutex);
             m_lastError = HydrocapStatus{mapHresult(hr),
                                        "audio capture failed: " + formatHresult(hr)};
+            captureFailed = true;
             break;
         }
         if (pending == 0) {
+            if (hasOrigin && m_options.loopback) {
+                const std::int64_t elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - originTime).count();
+                constexpr std::int64_t kIdleTriggerNs = 80'000'000LL;
+                constexpr std::int64_t kIdleCushionNs = 20'000'000LL;
+                if (elapsedNs - framesToNs(framesEmitted, format.sampleRate) >= kIdleTriggerNs) {
+                    const std::int64_t gapFrames = computeWasapiGapFrames(
+                        framesEmitted, elapsedNs - kIdleCushionNs, format.sampleRate, 20'000'000LL);
+                    if (gapFrames > 0 && !deliverSilence(gapFrames)) {
+                        break;
+                    }
+                }
+            }
             // 轮询而不是事件驱动：回环流在部分驱动上不支持事件回调，
             // 5 ms 一次的空转开销远小于"某些机器上完全收不到数据"的代价。
             if (m_impl->packetReady) {
@@ -594,14 +803,21 @@ void HydrocapWasapiAudioSource::captureLoop()
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
-        hr = m_impl->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        UINT64 devicePosition = 0;
+        UINT64 qpcPosition = 0;
+        hr = m_impl->capture->GetBuffer(&data, &frames, &flags, &devicePosition, &qpcPosition);
         if (hr == AUDCLNT_S_BUFFER_EMPTY) {
             continue; // 竞态：刚查完就被取走了
         }
         if (FAILED(hr)) {
+            if (m_options.recoverOnDeviceLoss && isRecoverableDeviceError(hr)) {
+                enterDeviceLost(hr);
+                continue;
+            }
             std::lock_guard lock(m_stateMutex);
             m_lastError = HydrocapStatus{mapHresult(hr),
                                        "audio capture failed: " + formatHresult(hr)};
+            captureFailed = true;
             break;
         }
 
@@ -612,9 +828,6 @@ void HydrocapWasapiAudioSource::captureLoop()
             std::this_thread::sleep_for(pause); // 免得 GetNextPacketSize 一直报非零时空转
             continue;
         }
-
-        const std::int64_t ptsNs =
-            framesEmitted * 1'000'000'000LL / static_cast<std::int64_t>(format.sampleRate);
 
         std::shared_ptr<media::HydrocapFrameBuffer> buffer;
         try {
@@ -633,10 +846,93 @@ void HydrocapWasapiAudioSource::captureLoop()
             std::lock_guard lock(m_stateMutex);
             m_lastError = HydrocapStatus{HydrocapErrorCode::Internal,
                                        "cannot allocate an audio frame buffer"};
+            sinkFailed = true;
             break;
         }
         m_impl->capture->ReleaseBuffer(frames);
 
+        const auto packetArrival = std::chrono::steady_clock::now();
+        const bool qpcValid =
+            (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) == 0 && qpcPosition > 0;
+        if (!hasOrigin) {
+            hasOrigin = true;
+            originTime = packetArrival;
+            if (qpcValid) {
+                hasQpcOrigin = true;
+                originQpc100ns = qpcPosition;
+                qpcBaseFrames = 0;
+            }
+        } else {
+            if (reconnectedPendingAnchor) {
+                reconnectedPendingAnchor = false;
+                const std::int64_t elapsedNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        packetArrival - originTime)
+                        .count();
+                const std::int64_t packetDurationNs =
+                    framesToNs(static_cast<std::int64_t>(frames), format.sampleRate);
+                const std::int64_t targetNs = std::max<std::int64_t>(0, elapsedNs - packetDurationNs);
+                const std::int64_t gapFrames = std::min(
+                    computeWasapiGapFrames(framesEmitted, targetNs, format.sampleRate, 20'000'000LL),
+                    maxSingleGapFrames);
+                if (gapFrames > 0 && !deliverSilence(gapFrames)) {
+                    break;
+                }
+                if (qpcValid) {
+                    hasQpcOrigin = true;
+                    originQpc100ns = qpcPosition;
+                    qpcBaseFrames = framesEmitted;
+                }
+            } else {
+                if (!hasQpcOrigin && qpcValid) {
+                    hasQpcOrigin = true;
+                    originQpc100ns = qpcPosition;
+                    qpcBaseFrames = framesEmitted;
+                }
+                std::int64_t observedNs = 0;
+                bool checkGap = false;
+                if (hasQpcOrigin && qpcValid && qpcPosition > originQpc100ns) {
+                    const UINT64 diff100ns = qpcPosition - originQpc100ns;
+                    constexpr UINT64 kMaxSafe100ns =
+                        static_cast<UINT64>(std::numeric_limits<std::int64_t>::max() / 100LL);
+                    if (diff100ns <= kMaxSafe100ns) {
+                        const std::int64_t baseNs = framesToNs(qpcBaseFrames, format.sampleRate);
+                        const std::int64_t qpcDeltaNs = static_cast<std::int64_t>(diff100ns) * 100LL;
+                        if (qpcDeltaNs <= std::numeric_limits<std::int64_t>::max() - baseNs) {
+                            observedNs = baseNs + qpcDeltaNs;
+                            checkGap = true;
+                        }
+                    }
+                } else if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
+                    const std::int64_t elapsedNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            packetArrival - originTime)
+                            .count();
+                    const std::int64_t packetDurationNs =
+                        framesToNs(static_cast<std::int64_t>(frames), format.sampleRate);
+                    observedNs = std::max<std::int64_t>(0, elapsedNs - packetDurationNs);
+                    checkGap = true;
+                }
+                if (checkGap) {
+                    const std::int64_t gapFrames = std::min(
+                        computeWasapiGapFrames(framesEmitted, observedNs, format.sampleRate),
+                        maxSingleGapFrames);
+                    if (gapFrames > 0) {
+                        if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
+                            logging::log(
+                                logging::Level::Warn, "capture.audio",
+                                "audio discontinuity on {} (devicePos={}): injecting {} silence frames",
+                                m_options.sourceId, devicePosition, gapFrames);
+                        }
+                        if (!deliverSilence(gapFrames)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        const std::int64_t ptsNs = framesToNs(framesEmitted, format.sampleRate);
         const media::HydrocapAudioFrame frame(format, media::HydrocapMediaTime{ptsNs}, buffer,
                                             static_cast<std::int64_t>(frames));
         const HydrocapStatus delivered = m_sink->onAudioFrame(frame);
@@ -645,7 +941,56 @@ void HydrocapWasapiAudioSource::captureLoop()
         if (!delivered.ok()) {
             std::lock_guard lock(m_stateMutex);
             m_lastError = delivered;
+            sinkFailed = true;
             break;
+        }
+    }
+
+    // 正常停机时先停音频流再排空残余缓冲包，避免丢失最后几毫秒尾音。
+    if (!deviceLost && !sinkFailed && !captureFailed && m_impl->client != nullptr
+        && m_impl->capture != nullptr) {
+        (void)m_impl->client->Stop();
+        for (int drainPass = 0; drainPass < 16; ++drainPass) {
+            UINT32 pending = 0;
+            if (FAILED(m_impl->capture->GetNextPacketSize(&pending)) || pending == 0) {
+                break;
+            }
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            const HRESULT drainHr =
+                m_impl->capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (drainHr == AUDCLNT_S_BUFFER_EMPTY || FAILED(drainHr)) {
+                break;
+            }
+            if (frames == 0) {
+                m_impl->capture->ReleaseBuffer(0);
+                break;
+            }
+            std::shared_ptr<media::HydrocapFrameBuffer> buffer;
+            try {
+                const std::size_t bytes =
+                    static_cast<std::size_t>(frames) * m_impl->bytesPerFrame;
+                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == nullptr) {
+                    buffer = media::HydrocapFrameBuffer::allocate(bytes);
+                } else {
+                    buffer = media::HydrocapFrameBuffer::allocateUninitialized(bytes);
+                    std::memcpy(buffer->data(), data, bytes);
+                }
+            } catch (...) {
+                m_impl->capture->ReleaseBuffer(frames);
+                break;
+            }
+            m_impl->capture->ReleaseBuffer(frames);
+            const std::int64_t ptsNs = framesToNs(framesEmitted, format.sampleRate);
+            const media::HydrocapAudioFrame frame(format, media::HydrocapMediaTime{ptsNs}, buffer,
+                                                  static_cast<std::int64_t>(frames));
+            const HydrocapStatus delivered = m_sink->onAudioFrame(frame);
+            framesEmitted += static_cast<std::int64_t>(frames);
+            m_emittedFrames.store(framesEmitted, std::memory_order_relaxed);
+            if (!delivered.ok()) {
+                break;
+            }
         }
     }
 

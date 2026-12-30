@@ -27,6 +27,7 @@ struct HydrocapLogOptions {
     std::size_t criticalCapacity{1024};
     std::size_t rotationBytes{10 * 1024 * 1024};
     std::size_t backups{2};
+    std::size_t maxDirectoryBytes{300ULL * 1024ULL * 1024ULL};
 };
 using Options = HydrocapLogOptions;
 
@@ -39,6 +40,7 @@ struct HydrocapLogStats {
     std::uint64_t droppedCritical{};
     std::uint64_t writeFailures{};
     std::uint64_t droppedSnapshots{};
+    std::uint64_t highWatermarkWarnings{};
 };
 
 class HydrocapLogBackend;
@@ -57,6 +59,8 @@ private:
 using Session = HydrocapLogSession;
 
 [[nodiscard]] std::filesystem::path defaultDirectory();
+void pruneDiagnosticsDirectory(const std::filesystem::path& directory,
+                               std::size_t maxTotalBytes = 300ULL * 1024ULL * 1024ULL) noexcept;
 [[nodiscard]] bool fileReady() noexcept;
 [[nodiscard]] HydrocapLogStats stats() noexcept;
 void write(Level level, std::string_view category, std::string_view message) noexcept;

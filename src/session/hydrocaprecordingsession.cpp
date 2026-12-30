@@ -19,6 +19,22 @@
 #include <utility>
 
 namespace hydrocap::session {
+
+std::int64_t computeLatencyP95Ns(const std::int64_t* samples, std::size_t count) noexcept
+{
+    if (samples == nullptr || count == 0) {
+        return 0;
+    }
+    constexpr std::size_t kMaxLocal = 128;
+    const std::size_t n = std::min(count, kMaxLocal);
+    std::array<std::int64_t, kMaxLocal> copy{};
+    std::copy_n(samples, n, copy.begin());
+    const std::size_t index = (n * 95 + 99) / 100 - 1;
+    std::nth_element(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(index),
+                     copy.begin() + static_cast<std::ptrdiff_t>(n));
+    return copy[index];
+}
+
 namespace {
 
 /** @brief 视频链路分段计时，仅 `HYDROCAP_PROFILE` 存在时启用。 */
@@ -656,6 +672,8 @@ HydrocapStatus HydrocapRecordingSession::openPipeline()
             return withContext(source.status(), "while creating the audio source");
         }
         m_audioSource = std::move(source).value();
+        m_audioSource->setWarningCallback(
+            [this](const HydrocapStatus& warning) { notifyWarning(warning); });
 
         // 音频源的真实格式（设备混音格式）只有打开设备之后才知道，而编码器与流描述必须在
         // 采集线程开始推帧之前按这个格式定好。prepare() 只协商格式、不启动采集；失败时
@@ -695,6 +713,8 @@ HydrocapStatus HydrocapRecordingSession::openPipeline()
                     return withContext(second.status(), "while creating the second audio source");
                 }
                 m_extraAudioSources.push_back(std::move(second).value());
+                m_extraAudioSources.back()->setWarningCallback(
+                    [this](const HydrocapStatus& warning) { notifyWarning(warning); });
 
                 const HydrocapStatus preparedSecond = m_extraAudioSources.back()->prepare();
                 if (!preparedSecond.ok()) {
@@ -722,6 +742,8 @@ HydrocapStatus HydrocapRecordingSession::openPipeline()
                                        "while creating an extra audio source");
                 }
                 m_extraAudioSources.push_back(std::move(extraSource).value());
+                m_extraAudioSources.back()->setWarningCallback(
+                    [this](const HydrocapStatus& warning) { notifyWarning(warning); });
 
                 const HydrocapStatus preparedExtra = m_extraAudioSources.back()->prepare();
                 if (!preparedExtra.ok()) {
@@ -1367,6 +1389,14 @@ HydrocapResult<port::HydrocapSessionResult> HydrocapRecordingSession::stop()
     if (const HydrocapStatus stopped = stopSources(); !stopped.ok()) {
         recordError(stopped, "stopSources");
     }
+    if (m_audioSource != nullptr) {
+        m_audioSource->setWarningCallback({});
+    }
+    for (auto& extra : m_extraAudioSources) {
+        if (extra != nullptr) {
+            extra->setWarningCallback({});
+        }
+    }
     m_acceptingFrames.store(false, std::memory_order_release);
 
     // 采集线程可能刚刚因为写盘失败退出：先看一眼，失败就不再 flush/finalize。
@@ -1708,16 +1738,66 @@ HydrocapStatus HydrocapRecordingSession::encodeVideoFrame(const media::HydrocapV
                            adjusted.duration().count());
             status = m_encoder->encode(adjusted, *m_packetSink);
         }
+        const auto end = steadyNowNs();
+        const auto encodeDurationNs = end - encodeStart;
         if (m_failureNs.load(std::memory_order_relaxed) == 0) {
-            const auto end = steadyNowNs();
-            m_videoHistory.finish(end, adjusted.pts().count(), end - encodeStart, status.code());
+            m_videoHistory.finish(end, adjusted.pts().count(), encodeDurationNs, status.code());
         }
+        recordEncodePerf(end, encodeDurationNs);
     }
 
     if (!status.ok()) {
         recordError(status, "encode.video");
     }
     return status;
+}
+
+void HydrocapRecordingSession::recordEncodePerf(std::int64_t endNs,
+                                                std::int64_t durationNs) noexcept
+{
+    if (durationNs < 0) {
+        durationNs = 0;
+    }
+    if (m_videoPerf.frames == 0) {
+        m_videoPerf.windowStartNs = endNs;
+        m_videoPerf.minNs = durationNs;
+        m_videoPerf.maxNs = durationNs;
+    } else {
+        m_videoPerf.minNs = std::min(m_videoPerf.minNs, durationNs);
+        m_videoPerf.maxNs = std::max(m_videoPerf.maxNs, durationNs);
+    }
+    ++m_videoPerf.frames;
+    m_videoPerf.sumNs += durationNs;
+    if (m_videoPerf.sampleCount < VideoPerfWindow::s_maxSamples) {
+        m_videoPerf.samplesNs[m_videoPerf.sampleCount++] = durationNs;
+    }
+    const std::int64_t intervalNs = m_intervalNs.load(std::memory_order_relaxed);
+    if (intervalNs > 0 && durationNs * 2 > intervalNs * 3) {
+        ++m_videoPerf.slowFrames;
+    }
+    if (endNs - m_videoPerf.windowStartNs >= 1'000'000'000LL) {
+        const double avgMs = m_videoPerf.frames > 0
+            ? (static_cast<double>(m_videoPerf.sumNs) / static_cast<double>(m_videoPerf.frames)) / 1.0e6
+            : 0.0;
+        const double minMs = static_cast<double>(m_videoPerf.minNs) / 1.0e6;
+        const double maxMs = static_cast<double>(m_videoPerf.maxNs) / 1.0e6;
+        const double p95Ms = static_cast<double>(
+            computeLatencyP95Ns(m_videoPerf.samplesNs.data(), m_videoPerf.sampleCount)) / 1.0e6;
+        const std::size_t peakQueue = m_writer != nullptr ? m_writer->takeMaxQueueDepth() : 0;
+        const auto level = m_videoPerf.slowFrames > 0 ? logging::Level::Warn : logging::Level::Debug;
+        logging::log(level, "session.perf",
+                     "video 1s perf: frames={} slow={} avg={:.2f}ms min={:.2f}ms p95={:.2f}ms "
+                     "max={:.2f}ms peakQueue={}",
+                     m_videoPerf.frames, m_videoPerf.slowFrames, avgMs, minMs, p95Ms, maxMs,
+                     peakQueue);
+        m_videoPerf.sampleCount = 0;
+        m_videoPerf.frames = 0;
+        m_videoPerf.slowFrames = 0;
+        m_videoPerf.sumNs = 0;
+        m_videoPerf.minNs = 0;
+        m_videoPerf.maxNs = 0;
+        m_videoPerf.windowStartNs = endNs;
+    }
 }
 
 std::unique_lock<std::mutex> HydrocapRecordingSession::lockVideoPipeline(VideoLockProfile& profile)
@@ -2221,6 +2301,28 @@ void HydrocapRecordingSession::notifyState(port::HydrocapSessionState state)
     }
 }
 
+void HydrocapRecordingSession::notifyWarning(const HydrocapStatus& warning)
+{
+    if (warning.ok()) {
+        return;
+    }
+    logging::log(logging::Level::Warn, "session", "warning {}: {}",
+                 toString(warning.code()), warning.message());
+    port::IHydrocapSessionObserver* observer = nullptr;
+    {
+        std::lock_guard lock(m_stateMutex);
+        if (m_state == port::HydrocapSessionState::Failed
+            || m_state == port::HydrocapSessionState::Completed || hasError()) {
+            return;
+        }
+        observer = m_observer;
+    }
+    if (observer != nullptr) {
+        const CallbackScope scope{this};
+        runCallback(m_observerThrew, [&] { observer->onWarning(warning); });
+    }
+}
+
 HydrocapStatus HydrocapRecordingSession::firstError() const
 {
     std::lock_guard lock(m_errorMutex);
@@ -2361,6 +2463,14 @@ void HydrocapRecordingSession::teardown() noexcept
     // 但顺序不跟着改的话，采集线程在收尾窗口里交来的那一帧会被拒绝并记进源的
     // lastError()，给"失败原因"多留一条误导性的记录。
     (void)stopSources();
+    if (m_audioSource != nullptr) {
+        m_audioSource->setWarningCallback({});
+    }
+    for (auto& extra : m_extraAudioSources) {
+        if (extra != nullptr) {
+            extra->setWarningCallback({});
+        }
+    }
     m_acceptingFrames.store(false, std::memory_order_release);
 
     // 两个编码器各自在自己的锁里关闭：与 stop() 里的 flush 同一条规矩。

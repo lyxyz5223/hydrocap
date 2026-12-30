@@ -35,13 +35,18 @@ struct HeaderDoc {
 
 };
 
+fs::path utf8Path(std::string_view text)
+{
+    return fs::path{std::u8string(text.begin(), text.end())};
+}
+
 /**
  * @brief 递归读取公共头文件。
  * @return 按路径排序的头文件列表。
  */
 std::vector<HeaderDoc> loadHeaders()
 {
-    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
+    const fs::path root = utf8Path(HYDROCAP_PUBLIC_INCLUDE_DIR);
     std::vector<fs::path> paths;
 
     if (!fs::exists(root)) {
@@ -120,7 +125,7 @@ TEST(NamingConventionTest, HeaderDirectoryNamesAreLowercase)
 {
     // 只检查 include/hydrocap 这一棵树：工程外的上级目录（例如课程目录 ClassExamProject）
     // 不归命名规范管，也不该让测试变红。
-    const fs::path root{HYDROCAP_PUBLIC_INCLUDE_DIR};
+    const fs::path root = utf8Path(HYDROCAP_PUBLIC_INCLUDE_DIR);
     for (const auto& header : loadHeaders()) {
         for (const auto& part : header.path.lexically_relative(root)) {
             const std::string name = part.string();
@@ -188,7 +193,7 @@ TEST(NamingConventionTest, ImplementationFileNamesCarryProjectPrefix)
 {
     // src/ 下的文件不在 hydrocap/ 目录里，路径帮不了忙，只能靠文件名自己带前缀：
     // 否则 #include "capture/framepacer.h" 会把内部实现头伪装成一个通用工具头。
-    const fs::path sourceRoot{HYDROCAP_SOURCE_DIR};
+    const fs::path sourceRoot = utf8Path(HYDROCAP_SOURCE_DIR);
     const auto files = collectFiles(sourceRoot / "src", {".h", ".cpp"});
 
     std::size_t checked = 0;
@@ -205,7 +210,7 @@ TEST(NamingConventionTest, InterfaceHeaderFileNamesKeepInterfacePrefix)
 {
     // port/ 目录专放接口，因此文件名必须保留 i 前缀，且不能把 Hydrocap 前缀名吃掉：
     // 接口类型叫 IHydrocapEncoder，文件就叫 ihydrocapencoder.h，一眼能对回类型。
-    const fs::path portRoot = fs::path{HYDROCAP_PUBLIC_INCLUDE_DIR} / "hydrocap" / "port";
+    const fs::path portRoot = utf8Path(HYDROCAP_PUBLIC_INCLUDE_DIR) / "hydrocap" / "port";
 
     std::size_t checked = 0;
     for (const auto& header : loadHeaders()) {
@@ -679,7 +684,7 @@ TEST(NamingConventionTest, FakeEventNamesCarryKindPrefix)
     //
     // 边界：正则只认字面量。若将来写成 record(name)（变量/拼接），这条守卫会静默漏掉它。
     // 目前 14 处全是字面量；真需要动态事件名时，得改成运行时登记或让 record 自己校验。跨过去之前先想清楚这一点。
-    const fs::path fakeRoot = fs::path{HYDROCAP_SOURCE_DIR} / "tests" / "fake";
+    const fs::path fakeRoot = utf8Path(HYDROCAP_SOURCE_DIR) / "tests" / "fake";
     const auto files = collectFiles(fakeRoot, {".h"});
     ASSERT_FALSE(files.empty()) << "未找到替身头文件，检查 HYDROCAP_SOURCE_DIR 是否配置正确";
 

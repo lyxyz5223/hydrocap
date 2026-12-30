@@ -11,6 +11,31 @@
 namespace hydrocap::gui {
 namespace {
 using ProfileClock = std::chrono::steady_clock;
+thread_local const media::HydrocapFrameBuffer* g_mutableChainBuffer = nullptr;
+thread_local long g_mutableChainExpectedOwners = 0;
+}
+
+HydrocapMutableFrameScope::HydrocapMutableFrameScope(
+    const media::HydrocapFrameBuffer* buffer, long expectedOwners) noexcept
+    : m_previous(g_mutableChainBuffer)
+    , m_previousExpectedOwners(g_mutableChainExpectedOwners)
+{
+    g_mutableChainBuffer = buffer;
+    g_mutableChainExpectedOwners = buffer != nullptr ? expectedOwners : 0;
+}
+
+HydrocapMutableFrameScope::~HydrocapMutableFrameScope()
+{
+    g_mutableChainBuffer = m_previous;
+    g_mutableChainExpectedOwners = m_previousExpectedOwners;
+}
+
+bool canMutateFrameInPlace(const media::HydrocapVideoFrame& frame) noexcept
+{
+    const auto& buffer = frame.buffer();
+    return buffer != nullptr && g_mutableChainExpectedOwners > 0
+        && buffer.get() == g_mutableChainBuffer
+        && buffer.use_count() == g_mutableChainExpectedOwners;
 }
 
 class HydrocapVideoProcessorChain::StageSink final : public port::IHydrocapVideoFrameSink {

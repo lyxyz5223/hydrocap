@@ -154,6 +154,8 @@ signals:
 
     /** @brief 录制中失败；message 可直接展示。 */
     void failed(const QString& message);
+    /** @brief 录制期间非致命告警（例如音频设备热拔出后切换静音兜底）。 */
+    void warningOccurred(const QString& message);
     void inputActivitySaveFailed();
 
 private:
@@ -170,6 +172,7 @@ private:
 
     void handleState(port::HydrocapSessionState state, std::uint64_t generation);
     void handleSessionError(const QString& message, std::uint64_t generation);
+    void handleSessionWarning(const QString& message, std::uint64_t generation);
     void handleFinished(const QString& outputPath, const QString& error);
 
     /**
@@ -221,6 +224,9 @@ private:
     std::filesystem::path m_outputPath;                         /**< 目标路径（start 后可用）。 */
     std::string m_startedAt;                                    /**< 开始时刻，ISO 8601，写进 session.json。 */
     QString m_pendingError;                                     /**< onError 带到 Failed 分支的文案。 */
+    std::int64_t m_lastDurationMs{0};                           /**< 最近一次已录毫秒数，供 session.json 写入。 */
+    std::uint64_t m_lastFramesWritten{0};                       /**< 最近一次已写帧数，供 session.json 写入。 */
+    std::uint64_t m_lastDroppedFrames{0};                       /**< 最近一次丢帧数，供 session.json 写入。 */
     bool m_recordWritten{false};                                /**< 本次录制是否成功写过 session.json。 */
 };
 

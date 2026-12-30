@@ -82,6 +82,14 @@ HydrocapStatus writeSessionRecord(const std::filesystem::path& path,
     json.append(jsonQuote(record.state));
     json.append(",\"foreground\":");
     json.append(record.foreground ? "true" : "false");
+    json.append(",\"duration_ms\":");
+    json.append(std::to_string(record.durationMs));
+    json.append(",\"frames_written\":");
+    json.append(std::to_string(record.framesWritten));
+    json.append(",\"dropped_frames\":");
+    json.append(std::to_string(record.droppedFrames));
+    json.append(",\"paused\":");
+    json.append(record.paused ? "true" : "false");
     json.append("}\n");
 
     // 先写 .tmp 再原子替换：读者随时可能在读，写一半的文件会被解析成"损坏"，
@@ -152,6 +160,26 @@ bool readSessionRecord(const std::filesystem::path& path, HydrocapSessionRecord&
     std::string state;
     if (jsonFindString(text, "state", state)) {
         record.state = std::move(state);
+    }
+    record.durationMs = 0;
+    record.framesWritten = 0;
+    record.droppedFrames = 0;
+    record.paused = record.state == "paused";
+    std::int64_t durationMs = 0;
+    if (jsonFindInteger(text, "duration_ms", durationMs) && durationMs >= 0) {
+        record.durationMs = durationMs;
+    }
+    std::int64_t framesWritten = 0;
+    if (jsonFindInteger(text, "frames_written", framesWritten) && framesWritten >= 0) {
+        record.framesWritten = static_cast<std::uint64_t>(framesWritten);
+    }
+    std::int64_t droppedFrames = 0;
+    if (jsonFindInteger(text, "dropped_frames", droppedFrames) && droppedFrames >= 0) {
+        record.droppedFrames = static_cast<std::uint64_t>(droppedFrames);
+    }
+    bool paused = false;
+    if (jsonFindBool(text, "paused", paused)) {
+        record.paused = paused;
     }
     return true;
 }

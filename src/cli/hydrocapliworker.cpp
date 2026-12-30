@@ -89,12 +89,18 @@ HydrocapStatus refreshSessionRecord(const port::IHydrocapRecordingSession& sessi
                                   const std::string& pipe, const std::filesystem::path& output,
                                   const std::string& startedAt)
 {
+    const port::HydrocapSessionStats stats = session.stats();
+    const port::HydrocapSessionState currentState = session.state();
     HydrocapSessionRecord record;
     record.pid = currentProcessId();
     record.pipeName = pipe;
     record.output = output;
     record.startedAt = startedAt;
-    record.state = session.state() == port::HydrocapSessionState::Paused ? "paused" : "recording";
+    record.state = currentState == port::HydrocapSessionState::Paused ? "paused" : "recording";
+    record.durationMs = stats.elapsed.count() / 1'000'000LL;
+    record.framesWritten = stats.frameCount;
+    record.droppedFrames = stats.droppedFrames;
+    record.paused = currentState == port::HydrocapSessionState::Paused;
     return writeSessionRecord(sessionFilePath(), record);
 }
 

@@ -1,4 +1,5 @@
 #include "gui/hydrocapannotation.h"
+#include "gui/hydrocapprocessorchain.h"
 #include "hydrocapiconbutton.h"
 
 #include "gui/hydrocapicons.h"
@@ -192,16 +193,27 @@ std::array<int, 3> toYuv(int r, int g, int b)
 /** @brief 处理器输出帧缓冲复用上限。 */
 constexpr std::size_t kFrameScratchLimit = 3;
 
-/** @brief 复制输入帧，优先复用已释放的缓冲，避免每帧分配几十 MB。 */
-media::HydrocapVideoFrame cloneFrame(
+/** @brief 获取可写帧：优先在处理器链独占所有权时零拷贝就地复用，否则复用/补充 scratch 缓冲池。 */
+media::HydrocapVideoFrame acquireWritableFrame(
     const media::HydrocapVideoFrame& in,
-    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& scratch)
+    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& scratch,
+    bool& reusedInPlace,
+    long& expectedOwners,
+    bool allowInPlace = true)
 {
+    if (allowInPlace && canMutateFrameInPlace(in)) {
+        reusedInPlace = true;
+        expectedOwners = 0;
+        return in;
+    }
+    reusedInPlace = false;
     const std::size_t needed = in.buffer()->size();
     std::shared_ptr<media::HydrocapFrameBuffer> buffer;
-    for (auto& candidate : scratch) {
+    bool pooled = false;
+    for (const auto& candidate : scratch) {
         if (candidate != nullptr && candidate.use_count() == 1 && candidate->size() >= needed) {
             buffer = candidate;
+            pooled = true;
             break;
         }
     }
@@ -209,15 +221,12 @@ media::HydrocapVideoFrame cloneFrame(
         buffer = media::HydrocapFrameBuffer::allocateUninitialized(needed);
         if (scratch.size() < kFrameScratchLimit) {
             scratch.push_back(buffer);
-        } else {
-            for (auto& candidate : scratch) {
-                if (candidate != nullptr && candidate.use_count() == 1) {
-                    candidate = buffer;
-                    break;
-                }
-            }
+            pooled = true;
         }
     }
+    // 缓冲留在 scratch 池里时（1 份在池 + 1 份在返回值）预期引用数为 2；
+    // 这样下游 FrameTap / 编码器暂存该帧也不会破坏跨帧缓冲复用。
+    expectedOwners = pooled ? 2L : 1L;
     std::memcpy(buffer->data(), in.buffer()->data(), needed);
 
     std::array<media::HydrocapPlaneView, media::g_maxVideoPlanes> planes{};
@@ -227,15 +236,25 @@ media::HydrocapVideoFrame cloneFrame(
         planes[i] = media::HydrocapPlaneView{buffer->data() + offset, source[i].stride};
     }
 
-    return media::HydrocapVideoFrame{in.format(), in.pts(), buffer, planes, source.size(),
+    return media::HydrocapVideoFrame{in.format(), in.pts(), std::move(buffer), planes, source.size(),
                                    in.duration()};
+}
+
+/** @brief 复制输入帧，优先复用已释放的缓冲，避免每帧分配几十 MB。 */
+media::HydrocapVideoFrame cloneFrame(
+    const media::HydrocapVideoFrame& in,
+    std::vector<std::shared_ptr<media::HydrocapFrameBuffer>>& scratch)
+{
+    bool reused = false;
+    long expectedOwners = 1;
+    return acquireWritableFrame(in, scratch, reused, expectedOwners, /*allowInPlace=*/false);
 }
 
 /** @brief 把 RGBA 覆盖图按非空分块画到打包像素帧上。 */
 bool compositePacked(const media::HydrocapVideoFrame& in, const QImage& overlay,
                      const std::vector<QRect>& tiles, const media::HydrocapVideoFrame& out)
 {
-    QImage::Format format;
+    QImage::Format format = QImage::Format_Invalid;
     switch (in.format().pixelFormat) {
     case media::HydrocapPixelFormat::Bgra: format = QImage::Format_ARGB32; break;
     case media::HydrocapPixelFormat::Rgba: format = QImage::Format_RGBA8888; break;
@@ -1121,13 +1140,26 @@ public:
             return out.onVideoFrame(media::HydrocapVideoFrame(in.format(), in.pts(), m_staticCanvas->buffer(),
                                                              planes, cached.size(), in.duration()));
         }
-        auto frame = cloneFrame(in, m_buffer);
+        if (!m_coversCanvas && canMutateFrameInPlace(in)) {
+            if (!compositePacked(in, m_overlay, m_rects, in)) {
+                for (const auto& rect : m_rects) {
+                    compositeYuv(in, m_overlay, rect, in);
+                }
+            }
+            return out.onVideoFrame(in);
+        }
+        bool reusedInPlace = false;
+        long expectedOwners = 1;
+        media::HydrocapVideoFrame frame =
+            acquireWritableFrame(in, m_buffer, reusedInPlace, expectedOwners, /*allowInPlace=*/false);
         if (!compositePacked(in, m_overlay, m_rects, frame)) {
             for (const auto& rect : m_rects) {
                 compositeYuv(in, m_overlay, rect, frame);
             }
         }
         if (m_coversCanvas) m_staticCanvas = frame;
+        const HydrocapMutableFrameScope mutableScope(
+            m_coversCanvas ? nullptr : frame.buffer().get(), expectedOwners);
         return out.onVideoFrame(frame);
     }
 
@@ -1951,6 +1983,8 @@ HydrocapStatus HydrocapAnnotationOverlay::process(const media::HydrocapVideoFram
     }
 
     std::optional<media::HydrocapVideoFrame> output;
+    bool reusedInPlace = false;
+    long expectedOwners = 1;
     {
         // 合成与缓冲释放在这里串行化：end()/reset() 会清空复用池，不能让它们在
         // 合成中途把 QImage/帧缓冲释放掉。下游 onVideoFrame 放到锁外。
@@ -1978,16 +2012,27 @@ HydrocapStatus HydrocapAnnotationOverlay::process(const media::HydrocapVideoFram
             m_overlayValid = true;
         }
 
-        output = cloneFrame(in, m_frameScratch);
-        if (compositePacked(in, m_compositeScratch, m_overlayRects, *output)) {
+        reusedInPlace = canMutateFrameInPlace(in);
+        const media::HydrocapVideoFrame* target = &in;
+        if (!reusedInPlace) {
+            bool ignored = false;
+            output = acquireWritableFrame(in, m_frameScratch, ignored, expectedOwners,
+                                          /*allowInPlace=*/false);
+            target = &*output;
+        }
+        if (compositePacked(in, m_compositeScratch, m_overlayRects, *target)) {
             // 打包格式已经写好，直接交给下游。
         } else {
             // YUV 只混合有笔迹的小块；整屏逐像素在 4K 60fps 下扛不住。
             for (const auto& rect : m_overlayRects) {
-                compositeYuv(in, m_compositeScratch, rect, *output);
+                compositeYuv(in, m_compositeScratch, rect, *target);
             }
         }
     }
+    if (reusedInPlace) {
+        return out.onVideoFrame(in);
+    }
+    const HydrocapMutableFrameScope mutableScope(output->buffer().get(), expectedOwners);
     return out.onVideoFrame(*output);
 }
 

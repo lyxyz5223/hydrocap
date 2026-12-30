@@ -245,6 +245,14 @@ public:
         notify(port::HydrocapSessionState::Failed);
     }
 
+    /** @brief 从外部制造一条运行期非致命告警，不改变会话状态。 */
+    void warnNow(const HydrocapStatus& warning)
+    {
+        if (auto* observer = m_observer.load(std::memory_order_acquire)) {
+            observer->onWarning(warning);
+        }
+    }
+
 private:
     /**
      * @brief 保存闸门：默认直接通过，`blockNextStop()` 之后按住。
