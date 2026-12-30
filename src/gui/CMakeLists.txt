@@ -105,6 +105,8 @@ qt_add_resources(hydrocap_gui "hydrocapicons"
     FILES
         icons/LICENSE.lucide
         icons/arrow.svg
+        icons/number.svg
+        icons/text.svg
         icons/camera.svg
         icons/monitor.svg
         icons/app-window.svg

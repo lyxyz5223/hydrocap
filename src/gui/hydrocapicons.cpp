@@ -154,6 +154,8 @@ const char* iconName(HydrocapIcon which) noexcept
     case HydrocapIcon::Highlighter: return "highlighter";
     case HydrocapIcon::Rectangle: return "rectangle";
     case HydrocapIcon::Arrow: return "arrow";
+    case HydrocapIcon::Number: return "number";
+    case HydrocapIcon::Text: return "text";
     case HydrocapIcon::Eraser: return "eraser";
     case HydrocapIcon::Undo: return "undo";
     case HydrocapIcon::Grip: return "grip";

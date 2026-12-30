@@ -57,6 +57,8 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QLabel>
+#include <QDialogButtonBox>
+#include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
@@ -966,6 +968,40 @@ TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnota
     arrow->click();
     drag({75, 145}, {125, 145});
 
+    auto* number = drawingTool("annotationNumberButton");
+    auto* text = drawingTool("annotationTextButton");
+    ASSERT_TRUE(number && text);
+    ASSERT_FALSE(number->icon().isNull());
+    ASSERT_FALSE(text->icon().isNull());
+    width->setValue(qRound(16.0 / (0.005 * std::min(editor.width(), editor.height()))));
+    number->click();
+    drag({85, 162}, {85, 162});
+    drag({115, 162}, {115, 162});
+    ASSERT_EQ(drawing->strokeCount(), 4u);
+    EXPECT_EQ(drawing->snapshot().back().number, 2);
+    undo->click();
+    drag({115, 162}, {115, 162});
+
+    text->click();
+    drag({112, 100}, {112, 100});
+    auto* input = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+    ASSERT_NE(input, nullptr);
+    input->reject();
+    EXPECT_EQ(drawing->strokeCount(), 4u);
+    drag({112, 100}, {112, 100});
+    input = qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+    ASSERT_NE(input, nullptr);
+    const auto caption = QStringLiteral("测试");
+    input->setTextValue(caption);
+    auto* buttons = input->findChild<QDialogButtonBox*>();
+    ASSERT_NE(buttons, nullptr);
+    buttons->button(QDialogButtonBox::Ok)->click();
+    const auto restored = hydrocap::gui::decodeDrawing(hydrocap::gui::encodeDrawing(drawing->snapshot()));
+    ASSERT_EQ(restored.size(), 5u);
+    EXPECT_EQ(restored[2].number, 1);
+    EXPECT_EQ(restored[3].number, 2);
+    EXPECT_EQ(restored[4].text, caption);
+
     closeDrawing->click();
     EXPECT_FALSE(toolbar->isVisible());
     EXPECT_TRUE(editor.isVisible());
@@ -977,6 +1013,14 @@ TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnota
     ASSERT_EQ(saved.size(), QSize(150, 100));
     EXPECT_EQ(saved.pixelColor(50, 30), QColor(225, 45, 59));
     EXPECT_EQ(saved.pixelColor(50, 65), QColor(225, 45, 59));
+    EXPECT_EQ(saved.pixelColor(28, 82), QColor(225, 45, 59));
+    int captionPixels = 0;
+    for (int y = 20; y < 42; ++y) {
+        for (int x = 73; x < 99; ++x) {
+            captionPixels += saved.pixelColor(x, y) != QColor(Qt::white);
+        }
+    }
+    EXPECT_GT(captionPixels, 12);
     EXPECT_EQ(saved.pixelColor(140, 30), QColor(Qt::white));
 }
 

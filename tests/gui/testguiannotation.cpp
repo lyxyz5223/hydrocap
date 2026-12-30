@@ -383,6 +383,40 @@ TEST(AnnotationOverlay, DrawsAMouseStrokeIntoTheCompositedFrame)
     EXPECT_EQ(pixelAt(input, 160, 120)[2], 32);
 }
 
+TEST(AnnotationOverlay, CompositesLabelsAcrossTilesAndErasesTextAwayFromItsAnchor)
+{
+    const QSize size(320, 240);
+    HydrocapAnnotationOverlay overlay;
+    overlay.resize(size);
+    overlay.begin();
+    overlay.setColor(Qt::red);
+    overlay.setWidthPixels(32);
+    overlay.setTool(HydrocapAnnotationTool::Number);
+    drawWithMouse(overlay, QPoint(45, 60), QPoint(45, 60));
+
+    auto strokes = overlay.snapshot();
+    ASSERT_EQ(strokes.size(), 1u);
+    HydrocapAnnotationStroke text{HydrocapAnnotationTool::Text, Qt::red, 0.032, {{0.2, 0.5}}, size};
+    text.text = QStringLiteral("MMMMMMMM");
+    strokes.push_back(text);
+    overlay.replaceStrokes(strokes);
+
+    const HydrocapVideoFrame input = makeSolidBgra(320, 240, 32, 32, 32);
+    CollectingSink sink;
+    ASSERT_TRUE(overlay.process(input, sink).ok());
+    ASSERT_EQ(sink.frames.size(), 1u);
+    EXPECT_GT(pixelAt(sink.frames[0], 28, 60)[2], 150);
+    int redPixels = 0;
+    for (int y = 120; y < 159; ++y) {
+        for (int x = 225; x < 275; ++x) {
+            redPixels += pixelAt(sink.frames[0], x, y)[2] > 150;
+        }
+    }
+    EXPECT_GT(redPixels, 50);
+    EXPECT_TRUE(overlay.eraseAt(QPointF(240.0 / size.width(), 130.0 / size.height()), 0.012));
+    EXPECT_EQ(overlay.strokeCount(), 1u);
+}
+
 #ifdef Q_OS_WIN
 TEST(AnnotationOverlay, EmptyCanvasReceivesNativeMouseHits)
 {

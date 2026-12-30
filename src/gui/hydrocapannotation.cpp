@@ -14,6 +14,10 @@
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineF>
@@ -39,6 +43,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -76,6 +81,42 @@ QPointF scaledPoint(const QPointF& point, const QSize& size)
 double unitFor(const QSize& size)
 {
     return std::max(1, std::min(size.width(), size.height()));
+}
+
+struct AnnotationLabelLayout {
+    QPainterPath glyphs;
+    QRectF badge;
+    QTransform placement;
+
+    QRectF bounds() const
+    {
+        return placement.mapRect(badge.isEmpty() ? glyphs.boundingRect() : badge);
+    }
+};
+
+AnnotationLabelLayout annotationLabelLayout(const HydrocapAnnotationStroke& stroke, const QSize& size)
+{
+    const QPointF anchor = scaledPoint(stroke.points.first(), size);
+    const QPointF direction = scaledPoint(stroke.points.last(), size) - anchor;
+    AnnotationLabelLayout layout;
+    layout.placement.translate(anchor.x(), anchor.y());
+    layout.placement.rotate(qRadiansToDegrees(std::atan2(direction.y(), direction.x())));
+
+    const bool numbered = stroke.tool == HydrocapAnnotationTool::Number;
+    QFont font;
+    font.setBold(true);
+    const int pixels = std::max(1, qRound(stroke.widthRatio * unitFor(size) * 5.0));
+    font.setPixelSize(pixels);
+    layout.glyphs.addText(QPointF(), font, numbered ? QString::number(stroke.number) : stroke.text);
+    const QRectF ink = layout.glyphs.boundingRect();
+    if (numbered) {
+        const qreal diameter = std::max<qreal>(pixels * 1.4, ink.width() + pixels * 0.6);
+        layout.badge = QRectF(-diameter / 2, -diameter / 2, diameter, diameter);
+        layout.glyphs.translate(-ink.center());
+    } else {
+        layout.glyphs.translate(-ink.topLeft());
+    }
+    return layout;
 }
 
 QVector<QPointF> freehandAnchors(const HydrocapAnnotationStroke& stroke, const QSize& sampling)
@@ -312,6 +353,10 @@ std::vector<QRect> paintRects(const std::vector<HydrocapAnnotationStroke>& strok
 
     for (const auto& stroke : strokes) {
         if (stroke.points.isEmpty()) {
+            continue;
+        }
+        if (isAnnotationLabel(stroke.tool)) {
+            markRect(annotationLabelLayout(stroke, size).bounds().adjusted(-2, -2, 2, 2).toAlignedRect());
             continue;
         }
         double width = std::max(1.0, stroke.widthRatio * unit);
@@ -1382,6 +1427,96 @@ QVector<QPointF> annotationRectangleCorners(const HydrocapAnnotationStroke& stro
     return {bounds.topLeft(), bounds.topRight(), bounds.bottomRight(), bounds.bottomLeft()};
 }
 
+QStringList encodeDrawing(const std::vector<HydrocapAnnotationStroke>& strokes)
+{
+    QStringList records;
+    for (const auto& stroke : strokes) {
+        QJsonArray points;
+        for (const auto& point : stroke.points) {
+            points.append(QJsonArray{point.x(), point.y()});
+        }
+        QJsonObject record{{QStringLiteral("tool"), static_cast<int>(stroke.tool)},
+                           {QStringLiteral("color"), stroke.color.name(QColor::HexArgb)},
+                           {QStringLiteral("width"), stroke.widthRatio},
+                           {QStringLiteral("points"), points}};
+        if (stroke.tool == HydrocapAnnotationTool::Number) {
+            record.insert(QStringLiteral("number"), stroke.number);
+        } else if (stroke.tool == HydrocapAnnotationTool::Text) {
+            record.insert(QStringLiteral("text"), stroke.text);
+        }
+        if (!stroke.samplingSize.isEmpty()) {
+            record.insert(QStringLiteral("samplingSize"),
+                          QJsonArray{stroke.samplingSize.width(), stroke.samplingSize.height()});
+        }
+        if (stroke.samplingScale != 1.0) {
+            record.insert(QStringLiteral("samplingScale"), stroke.samplingScale);
+        }
+        if (!stroke.placement.isIdentity()) {
+            const auto& t = stroke.placement;
+            record.insert(QStringLiteral("placement"), QJsonArray{t.m11(), t.m12(), t.m21(),
+                                                                     t.m22(), t.dx(), t.dy()});
+        }
+        records.append(QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact)));
+    }
+    return records;
+}
+
+std::vector<HydrocapAnnotationStroke> decodeDrawing(const QStringList& records)
+{
+    std::vector<HydrocapAnnotationStroke> strokes;
+    for (const auto& encoded : records) {
+        const auto record = QJsonDocument::fromJson(encoded.toUtf8()).object();
+        const int tool = record.value(QStringLiteral("tool")).toInt(-1);
+        const QColor color(record.value(QStringLiteral("color")).toString());
+        const double width = record.value(QStringLiteral("width")).toDouble();
+        if (tool < static_cast<int>(HydrocapAnnotationTool::Pen)
+            || tool == static_cast<int>(HydrocapAnnotationTool::Eraser)
+            || tool > static_cast<int>(HydrocapAnnotationTool::Text)
+            || !color.isValid() || !std::isfinite(width) || width <= 0 || width > 1.0) {
+            continue;
+        }
+        HydrocapAnnotationStroke stroke{static_cast<HydrocapAnnotationTool>(tool), color, width, {}, {}};
+        if (stroke.tool == HydrocapAnnotationTool::Number) {
+            stroke.number = record.value(QStringLiteral("number")).toInt();
+            if (stroke.number < 1) continue;
+        } else if (stroke.tool == HydrocapAnnotationTool::Text) {
+            stroke.text = record.value(QStringLiteral("text")).toString().trimmed();
+            if (stroke.text.isEmpty()) continue;
+        }
+        const auto sampling = record.value(QStringLiteral("samplingSize")).toArray();
+        if (sampling.size() == 2) {
+            stroke.samplingSize = QSize(sampling[0].toInt(), sampling[1].toInt());
+        }
+        const double samplingScale = record.value(QStringLiteral("samplingScale")).toDouble(1.0);
+        if (std::isfinite(samplingScale) && samplingScale > 0.0) {
+            stroke.samplingScale = samplingScale;
+        }
+        const auto placement = record.value(QStringLiteral("placement")).toArray();
+        if ((stroke.tool == HydrocapAnnotationTool::Pen || stroke.tool == HydrocapAnnotationTool::Highlighter)
+            && placement.size() == 6 && std::all_of(placement.begin(), placement.end(), [](const auto value) {
+                return value.isDouble() && std::abs(value.toDouble()) < 4096.0;
+            })) {
+            const QTransform transform(placement[0].toDouble(), placement[1].toDouble(),
+                                       placement[2].toDouble(), placement[3].toDouble(),
+                                       placement[4].toDouble(), placement[5].toDouble());
+            if (transform.determinant() > 0.0) {
+                stroke.placement = transform;
+            }
+        }
+        for (const auto& value : record.value(QStringLiteral("points")).toArray()) {
+            const auto pair = value.toArray();
+            if (pair.size() == 2 && pair[0].isDouble() && pair[1].isDouble()) {
+                stroke.points.append(QPointF(std::clamp(pair[0].toDouble(), -8.0, 8.0),
+                                             std::clamp(pair[1].toDouble(), -8.0, 8.0)));
+            }
+        }
+        if (!stroke.points.isEmpty()) {
+            strokes.push_back(std::move(stroke));
+        }
+    }
+    return strokes;
+}
+
 void transformAnnotationStroke(HydrocapAnnotationStroke& stroke, const QTransform& transform,
                                double scale, bool rotate)
 {
@@ -1411,6 +1546,18 @@ void paintAnnotationStrokes(QPainter& painter, const QSize& size,
     const double unit = unitFor(size);
     for (const auto& stroke : strokes) {
         if (stroke.points.isEmpty()) {
+            continue;
+        }
+        if (isAnnotationLabel(stroke.tool)) {
+            const auto layout = annotationLabelLayout(stroke, size);
+            if (!layout.badge.isEmpty()) {
+                QPainterPath badge;
+                badge.addEllipse(layout.badge);
+                painter.fillPath(layout.placement.map(badge), stroke.color);
+            }
+            const QColor ink = layout.badge.isEmpty() ? stroke.color
+                : stroke.color.lightness() > 145 ? QColor(Qt::black) : QColor(Qt::white);
+            painter.fillPath(layout.placement.map(layout.glyphs), ink);
             continue;
         }
         QColor color = stroke.color;
@@ -1489,6 +1636,10 @@ QRect annotationDirtyRect(const std::vector<HydrocapAnnotationStroke>& strokes, 
         if (stroke.points.isEmpty()) {
             continue;
         }
+        if (isAnnotationLabel(stroke.tool)) {
+            bounds = bounds.united(annotationLabelLayout(stroke, size).bounds().adjusted(-2, -2, 2, 2));
+            continue;
+        }
         const double width = std::max(1.0, stroke.widthRatio * unit);
         const double padding = stroke.tool == HydrocapAnnotationTool::Arrow
             ? std::max(10.0, width * 4.5) + width * 0.5
@@ -1549,6 +1700,7 @@ void HydrocapAnnotationOverlay::begin()
 
 void HydrocapAnnotationOverlay::reset()
 {
+    if (m_textDialog) m_textDialog->reject();
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         m_strokes.clear();
@@ -1569,6 +1721,7 @@ void HydrocapAnnotationOverlay::reset()
 
 void HydrocapAnnotationOverlay::end()
 {
+    if (m_textDialog) m_textDialog->reject();
     m_active = false;
     // 关键：结束标注必须同时停止合成。否则处理器还会每帧克隆整帧、画一遍旧笔画，
     // 用户关掉标注后 CPU 占用率一直降不下来。笔画保留到下次 begin()，由它清空。
@@ -1625,6 +1778,7 @@ void HydrocapAnnotationOverlay::undo()
 
 void HydrocapAnnotationOverlay::clear()
 {
+    if (m_textDialog) m_textDialog->reject();
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         m_strokes.clear();
@@ -1646,6 +1800,12 @@ bool HydrocapAnnotationOverlay::eraseAt(const QPointF& normalizedPoint, double r
         const auto before = m_strokes.size();
         m_strokes.erase(std::remove_if(m_strokes.begin(), m_strokes.end(),
                                        [&](const HydrocapAnnotationStroke& stroke) {
+                                           if (isAnnotationLabel(stroke.tool) && !stroke.points.isEmpty()) {
+                                               const double padding = radiusRatio * unitFor(size());
+                                               const QRectF bounds = annotationLabelLayout(stroke, size()).bounds();
+                                               return bounds.adjusted(-padding, -padding, padding, padding)
+                                                   .contains(scaledPoint(normalizedPoint, size()));
+                                           }
                                            for (const auto& sample : stroke.points) {
                                                const QPointF point = stroke.placement.map(sample);
                                                const double dx = point.x() - normalizedPoint.x();
@@ -1746,7 +1906,7 @@ void HydrocapAnnotationOverlay::paintDrawing(QPainter& painter)
         current = m_current;
         drawing = m_drawing;
     }
-    if (drawing && !current.points.isEmpty()) {
+    if (drawing && !current.points.isEmpty() && !isAnnotationLabel(current.tool)) {
         paintAnnotationStrokes(painter, size(), {current}, true);
     }
 }
@@ -1780,12 +1940,67 @@ void HydrocapAnnotationOverlay::startStroke(const QPointF& position)
 
     HydrocapAnnotationStroke started{m_tool, m_color, m_widthPixels / 1000.0, {point},
                                      size() * devicePixelRatioF()};
+    if (isAnnotationLabel(started.tool)) {
+        started.points.append(point + QPointF(1.0 / std::max(1, width()), 0));
+    }
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
         m_current = started;
         m_drawing = true;
     }
-    update(annotationDirtyRect({started}, size()));
+    if (!isAnnotationLabel(started.tool)) {
+        update(annotationDirtyRect({started}, size()));
+    }
+}
+
+void HydrocapAnnotationOverlay::startLabel(HydrocapAnnotationStroke stroke)
+{
+    if (stroke.tool == HydrocapAnnotationTool::Number) {
+        commitLabel(std::move(stroke));
+        return;
+    }
+    if (m_textDialog) return;
+
+    auto* dialog = new QInputDialog(window());
+    m_textDialog = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("文字标注"));
+    dialog->setLabelText(tr("输入文字"));
+    dialog->setOkButtonText(tr("添加"));
+    dialog->setCancelButtonText(tr("取消"));
+    connect(dialog, &QInputDialog::finished, this, [this] { m_textDialog = nullptr; });
+    connect(dialog, &QInputDialog::textValueSelected, this,
+            [this, stroke = std::move(stroke)](const QString& text) mutable {
+                stroke.text = text.trimmed();
+                if (m_active && !stroke.text.isEmpty()) {
+                    commitLabel(std::move(stroke));
+                }
+            });
+    dialog->setWindowModality(Qt::ApplicationModal);
+    dialog->show();
+    excludeWindowFromCapture(*dialog);
+}
+
+void HydrocapAnnotationOverlay::commitLabel(HydrocapAnnotationStroke stroke)
+{
+    QRect dirty;
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (stroke.tool == HydrocapAnnotationTool::Number) {
+            for (const auto& existing : m_strokes) {
+                stroke.number = std::max(stroke.number, existing.number);
+            }
+            if (stroke.number == std::numeric_limits<int>::max()) return;
+            ++stroke.number;
+        }
+        dirty = annotationDirtyRect({stroke}, size());
+        m_strokes.push_back(std::move(stroke));
+        m_dirty = true;
+        ++m_strokesRevision;
+    }
+    invalidateCache();
+    update(dirty);
+    emit strokesChanged();
 }
 
 void HydrocapAnnotationOverlay::mouseMoveEvent(QMouseEvent* event)
@@ -1805,7 +2020,7 @@ void HydrocapAnnotationOverlay::extendStroke(const QPointF& position)
         eraseAt(point, 0.012);
         return;
     }
-    if (!m_drawing) {
+    if (!m_drawing || isAnnotationLabel(m_current.tool)) {
         return;
     }
 
@@ -1853,6 +2068,16 @@ void HydrocapAnnotationOverlay::mouseReleaseEvent(QMouseEvent* event)
 void HydrocapAnnotationOverlay::finishStroke(const QPointF& position)
 {
     if (!m_active || !m_drawing) return;
+    if (isAnnotationLabel(m_current.tool)) {
+        HydrocapAnnotationStroke label;
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            label = std::exchange(m_current, {});
+            m_drawing = false;
+        }
+        startLabel(std::move(label));
+        return;
+    }
     HydrocapAnnotationStroke finished;
     QRect dirty;
     bool keep = false;
@@ -2057,25 +2282,25 @@ HydrocapAnnotationToolbar::HydrocapAnnotationToolbar(QWidget* parent, Mode mode)
     m_grip->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     row->addWidget(m_grip);
 
-    m_penButton = makeTool(HydrocapIcon::Pen, QStringLiteral("画笔"));
-    m_penButton->setObjectName(QStringLiteral("annotationPenButton"));
-    m_highlighterButton = makeTool(HydrocapIcon::Highlighter, QStringLiteral("高亮"));
-    m_highlighterButton->setObjectName(QStringLiteral("annotationHighlighterButton"));
-    m_rectangleButton = makeTool(HydrocapIcon::Rectangle, QStringLiteral("矩形"));
-    m_rectangleButton->setObjectName(QStringLiteral("annotationRectangleButton"));
-    m_arrowButton = makeTool(HydrocapIcon::Arrow, QStringLiteral("箭头"));
-    m_arrowButton->setObjectName(QStringLiteral("annotationArrowButton"));
-    m_eraserButton = makeTool(HydrocapIcon::Eraser, QStringLiteral("擦除整笔"));
-    m_eraserButton->setObjectName(QStringLiteral("annotationEraserButton"));
-
-    auto* group = new QButtonGroup(this);
-    group->setExclusive(true);
-    for (auto* button : {m_penButton, m_highlighterButton, m_rectangleButton, m_arrowButton,
-                         m_eraserButton}) {
-        group->addButton(button);
+    m_toolButtons = new QButtonGroup(this);
+    m_toolButtons->setExclusive(true);
+    const auto addTool = [&](HydrocapAnnotationTool tool, HydrocapIcon symbol,
+                             const QString& name, const QString& objectName) {
+        auto* button = makeTool(symbol, name);
+        button->setObjectName(objectName);
+        m_toolButtons->addButton(button, static_cast<int>(tool));
         row->addWidget(button);
-    }
-    m_penButton->setChecked(true);
+    };
+    addTool(HydrocapAnnotationTool::Pen, HydrocapIcon::Pen, tr("画笔"), QStringLiteral("annotationPenButton"));
+    addTool(HydrocapAnnotationTool::Highlighter, HydrocapIcon::Highlighter, tr("高亮"),
+            QStringLiteral("annotationHighlighterButton"));
+    addTool(HydrocapAnnotationTool::Rectangle, HydrocapIcon::Rectangle, tr("矩形"),
+            QStringLiteral("annotationRectangleButton"));
+    addTool(HydrocapAnnotationTool::Arrow, HydrocapIcon::Arrow, tr("箭头"), QStringLiteral("annotationArrowButton"));
+    addTool(HydrocapAnnotationTool::Number, HydrocapIcon::Number, tr("序号"), QStringLiteral("annotationNumberButton"));
+    addTool(HydrocapAnnotationTool::Text, HydrocapIcon::Text, tr("文字"), QStringLiteral("annotationTextButton"));
+    addTool(HydrocapAnnotationTool::Eraser, HydrocapIcon::Eraser, tr("擦除整笔"),
+            QStringLiteral("annotationEraserButton"));
 
     auto* colorButton = new HydrocapIconToolButton(this, toolSize, 18);
     m_colorButton = colorButton;
@@ -2143,16 +2368,11 @@ HydrocapAnnotationToolbar::HydrocapAnnotationToolbar(QWidget* parent, Mode mode)
         .arg(compact ? 40 : 54)
         .arg(compact ? 20 : 26));
 
-    connect(m_penButton, &QToolButton::clicked, this,
-            [this] { emit toolChanged(HydrocapAnnotationTool::Pen); });
-    connect(m_highlighterButton, &QToolButton::clicked, this,
-            [this] { emit toolChanged(HydrocapAnnotationTool::Highlighter); });
-    connect(m_rectangleButton, &QToolButton::clicked, this,
-            [this] { emit toolChanged(HydrocapAnnotationTool::Rectangle); });
-    connect(m_arrowButton, &QToolButton::clicked, this,
-            [this] { emit toolChanged(HydrocapAnnotationTool::Arrow); });
-    connect(m_eraserButton, &QToolButton::clicked, this,
-            [this] { emit toolChanged(HydrocapAnnotationTool::Eraser); });
+    connect(m_toolButtons, &QButtonGroup::idClicked, this, [this](int id) {
+        const auto tool = static_cast<HydrocapAnnotationTool>(id);
+        setTool(tool);
+        emit toolChanged(tool);
+    });
     connect(m_colorButton, &QToolButton::clicked, this,
             &HydrocapAnnotationToolbar::pickColor);
     connect(m_widthSpin, &QSpinBox::valueChanged, this,
@@ -2167,6 +2387,7 @@ HydrocapAnnotationToolbar::HydrocapAnnotationToolbar(QWidget* parent, Mode mode)
     escape->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escape, &QShortcut::activated, this, &HydrocapAnnotationToolbar::closeRequested);
 
+    setTool(HydrocapAnnotationTool::Pen);
     setColor(m_color);
     adjustSize();
 }
@@ -2192,17 +2413,11 @@ void HydrocapAnnotationToolbar::bindCanvas(HydrocapAnnotationOverlay& canvas)
 
 void HydrocapAnnotationToolbar::setTool(HydrocapAnnotationTool tool)
 {
-    const std::array<std::pair<HydrocapAnnotationTool, QToolButton*>, 5> buttons{{
-        {HydrocapAnnotationTool::Pen, m_penButton},
-        {HydrocapAnnotationTool::Highlighter, m_highlighterButton},
-        {HydrocapAnnotationTool::Rectangle, m_rectangleButton},
-        {HydrocapAnnotationTool::Arrow, m_arrowButton},
-        {HydrocapAnnotationTool::Eraser, m_eraserButton},
-    }};
-    for (const auto& [value, button] : buttons) {
-        const QSignalBlocker blocker(button);
-        button->setChecked(value == tool);
+    if (auto* button = m_toolButtons->button(static_cast<int>(tool))) {
+        button->setChecked(true);
     }
+    m_widthSpin->setToolTip(isAnnotationLabel(tool) ? tr("标注大小（按画面比例缩放）")
+                                                   : tr("线宽（按画面比例缩放）"));
 }
 
 void HydrocapAnnotationToolbar::setColor(const QColor& color)

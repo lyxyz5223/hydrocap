@@ -18,6 +18,7 @@
 #include <QPointF>
 #include <QRegion>
 #include <QString>
+#include <QStringList>
 #include <QTransform>
 #include <QVector>
 #include <QWidget>
@@ -29,7 +30,9 @@
 #include <functional>
 #include <vector>
 
+class QButtonGroup;
 class QLabel;
+class QInputDialog;
 class QCloseEvent;
 class QToolButton;
 class QPainter;
@@ -139,7 +142,14 @@ enum class HydrocapAnnotationTool : int {
     Rectangle,   /**< 空心矩形。 */
     Arrow,       /**< 箭头。 */
     Eraser,      /**< 擦除（按笔画整条删除）。 */
+    Number,
+    Text,
 };
+
+constexpr bool isAnnotationLabel(HydrocapAnnotationTool tool)
+{
+    return tool == HydrocapAnnotationTool::Number || tool == HydrocapAnnotationTool::Text;
+}
 
 /** @brief 一笔标注，坐标全部归一化到 0..1。 */
 struct HydrocapAnnotationStroke {
@@ -150,9 +160,13 @@ struct HydrocapAnnotationStroke {
     QSize samplingSize;      /**< 落笔时的画布物理像素尺寸，用于确定降噪容差。 */
     double samplingScale{1.0}; /**< 旧存档中已经写入采样点的缩放倍率。 */
     QTransform placement{}; /**< 自由笔画在原始采样坐标之外应用的编辑变换。 */
+    QString text{};
+    int number{0};
 };
 
 QVector<QPointF> annotationRectangleCorners(const HydrocapAnnotationStroke& stroke);
+QStringList encodeDrawing(const std::vector<HydrocapAnnotationStroke>& strokes);
+std::vector<HydrocapAnnotationStroke> decodeDrawing(const QStringList& records);
 void transformAnnotationStroke(HydrocapAnnotationStroke& stroke, const QTransform& transform,
                                double scale = 1.0, bool rotate = false);
 
@@ -262,6 +276,8 @@ protected:
 
 private:
     void excludeFromCapture();
+    void startLabel(HydrocapAnnotationStroke stroke);
+    void commitLabel(HydrocapAnnotationStroke stroke);
     [[nodiscard]] QPointF normalized(const QPointF& local) const;
     void ensureCache();
     void rebuildCache();
@@ -301,6 +317,7 @@ private:
     HydrocapAnnotationTool m_tool{HydrocapAnnotationTool::Pen};
     QColor m_color{255, 82, 82};
     int m_widthPixels{4};
+    QInputDialog* m_textDialog{nullptr};
 };
 
 /**
@@ -348,11 +365,7 @@ private:
     QLabel* m_grip{nullptr};
     bool m_dragging{false};
     QPoint m_dragOffset;
-    QToolButton* m_penButton{nullptr};
-    QToolButton* m_highlighterButton{nullptr};
-    QToolButton* m_rectangleButton{nullptr};
-    QToolButton* m_arrowButton{nullptr};
-    QToolButton* m_eraserButton{nullptr};
+    QButtonGroup* m_toolButtons{nullptr};
     QToolButton* m_colorButton{nullptr};
     QToolButton* m_undoButton{nullptr};
     QToolButton* m_clearButton{nullptr};

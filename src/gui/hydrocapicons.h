@@ -70,6 +70,8 @@ enum class HydrocapIcon {
     AppWindow,
     RecordStop,
     Copy,
+    Number,
+    Text,
 };
 
 /**
