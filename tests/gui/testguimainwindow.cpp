@@ -2606,6 +2606,25 @@ TEST(HydrocapGuiWindow, MainPreviewUsesGpuAndFallsBackThroughCpuToLegacy)
     EXPECT_NEAR(gpuPixel.green(), 80, 1);
     EXPECT_NEAR(gpuPixel.blue(), 160, 1);
 
+    const auto expectBorder = [preview](const QImage& image, const QColor& frameColor) {
+        const QColor border = preview->palette().color(QPalette::Mid);
+        const auto matches = [](const QColor& a, const QColor& b) {
+            return std::abs(a.red() - b.red()) <= 2 && std::abs(a.green() - b.green()) <= 2
+                && std::abs(a.blue() - b.blue()) <= 2;
+        };
+        for (const QPoint step : {QPoint(-1, 0), QPoint(0, -1), QPoint(1, 0), QPoint(0, 1)}) {
+            QPoint p = image.rect().center();
+            while (image.rect().contains(p) && matches(image.pixelColor(p), frameColor)) {
+                p += step;
+            }
+            const auto isBorder = [&](QPoint point) {
+                return image.rect().contains(point) && matches(image.pixelColor(point), border);
+            };
+            EXPECT_TRUE(isBorder(p) || isBorder(p + step)) << step.x() << ", " << step.y();
+        }
+    };
+    expectBorder(gpuImage, gpuPixel);
+
     // 默认偏好是 GPU；D3D11 失败必须在同一帧回退到 CPU，且画面不变。
     preview->setProperty("_hydrocapForceD3D11Failure", true);
     const QPixmap cpuResult = preview->grab();
@@ -2615,6 +2634,7 @@ TEST(HydrocapGuiWindow, MainPreviewUsesGpuAndFallsBackThroughCpuToLegacy)
     EXPECT_TRUE(cpuFallback.contains(QStringLiteral("D3D11"))) << cpuFallback.toStdString();
     EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 1);
     EXPECT_EQ(cpuResult.toImage().pixelColor(center), gpuPixel);
+    expectBorder(cpuResult.toImage(), gpuPixel);
     const qulonglong cpuRenders = preview->property("previewCpuRenderCount").toULongLong();
     ASSERT_EQ(cpuRenders, 1u);
 
@@ -2644,6 +2664,7 @@ TEST(HydrocapGuiWindow, MainPreviewUsesGpuAndFallsBackThroughCpuToLegacy)
     EXPECT_EQ(preview->property("previewRenderCount").toULongLong(), renderedFrames + 3);
     const QImage legacyImage = legacyResult.toImage();
     EXPECT_EQ(legacyImage.pixelColor(center), updatedPixel);
+    expectBorder(legacyImage, updatedPixel);
 
     preview->setProperty("_hydrocapForceD3D11Failure", false);
     preview->setProperty("_hydrocapForceCpuFailure", false);
@@ -3553,6 +3574,7 @@ TEST(HydrocapGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
     ASSERT_TRUE(files.isValid());
     hydrocap::gui::HydrocapRecordingSettings settings;
     settings.directory = files.path();
+    settings.previewSnapping = false;
     hydrocap::gui::HydrocapSettingsStore store(files.filePath(QStringLiteral("settings.ini")));
     ASSERT_TRUE(store.save(settings));
     WindowHarness harness(HydrocapFakeGuiSession::Mode::Succeed, store.path());
@@ -3579,12 +3601,39 @@ TEST(HydrocapGuiWindow, FullSizeScreenSourceCanBeDraggedBeforeResizing)
     send(QEvent::MouseButtonRelease, end, Qt::LeftButton, Qt::NoButton);
 
     EXPECT_EQ(savedScreenPlacement(store.load()), QRectF(-0.25, 0, 1, 1));
-    const QPixmap output = preview->grab();
-    const QImage pixels = output.toImage();
-    EXPECT_EQ(pixels.pixelColor((canvas.topLeft() + QPoint(100, 100)) * output.devicePixelRatio()),
-              QColor(Qt::blue));
-    EXPECT_EQ(pixels.pixelColor((canvas.topLeft() + QPoint(280, 100)) * output.devicePixelRatio()),
-              QColor(Qt::black));
+    const QPoint outside = canvas.topLeft() + QPoint(-9, 100);
+    const QPoint inside = canvas.topLeft() + QPoint(100, 100);
+    const QPoint uncovered = canvas.topLeft() + QPoint(280, 100);
+    ASSERT_TRUE(preview->rect().contains(outside));
+    const auto checkPixels = [&](const QColor& insideColor) {
+        for (const auto backend : {QStringLiteral("d3d11"), QStringLiteral("cpu"), QStringLiteral("legacy")}) {
+            SCOPED_TRACE(backend.toStdString());
+            preview->setProperty("_hydrocapForceD3D11Failure", backend == QStringLiteral("cpu"));
+            preview->setProperty("_hydrocapForceLegacyPreview", backend == QStringLiteral("legacy"));
+            const QPixmap output = preview->grab();
+            const QImage pixels = output.toImage();
+            const qreal ratio = output.devicePixelRatio();
+            EXPECT_EQ(preview->property("previewBackend").toString(), backend);
+            EXPECT_EQ(pixels.pixelColor(outside * ratio), QColor(Qt::blue));
+            EXPECT_EQ(pixels.pixelColor(inside * ratio), insideColor);
+            EXPECT_EQ(pixels.pixelColor(uncovered * ratio), QColor(Qt::black));
+        }
+    };
+    checkPixels(Qt::blue);
+
+    // Even a source with no intersection with the recording canvas remains editable in the preview.
+    const QPoint from = canvas.topLeft() + QPoint(220, 100);
+    const QPoint to = from - QPoint(245, 0);
+    send(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    ASSERT_LT(savedScreenPlacement(store.load()).right(), 0);
+    checkPixels(Qt::black);
+
+    send(QEvent::MouseButtonPress, outside, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseMove, outside + QPoint(25, 0), Qt::NoButton, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, outside + QPoint(25, 0), Qt::LeftButton, Qt::NoButton);
+    EXPECT_GT(savedScreenPlacement(store.load()).right(), 0);
 }
 
 TEST(HydrocapGuiWindow, ScreenSourceCanBeResizedAndMovedWithOptionalSnapping)

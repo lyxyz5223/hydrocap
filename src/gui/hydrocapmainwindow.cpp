@@ -1551,7 +1551,11 @@ public:
 
     const QList<bool>& visibleTokens(const QRect& frame, const std::vector<QRect>& rects) const
     {
-        if (m_visibleTokens.size() == m_zOrder.size() && m_visibilityFrame == frame) return m_visibleTokens;
+        const QRect viewport = rect();
+        if (m_visibleTokens.size() == m_zOrder.size() && m_visibilityFrame == frame
+            && m_visibilityViewport == viewport) {
+            return m_visibleTokens;
+        }
         QList<HydrocapLayerFootprint> footprints;
         for (const auto token : m_zOrder) {
             if (token == -3) {
@@ -1576,7 +1580,9 @@ public:
             }
         }
         m_visibilityFrame = frame;
-        m_visibleTokens = visibleCompositionLayers(frame, footprints);
+        m_visibilityViewport = viewport;
+        // 录制画布用于计算布局，预览控件的可见范围用于剔除图层。
+        m_visibleTokens = visibleCompositionLayers(viewport, footprints);
         return m_visibleTokens;
     }
 
@@ -2088,7 +2094,6 @@ protected:
             };
             if (!m_zOrder.isEmpty()) {
                 painter.save();
-                painter.setClipRect(frame, Qt::IntersectClip);
                 painter.fillRect(frame, Qt::black);
                 painter.setRenderHint(QPainter::SmoothPixmapTransform);
                 const auto& visible = visibleTokens(frame, rects);
@@ -2241,10 +2246,17 @@ private:
                 }
             }
         }
-        painter.setClipping(false);
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(palette().color(QPalette::Mid), 1));
-        painter.drawRect(frame.adjusted(-1, -1, 0, 0));
+        // 在画布外侧画四条等宽的设备像素线，避免分数 DPI 下的笔宽舍入。
+        const QTransform device = painter.deviceTransform();
+        const QRect pixels = device.mapRect(QRectF(frame)).toAlignedRect();
+        const QTransform logical = device.inverted();
+        const QColor border = palette().color(QPalette::Mid);
+        for (const QRect& edge : {QRect(pixels.left() - 1, pixels.top(), 1, pixels.height()),
+                                  QRect(pixels.right() + 1, pixels.top(), 1, pixels.height()),
+                                  QRect(pixels.left() - 1, pixels.top() - 1, pixels.width() + 2, 1),
+                                  QRect(pixels.left() - 1, pixels.bottom() + 1, pixels.width() + 2, 1)}) {
+            painter.fillRect(logical.mapRect(QRectF(edge)), border);
+        }
         if (!m_status.isEmpty()) {
             const QRect canvas = frame.intersected(contentsRect());
             const QRect status(canvas.topLeft() + QPoint(8, 8),
@@ -2333,10 +2345,6 @@ private:
         scene.revision = ++m_previewRevision;
         scene.canvas = {pixelWidth, pixelHeight};
         scene.background = {0, 0, 0, 0};
-        if (!m_zOrder.isEmpty()) {
-            scene.clip = hydrocap::preview::Rect{float(frame.x() * ratio), float(frame.y() * ratio),
-                                                  float(frame.width() * ratio), float(frame.height() * ratio)};
-        }
 
         const auto geometry = [ratio](const QRectF& logical, qreal rotation = 0.0) {
             hydrocap::preview::Geometry result;
@@ -2733,6 +2741,7 @@ private:
     QList<qsizetype> m_zOrder;
     PreviewSnapGuides m_snapGuides;
     mutable QRect m_visibilityFrame;
+    mutable QRect m_visibilityViewport;
     mutable QList<bool> m_visibleTokens;
     qsizetype m_selected{-1};
     SourceKind m_selectedSource{SourceKind::Screen};
