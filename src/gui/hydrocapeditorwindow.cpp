@@ -103,6 +103,8 @@ namespace {
 constexpr QSize renderSize(960, 540);
 constexpr int fps = 30;
 enum class EffectKind { Zoom, Circle, Key, Mosaic, Flash, Label, Camera };
+constexpr int defaultZoomEnterMs = 450;
+constexpr int defaultZoomExitMs = 550;
 using editor::Property;
 using editor::Curve;
 using editor::Keyframe;
@@ -146,7 +148,7 @@ bool followsMouse(EffectKind kind)
 QString effectDescription(EffectKind kind)
 {
     switch (kind) {
-    case EffectKind::Zoom: return QObject::tr("跟随每一次点击平滑推近，适合突出操作位置");
+    case EffectKind::Zoom: return QObject::tr("平滑推近点击区域，指针在安全区内移动时保持取景");
     case EffectKind::Circle: return QObject::tr("压暗四周并圈出当前操作区域，支持柔和过渡");
     case EffectKind::Key: return QObject::tr("在按键发生时弹出对应按键的按键帽提示");
     case EffectKind::Mosaic: return QObject::tr("对当前操作区域做实时像素化遮挡");
@@ -524,7 +526,8 @@ Effect makeEffect(EffectKind kind, qint64 start, qint64 length)
     switch (kind) {
     case EffectKind::Zoom:
         effect.zoom = 1.8;
-        effect.animation = 280;
+        effect.animation = defaultZoomEnterMs;
+        effect.cameraExitMs = defaultZoomExitMs;
         effect.camera = editor::zoomFollowDefaults();
         break;
     case EffectKind::Camera:
@@ -572,9 +575,9 @@ struct CameraCache {
 
 struct AutoZoomSettings {
     double zoom{1.8};
-    int leadMs{180};
+    int leadMs{defaultZoomEnterMs};
     int holdMs{660};
-    int returnMs{280};
+    int returnMs{defaultZoomExitMs};
     int mergeMs{420};
     double mergeRadius{.055};
     bool connect{true};
@@ -1220,7 +1223,7 @@ std::shared_ptr<const editor::CameraPath> cameraPath(const Project& project, con
         auto raw = *shot;
         raw.offset = {};
         raw.follow = true;
-        const auto sample = [&](qint64 time, bool priority) {
+        const auto sample = [&](qint64 time, bool plannedFocus) {
             if (shot->autoTarget && time <= trigger) {
                 last = *shot->autoTarget;
             } else {
@@ -1229,7 +1232,8 @@ std::shared_ptr<const editor::CameraPath> cameraPath(const Project& project, con
                     last = rawCursorPoint(project, raw, time);
                 }
             }
-            input.append(editor::CameraSample{time, last, propertyAt(*shot, Property::Scale, time), priority});
+            input.append(editor::CameraSample{time, last, propertyAt(*shot, Property::Scale, time),
+                plannedFocus, plannedFocus});
         };
         for (auto time = shot->start; time < end; time += step) {
             sample(time, time == shot->start && shot->autoTarget.has_value());
@@ -1299,6 +1303,12 @@ double cameraEnvelope(const Effect& effect, qint64 time, bool previous, bool nex
 {
     auto in = effect.enterAnimation && !previous ? effect.animation : 0;
     auto out = effect.exitAnimation && !next ? effect.cameraExitMs : 0;
+    const auto interpolation = effect.curve == 0 ? Curve::Linear
+        : effect.curve == 2 ? Curve::EaseOut : effect.curve == 3 ? Curve::EaseIn : Curve::Smooth;
+    if (effect.kind == EffectKind::Zoom) {
+        return editor::zoomEnvelope(time - effect.start, effect.length, in, out, interpolation,
+            !previous && !next);
+    }
     if (in + out > effect.length) {
         const auto total = in + out;
         in = int(qRound64(effect.length * in / double(total)));
@@ -1312,8 +1322,6 @@ double cameraEnvelope(const Effect& effect, qint64 time, bool previous, bool nex
     if (out > 0) {
         t = std::min(t, (effect.length - elapsed) / double(out));
     }
-    const auto interpolation = effect.curve == 0 ? Curve::Linear
-        : effect.curve == 2 ? Curve::EaseOut : effect.curve == 3 ? Curve::EaseIn : Curve::Smooth;
     return editor::progress(Keyframe{0, 0, interpolation}, t);
 }
 
@@ -3870,6 +3878,7 @@ public:
                     || kind == int(EffectKind::Circle) || kind == int(EffectKind::Mosaic)
                     || kind == int(EffectKind::Flash);
                 const bool keyBased = kind == int(EffectKind::Key);
+                bool foundZoomClicks = false;
                 if (options.automatic && (clickBased || keyBased)) {
                     struct Trigger { Click click; qint64 begin; qint64 end; };
                     QVector<Trigger> events;
@@ -3877,6 +3886,8 @@ public:
                     const bool zoom = effectKind == EffectKind::Zoom;
                     const bool flows = effectKind == EffectKind::Zoom || effectKind == EffectKind::Circle;
                     const qint64 lead = zoom ? automatic.leadMs : flows ? 180 : 0;
+                    const qint64 minimumZoom = std::clamp(qRound(.3 * (automatic.leadMs + automatic.returnMs)),
+                        100, 300);
                     const qint64 tail = zoom ? automatic.holdMs + automatic.returnMs
                                            : flows ? 940 : effectKind == EffectKind::Flash ? 520
                                                 : keyBased ? 720 : 1000;
@@ -3902,11 +3913,12 @@ public:
                     }
                     std::stable_sort(events.begin(), events.end(),
                         [](const Trigger& a, const Trigger& b) { return a.click.time < b.click.time; });
+                    foundZoomClicks = zoom && !events.isEmpty();
                     QVector<qint64> starts;
                     QVector<Trigger> triggers;
                     QVector<qint64> lastEvents;
                     for (const auto& event : events) {
-                        if (zoom && event.end - event.begin < 100) {
+                        if (zoom && event.end - event.begin < minimumZoom) {
                             continue;
                         }
                         const auto start = std::clamp(event.click.time - lead,
@@ -3935,6 +3947,16 @@ public:
                             const auto length = end - starts[i];
                             if (length < 100) {
                                 continue;
+                            }
+                            if (zoom && length < minimumZoom) {
+                                const bool continues = automatic.connect && i + 1 < starts.size()
+                                    && triggers[i].begin == triggers[i + 1].begin && end == starts[i + 1];
+                                const bool connected = automatic.connect && !candidates.isEmpty()
+                                    && candidates.back().autoScene == triggers[i].begin
+                                    && candidates.back().start + candidates.back().length == starts[i];
+                                if (!continues && !connected) {
+                                    continue;
+                                }
                             }
                             Effect candidate = makeEffect(effectKind, starts[i], length);
                             if (flows) {
@@ -3989,7 +4011,7 @@ public:
                         }
                     }
                 }
-                if (planned.isEmpty()) {
+                if (planned.isEmpty() && !foundZoomClicks) {
                     // 没有录制点击（或不是点击放大）：仍在指针处放一个效果。
                     const qint64 start = std::clamp(request.time, minStart, maxStart);
                     const int kindValue = kind;
@@ -7250,15 +7272,20 @@ SettingsPane HydrocapEditorWindow::Workspace::makeEffectSettings(int index, QWid
         }
         panDuration = number(tr("运镜稳定时间"), 60, 2400, effect.camera.settleMs, tr(" 毫秒"));
         panDuration->setObjectName(QStringLiteral("editorCameraSettleMs"));
-        sensitivity = number(tr("启动位移阈值"), 1, 45, effect.camera.sensitivity * 100, QStringLiteral(" %"));
+        sensitivity = number(effect.camera.holdSafeArea ? tr("跟随安全区半宽") : tr("启动位移阈值"),
+            1, 45, effect.camera.sensitivity * 100, QStringLiteral(" %"));
         sensitivity->setObjectName(QStringLiteral("editorCameraThreshold"));
-        sensitivity->setToolTip(tr("按当前画面尺寸计算净位移。数值越小，镜头越早跟进。"));
+        sensitivity->setToolTip(effect.camera.holdSafeArea
+            ? tr("指针在安全区内移动或点击时保持取景。35% 对应画面中央 70% 的区域。")
+            : tr("按当前画面尺寸计算净位移。数值越小，镜头越早跟进。"));
         edge = number(tr("边缘缓冲"), 0, 45, effect.camera.edgeMargin * 100, QStringLiteral(" %"));
         edge->setObjectName(QStringLiteral("editorCameraEdgeMargin"));
-        edge->setToolTip(tr("进入画面边缘缓冲区时，镜头更快响应。设为 0 时关闭边缘加速。"));
+        edge->setToolTip(effect.camera.holdSafeArea ? tr("越过安全区且接近画面边缘时缩短等待时间。")
+            : tr("进入画面边缘缓冲区时，镜头更快响应。设为 0 时关闭边缘加速。"));
         edgeResponse = number(tr("边缘跟进强度"), 0, 100, effect.camera.edgeResponse * 100, QStringLiteral(" %"));
         edgeResponse->setObjectName(QStringLiteral("editorCameraEdgeResponse"));
-        edgeResponse->setToolTip(tr("强度越低，接近画面边缘时越能保持正常的等待时间和运镜速度。"));
+        edgeResponse->setToolTip(effect.camera.holdSafeArea ? tr("控制边缘缓冲区内缩短等待的幅度。")
+            : tr("强度越低，接近画面边缘时越能保持正常的等待时间和运镜速度。"));
         confirm = number(tr("移动确认时间"), 0, 500, effect.camera.confirmMs, tr(" 毫秒"));
         confirm->setObjectName(QStringLiteral("editorCameraConfirmMs"));
         motionCurve = new HydrocapComboBox(root);

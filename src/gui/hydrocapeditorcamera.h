@@ -11,7 +11,7 @@ enum class CameraMode { Manual, Follow };
 
 struct CameraSettings {
     CameraMode mode{CameraMode::Manual};
-    double sensitivity{0.12}; // Displacement threshold in normalized output units (away from edges).
+    double sensitivity{0.12}; // Output-space displacement threshold or half-width of the zoom safe area.
     double edgeMargin{0.13};
     int settleMs{360};
     int confirmMs{95};
@@ -19,15 +19,18 @@ struct CameraSettings {
     QPointF framing{.5, .5};
     bool limitToSource{true};
     double edgeResponse{1.0};
+    bool holdSafeArea{false};
 };
 
 inline CameraSettings zoomFollowDefaults()
 {
     CameraSettings settings;
     settings.mode = CameraMode::Follow;
+    settings.sensitivity = .35;
     settings.settleMs = 1000;
     settings.confirmMs = 300;
     settings.edgeResponse = .40;
+    settings.holdSafeArea = true;
     return settings;
 }
 
@@ -86,11 +89,28 @@ inline CameraPose cameraAt(QPointF subject, double zoom, const CameraSettings& s
         settings.limitToSource);
 }
 
+inline double zoomEnvelope(double elapsed, double length, double enter, double exit,
+    Curve curve, bool isolated)
+{
+    const double requested = enter + exit;
+    const double fit = requested > length ? length / requested : 1.0;
+    const double peak = isolated ? fit : 1.0;
+    enter *= fit;
+    exit *= fit;
+    const double t = std::clamp(std::min(enter > 0 ? elapsed / enter : 1.0,
+        exit > 0 ? (length - elapsed) / exit : 1.0), 0.0, 1.0);
+    // Zero velocity and acceleration at both ends of the default zoom ramp.
+    const double weight = curve == Curve::Smooth ? t * t * t * (10 + t * (6 * t - 15))
+        : progress(Keyframe{0, 0, curve}, t);
+    return peak * weight;
+}
+
 struct CameraSample {
     qint64 time;
     QPointF subject;
     double zoom;
     bool priority{false};
+    bool plannedFocus{false};
 };
 
 using CameraPath = QVector<CameraSample>;
@@ -124,6 +144,16 @@ inline double edgeUrgency(QPointF cursor, QPointF focus, double zoom, double mar
         return std::clamp((margin - clearance) / margin, 0.0, 1.0);
     };
     return std::max(urgency(projected.x(), shift.x()), urgency(projected.y(), shift.y()));
+}
+
+inline QPointF safeAreaCorrection(QPointF offset, double radius)
+{
+    // Move the breached axes just inside the safe area so jitter at its boundary won't retrigger.
+    const double inset = radius * .77;
+    const auto correction = [radius, inset](double value) {
+        return std::abs(value) <= radius ? 0.0 : value - std::copysign(inset, value);
+    };
+    return {correction(offset.x()), correction(offset.y())};
 }
 
 // Exact step of a non-oscillatory two-pole tracker. Retargeting keeps the
@@ -244,11 +274,13 @@ inline CameraPath buildCameraPath(const CameraPath& input, const CameraSettings&
     qint64 quietSince = 0;
     QPointF quietAnchor;
     double catchup = 1;
+    double minimumSettle = 0;
     const CameraSettings* active = &settings;
     auto span = spans.cbegin();
     const auto advance = [&](qint64 from, qint64 to) {
         if (from < to) {
-            tracker.advance(elapsed(from, to), std::max(1.0, active->settleMs * catchup), active->motionCurve);
+            const double settle = std::max({1.0, active->settleMs * catchup, minimumSettle});
+            tracker.advance(elapsed(from, to), settle, active->motionCurve);
         }
     };
     for (auto group = ordered.cbegin(); group != ordered.cend();) {
@@ -269,7 +301,12 @@ inline CameraPath buildCameraPath(const CameraPath& input, const CameraSettings&
                 ++span;
             }
             tracker.position = cursor;
-            tracker.retarget(cursor);
+            if (active->holdSafeArea) {
+                const auto framing = unitPoint(active->framing);
+                tracker.position = cameraAt(cursor, sample.zoom, *active).center
+                    + (framing - QPointF(.5, .5)) / sample.zoom;
+            }
+            tracker.retarget(tracker.position);
         } else {
             qint64 from = result.constLast().time;
             while (span != spans.cend() && span->start <= sample.time) {
@@ -279,6 +316,42 @@ inline CameraPath buildCameraPath(const CameraPath& input, const CameraSettings&
                 ++span;
             }
             advance(from, sample.time);
+            if (active->holdSafeArea) {
+                const auto framing = unitPoint(active->framing);
+                const auto crop = cameraAt(tracker.target, sample.zoom, *active);
+                const double radius = std::clamp(finiteOr(active->sensitivity, .35), .01, .45);
+                const auto correction = safeAreaCorrection(crop.map(cursor) - framing, radius);
+                const auto destination = clampCameraPose({crop.center + correction / sample.zoom, sample.zoom},
+                    active->limitToSource);
+                const auto movement = destination.center - crop.center;
+                if (length(movement) < 1e-9) {
+                    pending = false;
+                } else {
+                    if (!pending || QPointF::dotProduct(movement, firstDisplacement) <= 0) {
+                        pending = true;
+                        pendingSince = sample.time;
+                        firstDisplacement = movement;
+                    }
+                    const double margin = std::clamp(finiteOr(active->edgeMargin, .13), 0.0, .5);
+                    const double response = std::clamp(finiteOr(active->edgeResponse, .40), 0.0, 1.0);
+                    const double urgency = response * edgeUrgency(cursor, tracker.position, sample.zoom,
+                        margin, *active);
+                    const double delay = std::max(0, active->confirmMs) * (1 - .25 * urgency);
+                    if (sample.plannedFocus || elapsed(pendingSince, sample.time) >= delay) {
+                        const auto target = destination.center + (framing - QPointF(.5, .5)) / sample.zoom;
+                        // Long moves take proportionally longer to limit apparent speed at high zoom.
+                        const double travelOnScreen = length(destination.center
+                            - cameraAt(tracker.position, sample.zoom, *active).center) * sample.zoom;
+                        minimumSettle = 3600 * travelOnScreen;
+                        tracker.retarget(unitPoint(target));
+                        pending = false;
+                    }
+                }
+                previousCursor = cursor;
+                sample.subject = tracker.position;
+                result.append(sample);
+                continue;
+            }
             const QPointF displacement = cursor - tracker.target;
             const double distance = length(displacement);
             const double sensitivity = std::clamp(finiteOr(active->sensitivity, .12), 0.0, 1.0);

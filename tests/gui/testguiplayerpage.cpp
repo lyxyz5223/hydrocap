@@ -4421,7 +4421,7 @@ TEST(HydrocapGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     EXPECT_EQ(track->height(), 118);
     const auto firstGhost = scanRow(95);
     ASSERT_GE(firstGhost.first, 0);
-    EXPECT_NEAR(firstGhost.first, 179, 8); // 180 ms of lead-in before the first click.
+    EXPECT_NEAR(firstGhost.first, 155, 5); // 450 ms of lead-in before the first click.
 
     QDropEvent drop(videoPoint, Qt::CopyAction, &effect, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(track, &drop);
@@ -4429,8 +4429,8 @@ TEST(HydrocapGuiPlayer, EditorZoomDropAddsEffectsForEveryRecordedClick)
     hydrocap::test::pumpEvents();
     EXPECT_EQ(track->height(), 118);
     const auto droppedRow = scanRow(95);
-    EXPECT_NEAR(droppedRow.first, 179, 8);
-    EXPECT_NEAR(droppedRow.second, 344, 8);
+    EXPECT_NEAR(droppedRow.first, 155, 5);
+    EXPECT_NEAR(droppedRow.second, 108 + qRound((1800 + 660 + 550) * .086), 8);
     EXPECT_EQ(timeLabel->text(), timeBefore);
 }
 
@@ -5013,7 +5013,7 @@ TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
                   R"({"kind":"move","ms":0,"x":0.5,"y":0.5},)"
                   R"({"kind":"click","ms":1000,"x":0.25,"y":0.25},)"
                   R"({"kind":"click","ms":1800,"x":0.75,"y":0.75},)"
-                  R"({"kind":"click","ms":3200,"x":0.5,"y":0.5}]})");
+                  R"({"kind":"click","ms":3800,"x":0.5,"y":0.5}]})");
     sidecar.close();
 
     hydrocap::gui::HydrocapPlayerPage recordings;
@@ -5101,21 +5101,21 @@ TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
     };
 
     // 画面在点击前起势，并连续越过两个效果块的边界。边界处不应比整个平移更跳。
-    seekTo(800);
+    seekTo(500);
     const QImage fullScreen = frame();
     seekTo(950);
     EXPECT_FALSE(sameImage(fullScreen, frame()));
-    seekTo(1605);
+    seekTo(1340);
     const QImage beforeBoundary = frame();
-    seekTo(1635);
+    seekTo(1370);
     const QImage afterBoundary = frame();
-    seekTo(2300);
+    seekTo(2450);
     const QImage secondFull = frame();
     EXPECT_LT(difference(beforeBoundary, afterBoundary), difference(beforeBoundary, secondFull) * 0.5);
     EXPECT_FALSE(sameImage(afterBoundary, fullScreen));
-    seekTo(2850);
+    seekTo(3180);
     EXPECT_TRUE(sameImage(frame(), fullScreen)) << "有空档时镜头应恢复全景";
-    seekTo(1635);
+    seekTo(1370);
     EXPECT_TRUE(sameImage(frame(), afterBoundary)) << "同一时间点的画面不依赖播放头移动方向";
 
     // 自动衔接可单独关闭，恢复该段的正常入退场。
@@ -5127,7 +5127,7 @@ TEST(HydrocapGuiPlayer, EditorAutoEffectChainAnimationDefaults)
         connects->setChecked(false);
         buttons->button(QDialogButtonBox::Ok)->click();
     });
-    seekTo(1635);
+    seekTo(1370);
     EXPECT_LT(difference(frame(), fullScreen), difference(afterBoundary, fullScreen));
 }
 
@@ -5253,36 +5253,50 @@ TEST(HydrocapGuiPlayer, EditorCameraPrioritizesClicksAndCanPanWhenTheSubjectReac
         << "edge urgency cannot help a crop already against the source edge";
 }
 
-TEST(HydrocapGuiPlayer, EditorZoomDefaultsPauseThenEaseIntoTheNewFraming)
+TEST(HydrocapGuiPlayer, EditorZoomHoldsItsSafeAreaAndPansOnlyAfterSustainedMovement)
 {
     using namespace hydrocap::gui::editor;
     const auto zoom = zoomFollowDefaults();
     const QPointF start(.45, .45);
-    const QPointF target(.62, .58);
-    CameraPath samples{{0, start, 1.4}};
-    for (int time = 100; time <= 1500; time += 10) {
-        samples.append(CameraSample{time, target, 1.4});
+    constexpr double scale = 2.0;
+    CameraPath samples{{0, start, scale}, {150, {.60, .60}, scale, true},
+                       {400, {.31, .58}, scale, true}, {600, {.70, .45}, scale, true},
+                       {750, start, scale}, {900, {.70, .45}, scale}};
+    for (int time = 910; time <= 3500; time += 10) {
+        const QPointF cursor(time < 2000 ? .70 : .70 + (time % 20 == 0 ? .012 : -.012), .45);
+        samples.append(CameraSample{time, cursor, scale, time % 100 == 0});
     }
     const auto path = buildCameraPath(samples, zoom);
-    const auto at = [&](int time) { return cameraSubjectAt(path, time, {}).x(); };
+    const auto at = [&](int time) { return cameraSubjectAt(path, time, {}); };
     EXPECT_EQ(zoom.mode, CameraMode::Follow);
-    EXPECT_DOUBLE_EQ(at(390), start.x());
-    EXPECT_DOUBLE_EQ(at(400), start.x()) << "An accepted target must not jump";
-    EXPECT_GT(at(440), at(400));
-    EXPECT_LT(at(440) - at(400), at(480) - at(440));
-    EXPECT_LT(at(1100) - at(1050), at(650) - at(600));
-    EXPECT_NEAR(at(1500), target.x(), .003);
-    EXPECT_GT(cameraSubjectAt(buildCameraPath(samples, CameraSettings{}), 250, {}).x(), start.x());
-
-    // Even at the edge the zoom preset should pause instead of reacting almost immediately.
-    samples.front().zoom = 2.0;
-    for (qsizetype i = 1; i < samples.size(); ++i) {
-        samples[i].zoom = 2.0;
-        samples[i].subject = {.85, .45};
+    EXPECT_EQ(at(900), start) << "Clicks inside the safe area and short excursions must not pan";
+    EXPECT_EQ(at(1170), start) << "The pointer must stay outside before the camera starts moving";
+    EXPECT_GT(at(1230).x(), start.x());
+    EXPECT_LT(at(1260).x() - at(1230).x(), at(1290).x() - at(1260).x());
+    EXPECT_NEAR(at(3500).x(), .56525, .002);
+    EXPECT_DOUBLE_EQ(at(3500).y(), start.y());
+    EXPECT_NEAR(at(3500).x(), at(3000).x(), .001);
+    for (qsizetype i = 1; i < path.size(); ++i) {
+        EXPECT_GE(path[i].subject.x(), path[i - 1].subject.x() - 1e-9);
     }
-    const auto nearEdge = buildCameraPath(samples, zoom);
-    EXPECT_DOUBLE_EQ(cameraSubjectAt(nearEdge, 300, {}).x(), start.x());
-    EXPECT_GT(cameraSubjectAt(nearEdge, 380, {}).x(), start.x());
+}
+
+TEST(HydrocapGuiPlayer, EditorZoomSlowsItsEndsAndLimitsThePeakInShortEffects)
+{
+    using namespace hydrocap::gui::editor;
+    const auto weight = [](double elapsed, double length, Curve curve = Curve::Smooth) {
+        return zoomEnvelope(elapsed, length, 450, 550, curve, true);
+    };
+    EXPECT_DOUBLE_EQ(weight(0, 1800), 0.0);
+    EXPECT_LT(weight(45, 1800), progress(Keyframe{}, .1));
+    EXPECT_DOUBLE_EQ(weight(450, 1800), 1.0);
+    EXPECT_DOUBLE_EQ(weight(1250, 1800), 1.0);
+    EXPECT_NEAR(weight(1745, 1800), weight(45, 1800), .000001);
+    EXPECT_DOUBLE_EQ(weight(1800, 1800), 0.0);
+    EXPECT_NEAR(weight(225, 500), .50, .000001);
+    EXPECT_DOUBLE_EQ(weight(500, 500), 0.0);
+    EXPECT_DOUBLE_EQ(weight(45, 1800, Curve::Linear), .1);
+    EXPECT_DOUBLE_EQ(zoomEnvelope(0, 300, 0, 0, Curve::Smooth, false), 1.0);
 }
 
 TEST(HydrocapGuiPlayer, EditorCameraMapsFramingAndClampsToSource)
