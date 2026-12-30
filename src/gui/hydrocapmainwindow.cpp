@@ -6753,16 +6753,7 @@ void HydrocapMainWindow::ensurePreviewDrawing()
     m_previewDrawingToolbar->setObjectName(QStringLiteral("previewDrawingToolbar"));
     m_previewDrawingToolbar->setAttribute(Qt::WA_ShowWithoutActivating);
     m_previewDrawingToolbar->hide();
-    connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::toolChanged,
-            m_previewDrawing, &HydrocapAnnotationOverlay::setTool);
-    connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::colorChanged,
-            m_previewDrawing, &HydrocapAnnotationOverlay::setColor);
-    connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::widthChanged,
-            m_previewDrawing, &HydrocapAnnotationOverlay::setWidthPixels);
-    connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::undoRequested,
-            m_previewDrawing, &HydrocapAnnotationOverlay::undo);
-    connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::clearRequested,
-            m_previewDrawing, &HydrocapAnnotationOverlay::clear);
+    m_previewDrawingToolbar->bindCanvas(*m_previewDrawing);
     const auto finish = [this] {
         setPreviewDrawingEditing(false);
         savePreviewLayers();
@@ -6770,16 +6761,10 @@ void HydrocapMainWindow::ensurePreviewDrawing()
     connect(m_previewDrawingToolbar, &HydrocapAnnotationToolbar::closeRequested, this, finish);
     connect(m_previewDrawing, &HydrocapAnnotationOverlay::closeRequested, this, finish);
     connect(m_previewDrawing, &HydrocapAnnotationOverlay::strokesChanged, this, [this] {
-        const bool canUndo = m_previewDrawing->hasStrokes();
-        m_previewDrawingToolbar->setCanUndo(canUndo);
-        m_previewDrawingToolbar->setCanClear(canUndo);
         m_previewLabel->setDrawing((m_drawingEditLayer >= 0
                                     || (m_previewDrawingEnabled && !sourceHidden(SourceKind::Drawing)))
                                       ? m_previewDrawing : nullptr);
     });
-    m_previewDrawingToolbar->setTool(m_previewDrawing->tool());
-    m_previewDrawingToolbar->setColor(m_previewDrawing->color());
-    m_previewDrawingToolbar->setWidthPixels(m_previewDrawing->widthPixels());
 }
 
 void HydrocapMainWindow::setPreviewDrawingEditing(bool editing)
@@ -8270,41 +8255,19 @@ void HydrocapMainWindow::toggleAnnotation(bool enabled)
             // 录制工具在最上、绘制工具居中、画布在最下。
             m_annotationToolbar = new HydrocapAnnotationToolbar(nullptr);
             m_annotationToolbar->installEventFilter(this);
+            m_annotationToolbar->bindCanvas(*m_annotation);
             connect(m_annotationToolbar, &HydrocapAnnotationToolbar::toolChanged, this,
                     [this](HydrocapAnnotationTool tool) {
                         m_annotationTool = tool;
-                        if (m_annotation != nullptr) {
-                            m_annotation->setTool(tool);
-                        }
                     });
             connect(m_annotationToolbar, &HydrocapAnnotationToolbar::colorChanged, this,
                     [this](const QColor& color) {
                         m_annotationColor = color;
-                        if (m_annotation != nullptr) {
-                            m_annotation->setColor(color);
-                        }
                     });
             connect(m_annotationToolbar, &HydrocapAnnotationToolbar::widthChanged, this,
                     [this](int width) {
                         m_annotationWidth = std::clamp(width, 1, 40);
-                        if (m_annotation != nullptr) {
-                            m_annotation->setWidthPixels(m_annotationWidth);
-                        }
                     });
-            connect(m_annotationToolbar, &HydrocapAnnotationToolbar::undoRequested, this, [this] {
-                if (m_annotation == nullptr) {
-                    return;
-                }
-                m_annotation->undo();
-                syncAnnotationToolbar();
-            });
-            connect(m_annotationToolbar, &HydrocapAnnotationToolbar::clearRequested, this, [this] {
-                if (m_annotation == nullptr) {
-                    return;
-                }
-                m_annotation->clear();
-                syncAnnotationToolbar();
-            });
             connect(m_annotationToolbar, &HydrocapAnnotationToolbar::closeRequested, this, [this] {
                 if (m_floatingBar != nullptr) {
                     m_floatingBar->setAnnotationActive(false);

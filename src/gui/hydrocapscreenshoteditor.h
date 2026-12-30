@@ -3,7 +3,6 @@
 #include "hydrocapframegrabber.h"
 
 #include <QDialog>
-#include <QPainterPath>
 
 #include <functional>
 
@@ -12,6 +11,9 @@ class QPushButton;
 class QScreen;
 
 namespace hydrocap::gui {
+
+class HydrocapAnnotationOverlay;
+class HydrocapAnnotationToolbar;
 
 class HydrocapScreenshotEditor final : public QDialog
 {
@@ -38,7 +40,7 @@ private:
     void copySelection();
     void saveSelection();
     void updateSelection();
-    void drawMarks(QPainter& painter) const;
+    void resetDrawing();
     [[nodiscard]] QImage editedImage() const;
     [[nodiscard]] Qt::Edges selectionEdges(QPoint position) const;
 
@@ -53,14 +55,14 @@ private:
     bool m_moving{false};
     bool m_drawing{false};
     bool m_selecting{false};
-    QList<QPainterPath> m_marks;
     QString m_directory;
     std::function<HydrocapGrabbedFrame()> m_pickWindow;
     std::function<QRect()> m_currentTarget;
     std::function<HydrocapGrabbedFrame()> m_currentFrame;
     QWidget* m_editBar{nullptr};
-    QPushButton* m_pen{nullptr};
-    QPushButton* m_undo{nullptr};
+    QPushButton* m_drawButton{nullptr};
+    HydrocapAnnotationOverlay* m_drawingCanvas{nullptr};
+    HydrocapAnnotationToolbar* m_drawingToolbar{nullptr};
     QPushButton* m_regionMode{nullptr};
     QPushButton* m_fullMode{nullptr};
     QPushButton* m_windowMode{nullptr};

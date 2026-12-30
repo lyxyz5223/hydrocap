@@ -941,7 +941,34 @@ TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnota
     ASSERT_NE(save, nullptr);
     ASSERT_TRUE(save->isVisible());
     pen->click();
+    auto* drawing = editor.findChild<hydrocap::gui::HydrocapAnnotationOverlay*>(QStringLiteral("screenshotDrawingCanvas"));
+    auto* toolbar = editor.findChild<hydrocap::gui::HydrocapAnnotationToolbar*>(QStringLiteral("screenshotDrawingToolbar"));
+    ASSERT_TRUE(drawing && toolbar && toolbar->isVisible());
+    const auto drawingTool = [toolbar](const char* name) {
+        return toolbar->findChild<QToolButton*>(QString::fromLatin1(name));
+    };
     drag({80, 110}, {120, 110});
+    auto* rectangle = drawingTool("annotationRectangleButton");
+    auto* arrow = drawingTool("annotationArrowButton");
+    auto* undo = drawingTool("annotationUndoButton");
+    auto* closeDrawing = drawingTool("annotationCloseButton");
+    auto* width = toolbar->findChild<QSpinBox*>(QStringLiteral("annotationWidthSpin"));
+    ASSERT_TRUE(rectangle && arrow && undo && closeDrawing && width);
+    width->setValue(9);
+    rectangle->click();
+    drag({65, 120}, {105, 142});
+    auto strokes = drawing->snapshot();
+    ASSERT_EQ(strokes.size(), 2u);
+    EXPECT_EQ(strokes.back().tool, hydrocap::gui::HydrocapAnnotationTool::Rectangle);
+    EXPECT_EQ(drawing->widthPixels(), 9);
+    undo->click();
+    EXPECT_EQ(drawing->strokeCount(), 1u);
+    arrow->click();
+    drag({75, 145}, {125, 145});
+
+    closeDrawing->click();
+    EXPECT_FALSE(toolbar->isVisible());
+    EXPECT_TRUE(editor.isVisible());
     drag({149, 130}, {199, 130});
     save->click();
     const auto files = QDir(directory.path()).entryList({QStringLiteral("*.png")}, QDir::Files);
@@ -949,6 +976,7 @@ TEST(HydrocapGuiWindow, IndependentScreenshotCanEnlargeTheSelectionAndSaveAnnota
     const QImage saved(QDir(directory.path()).filePath(files.front()));
     ASSERT_EQ(saved.size(), QSize(150, 100));
     EXPECT_EQ(saved.pixelColor(50, 30), QColor(225, 45, 59));
+    EXPECT_EQ(saved.pixelColor(50, 65), QColor(225, 45, 59));
     EXPECT_EQ(saved.pixelColor(140, 30), QColor(Qt::white));
 }
 

@@ -1,5 +1,6 @@
 #include "hydrocapscreenshoteditor.h"
 
+#include "hydrocapannotation.h"
 #include "hydrocaperrornotice.h"
 #include "hydrocapfloatingbar.h"
 #include "hydrocapiconbutton.h"
@@ -90,22 +91,34 @@ HydrocapScreenshotEditor::HydrocapScreenshotEditor(QScreen& screen, QImage deskt
     m_editBar->setObjectName(QStringLiteral("screenshotEditBar"));
     auto* edits = new QHBoxLayout(m_editBar);
     HydrocapFloatingSurface::configureRow(edits);
-    m_pen = tool(m_editBar, HydrocapIcon::Pen, tr("画笔"));
-    m_pen->setCheckable(true);
-    m_undo = tool(m_editBar, HydrocapIcon::Undo, tr("撤销一笔"));
+    m_drawButton = tool(m_editBar, HydrocapIcon::Pen, tr("绘图工具"));
+    m_drawButton->setCheckable(true);
     auto* copy = tool(m_editBar, HydrocapIcon::Copy, tr("复制截图"));
     auto* save = tool(m_editBar, HydrocapIcon::Download, tr("保存为 PNG"));
-    m_pen->setObjectName(QStringLiteral("screenshotPen"));
+    m_drawButton->setObjectName(QStringLiteral("screenshotPen"));
     copy->setObjectName(QStringLiteral("screenshotCopy"));
     save->setObjectName(QStringLiteral("screenshotSave"));
-    edits->addWidget(new HydrocapSegmentedButtons(m_editBar, {m_pen, m_undo, copy, save}));
+    edits->addWidget(new HydrocapSegmentedButtons(m_editBar, {m_drawButton, copy, save}));
     m_editBar->adjustSize();
-    connect(m_undo, &QPushButton::clicked, this, [this] {
-        if (!m_marks.isEmpty()) {
-            m_marks.removeLast();
-            updateSelection();
+
+    m_drawingCanvas = new HydrocapAnnotationOverlay(this);
+    m_drawingCanvas->setObjectName(QStringLiteral("screenshotDrawingCanvas"));
+    m_drawingCanvas->setColor(QColor(225, 45, 59));
+    m_drawingCanvas->hide();
+    m_drawingToolbar = new HydrocapAnnotationToolbar(this);
+    m_drawingToolbar->setObjectName(QStringLiteral("screenshotDrawingToolbar"));
+    m_drawingToolbar->bindCanvas(*m_drawingCanvas);
+    connect(m_drawButton, &QPushButton::toggled, this, [this](bool enabled) {
+        if (enabled) {
+            m_drawingCanvas->begin();
+        } else {
+            m_drawingCanvas->end();
         }
+        updateSelection();
     });
+    connect(m_drawingToolbar, &HydrocapAnnotationToolbar::closeRequested, this,
+            [this] { m_drawButton->setChecked(false); });
+    connect(m_drawingCanvas, &HydrocapAnnotationOverlay::strokesChanged, this, [this] { update(m_selection); });
     connect(copy, &QPushButton::clicked, this, &HydrocapScreenshotEditor::copySelection);
     connect(save, &QPushButton::clicked, this, &HydrocapScreenshotEditor::saveSelection);
 
@@ -161,8 +174,7 @@ void HydrocapScreenshotEditor::selectMode(bool fullScreen)
     m_image = m_desktop;
     m_imageRect = rect();
     m_selection = fullScreen ? m_imageRect : QRect();
-    m_marks.clear();
-    m_pen->setChecked(false);
+    resetDrawing();
     updateSelection();
 }
 
@@ -196,8 +208,7 @@ void HydrocapScreenshotEditor::selectWindow()
                             display);
     }
     m_selection = m_imageRect;
-    m_marks.clear();
-    m_pen->setChecked(false);
+    resetDrawing();
     updateSelection();
 }
 
@@ -210,8 +221,7 @@ void HydrocapScreenshotEditor::selectCurrentConfig()
     m_image = m_desktop;
     m_imageRect = rect();
     m_selection = QRect();
-    m_marks.clear();
-    m_pen->setChecked(false);
+    resetDrawing();
     if (m_currentTarget) {
         const QRect target = m_currentTarget();
         if (!target.isEmpty()) {
@@ -242,27 +252,34 @@ void HydrocapScreenshotEditor::selectCurrentConfig()
 void HydrocapScreenshotEditor::updateSelection()
 {
     const bool valid = m_selection.width() >= minimumSelection && m_selection.height() >= minimumSelection;
-    m_editBar->setVisible(valid && !m_selecting);
-    m_undo->setEnabled(!m_marks.isEmpty());
-    if (valid) {
-        const int x = std::clamp(m_selection.right() - m_editBar->width() + 1, 0,
-                                 std::max(0, width() - m_editBar->width()));
+    const bool showActions = valid && !m_selecting;
+    const bool showDrawing = showActions && m_drawingCanvas->active();
+    m_drawingCanvas->resize(m_imageRect.size());
+    m_editBar->setVisible(showActions);
+    m_drawingToolbar->setVisible(showDrawing);
+    if (showActions) {
+        constexpr int spacing = 6;
+        const auto rightAligned = [&](const QWidget* toolbar) {
+            return std::clamp(m_selection.right() - toolbar->width() + 1, 0,
+                              std::max(0, width() - toolbar->width()));
+        };
         const int below = m_selection.bottom() + 10;
-        const int y = below + m_editBar->height() <= height()
-            ? below : std::max(0, m_selection.bottom() - m_editBar->height() - 8);
-        m_editBar->move(x, y);
+        const int barsHeight = m_editBar->height() + (showDrawing ? m_drawingToolbar->height() + spacing : 0);
+        const int y = below + barsHeight <= height() ? below : std::max(0, m_selection.bottom() - barsHeight - 8);
+        m_editBar->move(rightAligned(m_editBar), y);
         m_editBar->raise();
+        if (showDrawing) {
+            m_drawingToolbar->move(rightAligned(m_drawingToolbar), y + m_editBar->height() + spacing);
+            m_drawingToolbar->raise();
+        }
     }
     update();
 }
 
-void HydrocapScreenshotEditor::drawMarks(QPainter& painter) const
+void HydrocapScreenshotEditor::resetDrawing()
 {
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(QPen(QColor(225, 45, 59), 3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    for (const auto& mark : m_marks) {
-        painter.drawPath(mark);
-    }
+    m_drawButton->setChecked(false);
+    m_drawingCanvas->reset();
 }
 
 void HydrocapScreenshotEditor::paintEvent(QPaintEvent*)
@@ -280,7 +297,10 @@ void HydrocapScreenshotEditor::paintEvent(QPaintEvent*)
     painter.save();
     painter.setClipRect(m_selection);
     painter.drawImage(m_imageRect, m_image);
-    drawMarks(painter);
+    if (m_drawing || m_drawingCanvas->hasStrokes()) {
+        painter.translate(m_imageRect.topLeft());
+        m_drawingCanvas->paintDrawing(painter);
+    }
     painter.restore();
 
     const auto accent = palette().highlight();
@@ -311,8 +331,7 @@ QImage HydrocapScreenshotEditor::editedImage() const
     QPainter painter(&result);
     painter.translate(-pixels.x(), -pixels.y());
     painter.scale(sx, sy);
-    painter.translate(-m_imageRect.x(), -m_imageRect.y());
-    drawMarks(painter);
+    paintAnnotationStrokes(painter, m_imageRect.size(), m_drawingCanvas->snapshot());
     painter.end();
     return result;
 }
@@ -339,13 +358,12 @@ void HydrocapScreenshotEditor::mousePressEvent(QMouseEvent* event)
     m_dragStart = event->position().toPoint();
     m_resizeEdges = selectionEdges(m_dragStart);
     m_dragSelection = m_selection;
-    m_drawing = !m_resizeEdges && m_pen->isChecked() && m_selection.contains(m_dragStart);
+    m_drawing = !m_resizeEdges && m_drawingCanvas->active() && m_selection.contains(m_dragStart);
     m_moving = !m_resizeEdges && !m_drawing && m_selection.contains(m_dragStart);
     m_selecting = !m_resizeEdges && !m_selection.contains(m_dragStart) && m_imageRect.contains(m_dragStart);
     m_dragging = m_resizeEdges || m_moving || m_drawing || m_selecting;
     if (m_drawing) {
-        m_marks.append(QPainterPath(m_dragStart));
-        m_marks.last().lineTo(QPointF(m_dragStart) + QPointF(0.1, 0));
+        m_drawingCanvas->startStroke(event->position() - m_imageRect.topLeft());
     } else if (m_selecting) {
         m_selection = QRect(m_dragStart, m_dragStart);
     }
@@ -366,8 +384,10 @@ void HydrocapScreenshotEditor::mouseMoveEvent(QMouseEvent* event)
             setCursor(Qt::SizeHorCursor);
         } else if (vertical) {
             setCursor(Qt::SizeVerCursor);
-        } else if (m_selection.contains(position) && !m_pen->isChecked()) {
+        } else if (m_selection.contains(position) && !m_drawingCanvas->active()) {
             setCursor(Qt::SizeAllCursor);
+        } else if (m_selection.contains(position) && m_drawingCanvas->active()) {
+            setCursor(m_drawingCanvas->cursor());
         } else {
             setCursor(Qt::CrossCursor);
         }
@@ -376,7 +396,9 @@ void HydrocapScreenshotEditor::mouseMoveEvent(QMouseEvent* event)
     if (m_selecting) {
         m_selection = QRect(m_dragStart, position).normalized().intersected(m_imageRect);
     } else if (m_drawing) {
-        m_marks.last().lineTo(position);
+        m_drawingCanvas->extendStroke(event->position() - m_imageRect.topLeft());
+        update(m_selection);
+        return;
     } else if (m_moving) {
         QRect moved = m_dragSelection.translated(position - m_dragStart);
         if (moved.left() < m_imageRect.left()) moved.moveLeft(m_imageRect.left());
@@ -410,7 +432,11 @@ void HydrocapScreenshotEditor::mouseMoveEvent(QMouseEvent* event)
 void HydrocapScreenshotEditor::mouseReleaseEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton && m_dragging) {
-        mouseMoveEvent(event);
+        if (m_drawing) {
+            m_drawingCanvas->finishStroke(event->position() - m_imageRect.topLeft());
+        } else {
+            mouseMoveEvent(event);
+        }
         m_dragging = m_selecting = m_moving = m_drawing = false;
         if (m_selection.width() < minimumSelection || m_selection.height() < minimumSelection) {
             m_selection = {};

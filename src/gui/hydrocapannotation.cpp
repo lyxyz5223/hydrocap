@@ -1721,7 +1721,6 @@ void HydrocapAnnotationOverlay::invalidateCache()
 
 void HydrocapAnnotationOverlay::paintEvent(QPaintEvent* event)
 {
-    ensureCache();
     QPainter painter(this);
     // 只重绘脏区：整窗 4K 每来一次鼠标移动就 drawImage 一整帧，会把界面线程
     // 和显存带宽吃满，摄像头帧还会因此排队。裁剪后只碰真正变化的像素。
@@ -1730,6 +1729,12 @@ void HydrocapAnnotationOverlay::paintEvent(QPaintEvent* event)
     // 鼠标会直接穿到下面的窗口，一笔都画不出来。铺一层 alpha=1 的底色让整块画布
     // 都可点击；它肉眼不可见，而且这个窗口本来就被排除出捕获。
     painter.fillRect(event->rect(), QColor(0, 0, 0, 1));
+    paintDrawing(painter);
+}
+
+void HydrocapAnnotationOverlay::paintDrawing(QPainter& painter)
+{
+    ensureCache();
     if (!m_cache.isNull()) {
         painter.drawImage(QPoint(0, 0), m_cache);
     }
@@ -1760,40 +1765,44 @@ void HydrocapAnnotationOverlay::mousePressEvent(QMouseEvent* event)
         QWidget::mousePressEvent(event);
         return;
     }
+    startStroke(event->position());
+    event->accept();
+}
 
-    const QPointF point = normalized(event->position());
+void HydrocapAnnotationOverlay::startStroke(const QPointF& position)
+{
+    if (!m_active) return;
+    const QPointF point = normalized(position);
     if (m_tool == HydrocapAnnotationTool::Eraser) {
         eraseAt(point, 0.012);
-        event->accept();
         return;
     }
 
-    HydrocapAnnotationStroke started;
+    HydrocapAnnotationStroke started{m_tool, m_color, m_widthPixels / 1000.0, {point},
+                                     size() * devicePixelRatioF()};
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
-        m_current = HydrocapAnnotationStroke{};
-        m_current.tool = m_tool;
-        m_current.color = m_color;
-        m_current.widthRatio = m_widthPixels / 1000.0;
-        m_current.samplingSize = size() * devicePixelRatioF();
-        m_current.points.append(point);
+        m_current = started;
         m_drawing = true;
-        started = m_current;
     }
     update(annotationDirtyRect({started}, size()));
-    event->accept();
 }
 
 void HydrocapAnnotationOverlay::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_tool != HydrocapAnnotationTool::Eraser || event->buttons() & Qt::LeftButton) {
+        extendStroke(event->position());
+    }
+}
+
+void HydrocapAnnotationOverlay::extendStroke(const QPointF& position)
+{
     if (!m_active) {
         return;
     }
-    const QPointF point = normalized(event->position());
+    const QPointF point = normalized(position);
     if (m_tool == HydrocapAnnotationTool::Eraser) {
-        if (event->buttons() & Qt::LeftButton) {
-            eraseAt(point, 0.012);
-        }
+        eraseAt(point, 0.012);
         return;
     }
     if (!m_drawing) {
@@ -1837,12 +1846,19 @@ void HydrocapAnnotationOverlay::mouseReleaseEvent(QMouseEvent* event)
     if (!m_active || event->button() != Qt::LeftButton || !m_drawing) {
         return;
     }
+    finishStroke(event->position());
+    event->accept();
+}
+
+void HydrocapAnnotationOverlay::finishStroke(const QPointF& position)
+{
+    if (!m_active || !m_drawing) return;
     HydrocapAnnotationStroke finished;
     QRect dirty;
     bool keep = false;
     {
         const std::lock_guard<std::mutex> lock(m_mutex);
-        const QPointF endpoint = normalized(event->position());
+        const QPointF endpoint = normalized(position);
         if (endpoint != m_current.points.last()) {
             if (m_current.tool == HydrocapAnnotationTool::Pen
                 || m_current.tool == HydrocapAnnotationTool::Highlighter
@@ -1875,7 +1891,6 @@ void HydrocapAnnotationOverlay::mouseReleaseEvent(QMouseEvent* event)
     }
     update(dirty);
     emit strokesChanged();
-    event->accept();
 }
 
 void HydrocapAnnotationOverlay::keyPressEvent(QKeyEvent* event)
@@ -2154,6 +2169,25 @@ HydrocapAnnotationToolbar::HydrocapAnnotationToolbar(QWidget* parent, Mode mode)
 
     setColor(m_color);
     adjustSize();
+}
+
+void HydrocapAnnotationToolbar::bindCanvas(HydrocapAnnotationOverlay& canvas)
+{
+    connect(this, &HydrocapAnnotationToolbar::toolChanged, &canvas, &HydrocapAnnotationOverlay::setTool);
+    connect(this, &HydrocapAnnotationToolbar::colorChanged, &canvas, &HydrocapAnnotationOverlay::setColor);
+    connect(this, &HydrocapAnnotationToolbar::widthChanged, &canvas, &HydrocapAnnotationOverlay::setWidthPixels);
+    connect(this, &HydrocapAnnotationToolbar::undoRequested, &canvas, &HydrocapAnnotationOverlay::undo);
+    connect(this, &HydrocapAnnotationToolbar::clearRequested, &canvas, &HydrocapAnnotationOverlay::clear);
+    const auto updateActions = [this, &canvas] {
+        const bool hasStrokes = canvas.hasStrokes();
+        setCanUndo(hasStrokes);
+        setCanClear(hasStrokes);
+    };
+    connect(&canvas, &HydrocapAnnotationOverlay::strokesChanged, this, updateActions);
+    setTool(canvas.tool());
+    setColor(canvas.color());
+    setWidthPixels(canvas.widthPixels());
+    updateActions();
 }
 
 void HydrocapAnnotationToolbar::setTool(HydrocapAnnotationTool tool)

@@ -226,6 +226,12 @@ public:
     [[nodiscard]] std::vector<HydrocapAnnotationStroke> snapshot() const;
     void replaceStrokes(std::vector<HydrocapAnnotationStroke> strokes);
 
+    // 嵌入式编辑器可以保留自己的选区交互，使用画布局部坐标交给同一个绘图组件。
+    void startStroke(const QPointF& position);
+    void extendStroke(const QPointF& position);
+    void finishStroke(const QPointF& position);
+    void paintDrawing(QPainter& painter);
+
     /** @brief 是否有过改动（用于主窗口判断是否需要保留覆盖层）。 */
     [[nodiscard]] bool dirty() const noexcept { return m_dirty; }
 
@@ -309,6 +315,8 @@ class HydrocapAnnotationToolbar final : public QWidget {
 public:
     enum class Mode { Default, PreviewWindow };
     explicit HydrocapAnnotationToolbar(QWidget* parent = nullptr, Mode mode = Mode::Default);
+
+    void bindCanvas(HydrocapAnnotationOverlay& canvas);
 
     void setTool(HydrocapAnnotationTool tool);
     void setColor(const QColor& color);
