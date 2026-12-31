@@ -35,6 +35,6 @@
 - 在根目录运行 `ctest --test-dir build --output-on-failure`，用 `-R` 筛选相关用例。按 [README](README.md#构建) 串行运行 CTest。涉及公共接口或命名时检查头文件卫生与命名用例。
 - GUI 测试默认离屏。原生窗口、显示排除和 D3D11 呈现等需在 Windows 桌面验证，可为相关用例设置 `HYDROCAP_GUI_TEST_PLATFORM=windows`。依赖外部 FFmpeg 程序制作测试素材的用例可用 `HYDROCAP_FFMPEG_EXE` 指向本机可执行文件。汇报时将通过、跳过、未运行分开写。
 - 性能改动用同一配置与素材做对照，分别验证预览表现与录制成品。诊断默认关闭，启用方式与测量口径见 [输出与诊断](docs/10-统一输出与故障诊断设计.md)。
-- 打包沿用 `scripts\package.ps1`，该脚本和 `scripts\hydrocap.nsi` 保留 UTF-8 BOM。
+- 打包沿用 `scripts\package.ps1`，该脚本和 `scripts\hydrocap.iss` 保留 UTF-8 BOM。
 
 需求与实现细节见 [需求分析](docs/01-需求分析.md)、[设计思路](docs/02-设计思路.md) 和各模块文档。

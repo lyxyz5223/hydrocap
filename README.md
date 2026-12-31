@@ -131,7 +131,7 @@ ctest --output-on-failure
 
 ### 打包
 
-使用 `scripts\package.ps1` 生成免安装压缩包和 NSIS 安装包：
+使用 `scripts\package.ps1` 生成免安装压缩包和 Inno Setup 安装包：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
@@ -139,6 +139,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Layout 
 ```
 
 默认生成同时包含图形界面和命令行程序的压缩包与安装包。`-Layout separate` 将两者分开打包，`-Components gui` 或 `-Components cli` 只打包其中一个组件。产物位于 `pack\` 目录。脚本只生成产物，不启动程序，也不执行安装或卸载验证。
+
+生成安装包需要 Inno Setup 7.1.1 或更高版本。安装程序会请求管理员权限（UAC），默认安装到 Program Files。安装或卸载前请停止录制，等待保存完成，并从托盘菜单退出 Hydrocap。
+
+打包回归测试单独运行。省略 `-IsccPath` 时只测试版本校验，指定后还会用测试包验证静默安装和卸载的占用检查。测试日志保留在 `pack\work\hydrocap-setup-test-*`。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\packaging\testinstaller.ps1 -IsccPath 'C:\Program Files (x86)\Inno Setup 7\ISCC.exe'
+```
 
 ### 文档
 
