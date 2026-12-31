@@ -38,7 +38,7 @@
 .PARAMETER Reconfigure
     强制重新跑一遍 cmake 配置。
 
-.PARAMETER QtRoot / FfmpegRoot / CMake / VsPath / NsisPath
+.PARAMETER QtRoot / FfmpegRoot / CMake / VsPath / IsccPath
     显式指定工具链位置；不给就按本机默认与 PATH 猜。
 
 .EXAMPLE
@@ -66,7 +66,7 @@ param(
     [string]$FfmpegRoot = '',
     [string]$CMake = '',
     [string]$VsPath = '',
-    [string]$NsisPath = ''
+    [string]$IsccPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,7 +91,7 @@ $StageDir = Join-Path $WorkDir 'stage'
 $AssetDir = Join-Path $WorkDir 'assets'
 $LogPath = Join-Path $PackDir 'package.log'
 $ManifestPath = Join-Path $PackDir 'MANIFEST.txt'
-$NsiPath = Join-Path $ScriptDir 'hydrocap.nsi'
+$IssPath = Join-Path $ScriptDir 'hydrocap.iss'
 $AssetScript = Join-Path $ScriptDir 'make_assets.py'
 
 $script:StepStart = Get-Date
@@ -190,18 +190,24 @@ if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
 }
 if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) { Write-Fail '找不到 ninja.exe' }
 
-if (-not $NsisPath) {
+if (-not $IsccPath) {
+    $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($found) { $IsccPath = $found.Source }
+}
+if (-not $IsccPath) {
     $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
-        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe'),
+        (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
     )
     $hit = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($hit) { $NsisPath = $hit }
+    if ($hit) { $IsccPath = $hit }
 }
-if (-not $NsisPath -or -not (Test-Path $NsisPath)) {
-    Write-Fail '找不到 makensis.exe（NSIS）；装一下 NSIS 3.x，或用 -NsisPath 指定'
+if (-not $IsccPath -or -not (Test-Path $IsccPath)) {
+    Write-Fail '找不到 ISCC.exe（Inno Setup）；装一下 Inno Setup 6/7，或用 -IsccPath 指定'
 }
-Write-Note "NSIS: $NsisPath"
+Write-Note "Inno Setup: $IsccPath"
 
 $cmakeVer = (& $CMake --version | Select-Object -First 1)
 $clRaw = & cmd.exe /c 'cl 2>&1' | Out-String
@@ -310,9 +316,9 @@ if (-not $Version) {
         }
     }
 }
-# 版本号要进文件名（hydrocap-<版本>-win64.zip）、makensis 的 /D 宏和 NSI 的
-# VIProductVersion（它要求恰好四段数字）。显式传参写错（"1.0"、"1.0.0 beta"、"v1.0.0"）
-# 时，错误会拖到第 5/6 步的 makensis 才爆，前面几分钟的构建全白做——所以在这里就拦住。
+# 版本号要进文件名（hydrocap-<版本>-win64.zip）、ISCC 的 --define 和安装包的
+# VersionInfoVersion（它要求恰好四段数字）。显式传参写错（"1.0"、"1.0.0 beta"、"v1.0.0"）
+# 时，错误会拖到第 6/6 步的 ISCC 才爆，前面几分钟的构建全白做——所以在这里就拦住。
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     Write-Fail "版本号必须是三段数字（如 0.1.0），当前是 '$Version'"
 }
@@ -463,8 +469,8 @@ function New-PackageZip {
 foreach ($pkg in $packages) { New-PackageZip $pkg }
 
 # ── 5. 安装包 ────────────────────────────────────────────────────────
-Write-Step '[6/6] 生成安装包（NSIS）'
-if (-not (Test-Path $NsiPath)) { Write-Fail "缺少 NSIS 脚本：$NsiPath" }
+Write-Step '[6/6] 生成安装包（Inno Setup）'
+if (-not (Test-Path $IssPath)) { Write-Fail "缺少 Inno Setup 脚本：$IssPath" }
 
 $assetsMissing = @(@('welcome.bmp', 'hydrocap.ico') | Where-Object { -not (Test-Path (Join-Path $AssetDir $_)) })
 if ($assetsMissing.Count -gt 0) {
@@ -483,24 +489,25 @@ foreach ($asset in 'welcome.bmp', 'hydrocap.ico') {
     }
 }
 
-$nsiBytes = [System.IO.File]::ReadAllBytes($NsiPath)
-if ($nsiBytes.Length -lt 3 -or $nsiBytes[0] -ne 0xEF -or $nsiBytes[1] -ne 0xBB -or $nsiBytes[2] -ne 0xBF) {
-    Write-Note 'hydrocap.nsi 少了 UTF-8 BOM，已自动补上（否则 makensis 报 Bad text encoding）'
-    [System.IO.File]::WriteAllBytes($NsiPath, ([byte[]](0xEF, 0xBB, 0xBF) + $nsiBytes))
+$issBytes = [System.IO.File]::ReadAllBytes($IssPath)
+if ($issBytes.Length -lt 3 -or $issBytes[0] -ne 0xEF -or $issBytes[1] -ne 0xBB -or $issBytes[2] -ne 0xBF) {
+    Write-Note 'hydrocap.iss 少了 UTF-8 BOM，已自动补上'
+    [System.IO.File]::WriteAllBytes($IssPath, ([byte[]](0xEF, 0xBB, 0xBF) + $issBytes))
 }
 
 function New-PackageInstaller {
     param($Pkg)
     if (Test-Path $Pkg.SetupPath) { Remove-Item $Pkg.SetupPath -Force }
     $hasGui = if ($Pkg.HasGui) { 1 } else { 0 }
-    $hasCli = if ($Pkg.HasCli) { 1 } else { 0 }
-    Invoke-Checked "makensis（$($Pkg.Key)）" {
-        & $NsisPath /V2 "/DAPP_VERSION=$Version" "/DAPP_KEY=$($Pkg.Key)" `
-            "/DAPP_EXE=$($Pkg.ExeName)" "/DAPP_ICON_EXE=$($Pkg.ExeName)" `
-            "/DAPP_HAS_GUI=$hasGui" "/DAPP_HAS_CLI=$hasCli" `
-            "/DSOURCE_DIR=$($Pkg.Stage)" "/DOUT_FILE=$($Pkg.SetupPath)" `
-            "/DASSET_DIR=$AssetDir" $NsiPath | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "makensis 退出码 $LASTEXITCODE" }
+    $outDir = Split-Path -Parent $Pkg.SetupPath
+    $outBase = [System.IO.Path]::GetFileNameWithoutExtension($Pkg.SetupPath)
+    Invoke-Checked "ISCC（$($Pkg.Key)）" {
+        & $IsccPath "--define=APP_VERSION=$Version" "--define=APP_KEY=$($Pkg.Key)" `
+            "--define=APP_DISPLAY=$($Pkg.Display)" "--define=APP_EXE=$($Pkg.ExeName)" `
+            "--define=APP_HAS_GUI=$hasGui" "--define=SOURCE_DIR=$($Pkg.Stage)" `
+            "--define=ASSET_DIR=$AssetDir" "--define=OUT_DIR=$outDir" `
+            "--define=OUT_BASE=$outBase" $IssPath | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "ISCC 退出码 $LASTEXITCODE" }
     }
     if (-not (Test-Path $Pkg.SetupPath)) { Write-Fail "安装包没生成：$($Pkg.SetupPath)" }
     $info = Get-Item $Pkg.SetupPath
