@@ -1,0 +1,37 @@
+name: Task
+description: Track a change, improvement, or verification task
+labels: ["task"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: Background
+      description: Why this task exists.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What needs to be done, and what is out of scope.
+    validations:
+      required: true
+
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Checklist
+      description: Concrete items to complete.
+      value: |
+        - [ ]
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Related PRs, constraints, or follow-up items.
+    validations:
+      required: false
