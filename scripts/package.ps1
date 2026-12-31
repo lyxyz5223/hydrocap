@@ -141,6 +141,39 @@ function Invoke-Checked {
 Write-Step '[1/6] 解析工具链'
 Write-Note ("打包布局：{0}；组件：{1}" -f $LayoutName, $Components)
 
+$minimumIsccVersion = [version]'7.1.1'
+if (-not $IsccPath) {
+    $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($found) { $IsccPath = $found.Source }
+}
+if (-not $IsccPath) {
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe'),
+        (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe')
+    )
+    $hit = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($hit) { $IsccPath = $hit }
+}
+if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
+    Write-Fail "找不到 ISCC.exe。请安装 Inno Setup $minimumIsccVersion 或更高版本，或用 -IsccPath 指定"
+}
+$isccVersionExitCode = 1
+try {
+    $isccVersionText = (& $IsccPath --version 2>$null | Out-String).Trim()
+    $isccVersionExitCode = $LASTEXITCODE
+}
+catch {
+    $isccVersionText = ''
+}
+$isccVersion = $null
+if ($isccVersionExitCode -ne 0 -or -not [version]::TryParse($isccVersionText, [ref]$isccVersion)) {
+    Write-Fail "无法从 $IsccPath 读取 Inno Setup 编译器版本。需要 $minimumIsccVersion 或更高版本"
+}
+if ($isccVersion -lt $minimumIsccVersion) {
+    Write-Fail "检测到 Inno Setup $isccVersion。需要 $minimumIsccVersion 或更高版本"
+}
+Write-Note "Inno Setup ${isccVersion}: $IsccPath"
+
 if (-not $VsPath) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { Write-Fail "找不到 vswhere.exe：$vswhere" }
@@ -189,25 +222,6 @@ if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
     }
 }
 if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) { Write-Fail '找不到 ninja.exe' }
-
-if (-not $IsccPath) {
-    $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if ($found) { $IsccPath = $found.Source }
-}
-if (-not $IsccPath) {
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-    )
-    $hit = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($hit) { $IsccPath = $hit }
-}
-if (-not $IsccPath -or -not (Test-Path $IsccPath)) {
-    Write-Fail '找不到 ISCC.exe（Inno Setup）；装一下 Inno Setup 6/7，或用 -IsccPath 指定'
-}
-Write-Note "Inno Setup: $IsccPath"
 
 $cmakeVer = (& $CMake --version | Select-Object -First 1)
 $clRaw = & cmd.exe /c 'cl 2>&1' | Out-String

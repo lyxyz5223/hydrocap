@@ -68,8 +68,10 @@ SolidCompression=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
+SetupLogging=yes
+UninstallLogging=yes
 VersionInfoVersion={#APP_VERSION}.0
 VersionInfoTextVersion={#APP_VERSION}
 VersionInfoProductVersion={#APP_VERSION}.0
@@ -110,3 +112,47 @@ Name: "{autodesktop}\{#APP_DISPLAY}"; Filename: "{app}\{#APP_EXE}"; WorkingDir: 
 #if APP_HAS_GUI
 Filename: "{app}\{#APP_EXE}"; Description: "启动 {#APP_DISPLAY}"; Flags: nowait postinstall skipifsilent
 #endif
+
+[Code]
+const
+  { 与 src/ipc/hydrocaplisessionlock.h 中的 GUI 和录制会话互斥锁保持一致。 }
+  HydrocapMutexes = 'Local\hydrocap.gui,Local\hydrocap.session';
+  HydrocapRunningMessage =
+    'Hydrocap 正在运行。' + #13#10 +
+    '如在录制，请先停止并等待保存完成，再从托盘菜单选择「退出」。' + #13#10 +
+    '如在使用命令行录制，请先停止该录制任务。';
+
+function WaitForHydrocapExit(SilentMode: Boolean): Boolean;
+begin
+  Result := False;
+  while CheckForMutexes(HydrocapMutexes) do
+  begin
+    Log(HydrocapRunningMessage);
+    if SilentMode then
+      Exit;
+    if MsgBox(HydrocapRunningMessage + #13#10 + '完全退出后，点击「重试」。',
+      mbInformation, MB_RETRYCANCEL) <> IDRETRY then
+      Exit;
+  end;
+  Result := True;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := WaitForHydrocapExit(WizardSilent);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if CheckForMutexes(HydrocapMutexes) then
+  begin
+    Log(HydrocapRunningMessage);
+    Result := HydrocapRunningMessage;
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := WaitForHydrocapExit(UninstallSilent);
+end;
