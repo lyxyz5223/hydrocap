@@ -18,6 +18,7 @@ add_executable(hydrocap_gui_tests
     testguiresolutionrow.cpp
     testguiregionframeoverlay.cpp
     testguiscreengeometry.cpp
+    testguiscreenshoteditor.cpp
     testguisettings.cpp
     testguisettingsdialog.cpp
     testguisettingsstore.cpp

@@ -52,6 +52,9 @@ add_library(hydrocap_gui STATIC
     hydrocapfloatingbar.h
     hydrocapframegrabber.cpp
     hydrocapscreenshoteditor.cpp
+    hydrocapscreenshoteditor.h
+    hydrocapscreenshotpin.cpp
+    hydrocapscreenshotpin.h
     hydrocapframegrabber.h
     hydrocapicons.cpp
     hydrocaperrornotice.cpp
