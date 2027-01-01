@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 
 namespace hydrocap::cli {
@@ -144,6 +145,49 @@ TEST(CliStatusJsonTest, PausedFlagTracksTheRawState)
     snapshot.state = port::HydrocapSessionState::Completed;
     EXPECT_NE(buildStatusJson(snapshot).find("\"paused\":false"), std::string::npos);
     EXPECT_NE(buildStatusJson(snapshot).find("\"state\":\"idle\""), std::string::npos);
+}
+
+TEST(CliStatusJsonTest, FallbackSnapshotUsesSessionRecordStatsAndHandlesLegacyDefaults)
+{
+    ipc::HydrocapSessionRecord live;
+    live.state = "recording";
+    live.durationMs = 10'000;
+    live.framesWritten = 300;
+    live.droppedFrames = 4;
+    live.paused = false;
+    live.output = std::filesystem::path{"C:\\out\\live.mp4"};
+
+    const HydrocapStatusSnapshot liveSnap = buildFallbackStatusSnapshot(live, 256);
+    EXPECT_EQ(liveSnap.state, port::HydrocapSessionState::Recording);
+    EXPECT_EQ(liveSnap.durationNs, 10'000'000'000LL);
+    EXPECT_EQ(liveSnap.framesWritten, 300U);
+    EXPECT_EQ(liveSnap.droppedFrames, 4U);
+    EXPECT_NEAR(liveSnap.averageFps, 30.0, 0.05);
+    EXPECT_EQ(liveSnap.memoryMb, 256U);
+    const std::string liveJson = buildStatusJson(liveSnap);
+    EXPECT_NE(liveJson.find("\"duration_sec\":10"), std::string::npos);
+    EXPECT_NE(liveJson.find("\"frames_written\":300"), std::string::npos);
+    EXPECT_NE(liveJson.find("\"avg_fps\":30.0"), std::string::npos);
+    EXPECT_NE(liveJson.find("\"dropped_frames\":4"), std::string::npos);
+    EXPECT_NE(liveJson.find("\"paused\":false"), std::string::npos);
+
+    // 旧版 session.json 仅带 state="paused"，不含统计字段与 paused 布尔值时仍正确降级。
+    ipc::HydrocapSessionRecord legacyPaused;
+    legacyPaused.state = "paused";
+    legacyPaused.output = std::filesystem::path{"C:\\out\\legacy.mp4"};
+    const HydrocapStatusSnapshot legacySnap = buildFallbackStatusSnapshot(legacyPaused, 128);
+    EXPECT_EQ(legacySnap.state, port::HydrocapSessionState::Paused);
+    EXPECT_EQ(legacySnap.durationNs, 0);
+    EXPECT_EQ(legacySnap.framesWritten, 0U);
+    EXPECT_DOUBLE_EQ(legacySnap.averageFps, 0.0);
+
+    // 异常巨大的 durationMs 不应触发 int64 溢出变为负数。
+    ipc::HydrocapSessionRecord huge;
+    huge.state = "recording";
+    huge.durationMs = std::numeric_limits<std::int64_t>::max();
+    huge.framesWritten = 100;
+    const HydrocapStatusSnapshot hugeSnap = buildFallbackStatusSnapshot(huge, 64);
+    EXPECT_GT(hugeSnap.durationNs, 0);
 }
 
 } // namespace

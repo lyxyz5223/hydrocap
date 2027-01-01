@@ -422,15 +422,31 @@ int runRecord(const HydrocapCliRequest& request)
     record.output = session->outputPath();
     record.state = "recording";
     record.foreground = true;
-    (void)writeSessionRecord(sessionFilePath(), record);
+    const auto updateForegroundRecord = [&] {
+        const port::HydrocapSessionStats stats = session->stats();
+        const port::HydrocapSessionState currentState = session->state();
+        record.state = std::string(port::toString(currentState));
+        record.durationMs = stats.elapsed.count() / 1'000'000LL;
+        record.framesWritten = stats.frameCount;
+        record.droppedFrames = stats.droppedFrames;
+        record.paused = currentState == port::HydrocapSessionState::Paused;
+        (void)writeSessionRecord(sessionFilePath(), record);
+    };
+    updateForegroundRecord();
 
     const auto deadline = request.duration.count() == 0 ? std::chrono::steady_clock::time_point::max()
                                                        : std::chrono::steady_clock::now() + request.duration;
     if (request.duration.count() == 0) console::notice("正在录制，按 Ctrl+C 停止并保存。");
+    auto nextRecordRefresh = std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
     while (!g_interrupted.load(std::memory_order_relaxed)
            && std::chrono::steady_clock::now() < deadline) {
         if (session->state() == port::HydrocapSessionState::Failed) {
             break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextRecordRefresh) {
+            updateForegroundRecord();
+            nextRecordRefresh = now + std::chrono::milliseconds{200};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
     }
@@ -636,14 +652,10 @@ int runStatus()
         }
     }
 
-    // 降级：进程还在但管道不可用（前台 --record / worker 正忙 / 管道坏了）。
-    // 需求 D7 要求"仍输出合法 JSON"。时长与帧数拿不到（那是录制进程内部的账），
-    // 但内存与 CPU 能从进程本身读到。
-    HydrocapStatusSnapshot snapshot;
-    snapshot.state = record.state == "paused" ? port::HydrocapSessionState::Paused
-                                              : port::HydrocapSessionState::Recording;
-    snapshot.memoryMb = sampleProcess(record.pid).workingSetMb();
-    snapshot.output = record.output;
+    // 降级：进程还在但管道不可用（前台 --record / GUI / worker 正忙 / 管道坏了）。
+    // 需求 D7 要求"仍输出合法 JSON"，实时时长/帧数由 session.json 定期刷新的快照补齐。
+    const HydrocapStatusSnapshot snapshot =
+        buildFallbackStatusSnapshot(record, sampleProcess(record.pid).workingSetMb());
     console::notice(record.foreground ? "[status] 前台录制（record / GUI）无控制通道，已降级为进程级读数"
                                       : "[status] 控制通道不可用，已降级为进程级读数");
     console::println(buildStatusJson(snapshot));

@@ -3,6 +3,8 @@
 #include "ipc/hydrocaplijson.h"
 
 #include <fmt/format.h>
+#include <algorithm>
+#include <limits>
 #include <string_view>
 
 namespace hydrocap::cli {
@@ -80,6 +82,27 @@ std::string buildStatusJson(const HydrocapStatusSnapshot& snapshot)
 std::string buildIdleStatusJson()
 {
     return buildStatusJson(HydrocapStatusSnapshot{});
+}
+
+HydrocapStatusSnapshot buildFallbackStatusSnapshot(const ipc::HydrocapSessionRecord& record,
+                                                   std::uint64_t memoryMb)
+{
+    HydrocapStatusSnapshot snapshot;
+    const bool isPaused = record.paused || record.state == "paused";
+    snapshot.state = isPaused ? port::HydrocapSessionState::Paused
+                              : port::HydrocapSessionState::Recording;
+    const std::int64_t clampedDurationMs = std::clamp<std::int64_t>(
+        record.durationMs, 0, std::numeric_limits<std::int64_t>::max() / 1'000'000LL);
+    snapshot.durationNs = clampedDurationMs * 1'000'000LL;
+    snapshot.framesWritten = record.framesWritten;
+    snapshot.droppedFrames = record.droppedFrames;
+    if (clampedDurationMs > 0 && record.framesWritten > 0) {
+        snapshot.averageFps = static_cast<double>(record.framesWritten) * 1000.0
+            / static_cast<double>(clampedDurationMs);
+    }
+    snapshot.memoryMb = memoryMb;
+    snapshot.output = record.output;
+    return snapshot;
 }
 
 } // namespace hydrocap::cli

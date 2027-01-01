@@ -12,6 +12,7 @@
  */
 
 #include "hydrocap/port/ihydrocapsession.h"
+#include "ipc/hydrocaplisessionfile.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -54,5 +55,14 @@ struct HydrocapStatusSnapshot {
  * @return `{"state":"idle",...}` 全部计数值为 0 的一行。
  */
 [[nodiscard]] std::string buildIdleStatusJson();
+
+/**
+ * @brief 从 `session.json` 构造降级状态快照（前台 `--record` / GUI / 控制管道不可用时使用）。
+ * @param[in] record   已读取的会话记录（兼容不含实时统计字段的旧版文件）。
+ * @param[in] memoryMb 从进程查询到的工作集内存（MB）。
+ * @return 可直接交给 buildStatusJson() 的状态快照。
+ */
+[[nodiscard]] HydrocapStatusSnapshot buildFallbackStatusSnapshot(
+    const ipc::HydrocapSessionRecord& record, std::uint64_t memoryMb);
 
 } // namespace hydrocap::cli
