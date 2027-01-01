@@ -29,7 +29,9 @@
 
 #include <QColor>
 #include <QImage>
+#include <QList>
 #include <QMainWindow>
+#include <QPointer>
 #include <QRect>
 #include <QString>
 #include <QElapsedTimer>
@@ -42,6 +44,7 @@
 #include <memory>
 #include <optional>
 
+class QAction;
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
@@ -83,6 +86,7 @@ struct HydrocapGrabbedFrame;
 class HydrocapFloatingBar;
 class HydrocapFloatingSurface;
 class HydrocapPlayerPage;
+class HydrocapScreenshotPin;
 class HydrocapSessionController;
 class HydrocapResolutionRow;
 class HydrocapCountdownOverlay;
@@ -278,6 +282,15 @@ private:
 
     /** @brief 按设置同步所有可见截图/录屏浮层的 window band。 */
     void syncCaptureWindowBand();
+
+    /** @brief 创建置顶截图贴图窗口并纳入生命周期管理。 */
+    void createScreenshotPin(const QImage& image, const QRect& screenRect);
+
+    /** @brief 关闭全部已打开的置顶截图贴图窗口。 */
+    void closeAllScreenshotPins();
+
+    /** @brief 按当前活跃贴图数量更新托盘「关闭全部贴图」动作状态。 */
+    void updateClosePinsAction();
 
     void startRecording();
     void stopRecording();
@@ -796,6 +809,8 @@ private:
     std::unique_ptr<capture::HydrocapMouseHook> m_previewClickHook;
     std::unique_ptr<capture::HydrocapMouseHook> m_clickHook;
     std::unique_ptr<HydrocapClickOverlay> m_clickOverlay;
+    QList<QPointer<HydrocapScreenshotPin>> m_screenshotPins;
+    QAction* m_trayClosePinsAction{nullptr};
     bool m_showClickHighlightOnScreen{false};
     int m_clickHighlightWidth{0};
 };

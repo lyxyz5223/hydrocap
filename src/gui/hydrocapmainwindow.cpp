@@ -21,6 +21,7 @@
 #include "gui/hydrocapregionselector.h"
 #include "gui/hydrocapscreengeometry.h"
 #include "gui/hydrocapscreenshoteditor.h"
+#include "gui/hydrocapscreenshotpin.h"
 #include "gui/hydrocapsegmentedbuttons.h"
 #include "runtime/hydrocapruntime.h"
 #include "capture/hydrocapdesktopvideosource.h"
@@ -2966,6 +2967,7 @@ HydrocapMainWindow::HydrocapMainWindow(runtime::HydrocapRuntime& runtime, Hydroc
 
 HydrocapMainWindow::~HydrocapMainWindow()
 {
+    closeAllScreenshotPins();
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
         const auto window = reinterpret_cast<HWND>(winId());
         UnregisterHotKey(window, kScreenshotHotkey);
@@ -5525,6 +5527,11 @@ void HydrocapMainWindow::buildTray()
     menu->addSeparator();
     menu->addAction(tr("开始录制"), this, &HydrocapMainWindow::startRecording);
     menu->addAction(tr("停止录制"), this, &HydrocapMainWindow::stopRecording);
+    menu->addSeparator();
+    m_trayClosePinsAction =
+        menu->addAction(tr("关闭全部贴图"), this, &HydrocapMainWindow::closeAllScreenshotPins);
+    m_trayClosePinsAction->setObjectName(QStringLiteral("trayClosePinsAction"));
+    m_trayClosePinsAction->setEnabled(false);
     menu->addSeparator();
     menu->addAction(tr("退出"), this, &HydrocapMainWindow::quitApplication);
     m_tray->setContextMenu(menu);
@@ -8341,6 +8348,11 @@ void HydrocapMainWindow::syncCaptureWindowBand()
             applyWindowBand(widget, m_floatingBarHighBand);
         }
     }
+    for (const auto& pin : m_screenshotPins) {
+        if (pin && pin->isVisible()) {
+            applyWindowBand(pin.data(), m_floatingBarHighBand);
+        }
+    }
     if (m_regionFrameOverlay != nullptr) {
         m_regionFrameOverlay->setHighBandEnabled(m_floatingBarHighBand);
     }
@@ -8630,12 +8642,54 @@ void HydrocapMainWindow::showIndependentScreenshot()
             grabbed.image = m_previewLabel->composedImage(grabbed.image);
             return grabbed;
         });
+    auto* editor = static_cast<HydrocapScreenshotEditor*>(m_independentScreenshot.get());
+    connect(editor, &HydrocapScreenshotEditor::pinRequested, this,
+            &HydrocapMainWindow::createScreenshotPin);
     connect(m_independentScreenshot.get(), &QDialog::finished, this,
             [this] { syncRegionFrame(); });
     m_independentScreenshot->show();
     applyWindowBand(m_independentScreenshot.get(), m_floatingBarHighBand);
     m_independentScreenshot->activateWindow();
     syncRegionFrame();
+}
+
+void HydrocapMainWindow::createScreenshotPin(const QImage& image, const QRect& screenRect)
+{
+    if (image.isNull()) {
+        return;
+    }
+    auto* pin = new HydrocapScreenshotPin(image, screenRect, outputDirectory());
+    pin->setAttribute(Qt::WA_DeleteOnClose, true);
+    m_screenshotPins.append(pin);
+    connect(pin, &HydrocapScreenshotPin::closed, this, [this](HydrocapScreenshotPin* closedPin) {
+        m_screenshotPins.removeAll(closedPin);
+        updateClosePinsAction();
+    });
+    connect(pin, &QObject::destroyed, this, [this] { updateClosePinsAction(); });
+    updateClosePinsAction();
+    pin->show();
+    applyWindowBand(pin, m_floatingBarHighBand);
+    pin->raise();
+}
+
+void HydrocapMainWindow::closeAllScreenshotPins()
+{
+    const auto pins = m_screenshotPins;
+    m_screenshotPins.clear();
+    for (const auto& pin : pins) {
+        if (pin) {
+            pin->close();
+        }
+    }
+    updateClosePinsAction();
+}
+
+void HydrocapMainWindow::updateClosePinsAction()
+{
+    m_screenshotPins.removeIf([](const QPointer<HydrocapScreenshotPin>& pin) { return pin.isNull(); });
+    if (m_trayClosePinsAction != nullptr) {
+        m_trayClosePinsAction->setEnabled(!m_screenshotPins.isEmpty());
+    }
 }
 
 void HydrocapMainWindow::setPrimaryStopMode(bool stop)
@@ -10635,6 +10689,7 @@ void HydrocapMainWindow::closeEvent(QCloseEvent* event)
     if (m_independentScreenshot) {
         m_independentScreenshot->close();
     }
+    closeAllScreenshotPins();
     // 同步保存：关窗之后没有 UI 线程的活可干了，宁可多等一会儿也要把文件写完。
     m_controller->shutdown();
 
