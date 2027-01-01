@@ -210,4 +210,12 @@ double smoothStep(double t);
 bool autoConnects(const Effect& first, const Effect& second);
 QString assetMetaText(const Asset& asset);
 
+/** @brief 将剪辑工程原子保存为 `.hcap.json`（覆盖失败时保留原文件）。 */
+[[nodiscard]] bool saveProjectJson(const Project& project, const QString& originalPath,
+                                   const QString& filePath, QString* error = nullptr);
+
+/** @brief 从 `.hcap.json` 加载剪辑工程并重新挂载关联素材的 `.input.json` 事件。 */
+[[nodiscard]] bool loadProjectJson(const QString& filePath, Project& outProject,
+                                   QString& outOriginalPath, QString* error = nullptr);
+
 } // namespace hydrocap::gui::editor

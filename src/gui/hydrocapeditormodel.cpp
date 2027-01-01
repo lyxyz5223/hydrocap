@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QMediaMetaData>
 #include <QMediaPlayer>
+#include <QSaveFile>
 #include <QTimer>
 #include <QUrl>
 
@@ -638,6 +639,420 @@ QString assetMetaText(const Asset& asset)
         parts << QObject::tr("含音频");
     }
     return parts.join(QStringLiteral(" · "));
+}
+
+namespace {
+
+QJsonObject pointToJson(const QPointF& pt)
+{
+    QJsonObject obj;
+    obj.insert(QStringLiteral("x"), std::isfinite(pt.x()) ? pt.x() : 0.0);
+    obj.insert(QStringLiteral("y"), std::isfinite(pt.y()) ? pt.y() : 0.0);
+    return obj;
+}
+
+QPointF pointFromJson(const QJsonObject& obj, QPointF fallback = {},
+                      double minVal = -1.0, double maxVal = 1.0)
+{
+    const double rawX = obj.value(QStringLiteral("x")).toDouble(fallback.x());
+    const double rawY = obj.value(QStringLiteral("y")).toDouble(fallback.y());
+    const double x = std::isfinite(rawX) ? std::clamp(rawX, minVal, maxVal) : fallback.x();
+    const double y = std::isfinite(rawY) ? std::clamp(rawY, minVal, maxVal) : fallback.y();
+    return QPointF(x, y);
+}
+
+double finiteDouble(const QJsonObject& obj, const QString& key, double fallback,
+                    double minVal, double maxVal)
+{
+    const double value = obj.value(key).toDouble(fallback);
+    if (!std::isfinite(value)) {
+        return fallback;
+    }
+    return std::clamp(value, minVal, maxVal);
+}
+
+} // namespace
+
+bool saveProjectJson(const Project& project, const QString& originalPath,
+                     const QString& filePath, QString* error)
+{
+    if (filePath.isEmpty()) {
+        if (error != nullptr) {
+            *error = QObject::tr("工程文件路径为空。");
+        }
+        return false;
+    }
+
+    const QFileInfo info(filePath);
+    if (!info.absolutePath().isEmpty() && !QDir().mkpath(info.absolutePath())) {
+        if (error != nullptr) {
+            *error = QObject::tr("无法创建工程目录：%1").arg(QDir::toNativeSeparators(info.absolutePath()));
+        }
+        return false;
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("original"), originalPath);
+    root.insert(QStringLiteral("nextAutoRun"), static_cast<qint64>(project.nextAutoRun));
+
+    QJsonArray videoTracks;
+    for (const auto& name : project.videoTracks) {
+        videoTracks.append(name);
+    }
+    root.insert(QStringLiteral("videoTracks"), videoTracks);
+
+    QJsonArray effectTracks;
+    for (const auto& name : project.tracks) {
+        effectTracks.append(name);
+    }
+    root.insert(QStringLiteral("effectTracks"), effectTracks);
+
+    QJsonObject autoZoom;
+    autoZoom.insert(QStringLiteral("zoom"), project.autoZoom.zoom);
+    autoZoom.insert(QStringLiteral("leadMs"), project.autoZoom.leadMs);
+    autoZoom.insert(QStringLiteral("holdMs"), project.autoZoom.holdMs);
+    autoZoom.insert(QStringLiteral("returnMs"), project.autoZoom.returnMs);
+    autoZoom.insert(QStringLiteral("mergeMs"), project.autoZoom.mergeMs);
+    autoZoom.insert(QStringLiteral("mergeRadius"), project.autoZoom.mergeRadius);
+    autoZoom.insert(QStringLiteral("connect"), project.autoZoom.connect);
+    root.insert(QStringLiteral("autoZoom"), autoZoom);
+
+    QJsonArray clips;
+    for (const auto& clip : project.clips) {
+        QJsonObject clipObj;
+        clipObj.insert(QStringLiteral("start"), clip.start);
+        clipObj.insert(QStringLiteral("track"), clip.track);
+        QJsonArray slices;
+        for (const auto& slice : clip.slices) {
+            QJsonObject sliceObj;
+            sliceObj.insert(QStringLiteral("path"), slice.asset.path);
+            sliceObj.insert(QStringLiteral("assetLength"), slice.asset.length);
+            sliceObj.insert(QStringLiteral("image"), slice.asset.image);
+            sliceObj.insert(QStringLiteral("audio"), slice.asset.audio);
+            sliceObj.insert(QStringLiteral("width"), slice.asset.videoSize.width());
+            sliceObj.insert(QStringLiteral("height"), slice.asset.videoSize.height());
+            sliceObj.insert(QStringLiteral("in"), slice.in);
+            sliceObj.insert(QStringLiteral("length"), slice.length);
+            slices.append(sliceObj);
+        }
+        clipObj.insert(QStringLiteral("slices"), slices);
+        clips.append(clipObj);
+    }
+    root.insert(QStringLiteral("clips"), clips);
+
+    QJsonArray effects;
+    for (const auto& effect : project.effects) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("kind"), int(effect.kind));
+        obj.insert(QStringLiteral("start"), effect.start);
+        obj.insert(QStringLiteral("length"), effect.length);
+        obj.insert(QStringLiteral("offset"), pointToJson(effect.offset));
+        obj.insert(QStringLiteral("zoom"), effect.zoom);
+        obj.insert(QStringLiteral("radius"), effect.radius);
+        obj.insert(QStringLiteral("blockSize"), effect.blockSize);
+        obj.insert(QStringLiteral("animation"), effect.animation);
+        obj.insert(QStringLiteral("curve"), effect.curve);
+        obj.insert(QStringLiteral("text"), effect.text);
+        obj.insert(QStringLiteral("track"), effect.track);
+        obj.insert(QStringLiteral("follow"), effect.follow);
+        obj.insert(QStringLiteral("enterAnimation"), effect.enterAnimation);
+        obj.insert(QStringLiteral("exitAnimation"), effect.exitAnimation);
+        obj.insert(QStringLiteral("connectAuto"), effect.connectAuto);
+        obj.insert(QStringLiteral("autoRun"), static_cast<qint64>(effect.autoRun));
+        if (effect.autoTarget.has_value()) {
+            obj.insert(QStringLiteral("autoTarget"), pointToJson(*effect.autoTarget));
+        }
+        if (effect.autoScene.has_value()) {
+            obj.insert(QStringLiteral("autoScene"), *effect.autoScene);
+        }
+        if (effect.manualFocus.has_value()) {
+            obj.insert(QStringLiteral("manualFocus"), pointToJson(*effect.manualFocus));
+        }
+        obj.insert(QStringLiteral("triggerOffset"), effect.triggerOffset);
+        obj.insert(QStringLiteral("opacity"), effect.opacity);
+        obj.insert(QStringLiteral("cameraExitMs"), effect.cameraExitMs);
+        obj.insert(QStringLiteral("cameraGuides"), effect.cameraGuides);
+
+        QJsonObject cam;
+        cam.insert(QStringLiteral("mode"), int(effect.camera.mode));
+        cam.insert(QStringLiteral("sensitivity"), effect.camera.sensitivity);
+        cam.insert(QStringLiteral("edgeMargin"), effect.camera.edgeMargin);
+        cam.insert(QStringLiteral("settleMs"), effect.camera.settleMs);
+        cam.insert(QStringLiteral("confirmMs"), effect.camera.confirmMs);
+        cam.insert(QStringLiteral("motionCurve"), int(effect.camera.motionCurve));
+        cam.insert(QStringLiteral("framing"), pointToJson(effect.camera.framing));
+        cam.insert(QStringLiteral("limitToSource"), effect.camera.limitToSource);
+        cam.insert(QStringLiteral("edgeResponse"), effect.camera.edgeResponse);
+        cam.insert(QStringLiteral("holdSafeArea"), effect.camera.holdSafeArea);
+        obj.insert(QStringLiteral("camera"), cam);
+
+        QJsonArray channelsArray;
+        for (const auto& channel : effect.channels) {
+            QJsonArray keysArray;
+            for (const auto& key : channel) {
+                QJsonObject keyObj;
+                keyObj.insert(QStringLiteral("time"), key.time);
+                keyObj.insert(QStringLiteral("value"), key.value);
+                keyObj.insert(QStringLiteral("curve"), int(key.curve));
+                keyObj.insert(QStringLiteral("first"), pointToJson(key.first));
+                keyObj.insert(QStringLiteral("second"), pointToJson(key.second));
+                keysArray.append(keyObj);
+            }
+            channelsArray.append(keysArray);
+        }
+        obj.insert(QStringLiteral("channels"), channelsArray);
+        effects.append(obj);
+    }
+    root.insert(QStringLiteral("effects"), effects);
+
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+
+    // 使用 QSaveFile 原子落盘且禁止直接覆盖回退：写入或重命名失败时自动放弃临时文件，
+    // 保证已有旧工程文件内容不被截断或破坏。
+    QSaveFile file(filePath);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly)) {
+        if (error != nullptr) {
+            *error = QObject::tr("无法写入工程文件：%1").arg(file.errorString());
+        }
+        return false;
+    }
+    if (file.write(payload) != payload.size()) {
+        if (error != nullptr) {
+            *error = QObject::tr("工程文件写入不完整：%1").arg(file.errorString());
+        }
+        file.cancelWriting();
+        return false;
+    }
+    if (!file.commit()) {
+        if (error != nullptr) {
+            *error = QObject::tr("无法保存工程文件：%1").arg(file.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool loadProjectJson(const QString& filePath, Project& outProject,
+                     QString& outOriginalPath, QString* error)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error != nullptr) {
+            *error = QObject::tr("无法打开工程文件：%1").arg(file.errorString());
+        }
+        return false;
+    }
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error != nullptr) {
+            *error = QObject::tr("工程文件格式无效：%1").arg(parseError.errorString());
+        }
+        return false;
+    }
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("version")).toInt() != 1) {
+        if (error != nullptr) {
+            *error = QObject::tr("不支持的工程文件版本。");
+        }
+        return false;
+    }
+
+    Project loaded;
+    loaded.videoTracks.clear();
+    for (const auto& value : root.value(QStringLiteral("videoTracks")).toArray()) {
+        loaded.videoTracks.append(value.toString());
+    }
+    if (loaded.videoTracks.isEmpty()) {
+        loaded.videoTracks.append(QObject::tr("视频 1"));
+    }
+
+    loaded.tracks.clear();
+    for (const auto& value : root.value(QStringLiteral("effectTracks")).toArray()) {
+        loaded.tracks.append(value.toString());
+    }
+    if (loaded.tracks.isEmpty()) {
+        loaded.tracks.append(QObject::tr("效果 1"));
+    }
+
+    loaded.nextAutoRun = static_cast<quint64>(
+        std::max<qint64>(1, root.value(QStringLiteral("nextAutoRun")).toInteger(1)));
+
+    const QDir projectDir = QFileInfo(filePath).absoluteDir();
+    const auto resolveProjectPath = [&](const QString& raw) -> QString {
+        if (raw.isEmpty()) {
+            return {};
+        }
+        const QFileInfo info(raw);
+        return info.isRelative() ? QDir::cleanPath(projectDir.filePath(raw)) : raw;
+    };
+
+    if (root.contains(QStringLiteral("autoZoom"))) {
+        const auto az = root.value(QStringLiteral("autoZoom")).toObject();
+        // 与 editAutoZoomDefaults() 控件范围保持一致（默认倍率 1..10×），避免重开时改写合法倍率。
+        loaded.autoZoom.zoom = finiteDouble(az, QStringLiteral("zoom"), 1.8, 1.0, 10.0);
+        loaded.autoZoom.leadMs =
+            std::clamp(az.value(QStringLiteral("leadMs")).toInt(defaultZoomEnterMs), 0, 1800);
+        loaded.autoZoom.holdMs =
+            std::clamp(az.value(QStringLiteral("holdMs")).toInt(660), 0, 4000);
+        loaded.autoZoom.returnMs =
+            std::clamp(az.value(QStringLiteral("returnMs")).toInt(defaultZoomExitMs), 0, 1800);
+        loaded.autoZoom.mergeMs =
+            std::clamp(az.value(QStringLiteral("mergeMs")).toInt(420), 0, 1800);
+        loaded.autoZoom.mergeRadius = finiteDouble(az, QStringLiteral("mergeRadius"), 0.055, 0.0, 0.40);
+        loaded.autoZoom.connect = az.value(QStringLiteral("connect")).toBool(true);
+    }
+
+    QHash<QString, Asset> sidecarCache;
+    for (const auto& clipValue : root.value(QStringLiteral("clips")).toArray()) {
+        const auto clipObj = clipValue.toObject();
+        Clip clip;
+        clip.start = std::max<qint64>(0, clipObj.value(QStringLiteral("start")).toInteger(0));
+        clip.track = std::clamp(clipObj.value(QStringLiteral("track")).toInt(0),
+                                0, int(loaded.videoTracks.size()) - 1);
+        clip.settingsId = newSettingsId();
+        for (const auto& sliceValue : clipObj.value(QStringLiteral("slices")).toArray()) {
+            const auto sliceObj = sliceValue.toObject();
+            Slice slice;
+            slice.in = std::max<qint64>(0, sliceObj.value(QStringLiteral("in")).toInteger(0));
+            slice.length = std::max<qint64>(0, sliceObj.value(QStringLiteral("length")).toInteger(0));
+            if (slice.length <= 0) {
+                continue;
+            }
+            const QString assetPath =
+                resolveProjectPath(sliceObj.value(QStringLiteral("path")).toString());
+            Asset asset;
+            asset.path = assetPath;
+            asset.length = std::max<qint64>(
+                slice.in + slice.length,
+                sliceObj.value(QStringLiteral("assetLength")).toInteger(slice.length));
+            asset.image = sliceObj.value(QStringLiteral("image")).toBool(false);
+            asset.audio = sliceObj.value(QStringLiteral("audio")).toBool(false);
+            const int w = sliceObj.value(QStringLiteral("width")).toInt(0);
+            const int h = sliceObj.value(QStringLiteral("height")).toInt(0);
+            if (w > 0 && h > 0) {
+                asset.videoSize = QSize(w, h);
+            }
+            if (!assetPath.isEmpty()) {
+                auto cached = sidecarCache.constFind(assetPath);
+                if (cached == sidecarCache.cend()) {
+                    loadInputEvents(assetPath, asset);
+                    sidecarCache.insert(assetPath, asset);
+                } else {
+                    asset.clicks = cached->clicks;
+                    asset.pointer = cached->pointer;
+                    asset.keys = cached->keys;
+                }
+            }
+            slice.asset = std::move(asset);
+            clip.slices.append(std::move(slice));
+        }
+        if (!clip.slices.isEmpty()) {
+            loaded.clips.append(std::move(clip));
+        }
+    }
+
+    for (const auto& effectValue : root.value(QStringLiteral("effects")).toArray()) {
+        const auto obj = effectValue.toObject();
+        const int kindInt = obj.value(QStringLiteral("kind")).toInt(-1);
+        if (!validEffectKind(kindInt)) {
+            continue;
+        }
+        Effect effect = makeEffect(static_cast<EffectKind>(kindInt),
+                                   std::max<qint64>(0, obj.value(QStringLiteral("start")).toInteger(0)),
+                                   std::max<qint64>(100, obj.value(QStringLiteral("length")).toInteger(1000)));
+        const PropertyUi scaleUi = propertyUi(effect.kind, Property::Scale);
+        const PropertyUi radiusUi = propertyUi(effect.kind, Property::Radius);
+        const PropertyUi opacityUi = propertyUi(effect.kind, Property::Opacity);
+
+        effect.offset = pointFromJson(obj.value(QStringLiteral("offset")).toObject(), {}, -1.0, 1.0);
+        // 严格按 propertyUi 范围校验（文字标注 0.3..5×、镜头/放大 1..10×），保留全部合法倍率。
+        effect.zoom = finiteDouble(obj, QStringLiteral("zoom"), effect.zoom, scaleUi.min, scaleUi.max);
+        effect.radius = finiteDouble(obj, QStringLiteral("radius"), effect.radius, radiusUi.min, radiusUi.max);
+        effect.blockSize = finiteDouble(obj, QStringLiteral("blockSize"), effect.blockSize, 0.01, 0.12);
+        effect.animation = std::clamp(obj.value(QStringLiteral("animation")).toInt(effect.animation), 0, 10000);
+        effect.curve = std::clamp(obj.value(QStringLiteral("curve")).toInt(effect.curve),
+                                  0, isCameraEffect(effect.kind) ? 3 : 2);
+        effect.text = obj.value(QStringLiteral("text")).toString(effect.text);
+        effect.track = std::clamp(obj.value(QStringLiteral("track")).toInt(0),
+                                  0, int(loaded.tracks.size()) - 1);
+        effect.follow = obj.value(QStringLiteral("follow")).toBool(effect.follow);
+        effect.enterAnimation = obj.value(QStringLiteral("enterAnimation")).toBool(effect.enterAnimation);
+        effect.exitAnimation = obj.value(QStringLiteral("exitAnimation")).toBool(effect.exitAnimation);
+        effect.connectAuto = obj.value(QStringLiteral("connectAuto")).toBool(effect.connectAuto);
+        effect.autoRun = static_cast<quint64>(obj.value(QStringLiteral("autoRun")).toInteger(0));
+        if (obj.contains(QStringLiteral("autoTarget"))) {
+            effect.autoTarget = pointFromJson(obj.value(QStringLiteral("autoTarget")).toObject(),
+                                              QPointF(0.5, 0.5), 0.0, 1.0);
+        }
+        if (obj.contains(QStringLiteral("autoScene"))) {
+            effect.autoScene = obj.value(QStringLiteral("autoScene")).toInteger(0);
+        }
+        if (obj.contains(QStringLiteral("manualFocus"))) {
+            effect.manualFocus = pointFromJson(obj.value(QStringLiteral("manualFocus")).toObject(),
+                                               QPointF(0.5, 0.5), 0.0, 1.0);
+        }
+        effect.triggerOffset = obj.value(QStringLiteral("triggerOffset")).toInteger(0);
+        effect.opacity = finiteDouble(obj, QStringLiteral("opacity"), 1.0, opacityUi.min, opacityUi.max);
+        effect.cameraExitMs =
+            std::clamp(obj.value(QStringLiteral("cameraExitMs")).toInt(effect.cameraExitMs), 0, 10000);
+        effect.cameraGuides = obj.value(QStringLiteral("cameraGuides")).toBool(true);
+        effect.settingsId = newSettingsId();
+
+        if (obj.contains(QStringLiteral("camera"))) {
+            const auto cam = obj.value(QStringLiteral("camera")).toObject();
+            const int modeInt = cam.value(QStringLiteral("mode")).toInt(int(effect.camera.mode));
+            effect.camera.mode = modeInt == int(CameraMode::Follow) ? CameraMode::Follow : CameraMode::Manual;
+            effect.camera.sensitivity =
+                finiteDouble(cam, QStringLiteral("sensitivity"), effect.camera.sensitivity, 0.0, 1.0);
+            effect.camera.edgeMargin =
+                finiteDouble(cam, QStringLiteral("edgeMargin"), effect.camera.edgeMargin, 0.0, 0.5);
+            effect.camera.settleMs =
+                std::clamp(cam.value(QStringLiteral("settleMs")).toInt(effect.camera.settleMs), 1, 10000);
+            effect.camera.confirmMs =
+                std::clamp(cam.value(QStringLiteral("confirmMs")).toInt(effect.camera.confirmMs), 0, 10000);
+            const int curveInt = std::clamp(
+                cam.value(QStringLiteral("motionCurve")).toInt(int(effect.camera.motionCurve)),
+                int(Curve::Linear), int(Curve::Bezier));
+            effect.camera.motionCurve = static_cast<Curve>(curveInt);
+            effect.camera.framing = pointFromJson(cam.value(QStringLiteral("framing")).toObject(),
+                                                  QPointF(0.5, 0.5), 0.0, 1.0);
+            effect.camera.limitToSource = cam.value(QStringLiteral("limitToSource")).toBool(true);
+            effect.camera.edgeResponse =
+                finiteDouble(cam, QStringLiteral("edgeResponse"), effect.camera.edgeResponse, 0.0, 1.0);
+            effect.camera.holdSafeArea =
+                cam.value(QStringLiteral("holdSafeArea")).toBool(effect.camera.holdSafeArea);
+        }
+
+        const auto channelsArray = obj.value(QStringLiteral("channels")).toArray();
+        for (int c = 0; c < int(effect.channels.size()) && c < channelsArray.size(); ++c) {
+            const PropertyUi propUi = propertyUi(effect.kind, static_cast<Property>(c));
+            const auto keysArray = channelsArray.at(c).toArray();
+            for (const auto& keyVal : keysArray) {
+                const auto keyObj = keyVal.toObject();
+                Keyframe key;
+                key.time = std::max<qint64>(0, keyObj.value(QStringLiteral("time")).toInteger(0));
+                key.value = finiteDouble(keyObj, QStringLiteral("value"),
+                                         baseProperty(effect, static_cast<Property>(c)),
+                                         propUi.min, propUi.max);
+                const int curveInt = std::clamp(keyObj.value(QStringLiteral("curve")).toInt(int(Curve::Smooth)),
+                                                int(Curve::Linear), int(Curve::Bezier));
+                key.curve = static_cast<Curve>(curveInt);
+                key.first = pointFromJson(keyObj.value(QStringLiteral("first")).toObject(),
+                                          QPointF(0.33, 0.0), 0.0, 1.0);
+                key.second = pointFromJson(keyObj.value(QStringLiteral("second")).toObject(),
+                                           QPointF(0.67, 1.0), 0.0, 1.0);
+                putKey(effect.channels[c], key);
+            }
+        }
+        loaded.effects.append(std::move(effect));
+    }
+
+    outProject = std::move(loaded);
+    outOriginalPath = resolveProjectPath(root.value(QStringLiteral("original")).toString());
+    return true;
 }
 
 

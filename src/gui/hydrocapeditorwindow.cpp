@@ -52,6 +52,7 @@
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -73,6 +74,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSet>
+#include <QShortcut>
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
@@ -742,6 +744,10 @@ struct HydrocapEditorWindow::Workspace {
     void cutAt(qint64 at, int row);
     void merge();
     void remove();
+    void saveProjectInteractive();
+    void openProjectInteractive();
+    bool saveProjectFile(const QString& filePath, QString* error = nullptr);
+    bool loadProjectFile(const QString& filePath, QString* error = nullptr);
     void exportVideo();
     QPair<qint64, qint64> selection() const;
     QSize canvasSize() const;
@@ -749,6 +755,7 @@ struct HydrocapEditorWindow::Workspace {
     HydrocapEditorWindow& window;
     Project project;
     QString original;
+    QString projectFilePath;
     QHash<QString, Project> drafts;
     QString exportPath;
     QHash<QString, Asset> assetCache;
@@ -1137,6 +1144,16 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     status = new QLabel(&window);
     status->setObjectName(QStringLiteral("editorStatus"));
     status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto* openProjectButton = new HydrocapFlatButton(tr("打开工程…"), &window);
+    openProjectButton->setObjectName(QStringLiteral("editorOpenProject"));
+    openProjectButton->setIcon(icon(HydrocapIcon::FolderOpen));
+    openProjectButton->setIconSize(QSize(16, 16));
+    openProjectButton->setToolTip(tr("打开已保存的剪辑工程（Ctrl+O）"));
+    auto* saveProjectButton = new HydrocapFlatButton(tr("保存工程…"), &window);
+    saveProjectButton->setObjectName(QStringLiteral("editorSaveProject"));
+    saveProjectButton->setIcon(icon(HydrocapIcon::Folder));
+    saveProjectButton->setIconSize(QSize(16, 16));
+    saveProjectButton->setToolTip(tr("保存当前剪辑工程为 .hcap.json（Ctrl+S）"));
     exportButton = new HydrocapFlatButton(tr("导出…"), &window);
     exportButton->setProperty("hydrocapPrimary", true);
     exportButton->setIcon(icon(HydrocapIcon::Download));
@@ -1144,6 +1161,8 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     setEditorButtonIcon(exportButton, icon(HydrocapIcon::Download), tr("导出…"));
     exportButton->setObjectName(QStringLiteral("editorExport"));
     footer->addWidget(status, 1);
+    footer->addWidget(openProjectButton);
+    footer->addWidget(saveProjectButton);
     footer->addWidget(exportButton);
     root->addLayout(footer);
 
@@ -1293,7 +1312,13 @@ HydrocapEditorWindow::Workspace::Workspace(HydrocapEditorWindow& owner) : window
     button(erase, [this] { remove(); });
     button(markIn, [this] { timeline->rangeBegin = timeline->position; timeline->update(); });
     button(markOut, [this] { timeline->rangeEnd = timeline->position; timeline->update(); });
+    button(openProjectButton, [this] { openProjectInteractive(); });
+    button(saveProjectButton, [this] { saveProjectInteractive(); });
     button(exportButton, [this] { exportVideo(); });
+    auto* saveShortcut = new QShortcut(QKeySequence::Save, &window);
+    QObject::connect(saveShortcut, &QShortcut::activated, &window, [this] { saveProjectInteractive(); });
+    auto* openShortcut = new QShortcut(QKeySequence::Open, &window);
+    QObject::connect(openShortcut, &QShortcut::activated, &window, [this] { openProjectInteractive(); });
     QObject::connect(mediaSearch, &QLineEdit::textChanged, &window, [this] { applyAssetFilter(); });
     QObject::connect(mediaFilter, &QComboBox::currentIndexChanged, &window,
                      [this] { applyAssetFilter(); });
@@ -4346,6 +4371,94 @@ void HydrocapEditorWindow::done(int result)
 
 HydrocapEditorWindow::~HydrocapEditorWindow() = default;
 
+void HydrocapEditorWindow::Workspace::saveProjectInteractive()
+{
+    const QFileInfo source(original);
+    const QString suggested = !projectFilePath.isEmpty() ? projectFilePath
+        : !original.isEmpty()
+            ? source.dir().filePath(source.completeBaseName() + QStringLiteral(".hcap.json"))
+            : QStringLiteral("project.hcap.json");
+    QString target = QFileDialog::getSaveFileName(
+        &window, tr("保存剪辑工程"), suggested, tr("Hydrocap 工程 (*.hcap.json);;JSON (*.json)"),
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (target.isEmpty()) {
+        return;
+    }
+    if (!target.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive)) {
+        target.append(QStringLiteral(".hcap.json"));
+    }
+    QString error;
+    if (!saveProjectFile(target, &error)) {
+        showErrorNotice(&window, tr("保存工程失败"), error);
+    }
+}
+
+void HydrocapEditorWindow::Workspace::openProjectInteractive()
+{
+    const QString initial = !projectFilePath.isEmpty()
+        ? QFileInfo(projectFilePath).absolutePath()
+        : (!original.isEmpty() ? QFileInfo(original).absolutePath() : QDir::homePath());
+    const QString target = QFileDialog::getOpenFileName(
+        &window, tr("打开剪辑工程"), initial, tr("Hydrocap 工程 (*.hcap.json *.json)"),
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (target.isEmpty()) {
+        return;
+    }
+    QString error;
+    if (!loadProjectFile(target, &error)) {
+        showErrorNotice(&window, tr("打开工程失败"), error);
+    }
+}
+
+bool HydrocapEditorWindow::Workspace::saveProjectFile(const QString& filePath, QString* error)
+{
+    if (!saveProjectJson(project, original, filePath, error)) {
+        return false;
+    }
+    projectFilePath = filePath;
+    status->setText(tr("已保存工程 %1").arg(QDir::toNativeSeparators(filePath)));
+    return true;
+}
+
+bool HydrocapEditorWindow::Workspace::loadProjectFile(const QString& filePath, QString* error)
+{
+    Project loaded;
+    QString loadedOriginal;
+    if (!loadProjectJson(filePath, loaded, loadedOriginal, error)) {
+        return false;
+    }
+    stop();
+    if (!closeSettings()) {
+        if (error != nullptr) {
+            *error = tr("请先关闭或保存未完成的属性编辑。");
+        }
+        return false;
+    }
+    project = std::move(loaded);
+    original = loadedOriginal;
+    projectFilePath = filePath;
+    for (const auto& clip : project.clips) {
+        for (const auto& slice : clip.slices) {
+            if (!slice.asset.path.isEmpty()) {
+                const QString normalized = normalizedAssetPath(slice.asset.path);
+                if (QFileInfo::exists(normalized)) {
+                    addLibraryPath(normalized);
+                }
+                assetCache.insert(normalized, slice.asset);
+            }
+        }
+    }
+    timeline->selectedClips.clear();
+    timeline->selectedEffect = -1;
+    timeline->activeTrack = 0;
+    timeline->activeVideoTrack = 0;
+    timeline->rangeBegin = timeline->rangeEnd = -1;
+    timeline->resetHover();
+    seek(0);
+    status->setText(tr("已打开工程 %1").arg(QDir::toNativeSeparators(filePath)));
+    return true;
+}
+
 void HydrocapEditorWindow::openRecording(const QString& path, const QString& directory)
 {
     qInfo().noquote() << "[editor] 打开剪辑窗口 path=" << path << "directory=" << directory;
@@ -4357,6 +4470,16 @@ void HydrocapEditorWindow::openRecording(const QString& path, const QString& dir
     }
     raise();
     activateWindow();
+}
+
+bool HydrocapEditorWindow::saveProjectToFile(const QString& filePath, QString* error)
+{
+    return m_workspace != nullptr && m_workspace->saveProjectFile(filePath, error);
+}
+
+bool HydrocapEditorWindow::openProjectFromFile(const QString& filePath, QString* error)
+{
+    return m_workspace != nullptr && m_workspace->loadProjectFile(filePath, error);
 }
 
 } // namespace hydrocap::gui
