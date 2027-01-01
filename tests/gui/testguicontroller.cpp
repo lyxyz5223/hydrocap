@@ -363,6 +363,45 @@ TEST(HydrocapGuiController, FailureTeardownRunsOffUiThread)
         << "报完 failed 之后锁必须已经放掉";
 }
 
+// ── 10. GUI 录制刷新 session.json 实时统计供 CLI --status 读取 ─────────
+TEST(HydrocapGuiController, PublishesLiveStatsIntoSessionRecord)
+{
+    Harness harness(HydrocapFakeGuiSession::Mode::Succeed);
+    ASSERT_TRUE(harness.controller->start(harness.config()).isEmpty());
+    pumpEvents();
+
+    HydrocapFakeGuiSession* session = harness.factory->last();
+    ASSERT_NE(session, nullptr);
+    hydrocap::port::HydrocapSessionStats stats;
+    stats.elapsed = hydrocap::media::HydrocapMediaTime{3'500'000'000LL};
+    stats.frameCount = 105;
+    stats.droppedFrames = 2;
+    session->setStats(stats);
+
+    // 等一次 200ms 轮询刷新 session.json
+    ASSERT_TRUE(spinUntil([&] {
+        hydrocap::ipc::HydrocapSessionRecord record;
+        return hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), record)
+            && record.framesWritten == 105U;
+    }, 2000));
+
+    hydrocap::ipc::HydrocapSessionRecord record;
+    ASSERT_TRUE(hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), record));
+    EXPECT_TRUE(record.foreground);
+    EXPECT_GE(record.durationMs, 3500);
+    EXPECT_EQ(record.framesWritten, 105U);
+    EXPECT_EQ(record.droppedFrames, 2U);
+    EXPECT_FALSE(record.paused);
+
+    ASSERT_TRUE(harness.controller->pause().isEmpty());
+    pumpEvents();
+    ASSERT_TRUE(hydrocap::ipc::readSessionRecord(hydrocap::ipc::sessionFilePath(), record));
+    EXPECT_TRUE(record.paused);
+
+    harness.controller->stop();
+    ASSERT_TRUE(spinUntil([&] { return !harness.outputs.empty(); }));
+}
+
 } // namespace
 
 /**

@@ -203,5 +203,40 @@ TEST(JsonTest, IntegerOverflowIsRejectedInsteadOfWrapping)
     EXPECT_FALSE(jsonFindInteger(R"({"n":9223372036854775808})", "n", value));
 }
 
+TEST(SessionFileTest, SessionRecordPreservesStatsAndReadsLegacyJsonWithoutStats)
+{
+    TempDirectory dir;
+    const fs::path path = dir.path() / "session.json";
+
+    HydrocapSessionRecord written;
+    written.pid = 2468;
+    written.output = dir.path() / "live.mp4";
+    written.startedAt = "2026-12-30T11:30:00";
+    written.state = "paused";
+    written.foreground = true;
+    written.durationMs = 12345;
+    written.framesWritten = 370;
+    written.droppedFrames = 2;
+    written.paused = true;
+    ASSERT_TRUE(writeSessionRecord(path, written).ok());
+
+    HydrocapSessionRecord read;
+    ASSERT_TRUE(readSessionRecord(path, read));
+    EXPECT_EQ(read.durationMs, 12345);
+    EXPECT_EQ(read.framesWritten, 370U);
+    EXPECT_EQ(read.droppedFrames, 2U);
+    EXPECT_TRUE(read.paused);
+
+    // 旧版不含统计字段的 session.json 必须向后兼容。
+    writeRaw(path, R"({"pid":1357,"pipe":"","output":"legacy.mp4","state":"paused","foreground":true})");
+    HydrocapSessionRecord legacy;
+    ASSERT_TRUE(readSessionRecord(path, legacy));
+    EXPECT_EQ(legacy.pid, 1357U);
+    EXPECT_EQ(legacy.durationMs, 0);
+    EXPECT_EQ(legacy.framesWritten, 0U);
+    EXPECT_EQ(legacy.droppedFrames, 0U);
+    EXPECT_TRUE(legacy.paused);
+}
+
 } // namespace
-} // namespace hydrocap::cli
+} // namespace hydrocap::ipc

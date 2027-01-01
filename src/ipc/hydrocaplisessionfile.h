@@ -43,6 +43,10 @@ struct HydrocapSessionRecord {
      * 读侧见到这个字段才接受空 pipe。
      */
     bool foreground{false};
+    std::int64_t durationMs{0};     /**< 已录时长（毫秒），不含暂停；供降级 status 读取。 */
+    std::uint64_t framesWritten{0}; /**< 已写入容器的视频帧数；供降级 status 读取。 */
+    std::uint64_t droppedFrames{0}; /**< 会话拒收/丢弃的帧数；供降级 status 读取。 */
+    bool paused{false};             /**< 是否处于暂停状态；供降级 status 读取。 */
 };
 
 /**
