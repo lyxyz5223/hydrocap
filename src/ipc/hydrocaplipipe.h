@@ -63,15 +63,18 @@ public:
 
     /**
      * @brief 等一个连接并读一行请求。
-     * @param[in] timeoutMs 等待上限。
-     * @return 成功时携带请求行；超时返回 Timeout（连接状态不变，下次可继续等）。
+     * @param[in] timeoutMs 等待客户端连接的时限（毫秒）。连接后的读取超时单独计时，
+     *                       取此值与 250 毫秒中的较大值。
+     * @return 成功时携带请求行。连接或读取超时返回 Timeout。
+     * @note 读取超时会断开当前客户端并丢弃未完成的请求，下次调用可接收新连接。
      */
     [[nodiscard]] HydrocapResult<std::string> receive(std::uint32_t timeoutMs);
 
     /**
      * @brief 回一行并断开本次连接。
      * @param[in] line 响应内容（不含换行）。
-     * @return 成功返回空状态；写失败返回 IoError。
+     * @return 成功返回空状态。写入和等待客户端关闭连接共用 3 秒时限，超时返回 Timeout。
+     *         写入失败返回 IoError，服务端未打开返回 FailedPrecondition。
      */
     HydrocapStatus reply(std::string_view line);
 
