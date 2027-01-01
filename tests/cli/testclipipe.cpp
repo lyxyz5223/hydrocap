@@ -211,5 +211,76 @@ TEST(PipeTest, ClientGivesUpWhenTheServerAcceptsButNeverAnswers)
     EXPECT_LT(elapsed.count(), 3000) << "预算 300 ms，实际等了 " << elapsed.count() << " ms";
 }
 
+TEST(PipeTest, ServerTimesOutSilentClientAndStaysUsable)
+{
+    const std::string name = uniquePipeName();
+    auto server = HydrocapPipeServer::create(name);
+    ASSERT_TRUE(server.ok()) << server.status().message();
+
+    // 恶意或挂死的客户端连上管道后不发任何字节（也没有换行）。
+    const HANDLE silentClient = ::CreateFileW(
+        widen(name).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(silentClient, INVALID_HANDLE_VALUE);
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto timedOut = server.value()->receive(250);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    ::CloseHandle(silentClient);
+
+    ASSERT_FALSE(timedOut.ok());
+    EXPECT_EQ(timedOut.status().code(), HydrocapErrorCode::Timeout);
+    EXPECT_LT(elapsed.count(), 2000) << "静默客户端应尽快超时释放，实际耗时 " << elapsed.count() << " ms";
+
+    // 超时丢弃坏客户端后，服务端必须立即恢复可服务状态。
+    ClientCall next{name, R"({"cmd":"status"})", 3000};
+    const auto received = server.value()->receive(3000);
+    ASSERT_TRUE(received.ok()) << received.status().message();
+    EXPECT_EQ(received.value(), R"({"cmd":"status"})");
+    ASSERT_TRUE(server.value()->reply(R"({"state":"recording"})").ok());
+    next.join();
+    EXPECT_TRUE(next.ok()) << next.text();
+    EXPECT_EQ(next.text(), R"({"state":"recording"})");
+}
+
+TEST(PipeTest, ServerDoesNotHangForeverWhenClientNeverReadsReply)
+{
+    const std::string name = uniquePipeName();
+    auto server = HydrocapPipeServer::create(name);
+    ASSERT_TRUE(server.ok()) << server.status().message();
+
+    // 恶意/卡死客户端发完请求行后永远不读响应也不关句柄；reply() 必须在超时内返回。
+    const HANDLE stalledClient = ::CreateFileW(
+        widen(name).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(stalledClient, INVALID_HANDLE_VALUE);
+    const std::string request = "{\"cmd\":\"status\"}\n";
+    DWORD written = 0;
+    ASSERT_NE(::WriteFile(stalledClient, request.data(), static_cast<DWORD>(request.size()),
+                          &written, nullptr),
+              FALSE);
+
+    const auto received = server.value()->receive(3000);
+    ASSERT_TRUE(received.ok()) << received.status().message();
+
+    const auto start = std::chrono::steady_clock::now();
+    const HydrocapStatus replied = server.value()->reply(R"({"state":"recording"})");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    ::CloseHandle(stalledClient);
+
+    EXPECT_EQ(replied.code(), HydrocapErrorCode::Timeout) << replied.message();
+    EXPECT_LT(elapsed.count(), 5000)
+        << "reply() 不应在卡死客户端上无限阻塞，实际耗时 " << elapsed.count() << " ms";
+
+    // 断开坏客户端后，下一个正常客户端仍可收发。
+    ClientCall next{name, R"({"cmd":"status"})", 3000};
+    const auto nextReq = server.value()->receive(3000);
+    ASSERT_TRUE(nextReq.ok()) << nextReq.status().message();
+    ASSERT_TRUE(server.value()->reply(R"({"state":"idle"})").ok());
+    next.join();
+    EXPECT_TRUE(next.ok()) << next.text();
+    EXPECT_EQ(next.text(), R"({"state":"idle"})");
+}
+
 } // namespace
-} // namespace hydrocap::cli
+} // namespace hydrocap::ipc

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <system_error>
@@ -257,8 +258,8 @@ HydrocapResult<std::unique_ptr<HydrocapPipeServer>> HydrocapPipeServer::create(
         return HydrocapStatus{HydrocapErrorCode::InvalidArgument, "管道名无法转换：" + pipeName};
     }
 
-    // FILE_FLAG_OVERLAPPED 只为 ConnectNamedPipe 服务：它阻塞时没法超时退出，
-    // 而 worker 需要"等 200 ms 就回去刷新一次 session.json、看一眼会话还在不在"。
+    // FILE_FLAG_OVERLAPPED 同时服务于 ConnectNamedPipe、ReadFile 与 WriteFile：
+    // 同步句柄在客户端静默或卡死时无法超时取消，worker 需要每 200 ms 回去刷新 session.json。
     const HANDLE pipe = CreateNamedPipeW(
         wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
@@ -363,17 +364,42 @@ HydrocapResult<std::string> HydrocapPipeServer::receive(std::uint32_t timeoutMs)
         }
     }
 
+    const auto readDeadline =
+        Clock::now() + std::chrono::milliseconds{std::max<std::uint32_t>(timeoutMs, 250U)};
     std::string request;
     char buffer[1024]{};
     while (true) {
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = event;
+        ResetEvent(event);
         DWORD read = 0;
-        if (ReadFile(pipe, buffer, sizeof(buffer), &read, nullptr) == FALSE) {
+        if (ReadFile(pipe, buffer, sizeof(buffer), &read, &overlapped) == FALSE) {
             const DWORD code = GetLastError();
-            if (code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED) {
+            if (code == ERROR_IO_PENDING) {
+                DWORD error = 0;
+                const TransferState state =
+                    awaitTransfer(pipe, overlapped, event, readDeadline, read, error);
+                if (state == TransferState::TimedOut) {
+                    abandonClient();
+                    return HydrocapStatus{HydrocapErrorCode::Timeout,
+                                          "timed out waiting for the client request"};
+                }
+                if (state == TransferState::Failed) {
+                    abandonClient();
+                    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED
+                        || error == ERROR_NO_DATA) {
+                        return HydrocapStatus{HydrocapErrorCode::IoError, "the client went away"};
+                    }
+                    return win32Error("cannot read the request", error, HydrocapErrorCode::IoError);
+                }
+            } else if (code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED
+                       || code == ERROR_NO_DATA) {
                 abandonClient();
                 return HydrocapStatus{HydrocapErrorCode::IoError, "the client went away"};
+            } else {
+                abandonClient();
+                return win32Error("cannot read the request", code, HydrocapErrorCode::IoError);
             }
-            return win32Error("cannot read the request", code, HydrocapErrorCode::IoError);
         }
         if (read == 0) {
             abandonClient();
@@ -397,22 +423,59 @@ HydrocapResult<std::string> HydrocapPipeServer::receive(std::uint32_t timeoutMs)
 
 HydrocapStatus HydrocapPipeServer::reply(std::string_view line)
 {
-    if (m_pipe == nullptr) {
+    if (m_pipe == nullptr || m_connectEvent == nullptr) {
         return HydrocapStatus{HydrocapErrorCode::FailedPrecondition, "the pipe server is not open"};
     }
     const HANDLE pipe = static_cast<HANDLE>(m_pipe);
+    const HANDLE event = static_cast<HANDLE>(m_connectEvent);
 
+    const auto writeDeadline = Clock::now() + std::chrono::milliseconds{3000};
     std::string payload{line};
     payload.push_back('\n');
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = event;
+    ResetEvent(event);
     DWORD written = 0;
-    const BOOL ok = WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &written,
-                              nullptr);
-    FlushFileBuffers(pipe);
+    BOOL ok = WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &written,
+                        &overlapped);
+    DWORD writeError = ok == FALSE ? GetLastError() : ERROR_SUCCESS;
+    bool timedOut = false;
+    if (ok == FALSE && writeError == ERROR_IO_PENDING) {
+        const TransferState state =
+            awaitTransfer(pipe, overlapped, event, writeDeadline, written, writeError);
+        ok = state == TransferState::Completed ? TRUE : FALSE;
+        if (state == TransferState::TimedOut) {
+            timedOut = true;
+        }
+    }
+    if (ok != FALSE) {
+        // 不用无超时的 FlushFileBuffers：对端若永远不读响应，FlushFileBuffers 会永久挂死。
+        // 协议是一问一答（客户端读完响应即 CloseHandle），挂一次带截止时刻的重叠 1 字节读：
+        // 正常客户端读完关句柄时立即返回 ERROR_BROKEN_PIPE；卡死的客户端在 writeDeadline 到点取消。
+        char eofProbe = 0;
+        OVERLAPPED eofOverlapped{};
+        eofOverlapped.hEvent = event;
+        ResetEvent(event);
+        DWORD probeRead = 0;
+        if (ReadFile(pipe, &eofProbe, 1, &probeRead, &eofOverlapped) == FALSE
+            && GetLastError() == ERROR_IO_PENDING) {
+            DWORD probeError = ERROR_SUCCESS;
+            const TransferState probeState =
+                awaitTransfer(pipe, eofOverlapped, event, writeDeadline, probeRead, probeError);
+            if (probeState == TransferState::TimedOut) {
+                timedOut = true;
+            }
+        }
+    }
     DisconnectNamedPipe(pipe);
     m_connected = false;
 
+    if (timedOut) {
+        return HydrocapStatus{HydrocapErrorCode::Timeout,
+                              "timed out waiting for the client to receive the response"};
+    }
     if (ok == FALSE) {
-        return win32Error("cannot send the response", GetLastError(), HydrocapErrorCode::IoError);
+        return win32Error("cannot send the response", writeError, HydrocapErrorCode::IoError);
     }
     if (written != payload.size()) {
         return HydrocapStatus{HydrocapErrorCode::IoError, "the response was only partially written"};
