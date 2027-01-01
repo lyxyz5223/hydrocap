@@ -38,6 +38,14 @@ add_library(hydrocap_gui STATIC
     hydrocapcamera.h
     hydrocapcrashhandler.cpp
     hydrocapcrashhandler.h
+    hydrocapeditorexport.cpp
+    hydrocapeditorexport.h
+    hydrocapeditormodel.cpp
+    hydrocapeditormodel.h
+    hydrocapeditorrenderer.cpp
+    hydrocapeditorrenderer.h
+    hydrocapeditortimeline.cpp
+    hydrocapeditortimeline.h
     hydrocapeditorwindow.cpp
     hydrocapeditorwindow.h
     hydrocapffmpeg.cpp
