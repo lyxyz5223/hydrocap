@@ -12,6 +12,7 @@ add_executable(hydrocap_gui_tests
     testguiannotation.cpp
     testguicamera.cpp
     testguicrash.cpp
+    testguieditorproject.cpp
     testguilogging.cpp
     testguimainwindow.cpp
     testguiplayerpage.cpp

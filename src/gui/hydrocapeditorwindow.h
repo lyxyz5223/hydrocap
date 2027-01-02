@@ -14,6 +14,8 @@ public:
     explicit HydrocapEditorWindow(QWidget* parent = nullptr);
     ~HydrocapEditorWindow() override;
     void openRecording(const QString& path, const QString& directory);
+    [[nodiscard]] bool saveProjectToFile(const QString& filePath, QString* error = nullptr);
+    [[nodiscard]] bool openProjectFromFile(const QString& filePath, QString* error = nullptr);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
