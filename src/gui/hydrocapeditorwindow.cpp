@@ -744,8 +744,9 @@ struct HydrocapEditorWindow::Workspace {
     void cutAt(qint64 at, int row);
     void merge();
     void remove();
-    void saveProjectInteractive();
+    bool saveProjectInteractive();
     void openProjectInteractive();
+    bool confirmUnsavedProject();
     bool saveProjectFile(const QString& filePath, QString* error = nullptr);
     bool loadProjectFile(const QString& filePath, QString* error = nullptr);
     void exportVideo();
@@ -756,7 +757,13 @@ struct HydrocapEditorWindow::Workspace {
     Project project;
     QString original;
     QString projectFilePath;
-    QHash<QString, Project> drafts;
+    QByteArray savedProject = serializeProjectJson(project, original);
+    struct Draft {
+        Project project;
+        QString projectFilePath;
+        QByteArray savedProject;
+    };
+    QHash<QString, Draft> drafts;
     QString exportPath;
     QHash<QString, Asset> assetCache;
     QSet<QString> zoomFitted;
@@ -1777,9 +1784,12 @@ void HydrocapEditorWindow::Workspace::open(const QString& path, const QString& d
     }
     stop();
     if (!original.isEmpty()) {
-        drafts.insert(original, project);
+        drafts.insert(original, {project, projectFilePath, savedProject});
     }
-    project = drafts.value(sourcePath);
+    const Draft draft = drafts.value(sourcePath);
+    project = draft.project;
+    projectFilePath = draft.projectFilePath;
+    savedProject = draft.savedProject;
     original = sourcePath;
     timeline->selectedClips.clear();
     timeline->selectedEffect = -1;
@@ -1806,6 +1816,9 @@ void HydrocapEditorWindow::Workspace::open(const QString& path, const QString& d
             timeline->scroll->horizontalScrollBar()->setValue(0);
         }
         update();
+    }
+    if (savedProject.isEmpty()) {
+        savedProject = serializeProjectJson(project, original);
     }
     fitTimelineZoom(sourcePath);
     qInfo().noquote() << "[editor] 打开录制完成 clips=" << project.clips.size()
@@ -4371,7 +4384,7 @@ void HydrocapEditorWindow::done(int result)
 
 HydrocapEditorWindow::~HydrocapEditorWindow() = default;
 
-void HydrocapEditorWindow::Workspace::saveProjectInteractive()
+bool HydrocapEditorWindow::Workspace::saveProjectInteractive()
 {
     const QFileInfo source(original);
     const QString suggested = !projectFilePath.isEmpty() ? projectFilePath
@@ -4382,7 +4395,7 @@ void HydrocapEditorWindow::Workspace::saveProjectInteractive()
         &window, tr("保存剪辑工程"), suggested, tr("Hydrocap 工程 (*.hcap.json);;JSON (*.json)"),
         nullptr, QFileDialog::DontUseNativeDialog);
     if (target.isEmpty()) {
-        return;
+        return false;
     }
     if (!target.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive)) {
         target.append(QStringLiteral(".hcap.json"));
@@ -4390,7 +4403,9 @@ void HydrocapEditorWindow::Workspace::saveProjectInteractive()
     QString error;
     if (!saveProjectFile(target, &error)) {
         showErrorNotice(&window, tr("保存工程失败"), error);
+        return false;
     }
+    return true;
 }
 
 void HydrocapEditorWindow::Workspace::openProjectInteractive()
@@ -4405,8 +4420,27 @@ void HydrocapEditorWindow::Workspace::openProjectInteractive()
         return;
     }
     QString error;
-    if (!loadProjectFile(target, &error)) {
+    if (!loadProjectFile(target, &error) && !error.isEmpty()) {
         showErrorNotice(&window, tr("打开工程失败"), error);
+    }
+}
+
+bool HydrocapEditorWindow::Workspace::confirmUnsavedProject()
+{
+    if (serializeProjectJson(project, original) == savedProject) {
+        return true;
+    }
+    QMessageBox prompt(QMessageBox::Question, tr("未保存的工程"), tr("当前工程已修改。打开新工程前要保存吗？"),
+                       QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, &window);
+    prompt.button(QMessageBox::Save)->setText(tr("保存"));
+    prompt.button(QMessageBox::Discard)->setText(tr("放弃修改"));
+    prompt.button(QMessageBox::Cancel)->setText(tr("取消"));
+    prompt.setDefaultButton(QMessageBox::Save);
+    prompt.setEscapeButton(QMessageBox::Cancel);
+    switch (prompt.exec()) {
+    case QMessageBox::Save: return saveProjectInteractive();
+    case QMessageBox::Discard: return true;
+    default: return false;
     }
 }
 
@@ -4416,27 +4450,36 @@ bool HydrocapEditorWindow::Workspace::saveProjectFile(const QString& filePath, Q
         return false;
     }
     projectFilePath = filePath;
+    savedProject = serializeProjectJson(project, original);
     status->setText(tr("已保存工程 %1").arg(QDir::toNativeSeparators(filePath)));
     return true;
 }
 
 bool HydrocapEditorWindow::Workspace::loadProjectFile(const QString& filePath, QString* error)
 {
-    Project loaded;
-    QString loadedOriginal;
-    if (!loadProjectJson(filePath, loaded, loadedOriginal, error)) {
-        return false;
+    if (error != nullptr) {
+        error->clear();
     }
-    stop();
     if (!closeSettings()) {
         if (error != nullptr) {
             *error = tr("请先关闭或保存未完成的属性编辑。");
         }
         return false;
     }
+    if (!confirmUnsavedProject()) {
+        return false;
+    }
+    // 用户可能选择保存到即将打开的文件，先处理未保存修改再读取。
+    Project loaded;
+    QString loadedOriginal;
+    if (!loadProjectJson(filePath, loaded, loadedOriginal, error)) {
+        return false;
+    }
+    stop();
     project = std::move(loaded);
     original = loadedOriginal;
     projectFilePath = filePath;
+    savedProject = serializeProjectJson(project, original);
     for (const auto& clip : project.clips) {
         for (const auto& slice : clip.slices) {
             if (!slice.asset.path.isEmpty()) {

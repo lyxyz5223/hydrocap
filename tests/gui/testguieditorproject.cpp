@@ -6,9 +6,12 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QImage>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -228,6 +231,120 @@ TEST(HydrocapEditorProjectIoTest, EditorWindowSavesAndReopensProjectFile)
     ASSERT_TRUE(loadProjectJson(projectPath, verified, verifiedOriginal, &error))
         << error.toStdString();
     EXPECT_EQ(verified.tracks.size(), 2);
+}
+
+TEST(HydrocapEditorProjectIoTest, SaveDialogUsesTheActiveRecordingDraftPath)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString first = dir.filePath(QStringLiteral("first.png"));
+    const QString second = dir.filePath(QStringLiteral("second.png"));
+    QImage sample(160, 90, QImage::Format_RGB32);
+    sample.fill(Qt::blue);
+    ASSERT_TRUE(sample.save(first));
+    ASSERT_TRUE(sample.save(second));
+
+    HydrocapEditorWindow editor;
+    editor.openRecording(first, dir.path());
+    const QString firstProject = dir.filePath(QStringLiteral("custom-first.hcap.json"));
+    QString error;
+    ASSERT_TRUE(editor.saveProjectToFile(firstProject, &error)) << error.toStdString();
+    auto* save = editor.findChild<QPushButton*>(QStringLiteral("editorSaveProject"));
+    ASSERT_NE(save, nullptr);
+
+    const auto suggestedPath = [&] {
+        QString path;
+        QTimer::singleShot(0, &editor, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (auto* chooser = qobject_cast<QFileDialog*>(dialog)) {
+                path = chooser->selectedFiles().value(0);
+            }
+            if (dialog != nullptr) {
+                dialog->reject();
+            }
+        });
+        save->click();
+        return path;
+    };
+
+    editor.openRecording(second, dir.path());
+    EXPECT_EQ(suggestedPath(), dir.filePath(QStringLiteral("second.hcap.json")));
+    editor.openRecording(first, dir.path());
+    EXPECT_EQ(suggestedPath(), firstProject);
+}
+
+TEST(HydrocapEditorProjectIoTest, OpeningAnotherProjectCanKeepOrDiscardUnsavedEdits)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString firstFile = dir.filePath(QStringLiteral("first.hcap.json"));
+    const QString secondFile = dir.filePath(QStringLiteral("second.hcap.json"));
+    QString error;
+    Project first;
+    first.tracks = {QStringLiteral("第一工程")};
+    Project second;
+    second.tracks = {QStringLiteral("第二工程")};
+    ASSERT_TRUE(saveProjectJson(first, {}, firstFile, &error)) << error.toStdString();
+    ASSERT_TRUE(saveProjectJson(second, {}, secondFile, &error)) << error.toStdString();
+
+    HydrocapEditorWindow editor;
+    ASSERT_TRUE(editor.openProjectFromFile(firstFile, &error)) << error.toStdString();
+    auto* addTrack = editor.findChild<QPushButton*>(QStringLiteral("editorAddTrack"));
+    ASSERT_NE(addTrack, nullptr);
+    addTrack->click();
+
+    const auto answerNextPrompt = [&](QMessageBox::StandardButton answer) {
+        QTimer::singleShot(0, &editor, [&editor, answer] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            auto* prompt = qobject_cast<QMessageBox*>(dialog);
+            EXPECT_NE(prompt, nullptr);
+            if (prompt != nullptr) {
+                if (answer == QMessageBox::Save) {
+                    QTimer::singleShot(0, &editor, [] {
+                        auto* saveDialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                        auto* chooser = qobject_cast<QFileDialog*>(saveDialog);
+                        EXPECT_NE(chooser, nullptr);
+                        if (chooser != nullptr) {
+                            chooser->setOption(QFileDialog::DontConfirmOverwrite);
+                            saveDialog->accept();
+                        } else if (saveDialog != nullptr) {
+                            saveDialog->reject();
+                        }
+                    });
+                }
+                prompt->done(answer);
+            } else if (dialog != nullptr) {
+                dialog->reject();
+            }
+        });
+    };
+
+    answerNextPrompt(QMessageBox::Cancel);
+    EXPECT_FALSE(editor.openProjectFromFile(secondFile, &error));
+    EXPECT_TRUE(error.isEmpty());
+    const QString keptFile = dir.filePath(QStringLiteral("kept.hcap.json"));
+    ASSERT_TRUE(editor.saveProjectToFile(keptFile, &error)) << error.toStdString();
+    Project kept;
+    QString original;
+    ASSERT_TRUE(loadProjectJson(keptFile, kept, original, &error)) << error.toStdString();
+    ASSERT_EQ(kept.tracks.size(), 2);
+    EXPECT_EQ(kept.tracks.front(), first.tracks.front());
+
+    addTrack->click();
+    answerNextPrompt(QMessageBox::Save);
+    ASSERT_TRUE(editor.openProjectFromFile(keptFile, &error)) << error.toStdString();
+    ASSERT_TRUE(editor.saveProjectToFile(keptFile, &error)) << error.toStdString();
+    ASSERT_TRUE(loadProjectJson(keptFile, kept, original, &error)) << error.toStdString();
+    EXPECT_EQ(kept.tracks.size(), 3);
+
+    addTrack->click();
+    answerNextPrompt(QMessageBox::Discard);
+    ASSERT_TRUE(editor.openProjectFromFile(secondFile, &error)) << error.toStdString();
+    const QString switchedFile = dir.filePath(QStringLiteral("switched.hcap.json"));
+    ASSERT_TRUE(editor.saveProjectToFile(switchedFile, &error)) << error.toStdString();
+    Project switched;
+    ASSERT_TRUE(loadProjectJson(switchedFile, switched, original, &error)) << error.toStdString();
+    EXPECT_EQ(switched.tracks, second.tracks);
 }
 
 } // namespace

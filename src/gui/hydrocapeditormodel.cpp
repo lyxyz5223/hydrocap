@@ -673,24 +673,8 @@ double finiteDouble(const QJsonObject& obj, const QString& key, double fallback,
 
 } // namespace
 
-bool saveProjectJson(const Project& project, const QString& originalPath,
-                     const QString& filePath, QString* error)
+QByteArray serializeProjectJson(const Project& project, const QString& originalPath)
 {
-    if (filePath.isEmpty()) {
-        if (error != nullptr) {
-            *error = QObject::tr("工程文件路径为空。");
-        }
-        return false;
-    }
-
-    const QFileInfo info(filePath);
-    if (!info.absolutePath().isEmpty() && !QDir().mkpath(info.absolutePath())) {
-        if (error != nullptr) {
-            *error = QObject::tr("无法创建工程目录：%1").arg(QDir::toNativeSeparators(info.absolutePath()));
-        }
-        return false;
-    }
-
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("original"), originalPath);
@@ -806,7 +790,28 @@ bool saveProjectJson(const Project& project, const QString& originalPath,
     }
     root.insert(QStringLiteral("effects"), effects);
 
-    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    return QJsonDocument(root).toJson(QJsonDocument::Indented);
+}
+
+bool saveProjectJson(const Project& project, const QString& originalPath,
+                     const QString& filePath, QString* error)
+{
+    if (filePath.isEmpty()) {
+        if (error != nullptr) {
+            *error = QObject::tr("工程文件路径为空。");
+        }
+        return false;
+    }
+
+    const QFileInfo info(filePath);
+    if (!info.absolutePath().isEmpty() && !QDir().mkpath(info.absolutePath())) {
+        if (error != nullptr) {
+            *error = QObject::tr("无法创建工程目录：%1").arg(QDir::toNativeSeparators(info.absolutePath()));
+        }
+        return false;
+    }
+
+    const QByteArray payload = serializeProjectJson(project, originalPath);
 
     // 使用 QSaveFile 原子落盘且禁止直接覆盖回退：写入或重命名失败时自动放弃临时文件，
     // 保证已有旧工程文件内容不被截断或破坏。

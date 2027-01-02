@@ -8,6 +8,7 @@
 #include "gui/hydrocapeditoranimation.h"
 #include "gui/hydrocapeditorcamera.h"
 
+#include <QByteArray>
 #include <QColor>
 #include <QHash>
 #include <QImage>
@@ -209,6 +210,9 @@ qint64 clickSnapDistance(double pixelsPerSecond);
 double smoothStep(double t);
 bool autoConnects(const Effect& first, const Effect& second);
 QString assetMetaText(const Asset& asset);
+
+/** @brief 序列化工程文件内容，供保存和判断工程是否修改使用。 */
+[[nodiscard]] QByteArray serializeProjectJson(const Project& project, const QString& originalPath);
 
 /** @brief 将剪辑工程原子保存为 `.hcap.json`（覆盖失败时保留原文件）。 */
 [[nodiscard]] bool saveProjectJson(const Project& project, const QString& originalPath,
